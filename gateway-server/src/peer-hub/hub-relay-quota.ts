@@ -83,15 +83,11 @@ export class HubRelayQuotaManager {
   private readonly networkOwnerById = new Map<string, string>();
   private readonly lastDisabledSeqByOwner = new Map<string, number>();
   private readonly quotaLoadGenByNetwork = new Map<string, number>();
-  private readonly inFlightFlushes: Array<{
-    flushSeq: number;
-    yearMonth: string;
-    confirmedByOwner: Map<string, number>;
-    baselineByOwner?: Map<string, number>;
-  }> = [];
-  private readonly activeFlushBaselines = new Map<number, Map<string, number>>();
   private userDisabledSeq = 0;
-  private flushStartedSeq = 0;
+  private flushEpoch = 0;
+  private activeFlushDepth = 0;
+  private activeFlushPromise: Promise<void> | null = null;
+  private activeFlushResolve: (() => void) | null = null;
   private nextLoadGen = 0;
   private minValidLoadGen = 0;
 
@@ -312,38 +308,6 @@ export class HubRelayQuotaManager {
     };
   }
 
-  private applyInFlightFlushes(snapshot: OwnerQuotaSnapshot): OwnerQuotaSnapshot {
-    let cumulativeFloor: number | undefined;
-    for (const flush of this.inFlightFlushes) {
-      if (flush.yearMonth !== snapshot.yearMonth) continue;
-      const delta = flush.confirmedByOwner.get(snapshot.ownerId);
-      if (flush.flushSeq === snapshot.seqBeforeRead) {
-        if (delta !== undefined && flush.baselineByOwner !== undefined) {
-          const base = flush.baselineByOwner.get(snapshot.ownerId) ?? 0;
-          cumulativeFloor = Math.max(base, cumulativeFloor ?? 0) + delta;
-          if (snapshot.dbUsedBytes < cumulativeFloor) {
-            snapshot.dbUsedBytes = cumulativeFloor;
-          }
-        }
-        continue;
-      }
-      if (flush.flushSeq < snapshot.seqBeforeRead) continue;
-      if (delta !== undefined) {
-        if (flush.baselineByOwner !== undefined && flush.baselineByOwner.has(snapshot.ownerId)) {
-          const base = flush.baselineByOwner.get(snapshot.ownerId) ?? 0;
-          cumulativeFloor = Math.max(base, cumulativeFloor ?? 0) + delta;
-          if (snapshot.dbUsedBytes < cumulativeFloor) {
-            snapshot.dbUsedBytes = cumulativeFloor;
-          }
-        } else {
-          snapshot.dbUsedBytes += delta;
-        }
-      }
-      snapshot.seqBeforeRead = flush.flushSeq;
-    }
-    return snapshot;
-  }
-
   async loadOwnerQuota(networkId: string): Promise<OwnerQuotaSnapshot | null> {
     const inFlight = this.ownerQuotaLoading.get(networkId);
     if (inFlight !== undefined) return inFlight;
@@ -352,39 +316,48 @@ export class HubRelayQuotaManager {
     let load!: Promise<OwnerQuotaSnapshot | null>;
     load = (async (): Promise<OwnerQuotaSnapshot | null> => {
       try {
-        const seqBeforeRead = this.flushStartedSeq;
         const disabledSeqBefore = this.userDisabledSeq;
         const knownOwnerId =
           this.networkOwnerById.get(networkId) ?? this.ownerQuotaByNetwork.get(networkId)?.ownerId;
         const disabledEpochAtRead =
           knownOwnerId !== undefined ? this.deps.getOwnerDisabledEpoch(knownOwnerId) : undefined;
-        const resolved = await this.deps.store.resolveNetworkOwnerQuotas([networkId], this.deps.now());
-        const record = resolved.get(networkId);
-        if (record === undefined) return null;
-        this.networkOwnerById.set(networkId, record.ownerId);
-        if (
-          knownOwnerId === record.ownerId &&
-          disabledEpochAtRead !== undefined &&
-          this.deps.getOwnerDisabledEpoch(record.ownerId) !== disabledEpochAtRead
-        ) {
-          return null;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          while (this.activeFlushPromise !== null) {
+            await this.activeFlushPromise;
+          }
+          if (this.deps.isClosed()) return null;
+          if (loadGen < this.minValidLoadGen || (this.quotaLoadGenByNetwork.get(networkId) ?? 0) > loadGen) {
+            return null;
+          }
+          const epochBeforeRead = this.flushEpoch;
+          const resolved = await this.deps.store.resolveNetworkOwnerQuotas([networkId], this.deps.now());
+          if (this.deps.isClosed()) return null;
+          if (this.flushEpoch !== epochBeforeRead) {
+            continue;
+          }
+          const record = resolved.get(networkId);
+          if (record === undefined) return null;
+          this.networkOwnerById.set(networkId, record.ownerId);
+          if (
+            knownOwnerId === record.ownerId &&
+            disabledEpochAtRead !== undefined &&
+            this.deps.getOwnerDisabledEpoch(record.ownerId) !== disabledEpochAtRead
+          ) {
+            return null;
+          }
+          if ((this.lastDisabledSeqByOwner.get(record.ownerId) ?? 0) > disabledSeqBefore) {
+            return null;
+          }
+          const snapshot = this.buildOwnerQuotaSnapshot(record, epochBeforeRead, loadGen);
+          this.storeOwnerQuota(networkId, snapshot);
+          return snapshot;
         }
-        if ((this.lastDisabledSeqByOwner.get(record.ownerId) ?? 0) > disabledSeqBefore) {
-          return null;
-        }
-        const snapshot = this.applyInFlightFlushes(
-          this.buildOwnerQuotaSnapshot(record, seqBeforeRead, loadGen),
-        );
-        this.storeOwnerQuota(networkId, snapshot);
-        return snapshot;
+        return null;
       } catch {
         return null;
       } finally {
         if (this.ownerQuotaLoading.get(networkId) === load) {
           this.ownerQuotaLoading.delete(networkId);
-        }
-        if (this.ownerQuotaLoading.size === 0) {
-          this.inFlightFlushes.length = 0;
         }
       }
     })();
@@ -463,7 +436,6 @@ export class HubRelayQuotaManager {
     if (targets.length === 0) return;
 
     const loadGen = ++this.nextLoadGen;
-    const seqBeforeRead = this.flushStartedSeq;
     const disabledSeqBefore = this.userDisabledSeq;
     for (const networkId of targets) {
       this.quotaLoadGenByNetwork.set(networkId, loadGen);
@@ -471,29 +443,44 @@ export class HubRelayQuotaManager {
 
     const batchPromise: Promise<Map<string, OwnerQuotaSnapshot>> = (async () => {
       const snapshots = new Map<string, OwnerQuotaSnapshot>();
-      let resolved: Map<string, NetworkOwnerQuotaRecord>;
-      try {
-        resolved = await this.deps.store.resolveNetworkOwnerQuotas(targets, this.deps.now());
-      } catch {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        while (this.activeFlushPromise !== null) {
+          await this.activeFlushPromise;
+        }
+        if (this.deps.isClosed()) return snapshots;
+        if (
+          loadGen < this.minValidLoadGen ||
+          targets.every((id) => (this.quotaLoadGenByNetwork.get(id) ?? 0) > loadGen)
+        ) {
+          return snapshots;
+        }
+        const epochBeforeRead = this.flushEpoch;
+        let resolved: Map<string, NetworkOwnerQuotaRecord>;
+        try {
+          resolved = await this.deps.store.resolveNetworkOwnerQuotas(targets, this.deps.now());
+        } catch {
+          return snapshots;
+        }
+        if (this.deps.isClosed()) return snapshots;
+        if (this.flushEpoch !== epochBeforeRead) {
+          continue;
+        }
+        for (const networkId of targets) {
+          const record = resolved.get(networkId);
+          if (record === undefined) continue;
+          this.networkOwnerById.set(networkId, record.ownerId);
+          const epochBefore = disabledEpochByOwner.get(record.ownerId);
+          if (epochBefore !== undefined && this.deps.getOwnerDisabledEpoch(record.ownerId) !== epochBefore) {
+            continue;
+          }
+          if ((this.lastDisabledSeqByOwner.get(record.ownerId) ?? 0) > disabledSeqBefore) {
+            continue;
+          }
+          const snapshot = this.buildOwnerQuotaSnapshot(record, epochBeforeRead, loadGen);
+          snapshots.set(networkId, snapshot);
+          this.storeOwnerQuota(networkId, snapshot);
+        }
         return snapshots;
-      }
-      if (this.deps.isClosed()) return snapshots;
-      for (const networkId of targets) {
-        const record = resolved.get(networkId);
-        if (record === undefined) continue;
-        this.networkOwnerById.set(networkId, record.ownerId);
-        const epochBefore = disabledEpochByOwner.get(record.ownerId);
-        if (epochBefore !== undefined && this.deps.getOwnerDisabledEpoch(record.ownerId) !== epochBefore) {
-          continue;
-        }
-        if ((this.lastDisabledSeqByOwner.get(record.ownerId) ?? 0) > disabledSeqBefore) {
-          continue;
-        }
-        const snapshot = this.applyInFlightFlushes(
-          this.buildOwnerQuotaSnapshot(record, seqBeforeRead, loadGen),
-        );
-        snapshots.set(networkId, snapshot);
-        this.storeOwnerQuota(networkId, snapshot);
       }
       return snapshots;
     })();
@@ -512,9 +499,6 @@ export class HubRelayQuotaManager {
         if (this.ownerQuotaLoading.get(networkId) === p) {
           this.ownerQuotaLoading.delete(networkId);
         }
-      }
-      if (this.ownerQuotaLoading.size === 0) {
-        this.inFlightFlushes.length = 0;
       }
     }
   }
@@ -555,32 +539,32 @@ export class HubRelayQuotaManager {
     }
   }
 
-  beginTelemetryFlush(seenAtIso?: string): number {
-    const flushId = ++this.flushStartedSeq;
-    const yearMonth = seenAtIso !== undefined ? seenAtIso.slice(0, 7) : undefined;
-    const baselineByOwner = new Map<string, number>();
-    for (const entry of this.ownerQuotaByNetwork.values()) {
-      if (yearMonth !== undefined && entry.yearMonth !== yearMonth) continue;
-      const prev = baselineByOwner.get(entry.ownerId);
-      if (prev === undefined || entry.dbUsedBytes > prev) {
-        baselineByOwner.set(entry.ownerId, entry.dbUsedBytes);
-      }
+  beginTelemetryFlush(): void {
+    this.flushEpoch += 1;
+    this.activeFlushDepth += 1;
+    if (this.activeFlushPromise === null) {
+      this.activeFlushPromise = new Promise<void>((resolve) => {
+        this.activeFlushResolve = resolve;
+      });
     }
-    this.activeFlushBaselines.set(flushId, baselineByOwner);
-    return flushId;
   }
 
-  endTelemetryFlush(flushId: number): void {
-    this.activeFlushBaselines.delete(flushId);
+  endTelemetryFlush(): void {
+    if (this.activeFlushDepth <= 0) return;
+    this.activeFlushDepth -= 1;
+    if (this.activeFlushDepth === 0) {
+      this.flushEpoch += 1;
+      const resolve = this.activeFlushResolve;
+      this.activeFlushPromise = null;
+      this.activeFlushResolve = null;
+      resolve?.();
+    }
   }
 
   reconcileFlushedBytes(
     byteBatch: ReadonlyArray<{ networkId: string; bytes: number }>,
     seenAtIso: string,
-    flushId?: number,
   ): void {
-    const flushSeq = flushId ?? ++this.flushStartedSeq;
-    const baselineByOwner = flushId !== undefined ? this.activeFlushBaselines.get(flushId) : undefined;
     const confirmedByNetwork = new Map<string, number>();
     for (const item of byteBatch) {
       confirmedByNetwork.set(item.networkId, (confirmedByNetwork.get(item.networkId) ?? 0) + item.bytes);
@@ -598,24 +582,14 @@ export class HubRelayQuotaManager {
       if (next > 0) this.pendingRelayBytesByOwner.set(ownerId, next);
       else this.pendingRelayBytesByOwner.delete(ownerId);
     }
+    const epoch = ++this.flushEpoch;
     const yearMonth = seenAtIso.slice(0, 7);
-    if (this.ownerQuotaLoading.size > 0 && confirmedByOwner.size > 0) {
-      this.inFlightFlushes.push({ flushSeq, yearMonth, confirmedByOwner, baselineByOwner });
-    }
     for (const entry of this.ownerQuotaByNetwork.values()) {
       const delta = confirmedByOwner.get(entry.ownerId);
       if (delta === undefined || entry.yearMonth !== yearMonth) continue;
-      if (entry.seqBeforeRead < flushSeq) {
-        if (baselineByOwner !== undefined && baselineByOwner.has(entry.ownerId)) {
-          const floor = (baselineByOwner.get(entry.ownerId) ?? 0) + delta;
-          if (entry.dbUsedBytes < floor) entry.dbUsedBytes = floor;
-        } else {
-          entry.dbUsedBytes += delta;
-        }
-        entry.seqBeforeRead = flushSeq;
-      } else if (entry.seqBeforeRead === flushSeq && baselineByOwner !== undefined) {
-        const floor = (baselineByOwner.get(entry.ownerId) ?? 0) + delta;
-        if (entry.dbUsedBytes < floor) entry.dbUsedBytes = floor;
+      if (entry.seqBeforeRead < epoch) {
+        entry.dbUsedBytes += delta;
+        entry.seqBeforeRead = epoch;
       }
     }
   }

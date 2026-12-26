@@ -2604,7 +2604,8 @@ export class PeerWsHub {
     for (const update of list) {
       update.lastSeenAt = seenAt; // 只要这次有变更就顺手记 lastSeenAt
     }
-    const flushId = byteBatch.length > 0 ? this.relayQuota.beginTelemetryFlush(seenAt) : undefined;
+    const hasBytes = byteBatch.length > 0;
+    if (hasBytes) this.relayQuota.beginTelemetryFlush();
     try {
       await this.store.flushMemberTelemetry(list);
       // DB 成功才确认该批：扣减快照字节；NAT 条目仅当仍是快照那份 record（引用
@@ -2614,9 +2615,11 @@ export class PeerWsHub {
       for (const [key, record] of natBatch) {
         if (this.pendingNat.get(key) === record) this.pendingNat.delete(key);
       }
-      this.relayQuota.reconcileFlushedBytes(byteBatch, seenAt, flushId);
+      if (hasBytes) {
+        this.relayQuota.reconcileFlushedBytes(byteBatch, seenAt);
+      }
     } finally {
-      if (flushId !== undefined) this.relayQuota.endTelemetryFlush(flushId);
+      if (hasBytes) this.relayQuota.endTelemetryFlush();
     }
   }
 }
