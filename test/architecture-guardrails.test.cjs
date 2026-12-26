@@ -5672,6 +5672,7 @@ test('MF-123-1 adversarial spellings cannot skip the AST guardrail scans', () =>
 
 // ---------------------------------------------------------------------------
 // ㉒ DSH / adapter compatibility policy & shim-sunset guardrail:
+//    pins compat-window.json <-> DEFAULT_COMPAT_POLICY and package.json#files,
 //    pins package.json#engines.dsh lower bound to DSH_COMPAT_POLICY.minSupported,
 //    blocks peerDependencies clauses below minSupported (Era A regressions),
 //    and enforces test/compat-sunset-registry.cjs removal deadlines + marker freshness.
@@ -5684,6 +5685,8 @@ function extractEnginesDshLowerBound(rawRange) {
 
 function scanCompatSunsetGuardrail({
   pkg,
+  compatWindow,
+  defaultPolicy,
   minSupported,
   registry,
   compareSemver,
@@ -5693,6 +5696,30 @@ function scanCompatSunsetGuardrail({
   currentMinDshOverride,
 }) {
   const offenders = []
+  if (compatWindow !== undefined && defaultPolicy !== undefined) {
+    if (!Array.isArray(pkg?.files) || !pkg.files.includes('compat-window.json')) {
+      offenders.push('package.json#files must include "compat-window.json"')
+    }
+    const manifestDsh = compatWindow?.dsh
+    const manifestBs = compatWindow?.adapters?.['dsh-better-sidebar']
+    const fields = ['minSupported', 'sunsetBefore', 'nextMinSupported', 'nextMinTrigger']
+    for (const field of fields) {
+      if (manifestDsh?.[field] !== defaultPolicy.dsh?.[field]) {
+        offenders.push(
+          `compat-window.json#dsh.${field} (${JSON.stringify(manifestDsh?.[field])}) diverges from DEFAULT_COMPAT_POLICY.dsh.${field} (${JSON.stringify(defaultPolicy.dsh?.[field])}); run node scripts/sync-doc-version.mjs`,
+        )
+      }
+      if (manifestBs?.[field] !== defaultPolicy.betterSidebar?.[field]) {
+        offenders.push(
+          `compat-window.json#adapters["dsh-better-sidebar"].${field} (${JSON.stringify(manifestBs?.[field])}) diverges from DEFAULT_COMPAT_POLICY.betterSidebar.${field} (${JSON.stringify(defaultPolicy.betterSidebar?.[field])}); run node scripts/sync-doc-version.mjs`,
+        )
+      }
+    }
+    if (defaultPolicy.betterSidebar?.plugin !== 'dsh-better-sidebar') {
+      offenders.push(`DEFAULT_COMPAT_POLICY.betterSidebar.plugin must be "dsh-better-sidebar"`)
+    }
+  }
+
   const enginesMin = currentMinDshOverride ?? extractEnginesDshLowerBound(pkg?.engines?.dsh)
   if (enginesMin === null || parseSemver(enginesMin) === null) {
     offenders.push(`package.json#engines.dsh must declare a parseable ">=<semver>" lower bound (got ${JSON.stringify(pkg?.engines?.dsh)})`)
@@ -5748,16 +5775,31 @@ function scanCompatSunsetGuardrail({
   return offenders
 }
 
-test('㉒ DSH engines/peerDependencies floor matches DSH_COMPAT_POLICY and shim sunset registry stays enforced', async () => {
-  const { DSH_COMPAT_POLICY, compareSemver, parseSemver } = await import(
-    pathToFileURL(path.join(root, 'lib', 'compat-policy.js')).href
-  )
+test('㉒ compat-window.json, DEFAULT_COMPAT_POLICY, engines/peerDependencies floor, and shim sunset registry stay synced', async () => {
+  const {
+    DEFAULT_COMPAT_POLICY,
+    DSH_COMPAT_POLICY,
+    BETTER_SIDEBAR_COMPAT_POLICY,
+    compareSemver,
+    parseSemver,
+  } = await import(pathToFileURL(path.join(root, 'lib', 'compat-policy.js')).href)
   const compatRegistry = require('./compat-sunset-registry.cjs')
   const pkg = JSON.parse(read('package.json'))
+  const compatWindow = JSON.parse(read('compat-window.json'))
   assert.ok(Array.isArray(compatRegistry) && compatRegistry.length > 0, 'compat-sunset-registry.cjs must list active sunset shims')
+  assert.ok(Array.isArray(pkg.files) && pkg.files.includes('compat-window.json'), 'package.json#files must publish compat-window.json')
+  assert.deepEqual(compatWindow.dsh, DEFAULT_COMPAT_POLICY.dsh)
+  assert.deepEqual(compatWindow.dsh, DSH_COMPAT_POLICY)
+  assert.deepEqual(
+    { plugin: 'dsh-better-sidebar', ...compatWindow.adapters['dsh-better-sidebar'] },
+    DEFAULT_COMPAT_POLICY.betterSidebar,
+  )
+  assert.deepEqual(DEFAULT_COMPAT_POLICY.betterSidebar, BETTER_SIDEBAR_COMPAT_POLICY)
 
   const expiredOffenders = scanCompatSunsetGuardrail({
     pkg,
+    compatWindow,
+    defaultPolicy: DEFAULT_COMPAT_POLICY,
     minSupported: DSH_COMPAT_POLICY.minSupported,
     registry: compatRegistry,
     compareSemver,
@@ -5779,20 +5821,29 @@ test('㉒ DSH engines/peerDependencies floor matches DSH_COMPAT_POLICY and shim 
   )
 
   const badPkg = structuredClone(pkg)
+  badPkg.files = badPkg.files.filter((entry) => entry !== 'compat-window.json')
   badPkg.engines.dsh = '>=0.2.0 <0.5.0-0'
   badPkg.peerDependencies['@deepseek-ai/dsh-session'] = '^0.2.0-rc.1 || ^0.3.0-alpha.1'
+  const badWindow = structuredClone(compatWindow)
+  badWindow.dsh.nextMinTrigger = '0.9.0-rc'
   const policyOffenders = scanCompatSunsetGuardrail({
     pkg: badPkg,
+    compatWindow: badWindow,
+    defaultPolicy: DEFAULT_COMPAT_POLICY,
     minSupported: DSH_COMPAT_POLICY.minSupported,
     registry: compatRegistry,
     compareSemver,
     parseSemver,
   })
+  assert.ok(policyOffenders.some((m) => m.includes('package.json#files must include "compat-window.json"')), `must catch missing compat-window.json in files: ${JSON.stringify(policyOffenders)}`)
+  assert.ok(policyOffenders.some((m) => m.includes('compat-window.json#dsh.nextMinTrigger')), `must catch compat-window.json drift: ${JSON.stringify(policyOffenders)}`)
   assert.ok(policyOffenders.some((m) => m.includes('diverges from DSH_COMPAT_POLICY.minSupported')), `must catch engines.dsh drift: ${JSON.stringify(policyOffenders)}`)
   assert.ok(policyOffenders.some((m) => m.includes('^0.2.0-rc.1')), `must catch Era A peerDependency regression: ${JSON.stringify(policyOffenders)}`)
 
   const driftOffenders = scanCompatSunsetGuardrail({
     pkg,
+    compatWindow,
+    defaultPolicy: DEFAULT_COMPAT_POLICY,
     minSupported: DSH_COMPAT_POLICY.minSupported,
     registry: [{ id: 'drifted-shim', removeAtDsh: '0.3.0', file: 'src/upstream-token.ts', marker: 'NO_SUCH_MARKER_PRESENT' }],
     compareSemver,
@@ -5802,6 +5853,8 @@ test('㉒ DSH engines/peerDependencies floor matches DSH_COMPAT_POLICY and shim 
 
   const offenders = scanCompatSunsetGuardrail({
     pkg,
+    compatWindow,
+    defaultPolicy: DEFAULT_COMPAT_POLICY,
     minSupported: DSH_COMPAT_POLICY.minSupported,
     registry: compatRegistry,
     compareSemver,

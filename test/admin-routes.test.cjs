@@ -2551,3 +2551,44 @@ test('GET admin/status includes localPlugins read-only metadata on both local an
     ])
   }
 })
+
+test('GET admin/status dynamically resolves ZR_COMPAT_* env overrides on local and via-gateway requests', async (t) => {
+  const { server, port } = await startAdminServer(makeOptions(gwPort))
+  t.after(() => closeServer(server))
+
+  const saved = {
+    ZR_COMPAT_DSH_MIN: process.env.ZR_COMPAT_DSH_MIN,
+    ZR_COMPAT_DSH_SUNSET: process.env.ZR_COMPAT_DSH_SUNSET,
+    ZR_COMPAT_NEXT_TRIGGER: process.env.ZR_COMPAT_NEXT_TRIGGER,
+    ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER: process.env.ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+
+  process.env.ZR_COMPAT_DSH_MIN = '0.3.0'
+  process.env.ZR_COMPAT_DSH_SUNSET = '0.4.0'
+  process.env.ZR_COMPAT_NEXT_TRIGGER = '0.6.0-rc'
+  process.env.ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER = '0.6.5-rc'
+
+  for (const headers of [{}, { 'x-zen-remote-via': 'gateway' }]) {
+    const res = await request(port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE, headers })
+    assert.equal(res.status, 200)
+    const body = JSON.parse(res.body)
+    assert.equal(body.compatPolicy.dsh.minSupported, '0.3.0')
+    assert.equal(body.compatPolicy.dsh.sunsetBefore, '0.4.0')
+    assert.equal(body.compatPolicy.dsh.nextMinTrigger, '0.6.0-rc')
+    assert.equal(body.compatPolicy.betterSidebar.nextMinTrigger, '0.6.5-rc')
+  }
+
+  process.env.ZR_COMPAT_DSH_MIN = 'invalid-semver'
+  delete process.env.ZR_COMPAT_NEXT_TRIGGER
+  delete process.env.ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER
+  const refreshed = JSON.parse((await request(port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+  assert.equal(refreshed.compatPolicy.dsh.minSupported, '0.2.1-alpha.2')
+  assert.equal(refreshed.compatPolicy.dsh.sunsetBefore, '0.4.0')
+  assert.equal(refreshed.compatPolicy.dsh.nextMinTrigger, '0.5.0-rc')
+})

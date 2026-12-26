@@ -1,3 +1,6 @@
+import { COMPAT_WINDOW_DEFAULTS } from './compat-window-defaults.ts'
+import { isPlainObject } from './plain-object.ts'
+
 export type SupportVerdict = 'supported' | 'deprecated' | 'unsupported' | 'unknown'
 
 export type VersionDirection = 'local-older' | 'server-older' | 'equal' | 'unknown'
@@ -9,24 +12,58 @@ export interface ParsedSemver {
   readonly prerelease: readonly (number | string)[]
 }
 
-export const DSH_COMPAT_POLICY = {
-  minSupported: '0.2.1-alpha.2',
-  sunsetBefore: '0.3.0',
-  nextMinSupported: '0.3.0',
-  nextMinTrigger: '0.4.0-rc',
-} as const
+export interface CompatWindowPolicy {
+  readonly minSupported: string
+  readonly sunsetBefore: string
+  readonly nextMinSupported: string
+  readonly nextMinTrigger: string
+}
 
-export const BETTER_SIDEBAR_COMPAT_POLICY = {
-  plugin: 'dsh-better-sidebar',
-  minSupported: '0.25.0',
-  sunsetBefore: '0.34.0',
-  nextMinSupported: '0.34.0',
-  nextMinTrigger: '0.4.0-rc',
+export interface AdapterCompatWindowPolicy extends CompatWindowPolicy {
+  readonly plugin: string
+}
+
+export interface CompatPolicyBundle {
+  readonly dsh: CompatWindowPolicy
+  readonly betterSidebar: AdapterCompatWindowPolicy
+}
+
+export const DEFAULT_COMPAT_POLICY: CompatPolicyBundle = Object.freeze({
+  dsh: Object.freeze({
+    minSupported: COMPAT_WINDOW_DEFAULTS.dsh.minSupported,
+    sunsetBefore: COMPAT_WINDOW_DEFAULTS.dsh.sunsetBefore,
+    nextMinSupported: COMPAT_WINDOW_DEFAULTS.dsh.nextMinSupported,
+    nextMinTrigger: COMPAT_WINDOW_DEFAULTS.dsh.nextMinTrigger,
+  }),
+  betterSidebar: Object.freeze({
+    plugin: COMPAT_WINDOW_DEFAULTS.betterSidebar.plugin,
+    minSupported: COMPAT_WINDOW_DEFAULTS.betterSidebar.minSupported,
+    sunsetBefore: COMPAT_WINDOW_DEFAULTS.betterSidebar.sunsetBefore,
+    nextMinSupported: COMPAT_WINDOW_DEFAULTS.betterSidebar.nextMinSupported,
+    nextMinTrigger: COMPAT_WINDOW_DEFAULTS.betterSidebar.nextMinTrigger,
+  }),
+})
+
+export const DSH_COMPAT_POLICY: CompatWindowPolicy = DEFAULT_COMPAT_POLICY.dsh
+
+export const BETTER_SIDEBAR_COMPAT_POLICY: AdapterCompatWindowPolicy = DEFAULT_COMPAT_POLICY.betterSidebar
+
+export const COMPAT_WINDOW_ENV_KEYS = {
+  dshMinSupported: 'ZR_COMPAT_DSH_MIN',
+  dshSunsetBefore: 'ZR_COMPAT_DSH_SUNSET',
+  dshNextMinSupported: 'ZR_COMPAT_DSH_NEXT_MIN',
+  nextMinTrigger: 'ZR_COMPAT_NEXT_TRIGGER',
+  dshNextMinTrigger: 'ZR_COMPAT_DSH_NEXT_TRIGGER',
+  betterSidebarMinSupported: 'ZR_COMPAT_BETTER_SIDEBAR_MIN',
+  betterSidebarSunsetBefore: 'ZR_COMPAT_BETTER_SIDEBAR_SUNSET',
+  betterSidebarNextMinSupported: 'ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN',
+  betterSidebarNextMinTrigger: 'ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER',
 } as const
 
 const SEMVER_RE =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
 const DIGITS_RE = /^\d+$/
+const COMPAT_TRIGGER_RE = /^[\x21-\x7e]+$/u
 
 export function parseSemver(raw: string | undefined): ParsedSemver | null {
   if (typeof raw !== 'string') return null
@@ -59,6 +96,103 @@ export function parseSemver(raw: string | undefined): ParsedSemver | null {
   }
 
   return { major, minor, patch, prerelease }
+}
+
+function validSemverValue(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback
+  const trimmed = raw.trim()
+  return parseSemver(trimmed) !== null ? trimmed : fallback
+}
+
+function validTriggerValue(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > 32) return undefined
+  return COMPAT_TRIGGER_RE.test(trimmed) ? trimmed : undefined
+}
+
+export function resolveCompatPolicy(
+  env?: Readonly<Record<string, string | undefined>>,
+  base: CompatPolicyBundle = DEFAULT_COMPAT_POLICY,
+): CompatPolicyBundle {
+  const sharedTrigger = validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.nextMinTrigger])
+  return {
+    dsh: {
+      minSupported: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshMinSupported], base.dsh.minSupported),
+      sunsetBefore: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshSunsetBefore], base.dsh.sunsetBefore),
+      nextMinSupported: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshNextMinSupported], base.dsh.nextMinSupported),
+      nextMinTrigger:
+        validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshNextMinTrigger])
+        ?? sharedTrigger
+        ?? base.dsh.nextMinTrigger,
+    },
+    betterSidebar: {
+      plugin: base.betterSidebar.plugin,
+      minSupported: validSemverValue(
+        env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarMinSupported],
+        base.betterSidebar.minSupported,
+      ),
+      sunsetBefore: validSemverValue(
+        env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarSunsetBefore],
+        base.betterSidebar.sunsetBefore,
+      ),
+      nextMinSupported: validSemverValue(
+        env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarNextMinSupported],
+        base.betterSidebar.nextMinSupported,
+      ),
+      nextMinTrigger:
+        validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarNextMinTrigger])
+        ?? sharedTrigger
+        ?? base.betterSidebar.nextMinTrigger,
+    },
+  }
+}
+
+export function parseCompatPolicyBundle(
+  raw: unknown,
+  fallback: CompatPolicyBundle = DEFAULT_COMPAT_POLICY,
+): CompatPolicyBundle {
+  if (!isPlainObject(raw)) {
+    return {
+      dsh: { ...fallback.dsh },
+      betterSidebar: { ...fallback.betterSidebar },
+    }
+  }
+  const rawDsh = isPlainObject(raw.dsh) ? raw.dsh : undefined
+  const rawBs = isPlainObject(raw.betterSidebar) ? raw.betterSidebar : undefined
+  return {
+    dsh: {
+      minSupported: validSemverValue(rawDsh?.minSupported, fallback.dsh.minSupported),
+      sunsetBefore: validSemverValue(rawDsh?.sunsetBefore, fallback.dsh.sunsetBefore),
+      nextMinSupported: validSemverValue(rawDsh?.nextMinSupported, fallback.dsh.nextMinSupported),
+      nextMinTrigger: validTriggerValue(rawDsh?.nextMinTrigger) ?? fallback.dsh.nextMinTrigger,
+    },
+    betterSidebar: {
+      plugin: fallback.betterSidebar.plugin,
+      minSupported: validSemverValue(rawBs?.minSupported, fallback.betterSidebar.minSupported),
+      sunsetBefore: validSemverValue(rawBs?.sunsetBefore, fallback.betterSidebar.sunsetBefore),
+      nextMinSupported: validSemverValue(rawBs?.nextMinSupported, fallback.betterSidebar.nextMinSupported),
+      nextMinTrigger: validTriggerValue(rawBs?.nextMinTrigger) ?? fallback.betterSidebar.nextMinTrigger,
+    },
+  }
+}
+
+function windowPolicyEquals(a: CompatWindowPolicy, b: CompatWindowPolicy): boolean {
+  return a.minSupported === b.minSupported
+    && a.sunsetBefore === b.sunsetBefore
+    && a.nextMinSupported === b.nextMinSupported
+    && a.nextMinTrigger === b.nextMinTrigger
+}
+
+export function compatPolicyEquals(
+  a: CompatPolicyBundle | undefined,
+  b: CompatPolicyBundle | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  return windowPolicyEquals(a.dsh, b.dsh)
+    && a.betterSidebar.plugin === b.betterSidebar.plugin
+    && windowPolicyEquals(a.betterSidebar, b.betterSidebar)
 }
 
 export function compareSemver(a: string | undefined, b: string | undefined): -1 | 0 | 1 | null {
@@ -103,7 +237,7 @@ export function sameMajorMinorTrack(a: string | undefined, b: string | undefined
 
 function evaluateSupport(
   version: string | undefined,
-  policy: { readonly minSupported: string; readonly sunsetBefore: string },
+  policy: Pick<CompatWindowPolicy, 'minSupported' | 'sunsetBefore'>,
 ): SupportVerdict {
   const cmpMin = compareSemver(version, policy.minSupported)
   if (cmpMin === null) return 'unknown'
@@ -113,12 +247,18 @@ function evaluateSupport(
   return 'supported'
 }
 
-export function evaluateDshSupport(version: string | undefined): SupportVerdict {
-  return evaluateSupport(version, DSH_COMPAT_POLICY)
+export function evaluateDshSupport(
+  version: string | undefined,
+  policy: Pick<CompatWindowPolicy, 'minSupported' | 'sunsetBefore'> = DSH_COMPAT_POLICY,
+): SupportVerdict {
+  return evaluateSupport(version, policy)
 }
 
-export function evaluateBetterSidebarSupport(version: string | undefined): SupportVerdict {
-  return evaluateSupport(version, BETTER_SIDEBAR_COMPAT_POLICY)
+export function evaluateBetterSidebarSupport(
+  version: string | undefined,
+  policy: Pick<CompatWindowPolicy, 'minSupported' | 'sunsetBefore'> = BETTER_SIDEBAR_COMPAT_POLICY,
+): SupportVerdict {
+  return evaluateSupport(version, policy)
 }
 
 export function compareVersionDirection(

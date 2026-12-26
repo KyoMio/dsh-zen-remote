@@ -359,6 +359,31 @@ test('keyboard-avoid geometry, safetyPad, composerLift, CSS _root transform targ
       { plugin: 'custom-plugin', version: '1.2.0' },
     ],
   )
+  assert.equal(parseClientConfig({}).compatPolicy, undefined)
+  assert.equal(parseClientConfig({ compatPolicy: 'invalid' }).compatPolicy, undefined)
+  assert.deepEqual(
+    parseClientConfig({
+      compatPolicy: {
+        dsh: { minSupported: '0.3.0', sunsetBefore: 'bad', nextMinTrigger: '0.6.0-rc' },
+        betterSidebar: { minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+      },
+    }).compatPolicy,
+    {
+      dsh: {
+        minSupported: '0.3.0',
+        sunsetBefore: '0.3.0',
+        nextMinSupported: '0.3.0',
+        nextMinTrigger: '0.6.0-rc',
+      },
+      betterSidebar: {
+        plugin: 'dsh-better-sidebar',
+        minSupported: '0.34.0',
+        sunsetBefore: '0.36.0',
+        nextMinSupported: '0.36.0',
+        nextMinTrigger: '0.6.0-rc',
+      },
+    },
+  )
 
   assert.deepEqual(clamped('keyboardLiftRatio', 5, 0, 1), { keyboardLiftRatio: 1 })
   assert.deepEqual(clamped('keyboardLiftRatio', -2, 0, 1), { keyboardLiftRatio: 0 })

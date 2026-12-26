@@ -42,6 +42,12 @@ import {
 } from './plugin-bridge.ts'
 import { fromVirtual, isVirtual } from '../virtual-id.ts'
 import { isPlainObject } from '../plain-object.ts'
+import {
+  compatPolicyEquals,
+  parseCompatPolicyBundle,
+  type AdapterCompatWindowPolicy,
+  type CompatPolicyBundle,
+} from '../compat-policy.ts'
 import { zh } from '../client/locales.ts'
 
 export type { LocalPluginInfo }
@@ -88,6 +94,7 @@ export interface RemoteStatusView {
   pluginBridge?: readonly PluginBridgeStatusView[]
   localDshVersion?: string
   localPlugins?: readonly LocalPluginInfo[]
+  compatPolicy?: CompatPolicyBundle
   capabilities?: readonly string[]
   hostPlatform?: string
   hostHome?: string
@@ -116,10 +123,15 @@ export interface RemoteStatusSnapshot {
 /** The tolerant per-entry parse the top level and the `servers` dict share:
  * a garbage shape is "not online yet", a garbage field degrades to its
  * default — never a throw into the polling loop. */
-function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
+function parseServerStatusEntry(
+  value: unknown,
+  adapterPolicy?: AdapterCompatWindowPolicy,
+): RemoteServerStatusView {
   const record = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
   const dshVersion = typeof record.dshVersion === 'string' && record.dshVersion !== '' ? record.dshVersion : undefined
-  const pluginBridge = Array.isArray(record.pluginBridge) ? derivePluginBridgeStatuses(record.pluginBridge) : undefined
+  const pluginBridge = Array.isArray(record.pluginBridge)
+    ? derivePluginBridgeStatuses(record.pluginBridge, adapterPolicy)
+    : undefined
   const capabilities = Array.isArray(record.capabilities)
     ? record.capabilities.filter((item): item is string => typeof item === 'string' && item !== '')
     : undefined
@@ -157,23 +169,28 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
   // `hasServersMap: false` — the parts then read the top-level mirror, the
   // pre-MS-6 answer. An explicit `servers: {}` sets `hasServersMap: true` so
   // multi-server consumers never inherit another server's mirror state.
+  const compatPolicy = record.compatPolicy !== undefined && isPlainObject(record.compatPolicy)
+    ? parseCompatPolicyBundle(record.compatPolicy)
+    : undefined
+  const adapterPolicy = compatPolicy?.betterSidebar
   const hasServersMap = Object.prototype.hasOwnProperty.call(record, 'servers') && isPlainObject(record.servers)
   const servers: Record<string, RemoteServerStatusView> = {}
   if (hasServersMap) {
     for (const [serverId, entry] of Object.entries(record.servers as Record<string, unknown>)) {
       if (serverId === '') continue
-      servers[serverId] = parseServerStatusEntry(entry)
+      servers[serverId] = parseServerStatusEntry(entry, adapterPolicy)
     }
   }
   const localDshVersion = typeof record.localDshVersion === 'string' && record.localDshVersion !== '' ? record.localDshVersion : undefined
   const localPlugins = parseLocalPlugins(record.localPlugins)
   return {
-    ...parseServerStatusEntry(record),
+    ...parseServerStatusEntry(record, adapterPolicy),
     closed,
     servers,
     hasServersMap,
     ...(localDshVersion !== undefined ? { localDshVersion } : {}),
     ...(localPlugins !== undefined ? { localPlugins } : {}),
+    ...(compatPolicy !== undefined ? { compatPolicy } : {}),
     ...(typeof record.workspaceManage === 'boolean' ? { workspaceManage: record.workspaceManage } : {}),
     ...(record.peerMode === true ? { peerMode: true } : {}),
     asOf: now,
@@ -512,6 +529,7 @@ function remoteStatusViewEquals(a: RemoteStatusView, b: RemoteStatusView): boole
   if (!serverStatusViewEquals(a, b)) return false
   if (a.localDshVersion !== b.localDshVersion) return false
   if (!localPluginsEquals(a.localPlugins, b.localPlugins)) return false
+  if (!compatPolicyEquals(a.compatPolicy, b.compatPolicy)) return false
   if (a.workspaceManage !== b.workspaceManage) return false
   if (a.peerMode !== b.peerMode) return false
   if (a.hasServersMap !== b.hasServersMap) return false

@@ -23,6 +23,8 @@ import {
   type OpenWizardFocus,
 } from '../client-data/desktop-onboarding.ts'
 import { parseLocalPlugins } from '../client-data/plugin-bridge.ts'
+import { parseCompatPolicyBundle } from '../compat-policy.ts'
+import { isPlainObject } from '../plain-object.ts'
 import { REMOTE_STATUS_ROUTE, parseRemoteStatusBody } from '../client-data/remote-status.ts'
 import {
   ADMIN_STATUS_ROUTE,
@@ -455,6 +457,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
             localDshVersion: clientView.localDshVersion,
             localPlugins: clientView.localPlugins,
             servers: compatServersFromClientView(clientView),
+            compatPolicy: clientView.compatPolicy,
           }),
         })
         return
@@ -509,10 +512,15 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
         ? adminBody.dshVersion
         : clientView?.localDshVersion
       const localPlugins = parseLocalPlugins(adminBody.localPlugins) ?? clientView?.localPlugins
+      const adminCompatPolicy = adminBody.compatPolicy !== undefined && isPlainObject(adminBody.compatPolicy)
+        ? parseCompatPolicyBundle(adminBody.compatPolicy)
+        : undefined
+      const compatPolicy = adminCompatPolicy ?? clientView?.compatPolicy
       const compatWarnings = deriveCompatWarnings({
         localDshVersion,
         localPlugins,
         servers: clientView !== undefined ? compatServersFromClientView(clientView) : undefined,
+        compatPolicy,
       })
 
       setSnapshot({

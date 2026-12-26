@@ -154,7 +154,7 @@ cd ~/.dsh/profiles/desktop && pnpm install
 
 #### 升级与卸载
 
-- **DSH 滚动支持窗口与前台兼容提醒**：本插件按 RC 对齐的滚动支持窗口维护兼容基线——当前最低支持 `DSH >= 0.2.1-alpha.2`，并计划在 `DSH 0.4.0-rc` 起将最低支持基线滚动至 `>= 0.3.0`（`dsh-better-sidebar` 同步滚动至 `>= 0.34.0`）。仍在 `0.2.x` / 即将退场版本或跨端插件版本偏移时，桌面侧栏、远程会话横幅、手机/平板 PWA 首页与设置页诊断区会展示统一的前台升级提醒（软提醒支持本次会话忽略或 7 天暂缓，版本变化立即重置；硬阻断不可永久关闭）。经网关访问（`via-gateway`）时故意保留 `/api/pluginManager/*` 放行，方便直连手机/浏览器 PWA 用户在 DSH 插件页查看并升级宿主插件。
+- **DSH 滚动支持窗口与前台兼容提醒**：本插件按 RC 对齐的滚动支持窗口维护兼容基线（默认值集中声明在根 `compat-window.json`）——当前最低支持 `DSH >= 0.2.1-alpha.2`，并计划在 `DSH 0.5.0-rc` 起将最低支持基线滚动至 `>= 0.3.0`（`dsh-better-sidebar` 同步滚动至 `>= 0.34.0`），并支持通过 `ZR_COMPAT_*` 环境变量在运行期覆写。仍在 `0.2.x` / 即将退场版本或跨端插件版本偏移时，桌面侧栏、远程会话横幅、手机/平板 PWA 首页与设置页诊断区会展示统一的前台升级提醒（软提醒支持本次会话忽略或 7 天暂缓，版本变化立即重置；硬阻断不可永久关闭）。经网关访问（`via-gateway`）时故意保留 `/api/pluginManager/*` 放行，方便直连手机/浏览器 PWA 用户在 DSH 插件页查看并升级宿主插件。
 - **开着 HMR 升级插件**：先卸载再添加（`dsh plugin --profile <name> remove dsh-zen-remote` 后再 `add`），直接在运行中的旧版上覆盖安装不会被干净接管。
 - **DSH 0.2.1-alpha.3+ 模板重置**：`dsh --profile <name> --from-default-profile <模板>` 会用新副本覆盖自定义 profile，执行前请先备份 `~/.dsh/profiles/<name>`。
 - **从 1.x 升级**：2.0 起挂载层合并为 `dsh-zen-remote` 单行，请删掉 `cordis.patch.yml` 里旧的 `dsh-zen-remote-gateway` / `dsh-zen-remote-push` / `dsh-push.mjs` 行。原有配置与已配对设备全部自动保留。
@@ -378,6 +378,9 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `ZR_TELEMETRY` | `1`（默认开启） | 设为 `0`/`false`/`off`/`no` 时**强制关闭**全部匿名遥测与统计上报（现场清空内存队列、取消定时器，设置页开关禁用且零出站请求；设为 `1`/`true` 不会覆盖用户已持久化关闭的设置） |
 | `DO_NOT_TRACK` | 未设置 | 设为 `1`/`true` 时与 `ZR_TELEMETRY=0` 同样强制关闭全部匿名遥测 |
 | `ZR_OFFICIAL_PAIRING_ORIGIN` | （构建默认） | 运行期覆盖官方配对/遥测源地址；设为 `none` 或 `off` 时关闭官方配对源与匿名遥测上报 |
+| `ZR_COMPAT_DSH_MIN` / `ZR_COMPAT_DSH_SUNSET` / `ZR_COMPAT_DSH_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写 DSH 最低支持版本、退场预警阈值与下阶段最低支持版本（非法值自动忽略并回退默认），实时生效并同步下发至前台兼容提示与设置页诊断 |
+| `ZR_COMPAT_BETTER_SIDEBAR_MIN` / `ZR_COMPAT_BETTER_SIDEBAR_SUNSET` / `ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写 `dsh-better-sidebar` 适配器的最低支持版本、退场预警阈值与下阶段最低支持版本（非法值自动忽略并回退默认） |
+| `ZR_COMPAT_NEXT_TRIGGER` / `ZR_COMPAT_DSH_NEXT_TRIGGER` / `ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER` | `0.5.0-rc` | 运行期覆写下一窗口触发版本文案（≤ 32 字符可见 ASCII，不含空白或控制符）；`ZR_COMPAT_NEXT_TRIGGER` 同时作用于两端，分目标变量优先 |
 
 除了环境变量，**推荐在 DSH「插件」页的设置区块里改配置**（完整字段见下表）；`~/.dsh/lan-gate.config.json` 作为旧配置仍然生效。每个字段的优先级是 **环境变量 > 插件行设置 > `lan-gate.config.json` > 默认值**，某层的值不合法时该层视为未设置（手写坏 `port: "abc"` 会露出文件层的端口，而不是报错）。文件键名 = 环境变量去掉前缀转小驼峰：
 

@@ -15,6 +15,7 @@ import {
   compareVersionDirection,
   evaluateBetterSidebarSupport,
   olderSideOfDirection,
+  type AdapterCompatWindowPolicy,
   type SupportVerdict,
 } from '../compat-policy.ts'
 
@@ -128,7 +129,10 @@ export function pluginBridgeHintKey(stateKey: PluginBridgeStateKey): PluginBridg
 /** Tolerant read of one `pluginBridge` wire array into the render rows,
  * input order kept (the route already sorts by plugin name). A malformed
  * entry is skipped, never thrown into the settings page. */
-export function derivePluginBridgeStatuses(value: unknown): PluginBridgeStatusView[] {
+export function derivePluginBridgeStatuses(
+  value: unknown,
+  policy: AdapterCompatWindowPolicy = BETTER_SIDEBAR_COMPAT_POLICY,
+): PluginBridgeStatusView[] {
   if (!Array.isArray(value)) return []
   const rows: PluginBridgeStatusView[] = []
   for (const entry of value) {
@@ -149,10 +153,10 @@ export function derivePluginBridgeStatuses(value: unknown): PluginBridgeStatusVi
     } else if (record.olderSide === 'local' || record.olderSide === 'server' || record.olderSide === 'unknown') {
       olderSide = record.olderSide
     }
-    const isBetterSidebar = record.plugin === BETTER_SIDEBAR_COMPAT_POLICY.plugin
-    const localSupportRaw = isBetterSidebar ? evaluateBetterSidebarSupport(localVersion) : 'unknown'
-    const serverSupportRaw = isBetterSidebar && serverVersion !== undefined
-      ? evaluateBetterSidebarSupport(serverVersion)
+    const isTargetPlugin = record.plugin === policy.plugin
+    const localSupportRaw = isTargetPlugin ? evaluateBetterSidebarSupport(localVersion, policy) : 'unknown'
+    const serverSupportRaw = isTargetPlugin && serverVersion !== undefined
+      ? evaluateBetterSidebarSupport(serverVersion, policy)
       : 'unknown'
     rows.push({
       plugin: record.plugin,

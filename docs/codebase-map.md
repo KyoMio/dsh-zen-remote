@@ -39,7 +39,8 @@
 | `src/peer/pairing-oauth.ts` → `lib/peer/pairing-oauth.js` | 官方配对 OAuth 凭证客户端（浏览器 PKCE + 设备码）：Single-Flight 单飞刷新锁、先原子落盘再切内存态、主动预续签 + 休眠跳变检测 + `401` 按需刷新重试、严格区分终态（`invalid_grant` 清盘）与瞬态（`5xx`/`429`/网络错保盘退避）、跨账号/外部写盘代次隔离与旧单 token 网关平滑降级；并发状态机由 `docs/formal/OAuthTokenRenewal.tla` 形式化检验 |
 | `src/intercept.ts` | 子客户端本机拦截：包装 `typertGateway`、远程调用走中继、虚拟 id 改写、面板判定（客户端字段表在这里，含 DSH `0.4.0-alpha.1` / `0.4.0-alpha.2` 双兼容：`session/events`、`worktreeUi/*`、`throughSeq`、`worktreeUi/follow` 断线重开、只读 `workspace/follow` `environments` 与 `remoteArchivedByServer` 归档集同步、`workspaceFiles/*` `location.hostId` 路由与解包、`session/searchStream` 多端流式归并以及追踪 `workingDirectoryHost` 供 `/api/file` 携带 `hostId`），以及 `session/follow` SWR 0ms 秒开三路追平、`session/page` / `session/events` 缓存、前台忙碌追踪与自动预热调度接线 |
 | `src/intercept-shape.ts` | 被包装方法形态检测，不符即拒绝安装远程拦截（本地行为不受影响） |
-| `src/compat-policy.ts` | 纯模块零 Node 依赖（host 与浏览器打包共用）：DSH / `dsh-better-sidebar` 支持矩阵策略常量（`DSH_COMPAT_POLICY` / `BETTER_SIDEBAR_COMPAT_POLICY`）、SemVer 2.0 解析/比较、同 `major.minor` 轨道判定、支持状态评级与版本方向比较 |
+| `src/compat-window-defaults.ts` | 由 `scripts/sync-doc-version.mjs` 从根声明清单 `compat-window.json` 自动同步生成的零 Node 依赖默认窗口镜像（禁止手改；`pnpm build` 同步、`pnpm test` 校验漂移） |
+| `src/compat-policy.ts` | 纯模块零 Node 依赖（host 与浏览器打包共用）：基于 `src/compat-window-defaults.ts` 导出 `DEFAULT_COMPAT_POLICY` / `DSH_COMPAT_POLICY` / `BETTER_SIDEBAR_COMPAT_POLICY`、`COMPAT_WINDOW_ENV_KEYS`、`resolveCompatPolicy(env)`、`parseCompatPolicyBundle`、`compatPolicyEquals`、SemVer 2.0 解析/比较、同 `major.minor` 轨道判定、支持状态评级与版本方向比较 |
 | `src/plugin-bridge.ts` | 插件桥纯逻辑（PB-1）：桥接声明校验/规范化与 16 位摘要、跨版本多摘要身份匹配单源（`matchPluginIdentity`）、`zenRemote` 注册表、两端 `compareBridges`；不 import DSH、不碰 I/O |
 | `src/plugin-loopback.ts` | 插件桥回环执行器（PB-3）：本机回环 GET 插件路由，token 换 cookie（401 重换一次），cookie 只存内存；https 仅对字面 127.0.0.1 放宽证书校验 |
 | `src/plugin-route-intercept.ts` | 子客户端改道薄门面（PB-4）：校验宿主 webServer 形态（`checkWebServerShape`）并组合 `src/plugin-route-intercept/` 统一 HTTP/WS 代理流水线与拦截句柄生命周期 |

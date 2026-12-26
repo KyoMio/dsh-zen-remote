@@ -38,6 +38,7 @@ import {
   type CompatWarningItem,
 } from '../client-data/compat-warnings.ts'
 import type { LocalPluginInfo } from '../client-data/plugin-bridge.ts'
+import type { CompatPolicyBundle } from '../compat-policy.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
 import { formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
@@ -631,6 +632,7 @@ export function MobileHome({
   const [localCompatConfig, setLocalCompatConfig] = useState<{
     readonly localDshVersion?: string
     readonly localPlugins?: readonly LocalPluginInfo[]
+    readonly compatPolicy?: CompatPolicyBundle
   }>({})
   const [pinnedWsVersion, setPinnedWsVersion] = useState(0)
   const [standalonePwa, setStandalonePwa] = useState(() =>
@@ -755,6 +757,7 @@ export function MobileHome({
         setLocalCompatConfig({
           ...(cfg.localDshVersion !== undefined ? { localDshVersion: cfg.localDshVersion } : {}),
           ...(cfg.localPlugins !== undefined ? { localPlugins: cfg.localPlugins } : {}),
+          ...(cfg.compatPolicy !== undefined ? { compatPolicy: cfg.compatPolicy } : {}),
         })
       })
     }
@@ -817,6 +820,9 @@ export function MobileHome({
         ...(remoteStatusSnap.view.localPlugins === undefined && localCompatConfig.localPlugins !== undefined
           ? { localPlugins: localCompatConfig.localPlugins }
           : {}),
+        ...(remoteStatusSnap.view.compatPolicy === undefined && localCompatConfig.compatPolicy !== undefined
+          ? { compatPolicy: localCompatConfig.compatPolicy }
+          : {}),
       }
       items = deriveCompatWarningsFromRemoteStatus(mergedView)
     } else if (
@@ -826,6 +832,7 @@ export function MobileHome({
       items = deriveCompatWarnings({
         localDshVersion: localCompatConfig.localDshVersion,
         localPlugins: localCompatConfig.localPlugins,
+        compatPolicy: localCompatConfig.compatPolicy,
         servers: [],
       })
     }

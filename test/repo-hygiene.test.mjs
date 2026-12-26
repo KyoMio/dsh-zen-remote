@@ -248,3 +248,73 @@ test('sync-doc-version catches and repairs drifted DSH badge and docs dependency
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('sync-doc-version syncs compat-window.json to src/compat-window-defaults.ts and rejects malformed manifests', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zr-sync-compat-'))
+  try {
+    mkdirSync(join(dir, 'docs'), { recursive: true })
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      name: 'dsh-zen-remote',
+      version: '3.2.0',
+      engines: { dsh: '>=0.2.1-alpha.2 <0.6.0-0' },
+      peerDependencies: { '@deepseek-ai/dsh-session': '^0.2.1-alpha.2 || ^0.4.0-rc.1' },
+    }, null, 2) + '\n')
+    const readme = '<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.4.0--rc.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 to 0.4.0-rc.1">\n'
+    const doc = '"dsh-zen-remote": "^3.2.0"\n'
+    writeFileSync(join(dir, 'README.md'), readme)
+    writeFileSync(join(dir, 'README.zh-CN.md'), readme)
+    writeFileSync(join(dir, 'docs', 'remote-access.en.md'), doc)
+    writeFileSync(join(dir, 'docs', 'remote-access.md'), doc)
+    writeFileSync(join(dir, 'compat-window.json'), JSON.stringify({
+      dsh: {
+        minSupported: '0.2.1-alpha.2',
+        sunsetBefore: '0.3.0',
+        nextMinSupported: '0.3.0',
+        nextMinTrigger: '0.6.0-rc',
+      },
+      adapters: {
+        'dsh-better-sidebar': {
+          minSupported: '0.25.0',
+          sunsetBefore: '0.34.0',
+          nextMinSupported: '0.34.0',
+          nextMinTrigger: '0.6.0-rc',
+        },
+      },
+    }, null, 2) + '\n')
+    writeFileSync(join(dir, 'src', 'compat-window-defaults.ts'), 'export const COMPAT_WINDOW_DEFAULTS = {} as const\n')
+
+    const scriptPath = join(root, 'scripts', 'sync-doc-version.mjs')
+    const checkDrift = spawnSync(process.execPath, [scriptPath, '--check'], {
+      env: { ...process.env, ZR_SYNC_ROOT: dir },
+      encoding: 'utf8',
+    })
+    assert.notEqual(checkDrift.status, 0, '--check must fail when src/compat-window-defaults.ts drifted')
+    assert.match(checkDrift.stderr, /src\/compat-window-defaults\.ts/)
+
+    const syncRun = spawnSync(process.execPath, [scriptPath], {
+      env: { ...process.env, ZR_SYNC_ROOT: dir },
+      encoding: 'utf8',
+    })
+    assert.equal(syncRun.status, 0, syncRun.stderr || syncRun.stdout)
+
+    const generated = readFileSync(join(dir, 'src', 'compat-window-defaults.ts'), 'utf8')
+    assert.match(generated, /nextMinTrigger: '0\.6\.0-rc'/)
+    assert.match(generated, /plugin: 'dsh-better-sidebar'/)
+
+    const checkClean = spawnSync(process.execPath, [scriptPath, '--check'], {
+      env: { ...process.env, ZR_SYNC_ROOT: dir },
+      encoding: 'utf8',
+    })
+    assert.equal(checkClean.status, 0, checkClean.stderr || checkClean.stdout)
+
+    writeFileSync(join(dir, 'compat-window.json'), JSON.stringify({ dsh: { minSupported: '' }, adapters: {} }))
+    const checkMalformed = spawnSync(process.execPath, [scriptPath, '--check'], {
+      env: { ...process.env, ZR_SYNC_ROOT: dir },
+      encoding: 'utf8',
+    })
+    assert.notEqual(checkMalformed.status, 0, 'malformed compat-window.json must fail sync-doc-version')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

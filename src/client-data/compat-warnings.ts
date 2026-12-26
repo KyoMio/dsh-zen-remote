@@ -1,8 +1,8 @@
 import {
-  BETTER_SIDEBAR_COMPAT_POLICY,
-  DSH_COMPAT_POLICY,
+  DEFAULT_COMPAT_POLICY,
   evaluateBetterSidebarSupport,
   evaluateDshSupport,
+  type CompatPolicyBundle,
 } from '../compat-policy.ts'
 import { fromVirtual } from '../virtual-id.ts'
 import type {
@@ -56,6 +56,7 @@ export interface DeriveCompatWarningsInput {
   readonly localDshVersion?: string | undefined
   readonly localPlugins?: readonly LocalPluginInfo[] | undefined
   readonly servers?: readonly CompatServerInput[] | undefined
+  readonly compatPolicy?: CompatPolicyBundle | undefined
 }
 
 export interface CompatWarningStorageLike {
@@ -109,6 +110,9 @@ function isOnlineServerState(state: string | undefined): boolean {
 }
 
 export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWarningItem[] {
+  const policy = input.compatPolicy ?? DEFAULT_COMPAT_POLICY
+  const dshPolicy = policy.dsh
+  const bsPolicy = policy.betterSidebar
   const byId = new Map<string, CompatWarningItem>()
   const addItem = (item: CompatWarningItem): void => {
     const existing = byId.get(item.id)
@@ -121,58 +125,58 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
     ? input.localDshVersion.trim()
     : undefined
   if (localDsh !== undefined) {
-    const verdict = evaluateDshSupport(localDsh)
+    const verdict = evaluateDshSupport(localDsh, dshPolicy)
     if (verdict === 'unsupported') {
       addItem({
         id: 'local:dsh',
-        fingerprint: `local:dsh:unsupported:${localDsh}:${DSH_COMPAT_POLICY.minSupported}`,
+        fingerprint: `local:dsh:unsupported:${localDsh}:${dshPolicy.minSupported}`,
         severity: 'hard',
         kind: 'dsh_unsupported',
         localVersion: localDsh,
-        nextMinSupported: DSH_COMPAT_POLICY.minSupported,
+        nextMinSupported: dshPolicy.minSupported,
         canOpenPlugins: false,
       })
     } else if (verdict === 'deprecated') {
       addItem({
         id: 'local:dsh',
-        fingerprint: `local:dsh:deprecated:${localDsh}:${DSH_COMPAT_POLICY.nextMinSupported}:${DSH_COMPAT_POLICY.nextMinTrigger}`,
+        fingerprint: `local:dsh:deprecated:${localDsh}:${dshPolicy.nextMinSupported}:${dshPolicy.nextMinTrigger}`,
         severity: 'soft',
         kind: 'dsh_deprecated',
         localVersion: localDsh,
-        nextMinSupported: DSH_COMPAT_POLICY.nextMinSupported,
-        nextMinTrigger: DSH_COMPAT_POLICY.nextMinTrigger,
+        nextMinSupported: dshPolicy.nextMinSupported,
+        nextMinTrigger: dshPolicy.nextMinTrigger,
         canOpenPlugins: false,
       })
     }
   }
 
   for (const localPlugin of input.localPlugins ?? []) {
-    if (localPlugin.plugin !== BETTER_SIDEBAR_COMPAT_POLICY.plugin) continue
+    if (localPlugin.plugin !== bsPolicy.plugin) continue
     const version = localPlugin.version.trim()
     if (version === '') continue
-    const verdict = evaluateBetterSidebarSupport(version)
+    const verdict = evaluateBetterSidebarSupport(version, bsPolicy)
     if (verdict === 'unsupported') {
       addItem({
         id: `local:plugin:${localPlugin.plugin}`,
-        fingerprint: `local:plugin:${localPlugin.plugin}:unsupported:${version}:${BETTER_SIDEBAR_COMPAT_POLICY.minSupported}`,
+        fingerprint: `local:plugin:${localPlugin.plugin}:unsupported:${version}:${bsPolicy.minSupported}`,
         severity: 'hard',
         kind: 'plugin_deprecated',
         plugin: localPlugin.plugin,
         localVersion: version,
-        nextMinSupported: BETTER_SIDEBAR_COMPAT_POLICY.minSupported,
+        nextMinSupported: bsPolicy.minSupported,
         reason: 'unsupported',
         canOpenPlugins: true,
       })
     } else if (verdict === 'deprecated') {
       addItem({
         id: `local:plugin:${localPlugin.plugin}`,
-        fingerprint: `local:plugin:${localPlugin.plugin}:deprecated:${version}:${BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported}:${BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger}`,
+        fingerprint: `local:plugin:${localPlugin.plugin}:deprecated:${version}:${bsPolicy.nextMinSupported}:${bsPolicy.nextMinTrigger}`,
         severity: 'soft',
         kind: 'plugin_deprecated',
         plugin: localPlugin.plugin,
         localVersion: version,
-        nextMinSupported: BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
-        nextMinTrigger: BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+        nextMinSupported: bsPolicy.nextMinSupported,
+        nextMinTrigger: bsPolicy.nextMinTrigger,
         canOpenPlugins: true,
       })
     }
@@ -192,30 +196,30 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
       ? server.dshVersion.trim()
       : undefined
     if (remoteDsh !== undefined) {
-      const verdict = evaluateDshSupport(remoteDsh)
+      const verdict = evaluateDshSupport(remoteDsh, dshPolicy)
       if (verdict === 'unsupported') {
         addItem({
           id: `server:${serverKey}:dsh`,
-          fingerprint: `server:${serverKey}:dsh:unsupported:${remoteDsh}:${DSH_COMPAT_POLICY.minSupported}`,
+          fingerprint: `server:${serverKey}:dsh:unsupported:${remoteDsh}:${dshPolicy.minSupported}`,
           severity: 'hard',
           kind: 'remote_dsh_unsupported',
           ...(serverId !== undefined ? { serverId } : {}),
           ...(serverName !== undefined ? { serverName } : {}),
           serverVersion: remoteDsh,
-          nextMinSupported: DSH_COMPAT_POLICY.minSupported,
+          nextMinSupported: dshPolicy.minSupported,
           canOpenPlugins: false,
         })
       } else if (verdict === 'deprecated') {
         addItem({
           id: `server:${serverKey}:dsh`,
-          fingerprint: `server:${serverKey}:dsh:deprecated:${remoteDsh}:${DSH_COMPAT_POLICY.nextMinSupported}:${DSH_COMPAT_POLICY.nextMinTrigger}`,
+          fingerprint: `server:${serverKey}:dsh:deprecated:${remoteDsh}:${dshPolicy.nextMinSupported}:${dshPolicy.nextMinTrigger}`,
           severity: 'soft',
           kind: 'remote_dsh_deprecated',
           ...(serverId !== undefined ? { serverId } : {}),
           ...(serverName !== undefined ? { serverName } : {}),
           serverVersion: remoteDsh,
-          nextMinSupported: DSH_COMPAT_POLICY.nextMinSupported,
-          nextMinTrigger: DSH_COMPAT_POLICY.nextMinTrigger,
+          nextMinSupported: dshPolicy.nextMinSupported,
+          nextMinTrigger: dshPolicy.nextMinTrigger,
           canOpenPlugins: false,
         })
       }
@@ -261,21 +265,26 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
         })
       }
 
+      const effectiveServerSupport = row.plugin === bsPolicy.plugin
+        && row.serverVersion !== undefined
+        && row.serverVersion !== ''
+        ? evaluateBetterSidebarSupport(row.serverVersion, bsPolicy)
+        : row.serverSupport
       if (
         row.stateKey !== 'settings.bridge.stateOffline'
-        && row.serverSupport === 'deprecated'
+        && effectiveServerSupport === 'deprecated'
       ) {
         addItem({
           id: `server:${serverKey}:plugin:${row.plugin}:deprecated`,
-          fingerprint: `server:${serverKey}:plugin:${row.plugin}:deprecated:${row.serverVersion ?? ''}:${BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported}:${BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger}`,
+          fingerprint: `server:${serverKey}:plugin:${row.plugin}:deprecated:${row.serverVersion ?? ''}:${bsPolicy.nextMinSupported}:${bsPolicy.nextMinTrigger}`,
           severity: 'soft',
           kind: 'remote_plugin_deprecated',
           plugin: row.plugin,
           ...(serverId !== undefined ? { serverId } : {}),
           ...(serverName !== undefined ? { serverName } : {}),
           ...(row.serverVersion !== undefined && row.serverVersion !== '' ? { serverVersion: row.serverVersion } : {}),
-          nextMinSupported: BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
-          nextMinTrigger: BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+          nextMinSupported: bsPolicy.nextMinSupported,
+          nextMinTrigger: bsPolicy.nextMinTrigger,
           canOpenPlugins: false,
         })
       }
@@ -324,6 +333,7 @@ export function deriveCompatWarningsFromRemoteStatus(
     localDshVersion: view.localDshVersion,
     localPlugins: view.localPlugins,
     servers: compatServersFromRemoteStatusView(view),
+    compatPolicy: view.compatPolicy,
   })
 }
 
@@ -413,6 +423,7 @@ export function deriveSessionHardCompatBanner(
   const server = resolveServerStatusView(view, sessionId)
   if (server === undefined || server.state !== 'online') return undefined
   const warnings = deriveCompatWarnings({
+    compatPolicy: view.compatPolicy,
     servers: [{
       serverId: parts.serverId,
       serverName: server.serverName,

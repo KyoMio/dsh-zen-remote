@@ -1151,3 +1151,265 @@ test('deriveCompatWarningsFromRemoteStatus reads legacy and multi-server remote-
   assert.equal(warnings.length, 1)
   assert.equal(warnings[0].kind, 'remote_dsh_deprecated')
 })
+
+test('custom compatPolicy dynamically changes verdicts, triggers, snooze fingerprints, and propagates across remote-status, MobileHome, and SettingsSection', async (t) => {
+  const customPolicy = {
+    dsh: {
+      minSupported: '0.3.0',
+      sunsetBefore: '0.4.0',
+      nextMinSupported: '0.4.0',
+      nextMinTrigger: '0.6.0-rc',
+    },
+    betterSidebar: {
+      plugin: 'dsh-better-sidebar',
+      minSupported: '0.34.0',
+      sunsetBefore: '0.36.0',
+      nextMinSupported: '0.36.0',
+      nextMinTrigger: '0.6.5-rc',
+    },
+  }
+
+  const defaultWarnings = deriveCompatWarnings({
+    localDshVersion: '0.3.0',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.35.0' }],
+  })
+  assert.deepEqual(defaultWarnings, [])
+
+  const overriddenWarnings = deriveCompatWarnings({
+    localDshVersion: '0.3.0',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.35.0' }],
+    compatPolicy: customPolicy,
+  })
+  assert.deepEqual(overriddenWarnings.map((w) => w.kind), ['dsh_deprecated', 'plugin_deprecated'])
+  assert.equal(overriddenWarnings[0].nextMinSupported, '0.4.0')
+  assert.equal(overriddenWarnings[0].nextMinTrigger, '0.6.0-rc')
+  assert.equal(overriddenWarnings[1].nextMinSupported, '0.36.0')
+  assert.equal(overriddenWarnings[1].nextMinTrigger, '0.6.5-rc')
+
+  const sessionStore = makeMemoryStorage()
+  const localStore = makeMemoryStorage()
+  const now = 1_700_000_000_000
+  snoozeCompatWarningsSession(overriddenWarnings, sessionStore)
+  snoozeCompatWarnings7Days(overriddenWarnings, now, localStore)
+  assert.equal(filterVisibleCompatWarnings(overriddenWarnings, now + 1000, sessionStore, localStore).visibleSoft.length, 0)
+
+  const shiftedTriggerPolicy = {
+    ...customPolicy,
+    dsh: { ...customPolicy.dsh, nextMinTrigger: '0.7.0-rc' },
+  }
+  const shiftedWarnings = deriveCompatWarnings({
+    localDshVersion: '0.3.0',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.35.0' }],
+    compatPolicy: shiftedTriggerPolicy,
+  })
+  const visibleAfterShift = filterVisibleCompatWarnings(shiftedWarnings, now + 1000, sessionStore, localStore)
+  assert.equal(visibleAfterShift.visibleSoft.length, 1, 'changing nextMinTrigger changes fingerprint and resurfaces snoozed warning')
+  assert.equal(visibleAfterShift.visibleSoft[0].kind, 'dsh_deprecated')
+
+  const remoteView = parseRemoteStatusBody({
+    state: 'online',
+    serverName: 'Studio',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+    compatPolicy: customPolicy,
+    servers: {
+      aaaa1111: {
+        state: 'online',
+        serverName: 'Studio',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        dshVersion: '0.2.3',
+        pluginBridge: [{
+          plugin: 'dsh-better-sidebar',
+          bridged: true,
+          localVersion: '0.35.0',
+          serverVersion: '0.35.0',
+        }],
+      },
+    },
+  }, now)
+  const remoteWarnings = deriveCompatWarningsFromRemoteStatus(remoteView)
+  assert.equal(remoteWarnings.some((w) => w.kind === 'remote_dsh_unsupported' && w.severity === 'hard'), true)
+  assert.equal(
+    remoteWarnings.some((w) => w.kind === 'remote_plugin_deprecated' && w.nextMinTrigger === '0.6.5-rc'),
+    true,
+  )
+  const sessionBanner = deriveSessionHardCompatBanner(remoteView, 'zr~aaaa1111~sess-1')
+  assert.equal(sessionBanner?.kind, 'remote_dsh_unsupported')
+  assert.equal(sessionBanner?.nextMinSupported, '0.3.0')
+
+  const savedDoc = globalThis.document
+  const savedLocalStorage = globalThis.localStorage
+  const savedFetch = globalThis.fetch
+  const savedHistory = globalThis.history
+  const savedLocation = globalThis.location
+  t.after(() => {
+    if (savedDoc === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', { value: savedDoc, configurable: true, writable: true })
+    if (savedLocalStorage === undefined) delete globalThis.localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { value: savedLocalStorage, configurable: true, writable: true })
+    if (savedFetch === undefined) delete globalThis.fetch
+    else globalThis.fetch = savedFetch
+    if (savedHistory === undefined) delete globalThis.history
+    else Object.defineProperty(globalThis, 'history', { value: savedHistory, configurable: true, writable: true })
+    if (savedLocation === undefined) delete globalThis.location
+    else Object.defineProperty(globalThis, 'location', { value: savedLocation, configurable: true, writable: true })
+  })
+
+  const memLocal = makeMemoryStorage()
+  const memSession = makeMemoryStorage()
+  const winMobile = {
+    location: { origin: 'https://pwa.example.test', href: 'https://pwa.example.test/' },
+    matchMedia: (q) => ({ matches: q === '(max-width: 767px)', addEventListener() {}, removeEventListener() {} }),
+    localStorage: memLocal,
+    sessionStorage: memSession,
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true },
+    confirm: () => true,
+  }
+  Object.defineProperty(globalThis, 'document', {
+    value: {
+      referrer: '',
+      visibilityState: 'visible',
+      documentElement: { dataset: {} },
+      body: {},
+      head: { appendChild() {}, querySelector: () => null },
+      querySelector: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(globalThis, 'localStorage', { value: memLocal, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'location', { value: winMobile.location, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'history', { value: { pushState() {}, replaceState() {}, back() {} }, configurable: true, writable: true })
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target === '/_dsh/mobile-nav/client-config') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          localDshVersion: '0.2.3',
+          localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.35.0' }],
+          compatPolicy: customPolicy,
+        }),
+      }
+    }
+    return { ok: false, status: 404, json: async () => ({}) }
+  }
+  const mobileRuntime = createHookRuntime()
+  const mobileMods = loadClientModules({ home: './client/MobileHome.js' }, {
+    react: mobileRuntime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }, winMobile)
+  const storeState = { view: 'home', workspace: 'all' }
+  const renderMobile = () => mobileRuntime.render(mobileMods.home.MobileHome, {
+    useStore: (sel) => sel(storeState),
+    useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+    useWorkspaces: (sel) => sel({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+    useSessionPendingInteraction: (sel) => sel(new Map()),
+    useConnectionState: (sel) => sel('connected'),
+    actions: { filter() {}, show(v) { storeState.view = v } },
+    openSession() {},
+    startSession() {},
+    downloadSessionLog() {},
+    archiveSession: async () => {},
+    t: makeTranslator(en),
+  })
+  try {
+    renderMobile()
+    await new Promise((r) => setTimeout(r, 15))
+    const tree = renderMobile()
+    const banner = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')
+    assert.ok(banner, 'MobileHome must apply custom compatPolicy from client-config')
+    assert.equal(banner.props['data-severity'], 'hard')
+    const bannerText = textOf(banner)
+    assert.match(bannerText, /DSH v0\.2\.3/)
+    assert.match(bannerText, /0\.6\.5-rc/)
+  } finally {
+    mobileRuntime.cleanup()
+  }
+
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target.endsWith('/client/status')) {
+      return new Response(JSON.stringify({
+        state: 'connected',
+        localDshVersion: '0.3.0',
+        localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.35.0', adapted: true }],
+        compatPolicy: customPolicy,
+        servers: [{
+          entryId: 'e1',
+          serverId: 'aaaa1111',
+          serverUrl: 'http://192.168.1.10:3088',
+          serverName: 'Studio',
+          displayName: 'Studio',
+          state: 'online',
+          dshVersion: '0.4.0',
+          pluginBridge: [{
+            plugin: 'dsh-better-sidebar',
+            bridged: true,
+            localVersion: '0.35.0',
+            serverVersion: '0.36.0',
+            compatibility: 'backend-identical',
+          }],
+        }],
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const settingsRuntime = createHookRuntime({ expand: new Set(['SettingsSectionPage', 'BridgeDiagnosticRow']) })
+  const winSettings = {
+    setInterval: (...args) => globalThis.setInterval(...args),
+    clearInterval: (id) => globalThis.clearInterval(id),
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    confirm: () => true,
+    localStorage: makeMemoryStorage(),
+    location: { reload() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  const settingsMod = loadClientModule('./client/settings/SettingsSection.js', {
+    react: settingsRuntime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': {
+      Button: (p) => ({ type: 'Button', props: p }),
+      Switch: (p) => ({ type: 'Switch', props: p }),
+      SettingsValueField: (p) => ({ type: 'SettingsValueField', props: p }),
+      SettingsForm: (p) => ({ type: 'SettingsForm', props: p }),
+    },
+  }, winSettings)
+  const rowValue = { role: 'client' }
+  const form = new ZenRemoteSettingsForm({
+    getSnapshot: () => ({ status: 'ready', value: rowValue, base: {}, user: rowValue, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  })
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'client', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const renderSettings = () => settingsRuntime.render(() => settingsMod.SettingsSection({
+    view: 'detail',
+    config: form,
+    shares,
+    t: makeTranslator(en),
+  }))
+  try {
+    await settingsRuntime.settle(renderSettings, 10)
+    const tree = renderSettings()
+    const fullText = textOf(tree)
+    assert.match(fullText, /0\.6\.0-rc/, 'SettingsSection compat card must render overridden DSH nextMinTrigger')
+    assert.match(fullText, /0\.6\.5-rc/, 'BridgeDiagnosticRow sunset copy must render overridden betterSidebar nextMinTrigger')
+    assert.match(fullText, /0\.36\.0/, 'BridgeDiagnosticRow sunset copy must render overridden betterSidebar nextMinSupported')
+  } finally {
+    settingsRuntime.cleanup()
+    form.dispose()
+  }
+})

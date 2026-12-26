@@ -50,7 +50,11 @@ import {
   type PeerStatusDeviceView,
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
-import { BETTER_SIDEBAR_COMPAT_POLICY } from '../../compat-policy.ts'
+import {
+  DEFAULT_COMPAT_POLICY,
+  evaluateBetterSidebarSupport,
+  type AdapterCompatWindowPolicy,
+} from '../../compat-policy.ts'
 import { deriveCompatWarnings } from '../../client-data/compat-warnings.ts'
 import { bridgeSectionState, pluginBridgeHintKey, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
 import type { PluginBridgeStatusView } from '../../client-data/plugin-bridge.ts'
@@ -85,10 +89,12 @@ import type { ShareEntryView, SharesStore } from '../../client-data/shares.ts'
 function BridgeDiagnosticRow({
   row,
   withPrefix,
+  policy = DEFAULT_COMPAT_POLICY.betterSidebar,
   t,
 }: {
   row: PluginBridgeStatusView
   withPrefix: boolean
+  policy?: AdapterCompatWindowPolicy
   t: PropsLocale<typeof NS>['t']
 }) {
   const isDriftedBridge = row.stateKey === 'settings.bridge.stateBridged' && row.compatibility !== undefined
@@ -113,24 +119,31 @@ function BridgeDiagnosticRow({
       : hintKey !== undefined
         ? t(hintKey)
         : undefined
-  const localDeprecated = row.localSupport === 'deprecated'
-  const serverDeprecated = row.serverSupport === 'deprecated'
+  const isTargetPlugin = row.plugin === policy.plugin
+  const localSupport = isTargetPlugin && row.localVersion !== ''
+    ? evaluateBetterSidebarSupport(row.localVersion, policy)
+    : row.localSupport
+  const serverSupport = isTargetPlugin && row.serverVersion !== undefined && row.serverVersion !== ''
+    ? evaluateBetterSidebarSupport(row.serverVersion, policy)
+    : row.serverSupport
+  const localDeprecated = localSupport === 'deprecated'
+  const serverDeprecated = serverSupport === 'deprecated'
   const sunsetText = localDeprecated && serverDeprecated
     ? t('settings.bridge.sunsetBoth', {
-      nextMin: BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
-      trigger: BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+      nextMin: policy.nextMinSupported,
+      trigger: policy.nextMinTrigger,
     })
     : localDeprecated
       ? t('settings.bridge.sunsetLocal', {
         version: row.localVersion !== '' ? row.localVersion : '?',
-        nextMin: BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
-        trigger: BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+        nextMin: policy.nextMinSupported,
+        trigger: policy.nextMinTrigger,
       })
       : serverDeprecated
         ? t('settings.bridge.sunsetServer', {
           version: row.serverVersion ?? '?',
-          nextMin: BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
-          trigger: BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+          nextMin: policy.nextMinSupported,
+          trigger: policy.nextMinTrigger,
         })
         : undefined
   return (
@@ -642,9 +655,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const data = load.state === 'ready' || load.state === 'stale'
     ? deriveSettingsView(load.body, { now, rowUser: config.rowUser() })
     : undefined
+  const compatPolicy = data?.compatPolicy ?? clientView?.compatPolicy ?? DEFAULT_COMPAT_POLICY
   const localCompatWarnings = deriveCompatWarnings({
     localDshVersion: data?.dshVersion ?? clientView?.localDshVersion,
     localPlugins: data?.localPlugins ?? clientView?.localPlugins,
+    compatPolicy,
   })
   const localCompatSeverity: 'hard' | 'soft' = localCompatWarnings.some((item) => item.severity === 'hard')
     ? 'hard'
@@ -2788,7 +2803,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     <label>{t('settings.bridge.title')}</label>
                   </div>
                   {clientView.pluginBridge.map((row: PluginBridgeStatusView) => (
-                    <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix={false} t={t} />
+                    <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix={false} policy={compatPolicy.betterSidebar} t={t} />
                   ))}
                 </div>
               )}
@@ -2821,7 +2836,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         </p>
                       ))}
                       {server.pluginBridge.map((row: PluginBridgeStatusView) => (
-                        <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix t={t} />
+                        <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix policy={compatPolicy.betterSidebar} t={t} />
                       ))}
                     </div>
                   ))}

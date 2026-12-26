@@ -1,4 +1,10 @@
 import { RESTART_FIELDS } from '../restart-fields.ts'
+import { isPlainObject } from '../plain-object.ts'
+import {
+  parseCompatPolicyBundle,
+  type AdapterCompatWindowPolicy,
+  type CompatPolicyBundle,
+} from '../compat-policy.ts'
 import {
   derivePluginBridgeStatuses,
   parseLocalPlugins,
@@ -146,6 +152,7 @@ export interface AdminStatusBody {
   }
   dshVersion?: string
   localPlugins?: readonly LocalPluginInfo[]
+  compatPolicy?: CompatPolicyBundle
   remoteEnvironmentsSupported?: boolean
   hostedGuidance?: HostedPwaGuidance | null
 }
@@ -265,6 +272,7 @@ export interface ClientStatusBody {
   dshVersion?: unknown
   localDshVersion?: unknown
   localPlugins?: unknown
+  compatPolicy?: unknown
 }
 
 export interface ClientDiagFailureView {
@@ -318,6 +326,7 @@ export interface ClientConnectionView {
   dshVersion?: string
   localDshVersion?: string
   localPlugins?: readonly LocalPluginInfo[]
+  compatPolicy?: CompatPolicyBundle
 }
 
 const CLIENT_STATES: readonly ClientConnectionView['state'][] = ['unpaired', 'connected', 'revoked', 'unreachable', 'unexpected', 'invalid-url', 'incompatible']
@@ -338,7 +347,10 @@ function finiteOrUndefined(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
-function deriveClientServerView(value: unknown): ClientServerView | undefined {
+function deriveClientServerView(
+  value: unknown,
+  adapterPolicy?: AdapterCompatWindowPolicy,
+): ClientServerView | undefined {
   const record = asRecord(value)
   const entryId = asStringSet(record.entryId)
   if (entryId === '') return undefined
@@ -353,7 +365,7 @@ function deriveClientServerView(value: unknown): ClientServerView | undefined {
     nextRetryAt: finiteOrUndefined(record.nextRetryAt),
     lastError: asStringSet(record.lastError),
     compat: deriveCompatView(record.compat),
-    pluginBridge: derivePluginBridgeStatuses(record.pluginBridge),
+    pluginBridge: derivePluginBridgeStatuses(record.pluginBridge, adapterPolicy),
     ...(dshVersion !== '' ? { dshVersion } : {}),
   }
 }
@@ -422,8 +434,12 @@ function deriveCompatView(value: unknown): ClientCompatView | undefined {
 export function deriveClientStatusView(body: ClientStatusBody): ClientConnectionView {
   const safe = body !== null && typeof body === 'object' ? body : {}
   const state = clientStateOf(safe.state)
+  const compatPolicy = safe.compatPolicy !== undefined && isPlainObject(safe.compatPolicy)
+    ? parseCompatPolicyBundle(safe.compatPolicy)
+    : undefined
+  const adapterPolicy = compatPolicy?.betterSidebar
   const servers = (Array.isArray(safe.servers) ? safe.servers : [])
-    .map(deriveClientServerView)
+    .map((row) => deriveClientServerView(row, adapterPolicy))
     .filter((row): row is ClientServerView => row !== undefined)
   const maxServersRaw = finiteOrUndefined(safe.maxServers)
   const maxServers = maxServersRaw !== undefined && maxServersRaw >= 1 ? maxServersRaw : MAX_PAIRED_SERVERS
@@ -439,7 +455,7 @@ export function deriveClientStatusView(body: ClientStatusBody): ClientConnection
     deviceName: typeof safe.deviceName === 'string' ? safe.deviceName : '',
     intercept: deriveInterceptView(safe.intercept),
     compat: deriveCompatView(safe.compat),
-    pluginBridge: derivePluginBridgeStatuses(safe.pluginBridge),
+    pluginBridge: derivePluginBridgeStatuses(safe.pluginBridge, adapterPolicy),
     pluginRouteIntercept: derivePluginRouteInterceptView(safe.pluginRouteIntercept),
     uploadProbe: safe.serviceProbe !== null && typeof safe.serviceProbe === 'object'
       ? Object.freeze({ ...(safe.serviceProbe as Record<string, unknown>) })
@@ -450,6 +466,7 @@ export function deriveClientStatusView(body: ClientStatusBody): ClientConnection
     ...(dshVersion !== undefined ? { dshVersion } : {}),
     ...(localDshVersion !== undefined ? { localDshVersion } : {}),
     ...(localPlugins !== undefined ? { localPlugins } : {}),
+    ...(compatPolicy !== undefined ? { compatPolicy } : {}),
   }
 }
 
@@ -1269,6 +1286,7 @@ export interface SettingsView {
   pairing: SettingsPairingView | null
   dshVersion?: string
   localPlugins?: readonly LocalPluginInfo[]
+  compatPolicy?: CompatPolicyBundle
 }
 
 export interface DeriveSettingsOptions {
@@ -1355,6 +1373,9 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
       : configuredVapidSubject
   const dshVersion = typeof status.dshVersion === 'string' && status.dshVersion !== '' ? status.dshVersion : undefined
   const localPlugins = parseLocalPlugins(status.localPlugins)
+  const compatPolicy = status.compatPolicy !== undefined && isPlainObject(status.compatPolicy)
+    ? parseCompatPolicyBundle(status.compatPolicy)
+    : undefined
   return {
     available: status.ok === true,
     role: values.role === 'client' ? 'client' : values.role === 'peer' ? 'peer' : 'host',
@@ -1371,6 +1392,7 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
     pairing,
     ...(dshVersion !== undefined ? { dshVersion } : {}),
     ...(localPlugins !== undefined ? { localPlugins } : {}),
+    ...(compatPolicy !== undefined ? { compatPolicy } : {}),
   }
 }
 

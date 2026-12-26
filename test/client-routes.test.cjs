@@ -9,6 +9,7 @@ const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
 const { RelayError, relayCredentialsDigest } = require('../lib/relay-client.js')
 const { resolveDshVersion } = require('../lib/relay-server.js')
+const { DEFAULT_COMPAT_POLICY } = require('../lib/compat-policy.js')
 const { toVirtual } = require('../lib/virtual-id.js')
 const LOCAL_DSH_VERSION = resolveDshVersion()
 const {
@@ -255,7 +256,7 @@ test('status: no token in the row means unpaired and probes nothing', async () =
     const before = gwSeen.length
     const res = await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })
     assert.equal(res.status, 200)
-    assert.deepEqual(JSON.parse(res.body), { state: 'unpaired', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(JSON.parse(res.body), { state: 'unpaired', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     assert.equal(gwSeen.length, before, 'nothing was probed')
   } finally {
     await closeServer(server)
@@ -271,7 +272,7 @@ test('status: the probe drives the state — connected (404), revoked (401), une
     const connected = await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })
     assert.equal(connected.status, 200)
     const connectedBody = JSON.parse(connected.body)
-    assert.deepEqual(connectedBody, { state: 'connected', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(connectedBody, { state: 'connected', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     // The probe presented the row's token as a Bearer header.
     const probe = gwSeen[gwSeen.length - 1]
     assert.equal(probe.url, '/_dsh/zen-remote/relay/ping')
@@ -279,18 +280,18 @@ test('status: the probe drives the state — connected (404), revoked (401), une
 
     gwState.pingReply = () => [401, { ok: false, reason: 'unpaired' }]
     const revoked = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-    assert.deepEqual(revoked, { state: 'revoked', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(revoked, { state: 'revoked', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
 
     gwState.pingReply = () => [403, { ok: false, reason: 'relay-only' }]
     const unexpected = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-    assert.deepEqual(unexpected, { state: 'unexpected', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(unexpected, { state: 'unexpected', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
 
     const reset = await startResetServer()
     const deadRow = makeRow({ serverUrl: `http://127.0.0.1:${reset.port}` })
     const deadServer = await startClientServer(deadRow)
     try {
       const unreachable = JSON.parse((await request(deadServer.port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-      assert.deepEqual(unreachable, { state: 'unreachable', serverUrl: `http://127.0.0.1:${reset.port}`, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+      assert.deepEqual(unreachable, { state: 'unreachable', serverUrl: `http://127.0.0.1:${reset.port}`, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     } finally {
       await closeServer(deadServer.server)
       await reset.close()
@@ -332,7 +333,7 @@ test('T16-fix: a stored plain-http PUBLIC address answers invalid-url and probes
     const before = gwSeen.length
     const res = await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })
     assert.equal(res.status, 200)
-    assert.deepEqual(JSON.parse(res.body), { state: 'invalid-url', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(JSON.parse(res.body), { state: 'invalid-url', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     assert.equal(gwSeen.length, before, 'the mock gateway must not see a single request')
   } finally {
     await closeServer(server)
@@ -345,7 +346,7 @@ test('T16-fix: a stored address with a path also fails re-validation, a trailing
   try {
     const before = gwSeen.length
     const res = await request(a.port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })
-    assert.deepEqual(JSON.parse(res.body), { state: 'invalid-url', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(JSON.parse(res.body), { state: 'invalid-url', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     assert.equal(gwSeen.length, before)
   } finally {
     await closeServer(a.server)
@@ -457,7 +458,7 @@ test('T23a-fix status: an online relay over UNCHANGED credentials answers state 
     const before = gwSeen.length
     const res = await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })
     assert.equal(res.status, 200)
-    assert.deepEqual(JSON.parse(res.body), { state: 'online', serverName: '书房服务器', serverUrl: gwUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION }, 'no deviceName on the handshake → empty, nothing to follow')
+    assert.deepEqual(JSON.parse(res.body), { state: 'online', serverName: '书房服务器', serverUrl: gwUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY }, 'no deviceName on the handshake → empty, nothing to follow')
     assert.equal(gwSeen.length, before, 'the cached verdict short-circuits — nothing left the box')
     assert.equal(relay.connectCount, 0, 'no live connect either')
   } finally {
@@ -503,7 +504,7 @@ test('T23a-fix status: a cleared token answers unpaired and connects nothing', a
   try {
     const before = gwSeen.length
     const res = await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })
-    assert.deepEqual(JSON.parse(res.body), { state: 'unpaired', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(JSON.parse(res.body), { state: 'unpaired', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     assert.equal(gwSeen.length, before, 'nothing was probed')
     assert.equal(relay.connectCount, 0, 'nothing was connected')
   } finally {
@@ -517,7 +518,7 @@ test('T23a-fix status: an invalid stored address answers invalid-url and sends n
   const { server, port } = await startClientServer(row, { getRelayClient: () => relay })
   try {
     const res = await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })
-    assert.deepEqual(JSON.parse(res.body), { state: 'invalid-url', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(JSON.parse(res.body), { state: 'invalid-url', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     assert.equal(relay.connectCount, 0)
   } finally {
     await closeServer(server)
@@ -536,7 +537,7 @@ test('T23a-fix status: a relay that never connected gets a live connect on the s
   const { server, port } = await startClientServer(row, { getRelayClient: () => relay })
   try {
     const body = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-    assert.deepEqual(body, { state: 'online', serverName: '现场握手', serverUrl: gwUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(body, { state: 'online', serverName: '现场握手', serverUrl: gwUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     assert.equal(relay.connectCount, 1)
   } finally {
     await closeServer(server)
@@ -561,7 +562,7 @@ test('T23a-fix status: live-connect failures map — relay-unauthorized is unexp
     const { server, port } = await startClientServer(row, { getRelayClient: () => relay })
     try {
       const body = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-      assert.deepEqual(body, { state: expected, serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION }, error.code)
+      assert.deepEqual(body, { state: expected, serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY }, error.code)
     } finally {
       await closeServer(server)
     }
@@ -684,7 +685,7 @@ test('T23a-fix status: a live connect that exceeds the probe timeout answers unr
   const { server, port } = await startClientServer(row, { getRelayClient: () => relay, probeTimeoutMs: 50 })
   try {
     const body = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-    assert.deepEqual(body, { state: 'unreachable', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(body, { state: 'unreachable', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
   } finally {
     await closeServer(server)
   }
@@ -718,11 +719,11 @@ test('T23a-fix probe: a 401 relay-unauthorized classifies as unexpected — only
   try {
     gwState.pingReply = () => [401, { ok: false, error: { code: 'relay-unauthorized' } }]
     const unexpected = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-    assert.deepEqual(unexpected, { state: 'unexpected', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(unexpected, { state: 'unexpected', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
 
     gwState.pingReply = () => [401, { ok: false, reason: 'unpaired' }]
     const revoked = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-    assert.deepEqual(revoked, { state: 'revoked', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(revoked, { state: 'revoked', serverUrl: gwUrl, pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
   } finally {
     gwState.pingReply = () => [200, { ok: true }]
     await closeServer(server)
@@ -742,8 +743,8 @@ test('T23a-fix2 status: a second status during an unsettled connect joins it —
       request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE }),
       request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE }),
     ])
-    assert.deepEqual(JSON.parse(first.body), { state: 'online', serverName: '并发握手', serverUrl: gwUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
-    assert.deepEqual(JSON.parse(second.body), { state: 'online', serverName: '并发握手', serverUrl: gwUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(JSON.parse(first.body), { state: 'online', serverName: '并发握手', serverUrl: gwUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
+    assert.deepEqual(JSON.parse(second.body), { state: 'online', serverName: '并发握手', serverUrl: gwUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
     assert.equal(relay.connectCount, 1, 'the second status joined the in-flight connect')
   } finally {
     await closeServer(server)
@@ -768,7 +769,7 @@ test('T23a-fix2 status: a changed ADDRESS (token unchanged) never serves the cac
   const { server, port } = await startClientServer(row, { getRelayClient: () => relay })
   try {
     const body = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
-    assert.deepEqual(body, { state: 'online', serverName: '新地址的名字', serverUrl: newUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION }, 'the fresh connect answers, never the stale cache')
+    assert.deepEqual(body, { state: 'online', serverName: '新地址的名字', serverUrl: newUrl, deviceName: '', dshVersion: '2.0.0', pluginBridge: [], localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY }, 'the fresh connect answers, never the stale cache')
     assert.equal(relay.connectCount, 1, 'the digest mismatch forced a live connect')
   } finally {
     await closeServer(server)
@@ -957,6 +958,7 @@ test('T34 remote-status: the body carries state/compat/name/closed — and never
       dshVersion: '2.0.0',
       workspaceManage: true,
       localDshVersion: LOCAL_DSH_VERSION,
+      compatPolicy: DEFAULT_COMPAT_POLICY,
     })
     assert.ok(!res.body.includes('tok-row'), 'no token anywhere in the body')
     assert.ok(!res.body.includes(gwUrl), 'no server address in the body')
@@ -969,7 +971,7 @@ test('T34 remote-status: no relay client reads unpaired; an offline relay reads 
   try {
     const body = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
     const expectedHome = (() => { try { return fs.realpathSync.native(os.homedir()) } catch { return os.homedir() } })()
-    assert.deepEqual(body, { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, hostHome: expectedHome, hostPlatform: process.platform, localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(body, { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, hostHome: expectedHome, hostPlatform: process.platform, localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
   } finally { await closeServer(server) }
 
   const relay = fakeRelay({ state: 'offline', handshakeInfo: INFO('断线服务器'), lastHandshakeDigest: 'd' })
@@ -1118,7 +1120,7 @@ test('T41a-fix2 remoteStatusOnly: the host mount serves remote-status alone — 
     const status = await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })
     assert.equal(status.status, 200)
     const expectedHome = (() => { try { return fs.realpathSync.native(os.homedir()) } catch { return os.homedir() } })()
-    assert.deepEqual(JSON.parse(status.body), { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, hostHome: expectedHome, hostPlatform: process.platform, localDshVersion: LOCAL_DSH_VERSION })
+    assert.deepEqual(JSON.parse(status.body), { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, hostHome: expectedHome, hostPlatform: process.platform, localDshVersion: LOCAL_DSH_VERSION, compatPolicy: DEFAULT_COMPAT_POLICY })
   } finally { await closeServer(server) }
 
   const unadmitted = await startClientServer(row, { remoteStatusOnly: true, admit: () => ({ rejection: 401 }) })
@@ -2433,7 +2435,49 @@ test('status and remote-status expose localDshVersion, localPlugins, per-server 
     }])
     assert.equal(remoteBody.servers.abcd1234.dshVersion, '0.3.0')
     assert.deepEqual(remoteBody.servers.abcd1234.pluginBridge, remoteBody.pluginBridge)
+    assert.equal(statusBody.compatPolicy.dsh.nextMinTrigger, '0.5.0-rc')
+    assert.deepEqual(remoteBody.compatPolicy, statusBody.compatPolicy)
   } finally {
     await closeServer(server)
   }
+})
+
+test('status and remote-status dynamically resolve ZR_COMPAT_* env overrides per request', async (t) => {
+  const entries = [
+    makeEntry('e1', 'abcd1234', 'http://10.0.0.1:3080', 'A', {
+      handshakeInfo: { relayProtocol: 1, serverId: 'abcd1234', serverName: 'A', dshVersion: '0.3.0', fingerprints: {} },
+    }),
+  ]
+  const pool = fakePool(entries)
+  const { server, port } = await startClientServer(makeRow(), { pool })
+  t.after(() => closeServer(server))
+
+  const saved = {
+    ZR_COMPAT_DSH_MIN: process.env.ZR_COMPAT_DSH_MIN,
+    ZR_COMPAT_BETTER_SIDEBAR_SUNSET: process.env.ZR_COMPAT_BETTER_SIDEBAR_SUNSET,
+    ZR_COMPAT_NEXT_TRIGGER: process.env.ZR_COMPAT_NEXT_TRIGGER,
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  })
+
+  process.env.ZR_COMPAT_DSH_MIN = '0.3.0'
+  process.env.ZR_COMPAT_BETTER_SIDEBAR_SUNSET = '0.36.0'
+  process.env.ZR_COMPAT_NEXT_TRIGGER = '0.6.0-rc'
+
+  const statusBody = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
+  const remoteBody = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
+  assert.equal(statusBody.compatPolicy.dsh.minSupported, '0.3.0')
+  assert.equal(statusBody.compatPolicy.betterSidebar.sunsetBefore, '0.36.0')
+  assert.equal(statusBody.compatPolicy.dsh.nextMinTrigger, '0.6.0-rc')
+  assert.deepEqual(remoteBody.compatPolicy, statusBody.compatPolicy)
+
+  process.env.ZR_COMPAT_NEXT_TRIGGER = '0.7.0-rc'
+  const statusNext = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_STATUS_ROUTE })).body)
+  const remoteNext = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
+  assert.equal(statusNext.compatPolicy.dsh.nextMinTrigger, '0.7.0-rc')
+  assert.equal(remoteNext.compatPolicy.betterSidebar.nextMinTrigger, '0.7.0-rc')
 })

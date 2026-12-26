@@ -1053,3 +1053,88 @@ test('DesktopOnboardingPill mixed hard+soft state allows independently snoozing 
     harness.dispose()
   }
 })
+
+test('DesktopOnboardingPill propagates custom compatPolicy from admin/status, client/status, and remote-status', async () => {
+  const customPolicy = {
+    dsh: {
+      minSupported: '0.3.0',
+      sunsetBefore: '0.4.0',
+      nextMinSupported: '0.4.0',
+      nextMinTrigger: '0.6.0-rc',
+    },
+    betterSidebar: {
+      plugin: 'dsh-better-sidebar',
+      minSupported: '0.34.0',
+      sunsetBefore: '0.36.0',
+      nextMinSupported: '0.36.0',
+      nextMinTrigger: '0.6.5-rc',
+    },
+  }
+
+  const hostHarness = mountPillHarness({
+    isDesktop: true,
+    fetchFn: async () => new Response(JSON.stringify({
+      ok: true,
+      ingressMode: 'caddy',
+      dshVersion: '0.3.0',
+      localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.35.0', adapted: true }],
+      compatPolicy: customPolicy,
+      config: { values: { role: 'host' } },
+      gateway: { devices: [] },
+    }), { status: 200 }),
+    openPluginsPanel: () => {},
+  })
+  try {
+    await hostHarness.settle()
+    assert.equal(hostHarness.getTree().props['data-kind'], 'compat_soft')
+    const pill = hostHarness.collect(hostHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await hostHarness.settle()
+    const dialog = hostHarness.collect(hostHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const text = hostHarness.textOf(dialog)
+    assert.match(text, /0\.6\.0-rc/)
+    assert.match(text, /0\.6\.5-rc/)
+  } finally {
+    hostHarness.dispose()
+  }
+
+  const clientHarness = mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      if (String(url).endsWith('/admin/status')) return new Response('', { status: 404 })
+      return new Response(JSON.stringify({
+        state: 'connected',
+        localDshVersion: '0.2.3',
+        compatPolicy: customPolicy,
+        servers: [],
+      }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await clientHarness.settle()
+    assert.equal(clientHarness.getTree().props['data-kind'], 'compat_hard')
+  } finally {
+    clientHarness.dispose()
+  }
+
+  const viaHarness = mountPillHarness({
+    isDesktop: true,
+    viaGateway: true,
+    fetchFn: async () => new Response(JSON.stringify({
+      state: 'online',
+      closed: {},
+      bridgedPlugins: [],
+      localDshVersion: '0.2.3',
+      compatPolicy: customPolicy,
+      servers: {},
+    }), { status: 200 }),
+    openPluginsPanel: () => {},
+  })
+  try {
+    await viaHarness.settle()
+    assert.equal(viaHarness.getTree().props['data-kind'], 'compat_hard')
+  } finally {
+    viaHarness.dispose()
+  }
+})

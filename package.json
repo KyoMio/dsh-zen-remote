@@ -36,6 +36,7 @@
     "src",
     "assets",
     "docs",
+    "compat-window.json",
     "cordis.patch.yml",
     "cordis.patch.yml.example",
     "llms.txt",

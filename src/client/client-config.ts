@@ -17,6 +17,8 @@
  */
 
 import { parseLocalPlugins, type LocalPluginInfo } from '../client-data/plugin-bridge.ts'
+import { parseCompatPolicyBundle, type CompatPolicyBundle } from '../compat-policy.ts'
+import { isPlainObject } from '../plain-object.ts'
 
 export const CLIENT_CONFIG_ROUTE = '/_dsh/mobile-nav/client-config'
 
@@ -52,6 +54,7 @@ export interface ClientConfig {
   keyboard: KeyboardTuning
   localDshVersion?: string
   localPlugins?: readonly LocalPluginInfo[]
+  compatPolicy?: CompatPolicyBundle
 }
 
 function num(value: unknown, fallback: number): number {
@@ -65,6 +68,9 @@ export function parseClientConfig(body: unknown): ClientConfig {
   const rawDshVersion = typeof row['localDshVersion'] === 'string' ? row['localDshVersion'].trim() : ''
   const localDshVersion = rawDshVersion !== '' ? rawDshVersion : undefined
   const localPlugins = parseLocalPlugins(row['localPlugins'])
+  const compatPolicy = row['compatPolicy'] !== undefined && isPlainObject(row['compatPolicy'])
+    ? parseCompatPolicyBundle(row['compatPolicy'])
+    : undefined
   return {
     turnFoldDesktop: row['turnFoldDesktop'] === true,
     hideInactiveRemoteWorkspaces: row['hideInactiveRemoteWorkspaces'] !== false,
@@ -75,6 +81,7 @@ export function parseClientConfig(body: unknown): ClientConfig {
     },
     ...(localDshVersion !== undefined ? { localDshVersion } : {}),
     ...(localPlugins !== undefined ? { localPlugins } : {}),
+    ...(compatPolicy !== undefined ? { compatPolicy } : {}),
   }
 }
 

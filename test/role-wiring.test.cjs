@@ -373,6 +373,7 @@ test('T16: client routes register on the client role (the host mounts the prefix
     const status = await request(port, { method: 'GET', path: `${CLIENT_PREFIX}/remote-status` })
     assert.equal(status.status, 200)
     const expectedHome = (() => { try { return fs.realpathSync.native(os.homedir()) } catch { return os.homedir() } })()
+    const { DEFAULT_COMPAT_POLICY } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'compat-policy.js')).href)
     const statusBody = JSON.parse(status.body)
     assert.equal(typeof statusBody.localDshVersion, 'string')
     assert.notEqual(statusBody.localDshVersion, '')
@@ -387,7 +388,32 @@ test('T16: client routes register on the client role (the host mounts the prefix
       hostPlatform: process.platform,
       localDshVersion: statusBody.localDshVersion,
       localPlugins: [],
+      compatPolicy: DEFAULT_COMPAT_POLICY,
     })
+
+    const clientConfigRoute = hostRoutes.find((r) => r.path === index.CLIENT_CONFIG_ROUTE)
+    assert.ok(clientConfigRoute, 'client-config route is registered on host')
+    const cfgServer = http.createServer((req, res) => { void clientConfigRoute.handler(req, res) })
+    await new Promise((resolve) => cfgServer.listen(0, '127.0.0.1', resolve))
+    const cfgPort = cfgServer.address().port
+    const prevDshMin = process.env.ZR_COMPAT_DSH_MIN
+    const prevTrigger = process.env.ZR_COMPAT_NEXT_TRIGGER
+    try {
+      process.env.ZR_COMPAT_DSH_MIN = '0.3.0'
+      process.env.ZR_COMPAT_NEXT_TRIGGER = '0.6.0-rc'
+      const cfgRes = await request(cfgPort, { method: 'GET', path: index.CLIENT_CONFIG_ROUTE })
+      assert.equal(cfgRes.status, 200)
+      const cfgBody = JSON.parse(cfgRes.body)
+      assert.equal(cfgBody.compatPolicy.dsh.minSupported, '0.3.0')
+      assert.equal(cfgBody.compatPolicy.dsh.nextMinTrigger, '0.6.0-rc')
+      assert.equal(cfgBody.compatPolicy.betterSidebar.nextMinTrigger, '0.6.0-rc')
+    } finally {
+      if (prevDshMin === undefined) delete process.env.ZR_COMPAT_DSH_MIN
+      else process.env.ZR_COMPAT_DSH_MIN = prevDshMin
+      if (prevTrigger === undefined) delete process.env.ZR_COMPAT_NEXT_TRIGGER
+      else process.env.ZR_COMPAT_NEXT_TRIGGER = prevTrigger
+      await new Promise((resolve) => cfgServer.close(resolve))
+    }
     const claim = await request(port, { method: 'POST', path: `${CLIENT_PREFIX}/claim`, headers: { origin: `http://127.0.0.1:${port}`, 'content-type': 'application/json' }, body: { serverUrl: 'http://127.0.0.1:9', code: '123456', name: 'x' } })
     assert.equal(claim.status, 404, 'the pairing claim must not answer on a host')
     const unshare = await request(port, { method: 'POST', path: `${CLIENT_PREFIX}/unshare`, headers: { origin: `http://127.0.0.1:${port}`, 'content-type': 'application/json' }, body: { sessionId: 'zr~abcd1234~s' } })

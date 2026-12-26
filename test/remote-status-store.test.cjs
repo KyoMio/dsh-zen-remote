@@ -953,3 +953,72 @@ test('compat metadata in remote-status: parses dshVersion/localDshVersion/localP
     off()
   }
 })
+
+test('parseRemoteStatusBody parses compatPolicy, evaluates bridge support against it, and remoteStatusViewEquals dedupes policy changes', async () => {
+  const { createRemoteStatusStore, parseRemoteStatusBody } = await importStore()
+  const now = 1_700_000_000_000
+  assert.equal(parseRemoteStatusBody({ state: 'online' }, now).compatPolicy, undefined)
+  assert.equal(parseRemoteStatusBody({ state: 'online', compatPolicy: 'bad' }, now).compatPolicy, undefined)
+
+  const customPolicy = {
+    dsh: { minSupported: '0.3.0', sunsetBefore: '0.4.0', nextMinSupported: '0.4.0', nextMinTrigger: '0.6.0-rc' },
+    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+  }
+  let payload = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'A',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+    compatPolicy: customPolicy,
+    pluginBridge: [{
+      plugin: 'dsh-better-sidebar',
+      bridged: true,
+      localVersion: '0.35.0',
+      serverVersion: '0.35.0',
+    }],
+    servers: {
+      aaaa1111: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'A',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        pluginBridge: [{
+          plugin: 'dsh-better-sidebar',
+          bridged: true,
+          localVersion: '0.35.0',
+          serverVersion: '0.35.0',
+        }],
+      },
+    },
+  }
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => structuredClone(payload) })
+  const store = createRemoteStatusStore(fetchImpl, ALWAYS_VISIBLE, 60_000)
+  let notifications = 0
+  const off = store.subscribe(() => { notifications += 1 })
+  try {
+    await settle()
+    const first = store.getSnapshot()
+    assert.deepEqual(first.view.compatPolicy, customPolicy)
+    assert.equal(first.view.pluginBridge[0].localSupport, 'deprecated')
+    assert.equal(first.view.servers.aaaa1111.pluginBridge[0].serverSupport, 'deprecated')
+
+    notifications = 0
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 0, 'identical compatPolicy must not re-notify subscribers')
+    assert.equal(store.getSnapshot(), first)
+
+    payload = {
+      ...payload,
+      compatPolicy: {
+        ...customPolicy,
+        dsh: { ...customPolicy.dsh, nextMinTrigger: '0.7.0-rc' },
+      },
+    }
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 1, 'changed compatPolicy must notify subscribers')
+    assert.equal(store.getSnapshot().view.compatPolicy.dsh.nextMinTrigger, '0.7.0-rc')
+  } finally {
+    off()
+  }
+})
