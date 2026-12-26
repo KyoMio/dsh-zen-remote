@@ -65,7 +65,7 @@
 | `src/plain-object.ts` | host 侧 `isPlainObject` 唯一实现；`isRecord` 只是调用方别名，其他模块不得重复定义（护栏 ⑭） |
 | `src/shared/events-forward-guard.ts` | `$events` 转发帧白名单守卫单源（`isEventId` / `isForwardableWaterfall` / `isForwardableCancel` / `parseForwardableSessionEmit`），供 `src/intercept.ts` 与 `src/relay-server.ts` 共用 |
 | `src/chunked-byte-queue.ts` | 共享分块字节队列：`ChunkedByteQueue` 维护队头游标与阈值压缩，支持零拷贝单块切片、跨块 `peekHeader`/`indexOf` 与按需线性拼接 |
-| `src/rfc6455-frame-parser.ts` | 零依赖共享流式 RFC 6455 帧解析器：基于 `ChunkedByteQueue` 仅窥探 2/4/10 字节帧头并在声明长度超限时立即拒绝，支持按调用方配置上限、`includeRaw` 与 `copyPayload`，供 `src/hosted-pwa/direct-bridge.ts`、`src/peer/ws-client.ts` 与 `src/plugin-tunnel.ts` 共用 |
+| `src/rfc6455-frame-parser.ts` | 零依赖共享 RFC 6455 帧编解码器：提供单次分配 + 4096B 池化掩码 + 32 位字长 XOR 的统一帧编码（`encodeRfc6455Frame`），以及基于 `ChunkedByteQueue` 的流式帧解析（仅窥探 2/4/10 字节帧头、超限即拒、32 位字长解掩码，支持调用方上限、`includeRaw` 与 `copyPayload`），供 `src/hosted-pwa/direct-bridge.ts`、`src/peer/ws-client.ts` 与 `src/plugin-tunnel.ts` 共用 |
 | `src/plugin-tunnel.ts` | 插件桥升级请求隧道转发：复用校验链、路由定位与方法校验，并经 `ChunkedByteQueue` 流式解析 RFC 6455 帧与泵送下游背压队列 |
 | `src/preview-cache.ts` | 条件 `v1/invoke` 二进制预览的纯内存 LRU：字节/条目上限、克隆隔离、禁用原型污染键 |
 | `src/upstream-token.ts` | 上游浏览器认证 token URL 解析：兼容 DSH 移除 `authenticatedUrl` 后的 `webserver/entry-url` 事件 |

@@ -3,7 +3,7 @@ import http from 'node:http'
 import type net from 'node:net'
 import { ChunkedByteQueue } from '../chunked-byte-queue.js'
 import { safeNetworkInterfaces } from '../network-interfaces.js'
-import { readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
+import { encodeRfc6455Frame, readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
 import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
 export interface NdcDataChannel {
@@ -403,33 +403,6 @@ export function listDesktopDirectHostIps(): string[] {
     }
   } catch { /* ignore */ }
   return [...new Set(out)]
-}
-
-function encodeWsClientFrame(payload: Buffer, opcode: number): Buffer {
-  const mask = randomBytes(4)
-  let hdrLen = 2 + 4
-  if (payload.length >= 126 && payload.length < 65536) hdrLen += 2
-  else if (payload.length >= 65536) hdrLen += 8
-  const out = Buffer.allocUnsafe(hdrLen + payload.length)
-  out[0] = 0x80 | (opcode & 0x0f)
-  let offset = 2
-  if (payload.length < 126) {
-    out[1] = 0x80 | payload.length
-  } else if (payload.length < 65536) {
-    out[1] = 0x80 | 126
-    out.writeUInt16BE(payload.length, 2)
-    offset = 4
-  } else {
-    out[1] = 0x80 | 127
-    out.writeBigUInt64BE(BigInt(payload.length), 2)
-    offset = 10
-  }
-  mask.copy(out, offset)
-  offset += 4
-  for (let i = 0; i < payload.length; i += 1) {
-    out[offset + i] = payload[i]! ^ mask[i % 4]!
-  }
-  return out
 }
 
 interface WsInboundAssembly {
@@ -1607,7 +1580,7 @@ export class HostedDirectBridge {
               return
             }
             if (f.opcode === 0x9) {
-              sock.write(encodeWsClientFrame(f.payload, 0x0a))
+              sock.write(encodeRfc6455Frame(0x0a, f.payload, true))
               continue
             }
             if (f.opcode === 0x0a) continue
@@ -1673,7 +1646,7 @@ export class HostedDirectBridge {
       const sock = session.wsSockets.get(id)
       if (!sock || sock.destroyed) return
       const payload = typeof msg['dataB64'] === 'string' ? Buffer.from(msg['dataB64'], 'base64') : Buffer.alloc(0)
-      sock.write(encodeWsClientFrame(payload, msg['binary'] === true ? 0x2 : 0x1))
+      sock.write(encodeRfc6455Frame(msg['binary'] === true ? 0x2 : 0x1, payload, true))
       return
     }
 
@@ -1705,7 +1678,7 @@ export class HostedDirectBridge {
       entry.bytes += chunkBuf.length
       if (entry.chunks.length === entry.total) {
         session.wsInChunks.delete(id)
-        sock.write(encodeWsClientFrame(Buffer.concat(entry.chunks, entry.bytes), entry.binary ? 0x2 : 0x1))
+        sock.write(encodeRfc6455Frame(entry.binary ? 0x2 : 0x1, Buffer.concat(entry.chunks, entry.bytes), true))
       }
       return
     }
@@ -1721,7 +1694,7 @@ export class HostedDirectBridge {
       const sock = session.wsSockets.get(id)
       if (sock) {
         session.wsSockets.delete(id)
-        try { sock.write(encodeWsClientFrame(Buffer.alloc(0), 0x8)) } catch { /* ignore */ }
+        try { sock.write(encodeRfc6455Frame(0x8, Buffer.alloc(0), true)) } catch { /* ignore */ }
         sock.destroy()
       }
     }
