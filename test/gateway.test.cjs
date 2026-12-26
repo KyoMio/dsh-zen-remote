@@ -2274,7 +2274,7 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
     assert.equal(dismissColor.value, expectedColor, `dismiss color set for ${media || prefix || 'default'}`)
     assert.ok(dismissBg.lastOrder > primaryBg.lastOrder, `dismiss rule overrides primary button for ${media || prefix || 'default'}`)
   }
-  assert.ok(banner.children.some((c) => c.textContent === '发现新版本'), 'zh title')
+  assert.ok(banner.children.some((c) => c.textContent === 'PWA应用可更新'), 'zh title')
   assert.ok(banner.children.some((c) => c.textContent === '刷新'), 'zh refresh action')
   assert.ok(banner.children.some((c) => c.getAttribute('data-act') === 'dismiss' && c.textContent === '稍后'), 'zh dismiss action')
   assert.deepStrictEqual(zh.navigations, [], 'no reload while the user is not idle on Home')
@@ -2290,7 +2290,7 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   enActive.emitSw('dsh-pwa-entry-changed')
   const enBanner = enActive.findById(enActive.body, 'dsh-zen-update-banner')
   assert.ok(enBanner)
-  assert.ok(enBanner.children.some((c) => c.textContent === 'Update available'), 'en title')
+  assert.ok(enBanner.children.some((c) => c.textContent === 'PWA update available'), 'en title')
   const refreshButton = enBanner.children.find((c) => c.tagName === 'BUTTON')
   assert.strictEqual(refreshButton.textContent, 'Refresh', 'en refresh action')
   const enDismissButton = enBanner.children.find((c) => c.tagName === 'BUTTON' && c.getAttribute('data-act') === 'dismiss')
