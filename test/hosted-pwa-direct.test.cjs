@@ -9210,3 +9210,550 @@ test('HostedDirectBridge: mock DataChannel without sendMessageBinary rejects bin
   }
 })
 
+test('direct-client.js: binary negotiation enforces v===2, ignores unsolicited helloAck, requires ack send success, and gates incoming binary frames', async () => {
+  const {
+    BIN_FRAME_WS_FRAME,
+    encodeBinaryDataFrame,
+  } = await import(DIRECT_URL)
+  const harness = createDirectClientHarness()
+  await harness.boot()
+  const { fakeWindow, state } = harness
+  assert.equal(state.dcs.length, 1)
+  const dc = state.dcs[0]
+  assert.equal(dc.readyState, 'open')
+
+  // Open a direct WebSocket so we can observe both RX binary gating and TX framing mode.
+  const ws = new fakeWindow.WebSocket('wss://pwa.test/ws/m1')
+  const wsMessages = []
+  ws.addEventListener('message', (ev) => wsMessages.push(ev.data))
+  const openMsg = JSON.parse(dc.sent.find((m) => typeof m === 'string' && JSON.parse(m).t === 'wsOpen'))
+  const wsId = openMsg.id
+  dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: wsId }) })
+  assert.equal(ws.readyState, 1)
+
+  const sendIncomingBinWs = (text) => {
+    const frame = encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, 0, wsId, Buffer.from(text, 'utf8'))
+    const ab = frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength)
+    dc.onmessage({ data: ab })
+  }
+
+  // 1. Before negotiation completes, incoming binary frames must not reach business streams.
+  sendIncomingBinWs('unnegotiated-rx')
+  assert.deepEqual(wsMessages, [], 'binary frame before negotiation must be dropped')
+
+  // 2. Unsolicited helloAck must be ignored (neither enables RX nor switches TX to binary).
+  dc.onmessage({ data: JSON.stringify({ t: 'helloAck', v: 2, binary: true }) })
+  sendIncomingBinWs('after-unsolicited-ack')
+  assert.deepEqual(wsMessages, [], 'unsolicited helloAck must not enable binary RX')
+  dc.sent.length = 0
+  ws.send('still-json-1')
+  assert.equal(typeof dc.sent[0], 'string', 'unsolicited helloAck must not enable binary TX')
+
+  // 3. hello with wrong version (v=1) must reply binary: false and keep binary disabled.
+  dc.sent.length = 0
+  dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 1, binary: true }) })
+  assert.equal(dc.sent.length, 1)
+  assert.deepEqual(JSON.parse(dc.sent[0]), { t: 'helloAck', v: 2, binary: false })
+  sendIncomingBinWs('after-v1-hello')
+  assert.deepEqual(wsMessages, [], 'v=1 hello must not enable binary RX')
+  dc.sent.length = 0
+  ws.send('still-json-2')
+  assert.equal(typeof dc.sent[0], 'string', 'v=1 hello must not enable binary TX')
+
+  // 4. If sending helloAck throws, dcBinaryEnabled must stay false.
+  const origSend = dc.send.bind(dc)
+  let throwOnce = true
+  dc.send = (raw) => {
+    if (throwOnce) {
+      throwOnce = false
+      throw new Error('simulated-ack-send-failure')
+    }
+    return origSend(raw)
+  }
+  dc.sent.length = 0
+  dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: true }) })
+  assert.equal(dc.sent.length, 0, 'failed helloAck send must not record sent frame')
+  sendIncomingBinWs('after-ack-throw')
+  assert.deepEqual(wsMessages, [], 'failed helloAck send must not enable binary RX')
+  ws.send('still-json-3')
+  assert.equal(typeof dc.sent[0], 'string', 'failed helloAck send must not enable binary TX')
+
+  // 5. Valid hello(v=2, binary=true) with successful ACK send enables bidirectional binary.
+  dc.sent.length = 0
+  dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: true }) })
+  assert.equal(dc.sent.length, 1)
+  assert.deepEqual(JSON.parse(dc.sent[0]), { t: 'helloAck', v: 2, binary: true })
+  sendIncomingBinWs('negotiated-rx')
+  assert.deepEqual(wsMessages, ['negotiated-rx'])
+  dc.sent.length = 0
+  ws.send('now-binary-tx')
+  assert.ok(dc.sent[0] instanceof Uint8Array, 'negotiated channel must emit binary wsFrame')
+
+  // 6. Subsequent negative hello(v=2, binary=false) disables binary RX/TX again.
+  dc.sent.length = 0
+  dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false }) })
+  assert.deepEqual(JSON.parse(dc.sent[0]), { t: 'helloAck', v: 2, binary: false })
+  sendIncomingBinWs('after-negative-hello')
+  assert.deepEqual(wsMessages, ['negotiated-rx'], 'negative hello must re-gate binary RX')
+  dc.sent.length = 0
+  ws.send('back-to-json')
+  assert.equal(typeof dc.sent[0], 'string', 'negative hello must revert TX to JSON')
+})
+
+test('HostedDirectBridge: binary negotiation validates protocol version, ignores unsolicited helloAck, and drops unnegotiated binary frames', async () => {
+  const crypto = require('node:crypto')
+  const {
+    HostedDirectBridge,
+    BIN_FRAME_REQ_CHUNK,
+    BIN_FRAME_WS_FRAME,
+    encodeBinaryDataFrame,
+  } = await import(DIRECT_URL)
+  const { encodeRfc6455Frame, readNextRfc6455Frame } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'rfc6455-frame-parser.js')).href)
+  const { ChunkedByteQueue } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'chunked-byte-queue.js')).href)
+
+  const receivedBodies = []
+  const receivedWsTexts = []
+  const upstream = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      receivedBodies.push(Buffer.concat(chunks).toString('utf8'))
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('ok-' + 'Z'.repeat(20 * 1024))
+    })
+  })
+  upstream.on('upgrade', (req, sock) => {
+    const key = req.headers['sec-websocket-key']
+    const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    const q = new ChunkedByteQueue()
+    sock.on('data', (chunk) => {
+      q.push(chunk)
+      for (;;) {
+        const parsed = readNextRfc6455Frame(q, { maxPayloadBytes: 1024 * 1024 })
+        if (parsed.status !== 'frame') break
+        if (parsed.frame.opcode === 0x1) {
+          receivedWsTexts.push(parsed.frame.payload.toString('utf8'))
+          sock.write(encodeRfc6455Frame(0x1, Buffer.from(`echo:${parsed.frame.payload.toString('utf8')}`), false))
+        }
+      }
+    })
+  })
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
+
+  class BinaryCapableDc {
+    constructor(openInitially = true) {
+      this.sentText = []
+      this.sentBin = []
+      this._open = openInitially
+      this._onMessage = null
+      this._onOpen = null
+    }
+    getLabel() { return 'dsh-direct' }
+    isOpen() { return this._open }
+    onOpen(cb) { this._onOpen = cb }
+    onClosed(cb) { this._onClosed = cb }
+    onError(cb) { this._onError = cb }
+    onMessage(cb) { this._onMessage = cb }
+    sendMessage(msg) { this.sentText.push(msg); return true }
+    sendMessageBinary(buf) { this.sentBin.push(Buffer.from(buf)); return true }
+    close() { this._open = false }
+    emitMessage(msg) { this._onMessage?.(typeof msg === 'string' || Buffer.isBuffer(msg) ? msg : JSON.stringify(msg)) }
+  }
+
+  let serverDc = null
+  let serverPc = null
+  const mockNdc = {
+    PeerConnection: class {
+      constructor() { serverPc = this }
+      onLocalDescription(cb) { this._onDesc = cb }
+      onLocalCandidate() {}
+      onGatheringStateChange(cb) { this._onGather = cb }
+      onStateChange() {}
+      onDataChannel(cb) { this._onDc = cb }
+      emitDataChannel(dc) { this._onDc?.(dc) }
+      setRemoteDescription() {
+        queueMicrotask(() => {
+          this._onDesc?.('v=0', 'answer')
+          this._onGather?.('complete')
+          serverDc = new BinaryCapableDc(true)
+          this._onDc?.(serverDc)
+        })
+      }
+      addRemoteCandidate() {}
+      close() {}
+    },
+  }
+
+  const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort, ndcModule: mockNdc })
+  try {
+    const sig = await bridge.handleSignal({ deviceId: 'dev-m1-srv', offerSdp: 'v=0', candidates: [] })
+    assert.equal(sig.ok, true)
+    await waitFor(() => serverDc !== null && serverDc.sentText.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'server hello sent' })
+    assert.deepEqual(JSON.parse(serverDc.sentText[0]), { t: 'hello', v: 2, binary: true })
+
+    // 1. Before helloAck, binary reqChunk and wsFrame must be dropped.
+    serverDc.emitMessage({ t: 'reqStart', id: 'r-pre', method: 'POST', path: '/upload' })
+    serverDc.emitMessage(encodeBinaryDataFrame(BIN_FRAME_REQ_CHUNK, 0, 'r-pre', Buffer.from('SHOULD-DROP')))
+    serverDc.emitMessage({ t: 'reqEnd', id: 'r-pre' })
+    await waitFor(
+      () => serverDc.sentText.some((s) => JSON.parse(s).t === 'resEnd' && JSON.parse(s).id === 'r-pre'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'r-pre resEnd' },
+    )
+    assert.equal(receivedBodies[0], '', 'unnegotiated binary reqChunk must not be written to upstream HTTP')
+    assert.equal(serverDc.sentBin.length, 0, 'server must not send binary resChunk before negotiation')
+
+    serverDc.emitMessage({ t: 'wsOpen', id: 'w-pre', path: '/ws' })
+    await waitFor(
+      () => serverDc.sentText.some((s) => JSON.parse(s).t === 'wsOpenAck' && JSON.parse(s).id === 'w-pre'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'w-pre wsOpenAck' },
+    )
+    serverDc.emitMessage(encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, 0, 'w-pre', Buffer.from('DROP-WS')))
+
+    // 2. Missing v or wrong v in helloAck must NOT enable binary.
+    serverDc.emitMessage({ t: 'helloAck', binary: true })
+    serverDc.emitMessage({ t: 'helloAck', v: 1, binary: true })
+    serverDc.emitMessage(encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, 0, 'w-pre', Buffer.from('DROP-WS-V1')))
+    serverDc.emitMessage({ t: 'req', id: 'r-badv', method: 'GET', path: '/get' })
+    await waitFor(
+      () => serverDc.sentText.some((s) => JSON.parse(s).t === 'resEnd' && JSON.parse(s).id === 'r-badv'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'r-badv resEnd' },
+    )
+    assert.equal(serverDc.sentBin.length, 0, 'missing/wrong v helloAck must not enable binary TX')
+    assert.deepEqual(receivedWsTexts, [], 'missing/wrong v helloAck must not enable binary RX')
+
+    // 3. Negative helloAck(binary: false) keeps binary disabled.
+    serverDc.emitMessage({ t: 'helloAck', v: 2, binary: false })
+    serverDc.emitMessage(encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, 0, 'w-pre', Buffer.from('DROP-WS-NEG')))
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(receivedWsTexts, [], 'negative helloAck must keep binary RX disabled')
+
+    // 4. Valid helloAck(v=2, binary=true) enables both binary TX and RX.
+    serverDc.emitMessage({ t: 'helloAck', v: 2, binary: true })
+    serverDc.emitMessage(encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, 0, 'w-pre', Buffer.from('ALLOW-WS')))
+    await waitFor(() => receivedWsTexts.length === 1, { timeoutMs: 2000, intervalMs: 5, label: 'ws binary received' })
+    assert.deepEqual(receivedWsTexts, ['ALLOW-WS'])
+    await waitFor(() => serverDc.sentBin.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'server binary ws echo' })
+
+    // 5. Unsolicited helloAck on a channel where server never sent hello must be ignored.
+    const unopenDc = new BinaryCapableDc(false)
+    serverPc.emitDataChannel(unopenDc)
+    assert.equal(unopenDc.sentText.length, 0, 'unopened DC must not send hello yet')
+    // Flip DC open without firing onOpen so server has not sent hello, then inject unsolicited helloAck.
+    unopenDc._open = true
+    unopenDc.emitMessage({ t: 'helloAck', v: 2, binary: true })
+    unopenDc.emitMessage({ t: 'req', id: 'r-unsolicited', method: 'GET', path: '/get' })
+    await waitFor(
+      () => unopenDc.sentText.some((s) => JSON.parse(s).t === 'resEnd' && JSON.parse(s).id === 'r-unsolicited'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'r-unsolicited resEnd' },
+    )
+    assert.equal(unopenDc.sentBin.length, 0, 'unsolicited helloAck must not enable server binary TX')
+  } finally {
+    bridge.close()
+    upstream.close()
+  }
+})
+
+test('HostedDirectBridge: wsFrameChunk enforces MAX_WS_INBOUND_CHUNKS cap, rejects empty multi-chunk frames, and preserves zero-length single WS frames', async () => {
+  const crypto = require('node:crypto')
+  const {
+    HostedDirectBridge,
+    MAX_WS_INBOUND_CHUNKS,
+    BIN_FRAME_WS_FRAME,
+    BIN_FRAME_WS_FRAME_CHUNK,
+    encodeBinaryDataFrame,
+  } = await import(DIRECT_URL)
+  const { readNextRfc6455Frame } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'rfc6455-frame-parser.js')).href)
+  const { ChunkedByteQueue } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'chunked-byte-queue.js')).href)
+
+  const receivedFrames = []
+  const upstream = http.createServer()
+  upstream.on('upgrade', (req, sock) => {
+    const key = req.headers['sec-websocket-key']
+    const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    const q = new ChunkedByteQueue()
+    sock.on('data', (chunk) => {
+      q.push(chunk)
+      for (;;) {
+        const parsed = readNextRfc6455Frame(q, { maxPayloadBytes: 1024 * 1024 })
+        if (parsed.status !== 'frame') break
+        if (parsed.frame.opcode === 0x1 || parsed.frame.opcode === 0x2) {
+          receivedFrames.push({ opcode: parsed.frame.opcode, len: parsed.frame.payload.length })
+        }
+      }
+    })
+  })
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
+
+  class MockBinDc {
+    constructor() { this.sentText = []; this.sentBin = []; this._open = true }
+    getLabel() { return 'dsh-direct' }
+    isOpen() { return this._open }
+    onOpen(cb) { this._onOpen = cb }
+    onClosed(cb) { this._onClosed = cb }
+    onError(cb) { this._onError = cb }
+    onMessage(cb) { this._onMessage = cb }
+    sendMessage(msg) { this.sentText.push(msg); return true }
+    sendMessageBinary(buf) { this.sentBin.push(Buffer.from(buf)); return true }
+    close() { this._open = false }
+    emitMessage(msg) { this._onMessage?.(typeof msg === 'string' || Buffer.isBuffer(msg) ? msg : JSON.stringify(msg)) }
+  }
+
+  let serverDc = null
+  const mockNdc = {
+    PeerConnection: class {
+      onLocalDescription(cb) { this._onDesc = cb }
+      onLocalCandidate() {}
+      onGatheringStateChange(cb) { this._onGather = cb }
+      onStateChange() {}
+      onDataChannel(cb) { this._onDc = cb }
+      setRemoteDescription() {
+        queueMicrotask(() => {
+          this._onDesc?.('v=0', 'answer')
+          this._onGather?.('complete')
+          serverDc = new MockBinDc()
+          this._onDc?.(serverDc)
+        })
+      }
+      addRemoteCandidate() {}
+      close() {}
+    },
+  }
+
+  const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort, ndcModule: mockNdc })
+  try {
+    const sig = await bridge.handleSignal({ deviceId: 'dev-m2', offerSdp: 'v=0', candidates: [] })
+    assert.equal(sig.ok, true)
+    await waitFor(() => serverDc !== null && serverDc.sentText.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'hello sent' })
+    serverDc.emitMessage({ t: 'helloAck', v: 2, binary: true })
+
+    // 1. Valid zero-length single WS frames (both binary wsFrame and JSON wsFrame) are preserved.
+    serverDc.emitMessage({ t: 'wsOpen', id: 'w-zero', path: '/ws' })
+    await waitFor(
+      () => serverDc.sentText.some((s) => JSON.parse(s).t === 'wsOpenAck' && JSON.parse(s).id === 'w-zero'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'w-zero ack' },
+    )
+    serverDc.emitMessage(encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, 0, 'w-zero', Buffer.alloc(0)))
+    serverDc.emitMessage({ t: 'wsFrame', id: 'w-zero', binary: true, dataB64: '' })
+    await waitFor(() => receivedFrames.length === 2, { timeoutMs: 2000, intervalMs: 5, label: '2 zero-len frames' })
+    assert.deepEqual(receivedFrames, [
+      { opcode: 0x1, len: 0 },
+      { opcode: 0x2, len: 0 },
+    ])
+    assert.equal(
+      serverDc.sentText.some((s) => JSON.parse(s).t === 'wsClose' && JSON.parse(s).id === 'w-zero'),
+      false,
+      'zero-length single WS frames must not close socket',
+    )
+
+    // 2. Huge total (4294967295) + empty chunk rejected immediately with 1009.
+    serverDc.emitMessage({ t: 'wsOpen', id: 'w-huge', path: '/ws' })
+    await waitFor(
+      () => serverDc.sentText.some((s) => JSON.parse(s).t === 'wsOpenAck' && JSON.parse(s).id === 'w-huge'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'w-huge ack' },
+    )
+    assert.ok(MAX_WS_INBOUND_CHUNKS >= 2048 && MAX_WS_INBOUND_CHUNKS <= 8192)
+    serverDc.emitMessage(encodeBinaryDataFrame(BIN_FRAME_WS_FRAME_CHUNK, 0, 'w-huge', Buffer.alloc(0), 0, 4294967295))
+    await waitFor(
+      () => serverDc.sentText.some((s) => {
+        const m = JSON.parse(s)
+        return m.t === 'wsClose' && m.id === 'w-huge' && m.code === 1009
+      }),
+      { timeoutMs: 2000, intervalMs: 5, label: 'w-huge 1009 close' },
+    )
+
+    // 3. Multi-chunk empty chunk within total cap (e.g. total=10, empty payload) also rejected with 1009.
+    serverDc.emitMessage({ t: 'wsOpen', id: 'w-empty-multi', path: '/ws' })
+    await waitFor(
+      () => serverDc.sentText.some((s) => JSON.parse(s).t === 'wsOpenAck' && JSON.parse(s).id === 'w-empty-multi'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'w-empty-multi ack' },
+    )
+    serverDc.emitMessage({ t: 'wsFrameChunk', id: 'w-empty-multi', seq: 0, total: 10, binary: false, dataB64: '' })
+    await waitFor(
+      () => serverDc.sentText.some((s) => {
+        const m = JSON.parse(s)
+        return m.t === 'wsClose' && m.id === 'w-empty-multi' && m.code === 1009
+      }),
+      { timeoutMs: 2000, intervalMs: 5, label: 'w-empty-multi 1009 close' },
+    )
+  } finally {
+    bridge.close()
+    upstream.close()
+  }
+})
+
+test('HostedDirectBridge: replacing DataChannel cleans up in-flight HTTP/WS streams and wsInChunks and isolates reused stream IDs', async () => {
+  const crypto = require('node:crypto')
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const { encodeRfc6455Frame, readNextRfc6455Frame } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'rfc6455-frame-parser.js')).href)
+  const { ChunkedByteQueue } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'chunked-byte-queue.js')).href)
+
+  const httpBodies = []
+  const wsMessages = []
+  let releaseDelayedUpgrade = null
+  const upstream = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8')
+      httpBodies.push(body)
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end(`got:${body}`)
+    })
+  })
+  upstream.on('upgrade', (req, sock) => {
+    const completeUpgrade = () => {
+      if (sock.destroyed) return
+      const key = req.headers['sec-websocket-key']
+      const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+      const q = new ChunkedByteQueue()
+      sock.on('data', (chunk) => {
+        q.push(chunk)
+        for (;;) {
+          const parsed = readNextRfc6455Frame(q, { maxPayloadBytes: 1024 * 1024 })
+          if (parsed.status !== 'frame') break
+          if (parsed.frame.opcode === 0x1) {
+            const text = parsed.frame.payload.toString('utf8')
+            wsMessages.push(text)
+            sock.write(encodeRfc6455Frame(0x1, Buffer.from(`echo:${text}`), false))
+          }
+        }
+      })
+    }
+    if (req.url === '/ws-slow') {
+      releaseDelayedUpgrade = completeUpgrade
+      return
+    }
+    completeUpgrade()
+  })
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
+
+  class MockDc {
+    constructor() { this.sent = []; this._open = true }
+    getLabel() { return 'dsh-direct' }
+    isOpen() { return this._open }
+    onOpen(cb) { this._onOpen = cb }
+    onClosed(cb) { this._onClosed = cb }
+    onError(cb) { this._onError = cb }
+    onMessage(cb) { this._onMessage = cb }
+    sendMessage(msg) { this.sent.push(msg); return true }
+    close() { this._open = false }
+    emitMessage(msg) { this._onMessage?.(typeof msg === 'string' ? msg : JSON.stringify(msg)) }
+  }
+
+  let pcRef = null
+  const mockNdc = {
+    PeerConnection: class {
+      constructor() { pcRef = this }
+      onLocalDescription(cb) { this._onDesc = cb }
+      onLocalCandidate() {}
+      onGatheringStateChange(cb) { this._onGather = cb }
+      onStateChange() {}
+      onDataChannel(cb) { this._onDc = cb }
+      emitDataChannel(dc) { this._onDc?.(dc) }
+      setRemoteDescription() {
+        queueMicrotask(() => {
+          this._onDesc?.('v=0', 'answer')
+          this._onGather?.('complete')
+        })
+      }
+      addRemoteCandidate() {}
+      close() {}
+    },
+  }
+
+  const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort, ndcModule: mockNdc })
+  try {
+    const sig = await bridge.handleSignal({ deviceId: 'dev-m3', offerSdp: 'v=0', candidates: [] })
+    assert.equal(sig.ok, true)
+
+    const dc1 = new MockDc()
+    pcRef.emitDataChannel(dc1)
+
+    // In-flight HTTP upload on dc1 with id='r1' (writes 'A', never ends).
+    dc1.emitMessage({ t: 'reqStart', id: 'r1', method: 'POST', path: '/upload' })
+    dc1.emitMessage({ t: 'reqChunk', id: 'r1', dataB64: Buffer.from('A').toString('base64') })
+
+    // In-flight WS with partial wsInChunks on dc1 with id='w1'.
+    dc1.emitMessage({ t: 'wsOpen', id: 'w1', path: '/ws' })
+    await waitFor(
+      () => dc1.sent.some((s) => JSON.parse(s).t === 'wsOpenAck' && JSON.parse(s).id === 'w1'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'dc1 w1 ack' },
+    )
+    dc1.emitMessage({ t: 'wsFrameChunk', id: 'w1', seq: 0, total: 2, binary: false, dataB64: Buffer.from('OLD-').toString('base64') })
+
+    // In-flight pending WS upgrade on dc1 with id='w-pending'.
+    dc1.emitMessage({ t: 'wsOpen', id: 'w-pending', path: '/ws-slow' })
+    await waitFor(() => typeof releaseDelayedUpgrade === 'function', { timeoutMs: 2000, intervalMs: 5, label: 'slow upgrade arrived' })
+
+    // Replace dc1 with dc2 on the SAME PeerConnection.
+    const dc2 = new MockDc()
+    pcRef.emitDataChannel(dc2)
+
+    // Reuse id='r1' on dc2 -> must send 'B' only, never 'AB'.
+    dc2.emitMessage({ t: 'reqStart', id: 'r1', method: 'POST', path: '/upload' })
+    dc2.emitMessage({ t: 'reqChunk', id: 'r1', dataB64: Buffer.from('B').toString('base64') })
+    dc2.emitMessage({ t: 'reqEnd', id: 'r1' })
+    await waitFor(
+      () => dc2.sent.some((s) => JSON.parse(s).t === 'resEnd' && JSON.parse(s).id === 'r1'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'dc2 r1 resEnd' },
+    )
+    const r1Body = dc2.sent
+      .map((s) => JSON.parse(s))
+      .filter((m) => m.t === 'resChunk' && m.id === 'r1')
+      .map((m) => Buffer.from(m.dataB64, 'base64').toString('utf8'))
+      .join('')
+    assert.equal(r1Body, 'got:B', 'dc2 HTTP upload must not splice stale dc1 chunk A')
+    assert.ok(!httpBodies.includes('AB'), 'upstream must never receive spliced AB body')
+
+    // Reuse id='w1' on dc2 -> must reassemble 'NEW-1-NEW-2' cleanly with no 1009 close.
+    dc2.emitMessage({ t: 'wsOpen', id: 'w1', path: '/ws' })
+    await waitFor(
+      () => dc2.sent.some((s) => JSON.parse(s).t === 'wsOpenAck' && JSON.parse(s).id === 'w1'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'dc2 w1 ack' },
+    )
+    dc2.emitMessage({ t: 'wsFrameChunk', id: 'w1', seq: 0, total: 2, binary: false, dataB64: Buffer.from('NEW-1-').toString('base64') })
+    dc2.emitMessage({ t: 'wsFrameChunk', id: 'w1', seq: 1, total: 2, binary: false, dataB64: Buffer.from('NEW-2').toString('base64') })
+    await waitFor(
+      () => dc2.sent.some((s) => JSON.parse(s).t === 'wsFrame' && JSON.parse(s).id === 'w1'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'dc2 w1 echo' },
+    )
+    const w1Echo = Buffer.from(
+      dc2.sent.map((s) => JSON.parse(s)).find((m) => m.t === 'wsFrame' && m.id === 'w1').dataB64,
+      'base64',
+    ).toString('utf8')
+    assert.equal(w1Echo, 'echo:NEW-1-NEW-2')
+    assert.equal(
+      dc2.sent.some((s) => JSON.parse(s).t === 'wsClose' && JSON.parse(s).id === 'w1'),
+      false,
+      'dc2 w1 must not receive spurious wsClose from dc1',
+    )
+
+    // Reuse id='w-pending' on dc2 and fire dc1's delayed upgrade callback -> must not overwrite/delete dc2's WS.
+    dc2.emitMessage({ t: 'wsOpen', id: 'w-pending', path: '/ws' })
+    await waitFor(
+      () => dc2.sent.some((s) => JSON.parse(s).t === 'wsOpenAck' && JSON.parse(s).id === 'w-pending'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'dc2 w-pending ack' },
+    )
+    releaseDelayedUpgrade()
+    dc2.emitMessage({ t: 'wsFrame', id: 'w-pending', binary: false, dataB64: Buffer.from('PING-NEW').toString('base64') })
+    await waitFor(
+      () => dc2.sent.some((s) => JSON.parse(s).t === 'wsFrame' && JSON.parse(s).id === 'w-pending'),
+      { timeoutMs: 2000, intervalMs: 5, label: 'dc2 w-pending echo' },
+    )
+    const wpEcho = Buffer.from(
+      dc2.sent.map((s) => JSON.parse(s)).find((m) => m.t === 'wsFrame' && m.id === 'w-pending').dataB64,
+      'base64',
+    ).toString('utf8')
+    assert.equal(wpEcho, 'echo:PING-NEW')
+    assert.deepEqual(wsMessages, ['NEW-1-NEW-2', 'PING-NEW'])
+  } finally {
+    bridge.close()
+    upstream.close()
+  }
+})

@@ -304,6 +304,7 @@ export const MAX_DC_MESSAGE_BYTES = 128 * 1024
 export const COMPLETE_DRAIN_CAP_MS = 150
 export const COMPLETE_DRAIN_DEBOUNCE_MS = 40
 const MAX_WS_INBOUND_BYTES = 32 * 1024 * 1024
+export const MAX_WS_INBOUND_CHUNKS = 4096
 const MAX_WS_OUTBOUND_BYTES = 64 * 1024 * 1024
 
 export const BINARY_PROTOCOL_VERSION = 2
@@ -734,8 +735,9 @@ export class HostedDirectBridge {
     this.#clearHandshakeTimer(session)
     this.#refreshIdleTimer(session)
     if (!session.helloSent && typeof dc.sendMessageBinary === 'function') {
-      session.helloSent = true
-      this.#sendJson(session, dc, { t: 'hello', v: BINARY_PROTOCOL_VERSION, binary: true })
+      if (this.#sendJson(session, dc, { t: 'hello', v: BINARY_PROTOCOL_VERSION, binary: true })) {
+        session.helloSent = true
+      }
     }
   }
 
@@ -1050,21 +1052,11 @@ export class HostedDirectBridge {
           try { dc.close() } catch { /* ignore */ }
           return
         }
-        if (session.dc !== null && session.dc !== dc) {
-          if (session.drainTimer !== null) {
-            clearTimeout(session.drainTimer)
-            session.drainTimer = null
-          }
-          session.outQueue.length = 0
-          session.outQueueHead = 0
-          session.pumping = false
-          session.binaryEnabled = false
-          session.helloSent = false
-          for (const target of session.pauseTargets) {
-            try { target.resume() } catch { /* ignore */ }
-          }
-        }
+        const prevDc = session.dc
         session.dc = dc
+        if (prevDc !== null && prevDc !== dc) {
+          this.#resetDataChannelState(session)
+        }
         try {
           dc.setBufferedAmountLowThreshold?.(64 * 1024)
           dc.onBufferedAmountLow?.(() => {
@@ -1261,42 +1253,54 @@ export class HostedDirectBridge {
     this.#disposeSession(session)
   }
 
-  #disposeSession(s: DirectSession): void {
-    s.cancelGather?.()
+  #resetDataChannelState(s: DirectSession): void {
     if (s.drainTimer !== null) {
       clearTimeout(s.drainTimer)
       s.drainTimer = null
     }
+    s.outQueue.length = 0
+    s.outQueueHead = 0
+    s.pumping = false
+    s.binaryEnabled = false
+    s.helloSent = false
+    const responses = [...s.upstreamResponses]
+    s.upstreamResponses.clear()
+    const reqs = [...s.upstreamReqs]
+    s.upstreamReqs.clear()
+    s.pauseTargets.clear()
+    const wsSockets = [...s.wsSockets.values()]
+    s.wsSockets.clear()
+    const wsPending = [...s.wsPendingReqs.values()]
+    s.wsPendingReqs.clear()
+    s.wsInChunks.clear()
+    const reqInStreams = [...s.reqInStreams.values()]
+    s.reqInStreams.clear()
+    for (const res of responses) {
+      try { res.destroy() } catch { /* ignore */ }
+    }
+    for (const req of reqs) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+    for (const sock of wsSockets) {
+      try { sock.destroy() } catch { /* ignore */ }
+    }
+    for (const req of wsPending) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+    for (const req of reqInStreams) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+  }
+
+  #disposeSession(s: DirectSession): void {
+    s.cancelGather?.()
     this.#clearHandshakeTimer(s)
     if (s.idleTimer !== null) {
       clearTimeout(s.idleTimer)
       s.idleTimer = null
     }
     this.#clearDisconnectGraceTimer(s)
-    s.outQueue.length = 0
-    s.outQueueHead = 0
-    for (const res of [...s.upstreamResponses]) {
-      try { res.destroy() } catch { /* ignore */ }
-    }
-    s.upstreamResponses.clear()
-    for (const req of [...s.upstreamReqs]) {
-      try { req.destroy() } catch { /* ignore */ }
-    }
-    s.upstreamReqs.clear()
-    s.pauseTargets.clear()
-    for (const sock of [...s.wsSockets.values()]) {
-      try { sock.destroy() } catch { /* ignore */ }
-    }
-    s.wsSockets.clear()
-    for (const req of [...s.wsPendingReqs.values()]) {
-      try { req.destroy() } catch { /* ignore */ }
-    }
-    s.wsPendingReqs.clear()
-    s.wsInChunks.clear()
-    for (const req of [...s.reqInStreams.values()]) {
-      try { req.destroy() } catch { /* ignore */ }
-    }
-    s.reqInStreams.clear()
+    this.#resetDataChannelState(s)
     try { s.dc?.close() } catch { /* ignore */ }
     try { s.pc.close() } catch { /* ignore */ }
   }
@@ -1562,12 +1566,17 @@ export class HostedDirectBridge {
     session.upstreamReqs.add(proxyReq)
     proxyReq.on('error', () => {
       session.upstreamReqs.delete(proxyReq)
-      session.reqInStreams.delete(id)
+      if (session.reqInStreams.get(id) === proxyReq) {
+        session.reqInStreams.delete(id)
+      }
       this.#sendJson(session, dc, { t: 'res', id, status: 502, headers: { 'content-type': 'text/plain' } })
       this.#sendJson(session, dc, { t: 'resEnd', id })
     })
     proxyReq.on('close', () => {
       session.upstreamReqs.delete(proxyReq)
+      if (session.reqInStreams.get(id) === proxyReq) {
+        session.reqInStreams.delete(id)
+      }
     })
     return proxyReq
   }
@@ -1599,6 +1608,13 @@ export class HostedDirectBridge {
       session.wsInChunks.delete(id)
       return
     }
+    if (total > MAX_WS_INBOUND_CHUNKS || (total > 1 && chunkBuf.length === 0)) {
+      session.wsInChunks.delete(id)
+      if (session.wsSockets.get(id) === sock) session.wsSockets.delete(id)
+      sock.destroy()
+      this.#sendJson(session, dc, { t: 'wsClose', id, code: 1009, reason: 'message-too-big' })
+      return
+    }
     let entry = session.wsInChunks.get(id)
     if (!entry) {
       if (seq !== 0) return
@@ -1607,7 +1623,7 @@ export class HostedDirectBridge {
     }
     if (entry.total !== total || seq !== entry.chunks.length || entry.bytes + chunkBuf.length > MAX_WS_INBOUND_BYTES) {
       session.wsInChunks.delete(id)
-      session.wsSockets.delete(id)
+      if (session.wsSockets.get(id) === sock) session.wsSockets.delete(id)
       sock.destroy()
       this.#sendJson(session, dc, { t: 'wsClose', id, code: 1009, reason: 'message-too-big' })
       return
@@ -1621,6 +1637,7 @@ export class HostedDirectBridge {
   }
 
   #handleDcBinaryMessage(session: DirectSession, dc: NdcDataChannel, buf: Buffer): void {
+    if (!session.binaryEnabled) return
     const frame = decodeBinaryDataFrame(buf)
     if (frame === null) return
     if (frame.type === BIN_FRAME_REQ_CHUNK) {
@@ -1645,13 +1662,20 @@ export class HostedDirectBridge {
     }
     const t = msg['t']
     if (t === 'hello') {
-      const canBin = msg['binary'] === true && typeof dc.sendMessageBinary === 'function'
-      session.binaryEnabled = canBin
-      this.#sendJson(session, dc, { t: 'helloAck', v: BINARY_PROTOCOL_VERSION, binary: canBin })
+      const canBin =
+        msg['v'] === BINARY_PROTOCOL_VERSION &&
+        msg['binary'] === true &&
+        typeof dc.sendMessageBinary === 'function'
+      const ackSent = this.#sendJson(session, dc, { t: 'helloAck', v: BINARY_PROTOCOL_VERSION, binary: canBin })
+      session.binaryEnabled = canBin && ackSent
       return
     }
     if (t === 'helloAck') {
-      session.binaryEnabled = msg['binary'] === true && typeof dc.sendMessageBinary === 'function'
+      if (!session.helloSent) return
+      session.binaryEnabled =
+        msg['v'] === BINARY_PROTOCOL_VERSION &&
+        msg['binary'] === true &&
+        typeof dc.sendMessageBinary === 'function'
       return
     }
     if (t === 'ping') {
@@ -1741,8 +1765,10 @@ export class HostedDirectBridge {
       }
       session.wsPendingReqs.set(id, upgradeReq)
       upgradeReq.once('upgrade', (_res, sock, head) => {
-        session.wsPendingReqs.delete(id)
-        if (session.closed) {
+        if (session.wsPendingReqs.get(id) === upgradeReq) {
+          session.wsPendingReqs.delete(id)
+        }
+        if (session.closed || session.dc !== dc) {
           sock.destroy()
           return
         }
@@ -1761,13 +1787,19 @@ export class HostedDirectBridge {
           fragChunks = []
           fragBytes = 0
           session.pauseTargets.delete(sock)
-          session.wsSockets.delete(id)
-          session.wsInChunks.delete(id)
+          if (session.wsSockets.get(id) === sock) {
+            session.wsSockets.delete(id)
+            session.wsInChunks.delete(id)
+          }
           sock.destroy()
           this.#sendJson(session, dc, { t: 'wsClose', id, code, reason })
         }
         const processData = (chunk: Buffer | string): void => {
           if (wsClosed) return
+          if (session.closed || session.dc !== dc) {
+            closeSocket(1000, '')
+            return
+          }
           const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           rxQueue.push(b)
           for (;;) {
@@ -1828,16 +1860,18 @@ export class HostedDirectBridge {
         if (head && head.length > 0) processData(head)
       })
       upgradeReq.once('response', (res) => {
-        if (!session.wsPendingReqs.delete(id)) {
+        if (session.wsPendingReqs.get(id) !== upgradeReq) {
           res.resume()
           return
         }
+        session.wsPendingReqs.delete(id)
         res.resume()
         upgradeReq.destroy()
         this.#sendJson(session, dc, { t: 'wsClose', id, code: 1008, reason: 'upgrade-failed' })
       })
       upgradeReq.once('error', () => {
-        if (!session.wsPendingReqs.delete(id)) return
+        if (session.wsPendingReqs.get(id) !== upgradeReq) return
+        session.wsPendingReqs.delete(id)
         this.#sendJson(session, dc, { t: 'wsClose', id, code: 1011, reason: 'upstream-error' })
       })
       upgradeReq.end()

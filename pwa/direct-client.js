@@ -23,6 +23,7 @@
   var pc = null
   var dc = null
   var dcBinaryEnabled = false
+  var dcHelloSent = false
   var sessionId = null
   var pendingHttp = new Map() // id -> { resolve, reject, controller, writer }
   var pendingWs = new Map()   // id -> wrapper
@@ -626,6 +627,7 @@
     dc = null
     pc = null
     dcBinaryEnabled = false
+    dcHelloSent = false
     var httpList = []
     pendingHttp.forEach(function (entry) { httpList.push(entry) })
     pendingHttp.clear()
@@ -794,6 +796,7 @@
   }
 
   function handleDcBinaryMessage(bytes) {
+    if (!dcBinaryEnabled) return
     if (!bytes || bytes.byteLength < 6 || bytes[0] !== BIN_MAGIC_0 || bytes[1] !== BIN_MAGIC_1) return
     var type = bytes[2]
     var flags = bytes[3]
@@ -851,17 +854,20 @@
     }
     if (settledResumeProbe) reconcileIceAfterResume()
     if (t === 'hello') {
-      var canBin = msg.binary === true
-      dcBinaryEnabled = canBin
+      var canBin = msg.v === BINARY_PROTOCOL_VERSION && msg.binary === true
+      var ackSent = false
       try {
         if (dc && dc.readyState === 'open') {
           dc.send(JSON.stringify({ t: 'helloAck', v: BINARY_PROTOCOL_VERSION, binary: canBin }))
+          ackSent = true
         }
       } catch (e) {}
+      dcBinaryEnabled = canBin && ackSent
       return
     }
     if (t === 'helloAck') {
-      dcBinaryEnabled = msg.binary === true
+      if (!dcHelloSent) return
+      dcBinaryEnabled = msg.v === BINARY_PROTOCOL_VERSION && msg.binary === true
       return
     }
     var id = msg.id
@@ -1210,6 +1216,7 @@
     pc = peer
     dc = channel
     dcBinaryEnabled = false
+    dcHelloSent = false
     clearDcOutbound('channel-replaced')
     try { channel.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD } catch (e) {}
 
