@@ -1710,6 +1710,7 @@ html[data-theme='dark'] dialog.modal::backdrop {
   margin: 0;
   transform: translateX(-50%);
   z-index: 300;
+  pointer-events: none;
   width: fit-content;
   max-width: calc(100vw - 24px);
   padding: 8px 16px;

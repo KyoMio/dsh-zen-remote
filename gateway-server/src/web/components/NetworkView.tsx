@@ -22,7 +22,7 @@ import type { FormEvent } from 'react';
 
 import { LOCALE_STORAGE_KEY, resolveLocale } from '../i18n/locales';
 import { FormField } from './FormField';
-import { FormError } from './LiveRegion';
+import { FormError, StatusNotice } from './LiveRegion';
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
   buildHeadlessJoinCommand,
@@ -175,7 +175,7 @@ interface SettingsModalProps {
   onRotate: () => Promise<LocaleKey | null | void>;
 }
 
-function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPatch, onDelete, onRotate }: SettingsModalProps) {
+export function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPatch, onDelete, onRotate }: SettingsModalProps) {
   const [baseline] = useState(() => ({ ...network }));
   const [name, setName] = useState(baseline.name);
   const [maxPeersDraft, setMaxPeersDraft] = useState(String(baseline.maxPeers));
@@ -183,6 +183,8 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
   const [admissionMode, setAdmissionMode] = useState(baseline.admissionMode);
   const [saving, setSaving] = useState(false);
   const [actionErrorKey, setActionErrorKey] = useState<LocaleKey | null>(null);
+  const [actionStatusKey, setActionStatusKey] = useState<LocaleKey | null>(null);
+  const [statusSeq, setStatusSeq] = useState(0);
   const inFlight = useRef(false);
   const mounted = useRef(true);
   useEffect(() => {
@@ -215,7 +217,7 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
   };
   const runAction = async (
     action: () => Promise<LocaleKey | null | boolean | void>,
-    closeOnSuccess = false,
+    options?: { closeOnSuccess?: boolean; successStatusKey?: LocaleKey },
   ): Promise<void> => {
     if (busy || inFlight.current) return;
     inFlight.current = true;
@@ -225,12 +227,19 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
       const result = await action();
       if (!mounted.current) return;
       if (typeof result === 'string') {
+        setActionStatusKey(null);
         setActionErrorKey(result);
-      } else if (closeOnSuccess && (result === true || result === null)) {
+      } else if (options?.closeOnSuccess && (result === true || result === null)) {
         onClose();
+      } else if (options?.successStatusKey !== undefined && result !== false) {
+        setActionStatusKey(options.successStatusKey);
+        setStatusSeq((seq) => seq + 1);
       }
     } catch {
-      if (mounted.current) setActionErrorKey('error.generic');
+      if (mounted.current) {
+        setActionStatusKey(null);
+        setActionErrorKey('error.generic');
+      }
     } finally {
       inFlight.current = false;
       if (mounted.current) setSaving(false);
@@ -242,7 +251,7 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
       onClose();
       return;
     }
-    void runAction(() => onPatch(patch), true);
+    void runAction(() => onPatch(patch), { closeOnSuccess: true });
   };
 
   return (
@@ -366,7 +375,7 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
                   if (busy || inFlight.current) return;
                   if (confirmingRotate) {
                     onUi({ confirmTarget: null });
-                    void runAction(onRotate);
+                    void runAction(onRotate, { successStatusKey: 'toast.inviteReset' });
                   } else {
                     setActionErrorKey(null);
                     onUi({ confirmTarget: 'rotate-key' });
@@ -402,6 +411,10 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
             </button>
           </div>
         </div>
+
+        <StatusNotice className="form-status-ok" style={{ margin: 0 }} announceSeq={statusSeq}>
+          {actionStatusKey !== null ? t(actionStatusKey) : null}
+        </StatusNotice>
 
         <FormError>{actionErrorKey !== null ? t(actionErrorKey) : null}</FormError>
 

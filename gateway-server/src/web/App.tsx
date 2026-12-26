@@ -27,6 +27,7 @@ import { AdminView } from './components/AdminView';
 import { copyTextToClipboard } from './clipboard';
 import { LoginView } from './components/LoginView';
 import type { LoginMode } from './components/LoginView';
+import { MODAL_OPENED_EVENT } from './components/Modal';
 import { NetworkView, NewNetworkModal } from './components/NetworkView';
 import type { NetworkPatchInput, NewNetworkInput } from './components/NetworkView';
 import { TopBar } from './components/TopBar';
@@ -44,6 +45,34 @@ type Theme = 'light' | 'dark';
 
 /** 管理页在线数/速率的 REST 刷新周期（PC-20） */
 const ADMIN_REFRESH_INTERVAL_MS = 3000;
+
+export interface PopoverElement {
+  showPopover?: () => void;
+  hidePopover?: () => void;
+}
+
+export function syncToastPopover(el: PopoverElement | null, visible: boolean): void {
+  if (el === null || typeof el.showPopover !== 'function' || typeof el.hidePopover !== 'function') return;
+  if (!visible) {
+    try {
+      el.hidePopover();
+    } catch {
+      // Already hidden or disconnected
+    }
+    return;
+  }
+  // 先重置再 showPopover，确保吐司永远位于当前已打开的 <dialog> 之上
+  try {
+    el.hidePopover();
+  } catch {
+    // Not currently open
+  }
+  try {
+    el.showPopover();
+  } catch {
+    // Fallback to fixed positioning if Popover API rejects
+  }
+}
 
 /** markAdminError 的消息入参：只要可读的失败原因，无 Error 形态时给占位 */
 function adminErrorMessage(err: unknown): string {
@@ -161,6 +190,8 @@ export function App() {
   const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState<{ key: LocaleKey; at: number } | null>(null);
   const toastRef = useRef<HTMLDivElement | null>(null);
+  const toastActiveRef = useRef(false);
+  toastActiveRef.current = toast !== null;
 
   const t = useCallback((key: LocaleKey, vars?: TranslateVars) => translate(locale, key, vars), [locale]);
 
@@ -193,34 +224,27 @@ export function App() {
   }, [confirmTarget]);
 
   useEffect(() => {
-    const el = toastRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
-    if (el !== null && typeof el.showPopover === 'function' && typeof el.hidePopover === 'function') {
-      if (toast === null) {
-        try {
-          el.hidePopover();
-        } catch {
-          // Already hidden or disconnected
-        }
-      } else {
-        // 先重置再 showPopover，确保吐司永远位于当前已打开的 <dialog> 之上
-        try {
-          el.hidePopover();
-        } catch {
-          // Not currently open
-        }
-        try {
-          el.showPopover();
-        } catch {
-          // Fallback to fixed positioning if Popover API rejects
-        }
-      }
-    }
+    syncToastPopover(toastRef.current, toast !== null);
     if (toast === null) return;
     const timer = setTimeout(() => {
       setToast((current) => (current === toast ? null : current));
     }, TOAST_TTL_MS);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  // 已有未过期 Toast 时后打开 <dialog>：按 CSS Top Layer 后进先绘规则，需将
+  // 正在显示的 Toast 同步重提至新弹窗之上，且不重置原剩余计时。
+  useEffect(() => {
+    const onModalOpened = (): void => {
+      if (toastActiveRef.current) {
+        syncToastPopover(toastRef.current, true);
+      }
+    };
+    document.addEventListener(MODAL_OPENED_EVENT, onModalOpened);
+    return () => {
+      document.removeEventListener(MODAL_OPENED_EVENT, onModalOpened);
+    };
+  }, []);
 
   const showToast = useCallback((key: LocaleKey): void => {
     setToast({ key, at: Date.now() });

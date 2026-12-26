@@ -361,7 +361,7 @@ function CreateUserModal(props: {
   );
 }
 
-function EditUserModal(props: {
+export function EditUserModal(props: {
   t: TranslateFn;
   client: ConsoleClient;
   groups: UserGroup[];
