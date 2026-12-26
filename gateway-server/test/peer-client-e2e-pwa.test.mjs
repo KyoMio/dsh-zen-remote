@@ -929,6 +929,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
     let manager = null;
     let directBridge = null;
+    let forwardedCandidates;
     const upstreamServer = http.createServer((req, res) => {
       if (req.url === '/_dsh/zen-remote/hosted/direct-signal' && req.method === 'POST') {
         const chunks = [];
@@ -941,6 +942,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
           }
           let body = {};
           try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+          forwardedCandidates = body.candidates;
           Promise.resolve(directBridge.handleSignal({
             deviceId: typeof body.deviceId === 'string' ? body.deviceId : 'web',
             offerSdp: typeof body.offerSdp === 'string' ? body.offerSdp : '',
@@ -1162,6 +1164,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       assert.equal(sigRes.status, 200, sigRes.text);
       assert.equal(sigRes.json?.ok, true);
       assert.ok(sigRes.json?.answerSdp);
+      assert.deepEqual(forwardedCandidates, clientSrflxCands);
 
       const srflxAnswerSdp = stripHostCandidatesFromSdp(sigRes.json.answerSdp);
       const serverSrflxCands = filterSrflxCandidates(sigRes.json.candidates ?? []);
