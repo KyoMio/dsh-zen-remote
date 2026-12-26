@@ -647,6 +647,7 @@ export class PeerWsHub {
 
   private async doClose(telemetryDeadlineMs: number): Promise<void> {
     this.closed = true;
+    this.relayQuota.markClosed();
     for (const { timer } of this.reconnecting.values()) clearTimeout(timer);
     this.reconnecting.clear();
     if (this.rateTimer !== null) clearInterval(this.rateTimer);
@@ -2605,7 +2606,7 @@ export class PeerWsHub {
       update.lastSeenAt = seenAt; // 只要这次有变更就顺手记 lastSeenAt
     }
     const hasBytes = byteBatch.length > 0;
-    if (hasBytes) this.relayQuota.beginTelemetryFlush();
+    const flushToken = hasBytes ? this.relayQuota.beginTelemetryFlush(byteBatch) : null;
     try {
       await this.store.flushMemberTelemetry(list);
       // DB 成功才确认该批：扣减快照字节；NAT 条目仅当仍是快照那份 record（引用
@@ -2619,7 +2620,7 @@ export class PeerWsHub {
         this.relayQuota.reconcileFlushedBytes(byteBatch, seenAt);
       }
     } finally {
-      if (hasBytes) this.relayQuota.endTelemetryFlush();
+      if (flushToken !== null) this.relayQuota.endTelemetryFlush(flushToken);
     }
   }
 }
