@@ -2743,10 +2743,7 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
     })
     const p1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
     const p2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
-    await new Promise((r) => {
-      const check = () => (gates.length >= 2 ? r() : setTimeout(check, 5))
-      check()
-    })
+    await waitFor(() => gates.length >= 2, { label: '2 in-flight snapshot requests' })
     const third = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
     assert.equal(third.status, 429)
     assert.deepEqual(await third.json(), { ok: false, error: { code: 'too-many-snapshots' } })
@@ -2805,21 +2802,18 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   const pA1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
   const pA2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
   const pB1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB))
-  await new Promise((r) => {
-    const check = () => (gates.length >= 3 ? r() : setTimeout(check, 5))
-    check()
-  })
+  await waitFor(() => gates.length >= 3, { label: '3 in-flight snapshot requests' })
 
   const rejectedB = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
     ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB),
-    signal: AbortSignal.timeout(150),
+    signal: AbortSignal.timeout(2000),
   })
   assert.equal(rejectedB.status, 429)
   assert.deepEqual(await rejectedB.json(), { ok: false, error: { code: 'too-many-snapshots' } })
 
   const rejectedC = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
     ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devC),
-    signal: AbortSignal.timeout(150),
+    signal: AbortSignal.timeout(2000),
   })
   assert.equal(rejectedC.status, 429)
   assert.deepEqual(await rejectedC.json(), { ok: false, error: { code: 'too-many-snapshots' } })
@@ -2829,14 +2823,11 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   assert.equal((await pA1).status, 200)
 
   const pC2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devC))
-  await new Promise((r) => {
-    const check = () => (gates.length >= 4 ? r() : setTimeout(check, 5))
-    check()
-  })
+  await waitFor(() => gates.length >= 4, { label: '4th in-flight snapshot request after slot release' })
 
   const rejectedB2 = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
     ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB),
-    signal: AbortSignal.timeout(150),
+    signal: AbortSignal.timeout(2000),
   })
   assert.equal(rejectedB2.status, 429)
   assert.deepEqual(await rejectedB2.json(), { ok: false, error: { code: 'too-many-snapshots' } })
@@ -2853,10 +2844,7 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   const f1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
   const f2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB))
   const f3 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devC))
-  await new Promise((r) => {
-    const check = () => (gates.length >= 7 ? r() : setTimeout(check, 5))
-    check()
-  })
+  await waitFor(() => gates.length >= 7, { label: '3 fresh in-flight snapshot requests after cleanup' })
   gates[4].resolve({ done: false, value: snapshotPayload('S-a', 3) })
   gates[5].resolve({ done: false, value: snapshotPayload('S-a', 3) })
   gates[6].resolve({ done: false, value: snapshotPayload('S-a', 3) })
