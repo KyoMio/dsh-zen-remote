@@ -9079,6 +9079,119 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.unpairDone'), true, 'unpairDone must still be visible after stale reconnect 409 is ignored')
   hM3Client.dispose()
 
+  // --- M3-2a: real ZenRemoteSettingsForm.clearDeviceToken() + deferred scope.mutate() ---
+  // Manual refresh invalidates unpairSeqRef & resets unpairBusy, but form.saving must keep the unpair button disabled
+  // and guard runUnpair until the in-flight host mutate() releases directWrite()'s write lock, after which retry works.
+  let m3aHasToken = true
+  let m3aClientState = 'offline'
+  let m3aConfirmCalls = 0
+  let m3aMutateCalls = 0
+  let m3aMutateDeferred = null
+  const m3aListeners = new Set()
+  const m3aScope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: { role: 'client', ...(m3aHasToken ? { deviceToken: 'tok-m3a' } : {}) },
+      base: {},
+      user: { role: 'client', ...(m3aHasToken ? { deviceToken: 'tok-m3a' } : {}) },
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: (cb) => {
+      m3aListeners.add(cb)
+      return () => { m3aListeners.delete(cb) }
+    },
+    mutate: async () => {
+      m3aMutateCalls += 1
+      m3aMutateDeferred = createDeferred()
+      return await m3aMutateDeferred.promise
+    },
+  }
+  const emitM3aScope = () => {
+    for (const cb of m3aListeners) cb()
+  }
+  // Keep the real ZenRemoteSettingsForm.clearDeviceToken() -> directWrite() lock path intact.
+  const m3aForm = new ZenRemoteSettingsForm(m3aScope, () => m3aHasToken)
+  const m3aShares = { subscribe: () => () => {}, getSnapshot: () => ({ ready: true, role: 'client', entries: [] }), unshare: async () => ({ ok: true }), unshareAll: async () => ({ ok: true }) }
+  const hM3a = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    confirm: () => {
+      m3aConfirmCalls += 1
+      return true
+    },
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/status')) {
+        return new Response(JSON.stringify({ state: m3aClientState, serverUrl: 'https://host.example.test', servers: [] }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: false, viaGateway: false, config: { values: { role: 'client' }, sources: {} } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({ config: m3aForm, shares: m3aShares, t: (k) => k, runtime: { status: 'ready', writable: true }, view: 'full' })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hM3a.settle()
+  const m3aActionFails = () => hM3a.collectNodes(
+    hM3a.getTree(),
+    (n) => n.props?.className === 'zr-settings-hint' && n.props?.['data-invalid'] === 'true' && hM3a.textOf(n) === 'settings.actionFail',
+  )
+  const m3aRefreshBtn = () => hM3a.collectNodes(hM3a.getTree(), (n) => hM3a.textOf(n) === 'settings.client.statusRefresh' && n.props?.onClick)[0]
+  const m3aUnpairBtn = () => hM3a.collectNodes(
+    hM3a.getTree(),
+    (n) => (hM3a.textOf(n) === 'settings.client.unpair' || hM3a.textOf(n) === 'settings.client.unpairBusy') && n.props?.onClick,
+  )[0]
+
+  // 1) Start unpair: host scope.mutate() is now pending and form.saving === true.
+  m3aUnpairBtn().props.onClick()
+  await hM3a.settle()
+  assert.equal(m3aConfirmCalls, 1)
+  assert.equal(m3aMutateCalls, 1)
+  assert.equal(m3aForm.getSnapshot().saving, true, 'real directWrite() must hold form.saving while scope.mutate() is pending')
+  assert.equal(m3aUnpairBtn().props.disabled, true, 'unpair button must be disabled while unpair is in-flight')
+  const firstMutate = m3aMutateDeferred
+
+  // 2) Manual refresh resets unpairBusy and invalidates unpairSeqRef, but form.saving is still true.
+  m3aClientState = 'online'
+  m3aRefreshBtn().props.onClick()
+  await hM3a.settle()
+  assert.equal(m3aForm.getSnapshot().saving, true, 'manual refresh must not clear host write lock')
+  assert.equal(m3aUnpairBtn().props.disabled, true, 'unpair button must remain disabled after manual refresh while form.saving is true')
+  // Even a direct onClick invocation must be ignored by runUnpair without confirming or triggering settings.actionFail.
+  m3aUnpairBtn().props.onClick()
+  await hM3a.settle()
+  assert.equal(m3aConfirmCalls, 1, 'runUnpair must ignore clicks while form.saving is true')
+  assert.equal(m3aMutateCalls, 1, 'runUnpair must not re-enter clearDeviceToken() while directWrite() lock is held')
+  assert.equal(m3aActionFails().length, 0, 'manual refresh during in-flight mutate() must not allow duplicate confirm to trigger settings.actionFail')
+
+  // 3) First host mutate() finishes with failure -> stale unpair is ignored, write lock releases, and button re-enables for retry.
+  firstMutate.resolve(false)
+  await hM3a.settle()
+  assert.equal(m3aForm.getSnapshot().saving, false, 'form.saving must return to false once scope.mutate() settles')
+  assert.equal(m3aActionFails().length, 0, 'invalidated first unpair failure after manual refresh must not show settings.actionFail')
+  assert.equal(m3aUnpairBtn().props.disabled, false, 'unpair button must re-enable for retry once failed write settles')
+
+  // 4) Retry unpair succeeds with real controller ordering (configured:false snapshot before mutate resolves true).
+  m3aUnpairBtn().props.onClick()
+  await hM3a.settle()
+  assert.equal(m3aConfirmCalls, 2)
+  assert.equal(m3aMutateCalls, 2)
+  const retryMutate = m3aMutateDeferred
+  m3aHasToken = false
+  m3aClientState = 'unpaired'
+  emitM3aScope()
+  await hM3a.settle()
+  retryMutate.resolve(true)
+  await hM3a.settle()
+  assert.equal(m3aForm.getSnapshot().saving, false)
+  assert.equal(m3aActionFails().length, 0, 'successful retry after failed write must not show settings.actionFail')
+  assert.equal(hM3a.textOf(hM3a.getTree()).includes('settings.client.unpairDone'), true, 'successful retry must display unpairDone')
+  assert.equal(hM3a.textOf(hM3a.getTree()).includes('settings.client.statusUnpaired'), true, 'successful retry must refresh client status to unpaired')
+  hM3a.dispose()
+
   // --- M3d: SettingsSection hosted ticket pending in peer -> switch to host with identical network/route/readyUrl -> old 500 ignored ---
   let m3dRole = 'peer'
   let m3dTicketDeferred = null

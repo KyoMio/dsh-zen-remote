@@ -1199,7 +1199,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }
 
   const runUnpair = async (): Promise<void> => {
+    const snap = config.getSnapshot()
+    if (!form.available || !form.writable || form.saving || unpairBusy || !snap.available || !snap.writable || snap.saving) return
     if (!window.confirm(t('settings.client.unpairConfirm'))) return
+    const latest = config.getSnapshot()
+    if (!latest.available || !latest.writable || latest.saving) return
     const seq = ++unpairSeqRef.current
     setUnpairBusy(true)
     setUnpairFailed(false)
@@ -2580,7 +2584,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
           {form.deviceToken.configured && (
             <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
               <span className="zr-settings-badge">{t('settings.client.tokenSet')}</span>
-              <Button variant="ghost" size="sm" disabled={!form.available || !form.writable || unpairBusy} onClick={() => { void runUnpair() }}>
+              <Button variant="ghost" size="sm" disabled={!form.available || !form.writable || form.saving || unpairBusy} onClick={() => { void runUnpair() }}>
                 {unpairBusy ? t('settings.client.unpairBusy') : t('settings.client.unpair')}
               </Button>
             </div>
