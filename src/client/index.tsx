@@ -876,6 +876,12 @@ export function apply(ctx: ClientContext): void {
         const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
         return ui === undefined ? ctx.workspaces.archiveSession(id) : ui.archiveSession(id)
       },
+      openSettingsDirect: () => {
+        const nav = ctx.get('settingsNavigation') as { open?: (target: { section: string }) => void } | undefined
+        if (nav === undefined || nav === null || typeof nav.open !== 'function') return false
+        nav.open({ section: 'general' })
+        return true
+      },
     }),
   }, MobileHome))
 

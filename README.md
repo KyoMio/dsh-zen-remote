@@ -14,7 +14,7 @@
   <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/v/dsh-zen-remote?style=flat-square&color=5B4CF0&logo=npm&label=npm" alt="npm version"></a>
   <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/dm/dsh-zen-remote?style=flat-square&color=0B7285&label=downloads" alt="npm downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.4.0--alpha.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 to 0.4.0-alpha.1">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.4.0--alpha.2-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 to 0.4.0-alpha.2">
   <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 </p>
 

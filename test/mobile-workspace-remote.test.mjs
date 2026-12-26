@@ -676,6 +676,7 @@ function renderHarness(input) {
     useSessionPendingInteraction: (sel) => sel(new Map()),
     useConnectionState: (sel) => sel(connRef.state),
     ...(input.reconnectHost !== undefined ? { reconnectHost: input.reconnectHost } : {}),
+    ...(input.openSettingsDirect !== undefined ? { openSettingsDirect: input.openSettingsDirect } : {}),
     actions,
     openSession() {},
     startSession(id) { started.push(id) },
@@ -726,7 +727,7 @@ function renderHarness(input) {
   }
   const unmount = () => runtime.cleanup()
   return {
-    render, renderChips, unmount, cleanup, fetched, actions, data, started, windowStub, home,
+    render, renderChips, unmount, cleanup, fetched, actions, data, started, windowStub, documentStub, home,
     workspacesSnapshot, sessionsSnapshot, advanceTime, storeState, connRef,
     storage, chips: mods.chips, nav: mods.nav, historyNav: mods.history, cache: mods.cache, vis: mods.vis, status: mods.status,
     historyStub, flushPopstate, historyIndex: () => historyIndex,
@@ -3122,5 +3123,165 @@ test('MobileHome unmount while home-sheet is open pops HOME_SHEET_LAYER and remo
     harness.windowStub.removeEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
   } finally {
     harness.cleanup()
+  }
+})
+
+test('0.4.0-alpha.2 MobileHome openSettings prefers openSettingsDirect and falls back to 0.3.0 DOM path when unavailable', () => {
+  // 1. When openSettingsDirect returns true, DOM settings area is never touched.
+  let directCalls = 0
+  let domAreaLookups = 0
+  const directHarness = renderHarness({
+    phone: true,
+    openSettingsDirect: () => {
+      directCalls += 1
+      return true
+    },
+  })
+  try {
+    directHarness.documentStub.querySelector = (selector) => {
+      if (selector === '[data-shortcut-modal="settings"]') return {}
+      if (selector === '[class$="_settingsArea"]') {
+        domAreaLookups += 1
+        return null
+      }
+      return null
+    }
+    const tree = directHarness.render()
+    findOne(tree, byMobileNav('home-settings')).props.onClick()
+    assert.equal(directCalls, 1, 'openSettingsDirect is called once')
+    assert.equal(domAreaLookups, 0, '0.3.0 DOM settingsArea lookup is skipped when openSettingsDirect succeeds')
+  } finally {
+    directHarness.cleanup()
+  }
+
+  // 2. When openSettingsDirect returns false, falls back to 0.3.0 DOM button[aria-haspopup="dialog"].
+  let fallbackDirectCalls = 0
+  let legacyDialogClicks = 0
+  const fallbackHarness = renderHarness({
+    phone: true,
+    openSettingsDirect: () => {
+      fallbackDirectCalls += 1
+      return false
+    },
+  })
+  try {
+    const dialogBtn = { click() { legacyDialogClicks += 1 } }
+    fallbackHarness.documentStub.querySelector = (selector) => {
+      if (selector === '[data-shortcut-modal="settings"]') return {}
+      if (selector === '[class$="_settingsArea"]') {
+        return {
+          querySelector: (child) => (child === 'button[aria-haspopup="dialog"]' ? dialogBtn : null),
+        }
+      }
+      return null
+    }
+    const tree = fallbackHarness.render()
+    findOne(tree, byMobileNav('home-settings')).props.onClick()
+    assert.equal(fallbackDirectCalls, 1)
+    assert.equal(legacyDialogClicks, 1, 'falls back to clicking the legacy settings dialog trigger')
+  } finally {
+    fallbackHarness.cleanup()
+  }
+
+  // 3. When openSettingsDirect is omitted (0.3.0 caller), falls back to account menu launcher -> settings item.
+  let launcherClicks = 0
+  let menuItemClicks = 0
+  let menuOpen = false
+  const omittedHarness = renderHarness({ phone: true })
+  try {
+    const settingsItem = {
+      textContent: 'Settings',
+      querySelector: (sel) => (sel.includes('dsw-icon-settings') ? {} : null),
+      click() { menuItemClicks += 1 },
+    }
+    const accountMenu = {
+      querySelectorAll: () => [settingsItem],
+      querySelector: () => settingsItem,
+    }
+    const launcherBtn = {
+      click() {
+        launcherClicks += 1
+        menuOpen = true
+      },
+      getAttribute: () => (menuOpen ? 'true' : 'false'),
+    }
+    omittedHarness.documentStub.querySelectorAll = (selector) => (
+      selector === '[role="menu"]' && menuOpen ? [accountMenu] : []
+    )
+    omittedHarness.documentStub.querySelector = (selector) => {
+      if (selector === '[data-shortcut-modal="settings"]') return {}
+      if (selector === '[class$="_settingsArea"]') {
+        return {
+          querySelector: (child) => (child === 'button[aria-haspopup="menu"], button' ? launcherBtn : null),
+        }
+      }
+      return null
+    }
+    const tree = omittedHarness.render()
+    findOne(tree, byMobileNav('home-settings')).props.onClick()
+    assert.equal(launcherClicks, 1, 'opens the account menu launcher on 0.3.0')
+    assert.equal(menuItemClicks, 1, 'clicks the settings menu item inside the opened menu')
+  } finally {
+    omittedHarness.cleanup()
+  }
+})
+
+test('0.4.0-alpha.2 client index mobile-home slot injects openSettingsDirect wired to settingsNavigation.open', () => {
+  const { windowStub, documentStub } = makeBrowserGlobals({ phone: true })
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const prevLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  Object.defineProperty(globalThis, 'window', { value: windowStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'document', { value: documentStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'location', { value: { search: '' }, configurable: true, writable: true })
+  try {
+    const mods = loadClientModules({ index: './client/index.js' }, {
+      react: createHookRuntime().react,
+      'react/jsx-runtime': makeJsxRuntime(),
+      '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+    }, windowStub)
+    const registered = []
+    let settingsNavigation
+    const ctx = {
+      get: (name) => (name === 'settingsNavigation' ? settingsNavigation : undefined),
+      effect: () => () => {},
+      inject: () => {},
+      locale: { register: () => () => {} },
+      layout: { toggleSidebar() {}, selectPanel() {} },
+      sessionLogDownload: { download() {} },
+      sessions: { list: { getSnapshot: () => ({ ids: [], byId: {} }), subscribe: () => () => {} } },
+      workspaces: { archiveSession: async () => {} },
+      slots: {
+        inject(_name, factory) {
+          factory()
+          return () => {}
+        },
+        register(options, component) {
+          registered.push({ options, component })
+          return () => {}
+        },
+      },
+    }
+    mods.index.apply(ctx)
+    const mobileHomeReg = registered.find((entry) => entry.options.id === 'mobile-home')
+    assert.ok(mobileHomeReg, 'mobile-home slot must be registered')
+    const injected = mobileHomeReg.options.inject()
+    assert.equal(typeof injected.openSettingsDirect, 'function')
+
+    // Absent settingsNavigation (0.3.0) returns false.
+    assert.equal(injected.openSettingsDirect(), false)
+
+    // Present settingsNavigation (0.4.0-alpha.2) opens general section and returns true.
+    const opened = []
+    settingsNavigation = { open: (target) => { opened.push(target) } }
+    assert.equal(injected.openSettingsDirect(), true)
+    assert.deepEqual(opened, [{ section: 'general' }])
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else Object.defineProperty(globalThis, 'window', prevWindow)
+    if (prevDocument === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', prevDocument)
+    if (prevLocation === undefined) delete globalThis.location
+    else Object.defineProperty(globalThis, 'location', prevLocation)
   }
 })

@@ -7,7 +7,7 @@
 | --- | --- |
 | `package.json` | 单包声明：`dsh.bundle.patch` → `cordis.patch.yml`，`dsh.client` → `exports["./client"]` |
 | `cordis.patch.yml` | 组合层，**一行** insert（`dsh-zen-remote`）；网关与推送由主入口按角色加载，不各占一行 |
-| `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：读 `role`，host 就 `ctx.plugin()` 加载网关与推送子插件，并挂 host 路由（附件上传 / 客户端配置 / 分享导出 / 管理 / 子客户端 / 中继）；按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载）；也是 `src/adapters/` 的唯一接线点 |
+| `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：读 `role`，host 就 `ctx.plugin()` 加载网关与推送子插件，并挂 host 路由（附件上传 / 客户端配置 / 分享导出 / 管理 / 子客户端 / 中继）；监听 `workspace/session-deleted`（DSH `0.4.0-alpha.2`）清理已删会话的共享与手动停享状态；按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载）；也是 `src/adapters/` 的唯一接线点 |
 | `src/config.ts` | 配置模型：四层回退（env > 插件行 > `<DSH_HOME>/lan-gate.config.json` > 默认值）、loader 的 `Config` schema（全 volatile）、`resolveRole`（`host` / `client` / `peer`，非精确串降级 host）、`servesRole`（host+peer）/ `connectsRole`（client+peer）两个角色闸 |
 | `src/http.ts` | host 路由共用 JSON 响应封装、同源 POST 门（桌面端无 Origin 头的放行语义见 AGENTS.md 硬约束）与 `createRemoteConnectionGuard` 经网关拒止墙（消费适配器声明的 `viaGatewayRefusals` / `extraRefusals`） |
 | `src/mime-types.ts` | 纯模块零 Node 依赖：文件名 MIME 精确登记表（`mimeTypeForFileName`）、剥离 Bidi/控制符/路径分隔符与首尾点空白的 `sanitizeFileName`、RFC 6266 `buildAttachmentDisposition`（ASCII fallback + RFC 5987 `filename*`）；host 下载路由与浏览器保存/分享共用 |
@@ -22,10 +22,10 @@
 | `src/activity.ts` | 会话活动统计 + 闲置休眠扫描（`idleHours`，运行中/等待中不计时） |
 | `src/share-ops.ts` | `agent/created` 的自动共享 / 分叉跟随 / busy 恢复 |
 | `src/share-export.ts` | 分享图路由 `GET /_dsh/mobile-nav/share-export`（完整日志折叠人类转写） |
-| `src/relay-server.ts` | 服务端中继路由 `/_dsh/zen-remote/relay/*`：ping / handshake / invoke（含 DSH `0.4.0-alpha.1` 双兼容：`session/events` ↔ `session/page` 缺端点双向回退、`forgePanel/requestWorktree` → `worktreeUi/requestWorktree` 及 `FORGE_TO_WORKTREE_UI_METHODS` 单向回退与错误码回映）/ NDJSON stream（含 `knownCursor` 增量 `snapshot-sync` 与 `writeChain` 串行 gzip 封装）/ `v1/session-snapshot`（冷安全单帧快照与增量，每设备上限 2 / 跨设备全局上限 3）/ event-result / `v1/http`（plain-HTTP 直通，进程内交宿主 `/api` 共享 handler）/ `v1/upload`（附件字节转宿主暂存）/ unshare |
-| `src/relay-access.ts` | 中继按方法登记访问控制表（服务端那张，含 DSH `0.4.0-alpha.1` 新增的 `session/events`、`session/resumeQueue`、`agentPresets/label` 及 `worktreeUi/*` 10 条工作树方法，与 `forgePanel/*` 双兼容）；`v1/http` 按路由登记表也在这里 |
+| `src/relay-server.ts` | 服务端中继路由 `/_dsh/zen-remote/relay/*`：ping / handshake / invoke（含 DSH `0.4.0-alpha.1` / `0.4.0-alpha.2` 双兼容：`session/events` ↔ `session/page` 缺端点双向回退、`forgePanel/requestWorktree` → `worktreeUi/requestWorktree` 及 `FORGE_TO_WORKTREE_UI_METHODS` 单向回退与错误码回映、`workspaceFiles/*` `path` ↔ `location:{path}` 双向桥接且对显式 `location.hostId` 闭环不剥离、`session/search` ↔ `session/searchStream` 双向回退）/ NDJSON stream（含 `knownCursor` 增量 `snapshot-sync`、`workspaceFiles/changes` 参数桥接、`session/searchStream` 零帧回退与 `writeChain` 串行 gzip 封装）/ `v1/session-snapshot`（冷安全单帧快照与增量，每设备上限 2 / 跨设备全局上限 3）/ event-result / `v1/http`（plain-HTTP 直通，进程内交宿主 `/api` 共享 handler）/ `v1/upload`（附件字节转宿主暂存）/ unshare |
+| `src/relay-access.ts` | 中继按方法登记访问控制表（服务端那张，含 DSH `0.4.0-alpha.1` 新增的 `session/events`、`session/resumeQueue`、`agentPresets/label` 与 `worktreeUi/*` 10 条工作树方法，以及 `0.4.0-alpha.2` 的 `session/searchStream` 流式搜索过滤登记，与 `forgePanel/*` 双兼容）；`v1/http` 按路由登记表也在这里 |
 | `src/upload-limits.ts` | 单一载荷上限真相源：`MAX_UPLOAD_BYTES`（500 MiB）、`DEFAULT_MAX_UPLOAD_BYTES`（20 MiB，手机端附件默认上限）、`MAX_INVOKE_BODY_BYTES`（72 MiB，容纳 50 MiB base64 内联图片）、`MAX_FILE_MEDIA_BYTES`（20 MiB，单次转发媒体上限） |
-| `src/relay-filter.ts` | 全局流与列表的输出过滤（`workspace/follow` / `session/control` / `session/list`；`@` 引用候选行过滤在 `src/relay-server.ts`），对 DSH `0.4.0-alpha.1` 只读 `workspace/follow` `environments` 提供快照字段保留、`environment` / `environmentRemoved` 增量帧透传（不做会话访问过滤）与状态跟踪 |
+| `src/relay-filter.ts` | 全局流与列表的输出过滤（`workspace/follow` / `session/control` / `session/list` / `session/searchStream`；`@` 引用候选行过滤在 `src/relay-server.ts`），对 DSH `0.4.0-alpha.1` 只读 `workspace/follow` `environments` 提供快照字段保留、`environment` / `environmentRemoved` 增量帧透传与状态跟踪，对 `0.4.0-alpha.2` `session/searchStream` 提供逐帧命中收敛与 `done` 透传 |
 | `src/session-reference.ts` | 两端共用 `dsh-session:` 引用编解码与「可注入文本」扫描规则（prompt content、排队 edit、`commands/execute` 字符串）：服务端照它校验、子客户端照它改写，同一份规则防漂移 |
 | `src/session-history-cache.ts` | 纯内存远程会话历史缓存（不落盘）：四级预算（全进程 `64 MiB` / 单设备 `24 MiB` & `32` 会话 / 单快照 `8 MiB` / `session/page` 与 `session/events` 分页缓存 `16 MiB` & `128` 页，分页键支持 `beforeSeq` 与 `throughSeq`）、双层 LRU（`prewarmed` 先于 `visited` 淘汰）、`600` 条整轮裁头（原地追加 + 逻辑队头批量压缩，避免高频数组拷贝）、`peekSnapshotMeta` 只读轻量元信息查询、`30 min` 离线回收与 `2,000 ms` 一次性交接槽 |
 | `src/session-prewarm.ts` | 冷安全后台自动预热调度器：按 `updatedAt` 降序、每在线设备 `concurrency = 1` 预热 Top `16` 根会话（跳过 `subagent`），前沿请求即刻 `abort()`、空闲 `300 ms` 后恢复，联动 `workspace/follow` 移出、`session/control` 水印、`api-session/status` 及 `404`/`403` 降级 |
@@ -37,7 +37,7 @@
 | `src/peer/invite.ts` | `zr-net://` 邀请链接解析与网络 ID 校验；内网/回环主机判定与 `gateway-server/src/http/hostname.ts` 由 `test/hostname-privacy-parity.test.mjs` 对齐 |
 | `src/peer/ws-client.ts` | 零依赖 RFC6455 WebSocket 客户端（基于 Node http/https upgrade，避开 Node 全局代理对局域网/自建中继的劫持） |
 | `src/peer/pairing-oauth.ts` → `lib/peer/pairing-oauth.js` | 官方配对 OAuth 凭证客户端（浏览器 PKCE + 设备码）：Single-Flight 单飞刷新锁、先原子落盘再切内存态、主动预续签 + 休眠跳变检测 + `401` 按需刷新重试、严格区分终态（`invalid_grant` 清盘）与瞬态（`5xx`/`429`/网络错保盘退避）、跨账号/外部写盘代次隔离与旧单 token 网关平滑降级；并发状态机由 `docs/formal/OAuthTokenRenewal.tla` 形式化检验 |
-| `src/intercept.ts` | 子客户端本机拦截：包装 `typertGateway`、远程调用走中继、虚拟 id 改写、面板判定（客户端字段表在这里，含 DSH `0.4.0-alpha.1` 双兼容：`session/events`、`worktreeUi/*`、`throughSeq`、`worktreeUi/follow` 断线重开与只读 `workspace/follow` `environments` 同步），以及 `session/follow` SWR 0ms 秒开三路追平、`session/page` / `session/events` 缓存、前台忙碌追踪与自动预热调度接线 |
+| `src/intercept.ts` | 子客户端本机拦截：包装 `typertGateway`、远程调用走中继、虚拟 id 改写、面板判定（客户端字段表在这里，含 DSH `0.4.0-alpha.1` / `0.4.0-alpha.2` 双兼容：`session/events`、`worktreeUi/*`、`throughSeq`、`worktreeUi/follow` 断线重开、只读 `workspace/follow` `environments` 同步、`workspaceFiles/*` `location.hostId` 路由与解包、`session/searchStream` 多端流式归并以及追踪 `workingDirectoryHost` 供 `/api/file` 携带 `hostId`），以及 `session/follow` SWR 0ms 秒开三路追平、`session/page` / `session/events` 缓存、前台忙碌追踪与自动预热调度接线 |
 | `src/intercept-shape.ts` | 被包装方法形态检测，不符即拒绝安装远程拦截（本地行为不受影响） |
 | `src/plugin-bridge.ts` | 插件桥纯逻辑（PB-1）：桥接声明校验/规范化与 16 位摘要、`zenRemote` 注册表、两端 `compareBridges`；不 import DSH、不碰 I/O |
 | `src/plugin-loopback.ts` | 插件桥回环执行器（PB-3）：本机回环 GET 插件路由，token 换 cookie（401 重换一次），cookie 只存内存；https 仅对字面 127.0.0.1 放宽证书校验 |
@@ -49,12 +49,12 @@
 | `src/adapters/dsh-better-sidebar/methods.ts` | better-sidebar `/sidebar/api` 多版本方法表（覆盖已适配版本集合），未登记方法在远程会话一律拒绝 |
 | `src/adapters/dsh-better-sidebar/surface.ts` | better-sidebar 线面提取器：从已安装插件构建产物提取路由与方法集合并计算摘要，用于版本线面白名单 |
 | `src/client-data/plugin-bridge.ts` | 设置页纯函数（PB-5）：桥接状态 → 文案键、整机数据同意表切换；浏览器半边，不 import 主包 |
-| `src/fetch-route-intercept.ts` | 拦截第二半：包装宿主 `fetchRoutes` 的上传与导出——非图片附件经 `relay/v1/upload` 流式转服务端（超限本地拒、失败回宿主 200 失败信封）、虚拟 id 导出后台 403（形态检测、懒装重试、卸载守卫） |
+| `src/fetch-route-intercept.ts` | 拦截第二半：包装宿主 `fetchRoutes` 的上传、媒体读取与导出——非图片附件经 `relay/v1/upload` 流式转服务端（超限本地拒、失败回宿主 200 失败信封）、`/api/file` 远程媒体支持 `RemoteFileScope.hostId` 与 `workspaceFiles/{stat,readBytes}` `location` ↔ `path` 自愈缓存（显式 `hostId` 闭环不剥离，`host-not-authorized`/`host-unavailable` 映射 `403`/`503`）、虚拟 id 导出后台 403（形态检测、懒装重试、卸载守卫） |
 | `src/virtual-id.ts` | `zr~<serverId>~<id>` 虚拟 id 算术（纯函数零依赖；client-data 半边许可 import，先例 remote-drop / remote-status） |
 | `src/log-ring.ts` | 诊断导出内存日志环（CU-1）：上限 300 条不落盘；两分支 logWarn/logInfo 收口双写（logger + 环），生命周期事件 push 进环 |
 | `src/debug-report.ts` + `src/debug-redact.ts` | 诊断报告装配与脱敏（CU-2，纯逻辑零 DSH import）：五板块、配置按字段名挑选（秘密构造性缺席）；脱敏 URL 走哨兵摘出-还原（userinfo→`<token>@`、host→地址类型、端口 path 保留、query 长值 token 化）、家目录折叠先于 token 趟；`test/debug-report.test.mjs` 真值表钉住 |
 | `src/telemetry/schema.ts`、`src/telemetry/env.ts`、`src/telemetry/client.ts`、`src/telemetry/bridge-refusal.ts` | 默认开启、可随时关闭的闭集匿名遥测与诊断：`src/telemetry/schema.ts` 定义全部闭集枚举、按月 UTC 轮换 `installHash` 与严格 `parseTelemetryBatch`；`src/telemetry/env.ts` 解析 `ZR_TELEMETRY` / `DO_NOT_TRACK` 与固定官方源 `OFFICIAL_PAIRING_ORIGIN`；`src/telemetry/client.ts` 实现先门控再建盐、内存退订锁存 + 持久化确认再清提示状态、跨午夜保留持久化计数器仅按日重置错误预算、热开关清队列与退避定时器、15min 同键去重 + 50/day 错误上限、1 次/UTC 日心跳、最近 20 条全部出站尝试预览环（含结果态与 HTTP 状态）及离线静默丢弃 `60s..6h` 指数退避；`src/telemetry/bridge-refusal.ts` 把插件桥拒绝码映射为闭集遥测错误码（`mapBridgeRefusalToTelemetryCode` 支持合并适配器 `extraMappings` 映射，核心规则优先） |
-| `src/merge-streams.ts` | 三条全局流/列表的本地 + 远程合并状态机（侧边栏远程分组），含 DSH `0.4.0-alpha.1` `chat` 预设名称映射（聊天模式 / Chat mode）与只读 `workspace/follow` `environments`（含 `defaultEnvironmentId`）同步 |
+| `src/merge-streams.ts` | 三条全局流/列表的本地 + 远程合并状态机（侧边栏远程分组），含 DSH `0.4.0-alpha.1` `chat` 预设名称映射（聊天模式 / Chat mode）、只读 `workspace/follow` `environments`（含 `defaultEnvironmentId`）同步，以及 `0.4.0-alpha.2` `session/searchStream` 请求拆分、命中虚拟化与 `done` 帧归并 |
 | `src/fingerprint.ts` | DSH 接口指纹：规范化描述符 → 分组 JSON Schema 哈希，供握手比对 |
 | `src/catalog-compat.ts` | 模型目录 RPC 双端点兼容：按握手 `capabilities` 选择 `models/catalog` 或回退旧 `session/modelCatalog`，仅对明确缺端点错误回退 |
 | `src/fs-atomic.ts` | 跨平台原子写盘单源：`atomicWriteFileSync` 与 `renameWithRetrySync` 对 Windows 临时占用错误（EPERM/EACCES/EBUSY）重试；`src/` 其他文件禁止裸 `renameSync`（护栏 ⑱） |
@@ -70,7 +70,8 @@
 | `src/preview-cache.ts` | 条件 `v1/invoke` 二进制预览的纯内存 LRU：字节/条目上限、克隆隔离、禁用原型污染键 |
 | `src/upstream-token.ts` | 上游浏览器认证 token URL 解析：兼容 DSH 移除 `authenticatedUrl` 后的 `webserver/entry-url` 事件 |
 | `src/restart-fields.ts` / `src/restart-watcher.ts` | 需重启字段的指纹监测，变化即重载插件行 |
-| `src/client/**` → `lib/client.js` | 浏览器半边（经 `dsh.client` 发现）：app 外壳、slot、样式、设置区块（`src/client/settings/`）、配对向导（`src/client/wizard/GatewayWizard.tsx` 与 `src/client/wizard/PeerOAuthPairing.tsx` 全入口 OAuth 水合门控及瞬态保盘重试）、远程部件（`remote-*` / `Remote*`）、`src/client/effects/legacy-gateway-prompt.ts`（桌面门前挂载的旧版 `0.1.0` 网关一次性引导弹窗） |
+| `src/client/**` → `lib/client.js` | 浏览器半边（经 `dsh.client` 发现）：app 外壳、slot、样式、`MobileHome`（`openSettings` 优先走 `0.4.0-alpha.2` `settingsNavigation.open({ section: 'general' })` 并保留 `0.3.x` DOM 点击与 `HOME-SETTINGS` 契约回退）、设置区块（`src/client/settings/`）、配对向导（`src/client/wizard/GatewayWizard.tsx` 与 `src/client/wizard/PeerOAuthPairing.tsx` 全入口 OAuth 水合门控及瞬态保盘重试）、远程部件（`remote-*` / `Remote*`）、`src/client/effects/legacy-gateway-prompt.ts`（桌面门前挂载的旧版 `0.1.0` 网关一次性引导弹窗） |
+| `src/client/remote-file-save.ts` + `src/client/RemoteFileDownload.tsx` | 远程与跨执行主机文件下载/Web Share 交接：兼容 `0.3.x` 字符串 `path` 与 `0.4.0-alpha.2` `WorkspaceFileLocation`（`{ path, hostId? }`）、经 `remote:workspaceFiles` 优先查找与 `typert.remotes` 零往返探测 + `WeakMap` 双向自愈；支持文档槽位 `hostId` 透传与 `workingDirectoryHost` 投影回退（带 `hostId` 时闭环不剥离、跳过本机 `file-ticket` 并按 `hostId` 隔离 `readyCache`） |
 | `src/client/FormField.tsx` | 客户端通用表单字段包装器：基于 `useId()` 关联 `<label>`、提示文案与校验错误（`htmlFor` / `aria-invalid` / `aria-describedby`），供设置页与向导表单共用 |
 | `src/client/a11y/roving.tsx` | 客户端自定义复合控件共享键盘导航原语：`useRovingList`、`RadioGroup`、`RadioOption`、`TabList`、`TabPanel`（roving `tabIndex`、Arrow/Home/End 键与禁用项跳过） |
 | `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主侧栏底部操作槽位 `sidebar.footer.action`） |

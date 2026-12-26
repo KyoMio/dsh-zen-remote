@@ -128,6 +128,7 @@ export type MobileHomeProps =
     useSessionPendingInteraction?: UsePendingInteractions
     useConnectionState?: UseConnectionState
     reconnectHost?: (opts?: ReconnectHostOptions) => void
+    openSettingsDirect?: () => boolean
   }
 
 export const PHONE_QUERY = '(max-width: 767px)'
@@ -594,6 +595,7 @@ export function MobileHome({
   useSessionPendingInteraction,
   useConnectionState,
   reconnectHost,
+  openSettingsDirect,
   useStore,
   actions,
   openSession,
@@ -1138,6 +1140,11 @@ export function MobileHome({
       })
       observer.observe(document.body, { childList: true, subtree: true })
       setTimeout(() => done(document.querySelector(SETTINGS_MODAL_SELECTOR) !== null), 1000)
+    }
+
+    if (openSettingsDirect?.() === true) {
+      verifyModalOpened('settings-modal-did-not-open')
+      return
     }
 
     const area = document.querySelector<HTMLElement>(SETTINGS_AREA_SELECTOR)
