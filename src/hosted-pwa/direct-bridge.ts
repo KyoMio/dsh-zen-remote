@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import type net from 'node:net'
 import { ChunkedByteQueue } from '../chunked-byte-queue.js'
-import { safeNetworkInterfaces } from '../network-interfaces.js'
+import { isExcludedVirtualInterface, safeNetworkInterfaces } from '../network-interfaces.js'
+export { isExcludedVirtualInterface } from '../network-interfaces.js'
 import { readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
 import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
@@ -366,12 +367,6 @@ export function isHostedForbiddenPath(rawUrl: string, options?: { isUpgrade?: bo
     if (check(candidate) || check(candidate.toLowerCase())) return true
   }
   return false
-}
-
-const EXCLUDED_VIRTUAL_INTERFACE_RE = /^(?:docker\d*|br-|veth|cni\d*|flannel|virbr\d*|cali|awdl\d*|llw\d*|anpi\d*|vEthernet|WSL|Loopback)/iu
-
-export function isExcludedVirtualInterface(name: string): boolean {
-  return EXCLUDED_VIRTUAL_INTERFACE_RE.test(name)
 }
 
 export function listDesktopDirectHostIps(): string[] {

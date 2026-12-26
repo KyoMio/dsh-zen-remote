@@ -8167,13 +8167,13 @@ test('lan-endpoints-update: adding a local interface while WS stays online syncs
 })
 
 test('local NIC change via addressWatch followed by punch-coordinate preserves healthy direct session, RTT, and emits immediate encrypted PING', async (t) => {
-  let includeDockerBridge = false
+  let includeSecondNic = false
   const readNets = () => ({
     lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
     en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
-    ...(includeDockerBridge
+    ...(includeSecondNic
       ? {
-          docker0: [{ address: '172.17.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:11:00:01', internal: false, cidr: '172.17.0.1/16' }],
+          en1: [{ address: '172.17.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:11:00:01', internal: false, cidr: '172.17.0.1/16' }],
         }
       : {}),
   })
@@ -8189,7 +8189,7 @@ test('local NIC change via addressWatch followed by punch-coordinate preserves h
   assert.equal(env.peerOf().directRttMs, 40)
 
   const pingsBeforeWatch = env.sniffA.pings.length
-  includeDockerBridge = true
+  includeSecondNic = true
   env.clock.advance(500)
   assert.equal(env.sniffA.pings.length, pingsBeforeWatch + 1, 'addressWatch emits immediate encrypted PING on NIC change')
   const probePing = env.sniffA.pings.at(-1)
@@ -8464,13 +8464,13 @@ test('local NIC change still re-anchors stale direct peer past keepAliveMs and a
 })
 
 test('addressWatch NIC change consumes selfLanReanchorEpoch so later unrelated relay-hold cooldown is not wiped and zero-candidate siblings do not punch', async (t) => {
-  let includeDockerBridge = false
+  let includeSecondNic = false
   const readNets = () => ({
     lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
     en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
-    ...(includeDockerBridge
+    ...(includeSecondNic
       ? {
-          docker0: [{ address: '172.17.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:11:00:01', internal: false, cidr: '172.17.0.1/16' }],
+          en1: [{ address: '172.17.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:11:00:01', internal: false, cidr: '172.17.0.1/16' }],
         }
       : {}),
   })
@@ -8515,7 +8515,7 @@ test('addressWatch NIC change consumes selfLanReanchorEpoch so later unrelated r
   // addressWatch detects local NIC change -> probes B once and advances reanchoredAtSelfLanEpoch
   // for all eligible peers without triggering a bogus zero-candidates punch on E.
   const pingsBeforeWatch = env.sniffA.pings.length
-  includeDockerBridge = true
+  includeSecondNic = true
   env.clock.advance(500)
   assert.equal(env.sniffA.pings.length, pingsBeforeWatch + 1, 'addressWatch probes direct peer B once')
   env.clock.advance(450)
@@ -9672,4 +9672,164 @@ test('zero-candidate eligible peers retain passive inbound HELLO admission acros
     await sleep(10)
     return env.engine.status().peers.find((p) => p.nodeId === peerE3.id.nodeId)?.path === 'lan'
   }, 'zero-candidate sibling E3 established direct UDP via inbound HELLO after sibling announcePeer NIC change')
+})
+
+test('virtual NIC churn (docker0, veth*, awdl0) keeps selfLanIpSignature stable without lan-endpoints-update, STUN cancel/re-probe, or peer re-anchor', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
+  const listener = await startProbeListener()
+  cleanup.add(() => listener.close())
+  const peerSock = await openUdp()
+  cleanup.add(async () => {
+    const closing = waitClose(peerSock)
+    peerSock.close()
+    await closing
+  })
+
+  const peerHellos = []
+  peerSock.on('message', (msg) => {
+    if (msg.length > 0) peerHellos.push(msg)
+  })
+
+  const peer = generatePeerIdentity()
+  const peerEndpoint = endpointOf(peerSock)
+  let virtualPhase = 0
+  let includeTailscale = false
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+    ...(virtualPhase === 1
+      ? {
+          docker0: [{ address: '172.17.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:11:00:01', internal: false, cidr: '172.17.0.1/16' }],
+          veth1a2b3c: [{ address: '172.18.0.2', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:12:00:02', internal: false, cidr: '172.18.0.2/16' }],
+          awdl0: [{ address: '172.20.0.5', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:14:00:05', internal: false, cidr: '172.20.0.5/16' }],
+        }
+      : {}),
+    ...(virtualPhase === 2
+      ? {
+          docker0: [{ address: '172.17.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:11:00:01', internal: false, cidr: '172.17.0.1/16' }],
+          veth9f8e7d: [{ address: '172.19.0.9', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:13:00:09', internal: false, cidr: '172.19.0.9/16' }],
+        }
+      : {}),
+    ...(includeTailscale
+      ? {
+          tailscale0: [{ address: '100.64.5.9', netmask: '255.192.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '100.64.5.9/10' }],
+        }
+      : {}),
+  })
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-vnic-churn-'))
+  cleanup.rmTempDir(dir)
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const injectedSock = await openUdp()
+  const port = injectedSock.address().port
+  const clock = manualClock(1000)
+  const logs = []
+
+  gateway.welcome = authorizedWelcome({
+    continuityId: CONTINUITY_ID,
+    stun: { primaryPort: listener.port, altPort: null },
+    peers: [
+      {
+        nodeId: peer.nodeId,
+        publicKeyHex: peer.publicKeyHex,
+        name: 'inactive-peer',
+        lanEndpoints: [peerEndpoint],
+        reflexiveEndpoint: null,
+        connSeq: 1,
+      },
+    ],
+  })
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'vnic-churn-node',
+    udpSocket: injectedSock,
+    networkInterfaces: readNets,
+    clock,
+    pathReportMs: 60_000,
+    log: (line) => logs.push(line),
+    punch: {
+      enableIpv6: false,
+      punchRounds: 1,
+      punchWindowMs: 400,
+      reprobeInitialDelaysMs: [60_000, 120_000],
+      reprobeIntervalMs: 60_000,
+    },
+  })
+  cleanup.add(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
+  await waitFor(() => listener.packets.length >= 1, 'initial STUN probe in flight')
+  await waitFor(() => peerHellos.length >= 1, 'initial punch HELLO sent')
+
+  // Let initial punch window expire so peer is inactive (relay) while the initial STUN probe is STILL in flight.
+  clock.advance(450)
+  await waitFor(() => engine.status().peers[0]?.path === 'relay', 'peer transitioned to relay')
+  const initialStunNonce = listener.packets[0].parsed.nonce
+  const stunCountBeforeChurn = listener.packets.length
+  const hellosBeforeChurn = peerHellos.length
+  logs.length = 0
+
+  // Phase 1: add docker0, veth*, awdl0
+  virtualPhase = 1
+  clock.advance(500)
+  await sleep(25)
+
+  // Phase 2: swap veth* and remove awdl0
+  virtualPhase = 2
+  clock.advance(500)
+  await sleep(25)
+
+  // Phase 3: remove all virtual NICs
+  virtualPhase = 0
+  clock.advance(500)
+  await sleep(25)
+
+  assert.equal(
+    gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length,
+    0,
+    'virtual NIC add/remove must not send lan-endpoints-update',
+  )
+  assert.equal(
+    listener.packets.length,
+    stunCountBeforeChurn,
+    'virtual NIC add/remove must not trigger forced STUN re-probe',
+  )
+  assert.equal(
+    peerHellos.length,
+    hellosBeforeChurn,
+    'virtual NIC add/remove must not re-punch inactive peer',
+  )
+  assert.equal(
+    logs.some((line) => line.includes('re-anchored')),
+    false,
+    'virtual NIC add/remove must not trigger reconcilePeersForSelfLanChange',
+  )
+
+  // The original in-flight STUN probe was NOT cancelled by virtual NIC churn and still settles cleanly.
+  listener.replyNonce(initialStunNonce)
+  await waitFor(
+    () => logs.some((line) => line.includes('STUN probe →')),
+    'original in-flight STUN probe settled without being cancelled by virtual NIC churn',
+  )
+
+  // Adding a legitimate overlay VPN interface (tailscale0) DOES update lanEndpoints.
+  includeTailscale = true
+  clock.advance(500)
+  await waitFor(
+    () => gateway.clientMessages.some((m) => m.type === 'lan-endpoints-update'),
+    'overlay VPN addition sends lan-endpoints-update',
+  )
+  const updates = gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update')
+  assert.equal(updates.length, 1)
+  assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${port}`, `100.64.5.9:${port}`])
 })

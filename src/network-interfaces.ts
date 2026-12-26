@@ -19,6 +19,17 @@ export interface NetworkInterfaceEntryLike {
 
 export type NetworkInterfacesDict = Record<string, ReadonlyArray<NetworkInterfaceEntryLike> | undefined>
 
+export const EXCLUDED_VIRTUAL_INTERFACE_RE =
+  /^(?:docker\d*|br-|veth|cni\d*|flannel|virbr\d*|cali|awdl\d*|llw\d*|anpi\d*|vEthernet|WSL|Loopback)/iu
+
+/**
+ * 统一虚拟网卡排除判定：过滤容器、虚拟化与 macOS 本地虚拟接口，
+ * 同时保留真实物理网卡及 Tailscale / utun / WireGuard / ZeroTier 等 overlay VPN 接口。
+ */
+export function isExcludedVirtualInterface(name: string): boolean {
+  return EXCLUDED_VIRTUAL_INTERFACE_RE.test(name)
+}
+
 export function safeNetworkInterfaces(): NetworkInterfacesMap | null
 export function safeNetworkInterfaces(reader: (() => NetworkInterfacesDict) | undefined): NetworkInterfacesDict | null
 export function safeNetworkInterfaces(
