@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
 const crypto = require('node:crypto')
+const dgram = require('node:dgram')
 const fs = require('node:fs')
 const http = require('node:http')
 const http2 = require('node:http2')
@@ -14,6 +15,7 @@ const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
 const vm = require('node:vm')
 const { request, startGateway } = require('./util.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
 const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
@@ -203,6 +205,264 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
     try { dc.close() } catch {}
     try { clientPc.close() } catch {}
     bridge.close()
+    upstream.close()
+    try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
+  }
+})
+
+const STUN_BINDING_REQUEST = 0x0001
+const STUN_BINDING_RESPONSE = 0x0101
+const STUN_MAGIC_COOKIE = 0x2112a442
+const STUN_ATTR_XOR_MAPPED_ADDRESS = 0x0020
+
+async function startLocalRfc5389StunServer() {
+  const socket = dgram.createSocket('udp4')
+  let binaryStunReplied = 0
+  let replySendErrors = 0
+  let invalidRequests = 0
+  let closed = false
+
+  socket.on('message', (buf, rinfo) => {
+    if (buf.length < 20) {
+      invalidRequests += 1
+      return
+    }
+    const msgType = buf.readUInt16BE(0)
+    const msgLen = buf.readUInt16BE(2)
+    if ((msgType & 0xc000) !== 0 || msgType !== STUN_BINDING_REQUEST || msgLen % 4 !== 0 || 20 + msgLen !== buf.length) {
+      invalidRequests += 1
+      return
+    }
+    if (buf.readUInt32BE(4) !== STUN_MAGIC_COOKIE) {
+      invalidRequests += 1
+      return
+    }
+    const octets = rinfo.address.replace(/^::ffff:/i, '').split('.').map((p) => Number(p))
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      invalidRequests += 1
+      return
+    }
+
+    const resp = Buffer.allocUnsafe(32)
+    resp.writeUInt16BE(STUN_BINDING_RESPONSE, 0)
+    resp.writeUInt16BE(12, 2)
+    resp.writeUInt32BE(STUN_MAGIC_COOKIE, 4)
+    buf.copy(resp, 8, 8, 20)
+
+    resp.writeUInt16BE(STUN_ATTR_XOR_MAPPED_ADDRESS, 20)
+    resp.writeUInt16BE(8, 22)
+    resp.writeUInt8(0x00, 24)
+    resp.writeUInt8(0x01, 25)
+    resp.writeUInt16BE((rinfo.port ^ (STUN_MAGIC_COOKIE >>> 16)) & 0xffff, 26)
+    for (let i = 0; i < 4; i += 1) {
+      resp[28 + i] = octets[i] ^ buf[4 + i]
+    }
+
+    socket.send(resp, rinfo.port, rinfo.address, (err) => {
+      if (err) replySendErrors += 1
+      else binaryStunReplied += 1
+    })
+  })
+
+  await new Promise((resolve, reject) => {
+    const onError = (err) => reject(err)
+    socket.once('error', onError)
+    socket.bind(0, '127.0.0.1', () => {
+      socket.off('error', onError)
+      resolve()
+    })
+  })
+
+  const { port } = socket.address()
+  return {
+    port,
+    stunUrl: `stun:127.0.0.1:${port}`,
+    getStats: () => ({ binaryStunReplied, replySendErrors, invalidRequests }),
+    close: () => new Promise((resolve) => {
+      if (closed) {
+        resolve()
+        return
+      }
+      closed = true
+      try {
+        socket.close(() => resolve())
+      } catch {
+        resolve()
+      }
+    }),
+  }
+}
+
+function stripHostCandidatesFromSdp(sdp) {
+  const eol = sdp.includes('\r\n') ? '\r\n' : '\n'
+  return sdp
+    .split(/\r?\n/)
+    .filter((line) => !/^a=candidate:/i.test(line) || /\btyp\s+srflx\b/i.test(line))
+    .join(eol)
+}
+
+function countSrflxCandidatesInSdp(sdp) {
+  return sdp.split(/\r?\n/).filter((line) => /^a=candidate:/i.test(line) && /\btyp\s+srflx\b/i.test(line)).length
+}
+
+function filterSrflxCandidates(candidates) {
+  return candidates.filter((c) => typeof c?.candidate === 'string' && /\btyp\s+srflx\b/i.test(c.candidate))
+}
+
+test('HostedDirectBridge: real node-datachannel pure srflx E2E over local RFC 5389 STUN (HTTP GET 200 + WS echo)', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const ndc = await import('node-datachannel')
+
+  const seenUpstream = []
+  const upstream = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      seenUpstream.push({ url: req.url, method: req.method, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, echo: req.url, via: req.headers['x-zen-remote-via'] }))
+    })
+  })
+  upstream.on('upgrade', (req, socket) => {
+    socket.on('error', () => {})
+    seenUpstream.push({ upgrade: true, url: req.url, headers: req.headers })
+    const accept = crypto.createHash('sha1').update(String(req.headers['sec-websocket-key']) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    let buf = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.length >= 6) {
+        const len = buf[1] & 0x7f
+        if (buf.length < 6 + len) break
+        const mask = buf.subarray(2, 6)
+        const data = Buffer.alloc(len)
+        for (let i = 0; i < len; i += 1) data[i] = buf[6 + i] ^ mask[i % 4]
+        buf = buf.subarray(6 + len)
+        const replyPayload = Buffer.from('ws-echo:' + data.toString('utf8'))
+        const frame = Buffer.concat([Buffer.from([0x81, replyPayload.length]), replyPayload])
+        socket.write(frame)
+      }
+    })
+  })
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
+
+  const stun = await startLocalRfc5389StunServer()
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => upstreamPort,
+    getIceServers: () => [{ urls: stun.stunUrl }],
+    gatherTimeoutMs: 2500,
+  })
+  assert.equal(await bridge.isAvailable(), true)
+
+  const clientPc = new ndc.PeerConnection('mobile-srflx-test', { iceServers: [stun.stunUrl] })
+  const clientCands = []
+  let offerSdp = null
+  const dcMessages = []
+  const waiters = []
+
+  const waitMsg = (pred, timeoutMs = 4000) => new Promise((resolve, reject) => {
+    const existing = dcMessages.findIndex(pred)
+    if (existing >= 0) { resolve(dcMessages.splice(existing, 1)[0]); return }
+    const timer = setTimeout(() => reject(new Error('datachannel msg timeout')), timeoutMs)
+    waiters.push({
+      pred,
+      resolve: (m) => { clearTimeout(timer); resolve(m) },
+    })
+  })
+
+  clientPc.onLocalCandidate((cand, mid) => clientCands.push({ candidate: cand, sdpMid: mid }))
+  clientPc.onLocalDescription((sdp) => { offerSdp = sdp })
+
+  const dc = clientPc.createDataChannel('dsh-direct')
+  const dcOpenPromise = new Promise((r) => dc.onOpen(r))
+  dc.onMessage((raw) => {
+    const msg = JSON.parse(String(raw))
+    const idx = waiters.findIndex((w) => w.pred(msg))
+    if (idx >= 0) {
+      const [w] = waiters.splice(idx, 1)
+      w.resolve(msg)
+    } else {
+      dcMessages.push(msg)
+    }
+  })
+
+  try {
+    await waitFor(
+      () => Boolean(
+        offerSdp &&
+        (filterSrflxCandidates(clientCands).length > 0 ||
+          countSrflxCandidatesInSdp(offerSdp) > 0),
+      ),
+      { timeoutMs: 5000, intervalMs: 20, label: 'client offer and srflx candidate' },
+    )
+    assert.ok(offerSdp)
+
+    const srflxOfferSdp = stripHostCandidatesFromSdp(offerSdp)
+    const clientSrflxCands = filterSrflxCandidates(clientCands)
+    const clientSrflxTotal = countSrflxCandidatesInSdp(srflxOfferSdp) + clientSrflxCands.length
+    assert.ok(clientSrflxTotal >= 1, `expected client typ srflx candidate, got ${clientSrflxTotal}`)
+    assert.equal(/^a=candidate:.*\btyp\s+host\b/im.test(srflxOfferSdp), false, 'offerSdp must strip all typ host candidates')
+
+    const signalRes = await bridge.handleSignal({
+      deviceId: 'dev-direct-srflx-1',
+      offerSdp: srflxOfferSdp,
+      candidates: clientSrflxCands,
+      authCookie: 'dsh-auth-srflx=signed-cookie-value',
+    })
+    assert.equal(signalRes.ok, true)
+    assert.ok(signalRes.answerSdp)
+    assert.ok(Array.isArray(signalRes.candidates))
+
+    const srflxAnswerSdp = stripHostCandidatesFromSdp(signalRes.answerSdp)
+    const serverSrflxCands = filterSrflxCandidates(signalRes.candidates)
+    const serverSrflxTotal = countSrflxCandidatesInSdp(srflxAnswerSdp) + serverSrflxCands.length
+    assert.ok(serverSrflxTotal >= 1, `expected desktop typ srflx candidate, got ${serverSrflxTotal}`)
+    assert.equal(/^a=candidate:.*\btyp\s+host\b/im.test(srflxAnswerSdp), false, 'answerSdp must strip all typ host candidates')
+
+    const stunStats = stun.getStats()
+    assert.ok(stunStats.binaryStunReplied >= 2, `expected binaryStunReplied >= 2, got ${stunStats.binaryStunReplied}`)
+    assert.equal(stunStats.replySendErrors, 0)
+    assert.ok(bridge.stats().candidatesByType.srflx >= 1, `expected bridge srflx candidate count >= 1, got ${JSON.stringify(bridge.stats().candidatesByType)}`)
+
+    clientPc.setRemoteDescription(srflxAnswerSdp, signalRes.answerType || 'answer')
+    for (const c of serverSrflxCands) clientPc.addRemoteCandidate(c.candidate, c.mid || '0')
+
+    let dcOpenTimer = null
+    await Promise.race([
+      dcOpenPromise,
+      new Promise((_, reject) => {
+        dcOpenTimer = setTimeout(() => reject(new Error('pure srflx datachannel open timeout')), 5000)
+      }),
+    ]).finally(() => clearTimeout(dcOpenTimer))
+
+    // 1. HTTP GET 200 over pure srflx DataChannel.
+    dc.sendMessage(JSON.stringify({ t: 'req', id: 'srflx-r1', method: 'GET', path: '/api/srflx-ping' }))
+    const r1Head = await waitMsg((m) => m.t === 'res' && m.id === 'srflx-r1')
+    assert.equal(r1Head.status, 200)
+    const r1Chunk = await waitMsg((m) => m.t === 'resChunk' && m.id === 'srflx-r1')
+    await waitMsg((m) => m.t === 'resEnd' && m.id === 'srflx-r1')
+    const r1Json = JSON.parse(Buffer.from(r1Chunk.dataB64, 'base64').toString('utf8'))
+    assert.equal(r1Json.ok, true)
+    assert.equal(r1Json.echo, '/api/srflx-ping')
+    assert.equal(r1Json.via, 'gateway')
+    const pingHit = seenUpstream.find((h) => h.url === '/api/srflx-ping')
+    assert.equal(pingHit?.headers.cookie, 'dsh-auth-srflx=signed-cookie-value')
+    assert.ok(bridge.stats().directRequests >= 1)
+
+    // 2. WebSocket frame echo over pure srflx DataChannel.
+    dc.sendMessage(JSON.stringify({ t: 'wsOpen', id: 'srflx-ws1', path: '/ws/srflx' }))
+    await waitMsg((m) => m.t === 'wsOpenAck' && m.id === 'srflx-ws1')
+    dc.sendMessage(JSON.stringify({ t: 'wsFrame', id: 'srflx-ws1', dataB64: Buffer.from('srflx-ping').toString('base64'), binary: false }))
+    const wsReply = await waitMsg((m) => m.t === 'wsFrame' && m.id === 'srflx-ws1')
+    assert.equal(Buffer.from(wsReply.dataB64, 'base64').toString('utf8'), 'ws-echo:srflx-ping')
+    dc.sendMessage(JSON.stringify({ t: 'wsClose', id: 'srflx-ws1' }))
+  } finally {
+    try { dc.close() } catch {}
+    try { clientPc.close() } catch {}
+    bridge.close()
+    await stun.close()
+    upstream.closeAllConnections?.()
     upstream.close()
     try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
   }
