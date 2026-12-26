@@ -25,7 +25,7 @@ const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
  * from losing. The :not() also keeps this plugin's own nodes from ever
  * reading as the model seat, should one ever be mounted there.
  */
-const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
+const MODEL = `${STD} [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
 /** Model selector trigger button; Agent Team mode appends `_teamMode`, so match with or without a trailing token. */
 const MODEL_TRIGGER = ':is([class$="_trigger"], [class*="_trigger "])'
 const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
@@ -69,7 +69,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
   ${ROW} > [class$="_tools"]:not([hidden]),
   ${ROW} > ${TRAILING},
-  ${STD}:not([hidden]) {
+  ${STD}:not([hidden]),
+  ${STD} > :is([class$="_model"], [class*="_model "]):not([hidden]) {
     display: contents !important;
   }
 
