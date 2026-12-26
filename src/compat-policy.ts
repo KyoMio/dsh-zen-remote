@@ -1,0 +1,133 @@
+export type SupportVerdict = 'supported' | 'deprecated' | 'unsupported' | 'unknown'
+
+export type VersionDirection = 'local-older' | 'server-older' | 'equal' | 'unknown'
+
+export interface ParsedSemver {
+  readonly major: number
+  readonly minor: number
+  readonly patch: number
+  readonly prerelease: readonly (number | string)[]
+}
+
+export const DSH_COMPAT_POLICY = {
+  minSupported: '0.2.1-alpha.2',
+  sunsetBefore: '0.3.0',
+  nextMinSupported: '0.3.0',
+  nextMinTrigger: '0.4.0-rc',
+} as const
+
+export const BETTER_SIDEBAR_COMPAT_POLICY = {
+  plugin: 'dsh-better-sidebar',
+  minSupported: '0.25.0',
+  sunsetBefore: '0.34.0',
+  nextMinSupported: '0.34.0',
+  nextMinTrigger: '0.4.0-rc',
+} as const
+
+const SEMVER_RE =
+  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+const DIGITS_RE = /^\d+$/
+
+export function parseSemver(raw: string | undefined): ParsedSemver | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || trimmed.length > 64) return null
+  const match = SEMVER_RE.exec(trimmed)
+  if (!match) return null
+
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return null
+  }
+
+  const preRaw = match[4]
+  const prerelease: (number | string)[] = []
+  if (preRaw !== undefined) {
+    for (const part of preRaw.split('.')) {
+      if (part.length === 0) return null
+      if (DIGITS_RE.test(part)) {
+        if (part.length > 1 && part.startsWith('0')) return null
+        const num = Number(part)
+        if (!Number.isSafeInteger(num)) return null
+        prerelease.push(num)
+      } else {
+        prerelease.push(part)
+      }
+    }
+  }
+
+  return { major, minor, patch, prerelease }
+}
+
+export function compareSemver(a: string | undefined, b: string | undefined): -1 | 0 | 1 | null {
+  const pa = parseSemver(a)
+  const pb = parseSemver(b)
+  if (pa === null || pb === null) return null
+
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1
+
+  const aPre = pa.prerelease
+  const bPre = pb.prerelease
+  if (aPre.length === 0 && bPre.length === 0) return 0
+  if (aPre.length === 0) return 1
+  if (bPre.length === 0) return -1
+
+  const len = Math.min(aPre.length, bPre.length)
+  for (let i = 0; i < len; i += 1) {
+    const ai = aPre[i]!
+    const bi = bPre[i]!
+    if (ai === bi) continue
+    const aNum = typeof ai === 'number'
+    const bNum = typeof bi === 'number'
+    if (aNum && bNum) return ai < bi ? -1 : 1
+    if (aNum !== bNum) return aNum ? -1 : 1
+    return (ai as string) < (bi as string) ? -1 : 1
+  }
+  if (aPre.length === bPre.length) return 0
+  return aPre.length < bPre.length ? -1 : 1
+}
+
+export function sameMajorMinorTrack(a: string | undefined, b: string | undefined): boolean {
+  const pa = parseSemver(a)
+  const pb = parseSemver(b)
+  if (pa === null || pb === null) return false
+  if (pa.major !== pb.major || pa.minor !== pb.minor) return false
+  if (pa.prerelease.length === 0 && pb.prerelease.length === 0) return true
+  if (pa.prerelease.length === 0 || pb.prerelease.length === 0) return false
+  return pa.prerelease[0] === pb.prerelease[0]
+}
+
+function evaluateSupport(
+  version: string | undefined,
+  policy: { readonly minSupported: string; readonly sunsetBefore: string },
+): SupportVerdict {
+  const cmpMin = compareSemver(version, policy.minSupported)
+  if (cmpMin === null) return 'unknown'
+  if (cmpMin < 0) return 'unsupported'
+  const cmpSunset = compareSemver(version, policy.sunsetBefore)
+  if (cmpSunset !== null && cmpSunset < 0) return 'deprecated'
+  return 'supported'
+}
+
+export function evaluateDshSupport(version: string | undefined): SupportVerdict {
+  return evaluateSupport(version, DSH_COMPAT_POLICY)
+}
+
+export function evaluateBetterSidebarSupport(version: string | undefined): SupportVerdict {
+  return evaluateSupport(version, BETTER_SIDEBAR_COMPAT_POLICY)
+}
+
+export function compareVersionDirection(
+  localVersion: string | undefined,
+  serverVersion: string | undefined,
+): VersionDirection {
+  const cmp = compareSemver(localVersion, serverVersion)
+  if (cmp === null) return 'unknown'
+  if (cmp < 0) return 'local-older'
+  if (cmp > 0) return 'server-older'
+  return 'equal'
+}

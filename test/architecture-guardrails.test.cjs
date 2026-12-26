@@ -5669,3 +5669,147 @@ test('MF-123-1 adversarial spellings cannot skip the AST guardrail scans', () =>
   ])
   assert.equal(escapedNetwork.length, 1, `漏检转义网卡调用：${JSON.stringify(escapedNetwork)}`)
 })
+
+// ---------------------------------------------------------------------------
+// ㉒ DSH / adapter compatibility policy & shim-sunset guardrail:
+//    pins package.json#engines.dsh lower bound to DSH_COMPAT_POLICY.minSupported,
+//    blocks peerDependencies clauses below minSupported (Era A regressions),
+//    and enforces test/compat-sunset-registry.cjs removal deadlines + marker freshness.
+// ---------------------------------------------------------------------------
+function extractEnginesDshLowerBound(rawRange) {
+  if (typeof rawRange !== 'string') return null
+  const match = /^>=\s*([^\s]+)/u.exec(rawRange.trim())
+  return match ? match[1] : null
+}
+
+function scanCompatSunsetGuardrail({
+  pkg,
+  minSupported,
+  registry,
+  compareSemver,
+  parseSemver,
+  readFile = (rel) => read(rel),
+  fileExists = (rel) => fs.existsSync(path.join(root, rel)),
+  currentMinDshOverride,
+}) {
+  const offenders = []
+  const enginesMin = currentMinDshOverride ?? extractEnginesDshLowerBound(pkg?.engines?.dsh)
+  if (enginesMin === null || parseSemver(enginesMin) === null) {
+    offenders.push(`package.json#engines.dsh must declare a parseable ">=<semver>" lower bound (got ${JSON.stringify(pkg?.engines?.dsh)})`)
+    return offenders
+  }
+  if (currentMinDshOverride === undefined && enginesMin !== minSupported) {
+    offenders.push(
+      `package.json#engines.dsh lower bound (${enginesMin}) diverges from DSH_COMPAT_POLICY.minSupported (${minSupported})`,
+    )
+  }
+
+  const peerDeps = pkg?.peerDependencies && typeof pkg.peerDependencies === 'object' ? pkg.peerDependencies : {}
+  for (const [dep, range] of Object.entries(peerDeps)) {
+    if (!dep.startsWith('@deepseek-ai/dsh-')) continue
+    if (typeof range !== 'string' || range.trim() === '') {
+      offenders.push(`package.json#peerDependencies[${dep}] must be a non-empty range string`)
+      continue
+    }
+    for (const rawClause of range.split('||')) {
+      const cleaned = rawClause.trim().replace(/^(?:\^|~|>=|<=|=)\s*/u, '')
+      const cmp = compareSemver(cleaned, minSupported)
+      if (cmp === null) {
+        offenders.push(`package.json#peerDependencies[${dep}] clause "${rawClause.trim()}" is not parseable semver`)
+      } else if (cmp < 0) {
+        offenders.push(
+          `package.json#peerDependencies[${dep}] clause "${rawClause.trim()}" is below DSH_COMPAT_POLICY.minSupported (${minSupported}); remove dead Era A peer ranges`,
+        )
+      }
+    }
+  }
+
+  for (const entry of registry) {
+    const cmp = compareSemver(enginesMin, entry.removeAtDsh)
+    if (cmp === null) {
+      offenders.push(`compat-sunset-registry entry "${entry.id}" has unparseable removeAtDsh (${JSON.stringify(entry.removeAtDsh)})`)
+      continue
+    }
+    if (cmp >= 0) {
+      offenders.push(
+        `compat shim "${entry.id}" in ${entry.file} expired at DSH ${entry.removeAtDsh} (current min ${enginesMin}); remove the shim matching ${JSON.stringify(entry.marker)} and delete its registry entry`,
+      )
+      continue
+    }
+    if (!fileExists(entry.file)) {
+      offenders.push(`compat-sunset-registry entry "${entry.id}" points to missing file ${entry.file}; update or remove the registry entry`)
+      continue
+    }
+    const content = readFile(entry.file)
+    if (!content.includes(entry.marker)) {
+      offenders.push(`compat-sunset-registry entry "${entry.id}" marker ${JSON.stringify(entry.marker)} was not found in ${entry.file}; keep registry anchors in sync`)
+    }
+  }
+  return offenders
+}
+
+test('㉒ DSH engines/peerDependencies floor matches DSH_COMPAT_POLICY and shim sunset registry stays enforced', async () => {
+  const { DSH_COMPAT_POLICY, compareSemver, parseSemver } = await import(
+    pathToFileURL(path.join(root, 'lib', 'compat-policy.js')).href
+  )
+  const compatRegistry = require('./compat-sunset-registry.cjs')
+  const pkg = JSON.parse(read('package.json'))
+  assert.ok(Array.isArray(compatRegistry) && compatRegistry.length > 0, 'compat-sunset-registry.cjs must list active sunset shims')
+
+  // Negative proof (a): advancing currentMinDsh to 0.3.0 must fail every Era B / Era D / pre-0.34.0 shim
+  const expiredOffenders = scanCompatSunsetGuardrail({
+    pkg,
+    minSupported: DSH_COMPAT_POLICY.minSupported,
+    registry: compatRegistry,
+    compareSemver,
+    parseSemver,
+    currentMinDshOverride: '0.3.0',
+  })
+  assert.equal(
+    expiredOffenders.length,
+    compatRegistry.filter((e) => compareSemver('0.3.0', e.removeAtDsh) >= 0).length,
+    `advancing min DSH to 0.3.0 must flag every scheduled shim: ${JSON.stringify(expiredOffenders)}`,
+  )
+  assert.ok(
+    expiredOffenders.some((m) => m.includes('dsh-022-upstream-token') && m.includes('expired at DSH 0.3.0')),
+    `must flag Era B shim: ${JSON.stringify(expiredOffenders)}`,
+  )
+  assert.ok(
+    expiredOffenders.some((m) => m.includes('bs-pre034-surface-digests') && m.includes('expired at DSH 0.3.0')),
+    `must flag pre-0.34.0 better-sidebar shim: ${JSON.stringify(expiredOffenders)}`,
+  )
+
+  // Negative proof (b): Era A peerDependency regression and engines.dsh drift are caught
+  const badPkg = structuredClone(pkg)
+  badPkg.engines.dsh = '>=0.2.0 <0.5.0-0'
+  badPkg.peerDependencies['@deepseek-ai/dsh-session'] = '^0.2.0-rc.1 || ^0.3.0-alpha.1'
+  const policyOffenders = scanCompatSunsetGuardrail({
+    pkg: badPkg,
+    minSupported: DSH_COMPAT_POLICY.minSupported,
+    registry: compatRegistry,
+    compareSemver,
+    parseSemver,
+  })
+  assert.ok(policyOffenders.some((m) => m.includes('diverges from DSH_COMPAT_POLICY.minSupported')), `must catch engines.dsh drift: ${JSON.stringify(policyOffenders)}`)
+  assert.ok(policyOffenders.some((m) => m.includes('^0.2.0-rc.1')), `must catch Era A peerDependency regression: ${JSON.stringify(policyOffenders)}`)
+
+  // Negative proof (c): drifted registry marker is caught before expiry
+  const driftOffenders = scanCompatSunsetGuardrail({
+    pkg,
+    minSupported: DSH_COMPAT_POLICY.minSupported,
+    registry: [{ id: 'drifted-shim', removeAtDsh: '0.3.0', file: 'src/upstream-token.ts', marker: 'NO_SUCH_MARKER_PRESENT' }],
+    compareSemver,
+    parseSemver,
+  })
+  assert.ok(driftOffenders.some((m) => m.includes('drifted-shim') && m.includes('was not found')), `must catch stale marker: ${JSON.stringify(driftOffenders)}`)
+
+  // Real repo must pass cleanly
+  const offenders = scanCompatSunsetGuardrail({
+    pkg,
+    minSupported: DSH_COMPAT_POLICY.minSupported,
+    registry: compatRegistry,
+    compareSemver,
+    parseSemver,
+  })
+  assert.deepEqual(offenders, [], `compat sunset guardrail failed:\n  ${offenders.join('\n  ')}`)
+})

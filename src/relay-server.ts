@@ -37,8 +37,8 @@ import {
   type SessionReadState,
 } from './relay-filter.js'
 import { SESSION_REFERENCE_URI, collectReferenceTexts, decodeSessionReferenceUri } from './session-reference.js'
-import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js'
-import { routeMethodsOf, routeMaxBodyOf } from './plugin-bridge.js'
+import type { ServerPluginEntry, BridgeRegistry, PluginIdentityDescriptor } from './plugin-bridge.js'
+import { matchPluginIdentity, routeMethodsOf, routeMaxBodyOf } from './plugin-bridge.js'
 import { createPluginTunnel, validatePluginCall, type PluginTunnelRoutes } from './plugin-tunnel.js'
 import type { PluginLoopback } from './plugin-loopback.js'
 import { isLoopbackAuthError } from './plugin-loopback.js'
@@ -2128,6 +2128,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       const pluginName = headerValue(req, 'x-zr-plugin')
       const pluginVersion = headerValue(req, 'x-zr-plugin-version')
       const pluginDigest = headerValue(req, 'x-zr-plugin-digest')
+      const pluginAdapterCompat = headerValue(req, 'x-zr-plugin-adapter-compat') === '1'
+      const pluginRouteDigest = headerValue(req, 'x-zr-plugin-route-digest')
+      const pluginSurfaceDigest = headerValue(req, 'x-zr-plugin-surface-digest')
+      const pluginBackendDigest = headerValue(req, 'x-zr-plugin-backend-digest')
       const routePath = headerValue(req, 'x-zr-path')
       const rawQuery = headerValue(req, 'x-zr-query') ?? ''
       if (
@@ -2139,11 +2143,19 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         relayPluginError(res, 400, 'bad-request')
         return
       }
+      const clientIdentity: PluginIdentityDescriptor = {
+        version: pluginVersion,
+        digest: pluginDigest,
+        ...(pluginAdapterCompat ? { adapterCompat: true } : {}),
+        ...(pluginRouteDigest !== undefined ? { routeTableDigest: pluginRouteDigest } : {}),
+        ...(pluginSurfaceDigest !== undefined ? { surfaceDigest: pluginSurfaceDigest } : {}),
+        ...(pluginBackendDigest !== undefined ? { backendDigest: pluginBackendDigest } : {}),
+      }
       const adapterHit = matchAdapterRoute(options.pluginBridge?.adapters, routePath)
       if (adapterHit !== undefined) {
         const { adapter, route: adapterRoute } = adapterHit
         if (adapterOwnsRegistryEntry(adapter, bridge.registry.get(adapter.plugin))) {
-          if (pluginVersion !== adapter.declaration.version || pluginDigest !== adapter.digest) {
+          if (pluginName !== adapter.plugin || !matchPluginIdentity(adapter.declaration, clientIdentity).ok) {
             relayPluginError(res, 409, 'plugin-mismatch')
             return
           }
@@ -2337,7 +2349,17 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       const validation = await validatePluginCall(
         bridge,
-        { pluginName, pluginVersion, pluginDigest, routePath, rawQuery },
+        {
+          pluginName,
+          pluginVersion,
+          pluginDigest,
+          ...(pluginAdapterCompat ? { adapterCompat: true } : {}),
+          ...(pluginRouteDigest !== undefined ? { routeTableDigest: pluginRouteDigest } : {}),
+          ...(pluginSurfaceDigest !== undefined ? { surfaceDigest: pluginSurfaceDigest } : {}),
+          ...(pluginBackendDigest !== undefined ? { backendDigest: pluginBackendDigest } : {}),
+          routePath,
+          rawQuery,
+        },
         isAccessible,
         async (maxBody) => {
           const chunks: Buffer[] = []

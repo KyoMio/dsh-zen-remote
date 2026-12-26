@@ -34,9 +34,17 @@
  */
 
 import { createLatestGate } from './settings-form.ts'
+import {
+  derivePluginBridgeStatuses,
+  parseLocalPlugins,
+  type LocalPluginInfo,
+  type PluginBridgeStatusView,
+} from './plugin-bridge.ts'
 import { fromVirtual, isVirtual } from '../virtual-id.ts'
 import { isPlainObject } from '../plain-object.ts'
 import { zh } from '../client/locales.ts'
+
+export type { LocalPluginInfo }
 
 export const REMOTE_STATUS_ROUTE = '/_dsh/zen-remote/client/remote-status'
 export const NETWORK_HINT_ROUTE = '/_dsh/zen-remote/client/network-hint'
@@ -59,6 +67,8 @@ export interface RemoteServerStatusView {
   versionMismatch: boolean
   serverName: string
   bridgedPlugins: readonly string[]
+  dshVersion?: string
+  pluginBridge?: readonly PluginBridgeStatusView[]
   capabilities?: readonly string[]
   hostPlatform?: string
   hostHome?: string
@@ -74,6 +84,10 @@ export interface RemoteStatusView {
    * nothing is ever considered bridged on a shape the parse does not
    * trust. */
   bridgedPlugins: readonly string[]
+  dshVersion?: string
+  pluginBridge?: readonly PluginBridgeStatusView[]
+  localDshVersion?: string
+  localPlugins?: readonly LocalPluginInfo[]
   capabilities?: readonly string[]
   hostPlatform?: string
   hostHome?: string
@@ -104,6 +118,8 @@ export interface RemoteStatusSnapshot {
  * default — never a throw into the polling loop. */
 function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
   const record = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  const dshVersion = typeof record.dshVersion === 'string' && record.dshVersion !== '' ? record.dshVersion : undefined
+  const pluginBridge = Array.isArray(record.pluginBridge) ? derivePluginBridgeStatuses(record.pluginBridge) : undefined
   const capabilities = Array.isArray(record.capabilities)
     ? record.capabilities.filter((item): item is string => typeof item === 'string' && item !== '')
     : undefined
@@ -116,6 +132,8 @@ function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
     bridgedPlugins: Array.isArray(record.bridgedPlugins)
       ? record.bridgedPlugins.filter((name): name is string => typeof name === 'string' && name !== '')
       : [],
+    ...(dshVersion !== undefined ? { dshVersion } : {}),
+    ...(pluginBridge !== undefined ? { pluginBridge } : {}),
     ...(capabilities !== undefined ? { capabilities } : {}),
     ...(hostPlatform !== undefined ? { hostPlatform } : {}),
     ...(hostHome !== undefined ? { hostHome } : {}),
@@ -147,11 +165,15 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
       servers[serverId] = parseServerStatusEntry(entry)
     }
   }
+  const localDshVersion = typeof record.localDshVersion === 'string' && record.localDshVersion !== '' ? record.localDshVersion : undefined
+  const localPlugins = parseLocalPlugins(record.localPlugins)
   return {
     ...parseServerStatusEntry(record),
     closed,
     servers,
     hasServersMap,
+    ...(localDshVersion !== undefined ? { localDshVersion } : {}),
+    ...(localPlugins !== undefined ? { localPlugins } : {}),
     ...(typeof record.workspaceManage === 'boolean' ? { workspaceManage: record.workspaceManage } : {}),
     ...(record.peerMode === true ? { peerMode: true } : {}),
     asOf: now,
@@ -421,13 +443,54 @@ function stringArrayEquals(a: readonly string[] | undefined, b: readonly string[
   return true
 }
 
+function pluginBridgeListEquals(
+  a: readonly PluginBridgeStatusView[] | undefined,
+  b: readonly PluginBridgeStatusView[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!
+    const y = b[i]!
+    if (
+      x.plugin !== y.plugin
+      || x.localVersion !== y.localVersion
+      || x.stateKey !== y.stateKey
+      || x.serverVersion !== y.serverVersion
+      || x.compatibility !== y.compatibility
+      || x.olderSide !== y.olderSide
+      || x.localSupport !== y.localSupport
+      || x.serverSupport !== y.serverSupport
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function localPluginsEquals(
+  a: readonly LocalPluginInfo[] | undefined,
+  b: readonly LocalPluginInfo[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!
+    const y = b[i]!
+    if (x.plugin !== y.plugin || x.version !== y.version || x.adapted !== y.adapted) return false
+  }
+  return true
+}
+
 function serverStatusViewEquals(a: RemoteServerStatusView, b: RemoteServerStatusView): boolean {
   return a.state === b.state
     && a.versionMismatch === b.versionMismatch
     && a.serverName === b.serverName
+    && a.dshVersion === b.dshVersion
     && a.hostPlatform === b.hostPlatform
     && a.hostHome === b.hostHome
     && stringArrayEquals(a.bridgedPlugins, b.bridgedPlugins)
+    && pluginBridgeListEquals(a.pluginBridge, b.pluginBridge)
     && stringArrayEquals(a.capabilities, b.capabilities)
 }
 
@@ -447,6 +510,8 @@ function closedMapEquals(
 /** Structural equality for RemoteStatusView, ignoring the parse timestamp `asOf`. */
 function remoteStatusViewEquals(a: RemoteStatusView, b: RemoteStatusView): boolean {
   if (!serverStatusViewEquals(a, b)) return false
+  if (a.localDshVersion !== b.localDshVersion) return false
+  if (!localPluginsEquals(a.localPlugins, b.localPlugins)) return false
   if (a.workspaceManage !== b.workspaceManage) return false
   if (a.peerMode !== b.peerMode) return false
   if (a.hasServersMap !== b.hasServersMap) return false

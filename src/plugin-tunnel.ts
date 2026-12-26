@@ -4,8 +4,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { pluginBridgeError, responseJson } from './http.js'
 import { adapterPathMatches, adapterTailShapeViolation, locateAdapterIds, type NormalizedAdapterRoute } from './plugin-adapter-core.js'
-import { routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from './plugin-bridge.js'
-import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
+import { matchPluginIdentity, routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from './plugin-bridge.js'
+import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration, PluginIdentityDescriptor } from './plugin-bridge.js'
 import type { PluginLoopback } from './plugin-loopback.js'
 import { isPlainObject as isRecord } from './plain-object.js'
 import { ChunkedByteQueue } from './chunked-byte-queue.js'
@@ -51,14 +51,32 @@ function asAdapterRoute(route: NormalizedBridgeRoute): NormalizedAdapterRoute {
 
 export async function validatePluginCall(
   bridge: { registry: BridgeRegistry; getConsent: (device?: string) => Record<string, boolean> },
-  coords: { pluginName: string; pluginVersion: string; pluginDigest: string; routePath: string; rawQuery: string },
+  coords: {
+    pluginName: string
+    pluginVersion: string
+    pluginDigest: string
+    adapterCompat?: boolean
+    routeTableDigest?: string
+    surfaceDigest?: string
+    backendDigest?: string
+    routePath: string
+    rawQuery: string
+  },
   isAccessible: (sessionId: string) => boolean,
   readJsonBody?: PluginCallBodyReader,
   device?: string,
 ): Promise<PluginCallValidation> {
   const declaration = bridge.registry.get(coords.pluginName)
   if (declaration === undefined) return { ok: false, status: 404, code: 'plugin-unknown' }
-  if (declaration.version !== coords.pluginVersion || declaration.digest !== coords.pluginDigest) {
+  const clientIdentity: PluginIdentityDescriptor = {
+    version: coords.pluginVersion,
+    digest: coords.pluginDigest,
+    ...(coords.adapterCompat === true ? { adapterCompat: true } : {}),
+    ...(coords.routeTableDigest !== undefined ? { routeTableDigest: coords.routeTableDigest } : {}),
+    ...(coords.surfaceDigest !== undefined ? { surfaceDigest: coords.surfaceDigest } : {}),
+    ...(coords.backendDigest !== undefined ? { backendDigest: coords.backendDigest } : {}),
+  }
+  if (!matchPluginIdentity(declaration, clientIdentity).ok) {
     return { ok: false, status: 409, code: 'plugin-mismatch' }
   }
   const route = declaration.routes.find((candidate) => adapterPathMatches(asAdapterRoute(candidate), coords.routePath))
@@ -346,10 +364,18 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         }
       }
 
+      const pluginAdapterCompat = coordOf(req, 'x-zr-plugin-adapter-compat') === '1'
+      const pluginRouteDigest = coordOf(req, 'x-zr-plugin-route-digest')
+      const pluginSurfaceDigest = coordOf(req, 'x-zr-plugin-surface-digest')
+      const pluginBackendDigest = coordOf(req, 'x-zr-plugin-backend-digest')
       const coords = {
         pluginName: coordOf(req, 'x-zr-plugin') ?? '',
         pluginVersion: coordOf(req, 'x-zr-plugin-version') ?? '',
         pluginDigest: coordOf(req, 'x-zr-plugin-digest') ?? '',
+        ...(pluginAdapterCompat ? { adapterCompat: true } : {}),
+        ...(pluginRouteDigest !== undefined ? { routeTableDigest: pluginRouteDigest } : {}),
+        ...(pluginSurfaceDigest !== undefined ? { surfaceDigest: pluginSurfaceDigest } : {}),
+        ...(pluginBackendDigest !== undefined ? { backendDigest: pluginBackendDigest } : {}),
         routePath: coordOf(req, 'x-zr-path') ?? '',
         rawQuery: coordOf(req, 'x-zr-query') ?? '',
       }

@@ -118,6 +118,10 @@ export function createSurrogateUpgradeHandler(
               plugin: declared.plugin,
               version: declared.version,
               digest: declared.digest,
+              ...(declared.adapterCompat === true ? { adapterCompat: true } : {}),
+              ...(declared.routeTableDigest !== undefined ? { routeTableDigest: declared.routeTableDigest } : {}),
+              ...(declared.surfaceDigest !== undefined ? { surfaceDigest: declared.surfaceDigest } : {}),
+              ...(declared.backendDigest !== undefined ? { backendDigest: declared.backendDigest } : {}),
               path: declared.path,
               query: query.toString(),
               wsHeaders: {

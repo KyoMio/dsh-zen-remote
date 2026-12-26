@@ -876,3 +876,82 @@ test('snapshot equality guard: 20 unchanged polls emit 0 redundant notifications
     for (const off of unsubs) off()
   }
 })
+
+test('compat metadata in remote-status: parses dshVersion/localDshVersion/localPlugins/pluginBridge and preserves structural dedupe', async () => {
+  const { createRemoteStatusStore } = await importStore()
+  let payload = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'A',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+    dshVersion: '0.3.0',
+    localDshVersion: '0.2.3',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.34.0' }],
+    pluginBridge: [{
+      plugin: 'dsh-better-sidebar',
+      bridged: true,
+      localVersion: '0.34.0',
+      serverVersion: '0.35.1',
+      compatibility: 'backend-identical',
+    }],
+    servers: {
+      aaaa1111: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'A',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        dshVersion: '0.3.0',
+        pluginBridge: [{
+          plugin: 'dsh-better-sidebar',
+          bridged: true,
+          localVersion: '0.34.0',
+          serverVersion: '0.35.1',
+          compatibility: 'backend-identical',
+        }],
+      },
+    },
+  }
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => structuredClone(payload) })
+  const store = createRemoteStatusStore(fetchImpl, ALWAYS_VISIBLE, 60_000)
+  let notifications = 0
+  const off = store.subscribe(() => { notifications += 1 })
+  try {
+    await settle()
+    const first = store.getSnapshot()
+    assert.equal(first.view.dshVersion, '0.3.0')
+    assert.equal(first.view.localDshVersion, '0.2.3')
+    assert.deepEqual(first.view.localPlugins, [{ plugin: 'dsh-better-sidebar', version: '0.34.0' }])
+    assert.equal(first.view.servers.aaaa1111.dshVersion, '0.3.0')
+    assert.equal(first.view.servers.aaaa1111.pluginBridge[0].compatibility, 'backend-identical')
+    assert.equal(first.view.servers.aaaa1111.pluginBridge[0].olderSide, 'local')
+
+    // Structurally identical poll must not notify.
+    notifications = 0
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 0)
+    assert.equal(store.getSnapshot(), first)
+
+    // Changing compatibility / dshVersion / localPlugins must notify.
+    payload = {
+      ...payload,
+      servers: {
+        aaaa1111: {
+          ...payload.servers.aaaa1111,
+          pluginBridge: [{
+            plugin: 'dsh-better-sidebar',
+            bridged: false,
+            reason: 'version-mismatch',
+            localVersion: '0.34.0',
+            serverVersion: '0.36.0',
+          }],
+        },
+      },
+    }
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 1)
+    assert.equal(store.getSnapshot().view.servers.aaaa1111.pluginBridge[0].stateKey, 'settings.bridge.stateVersionMismatch')
+  } finally {
+    off()
+  }
+})

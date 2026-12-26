@@ -84,6 +84,7 @@ import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebSe
 import {
   normalizeAdapter,
   adapterOwnsRegistryEntry,
+  validateBackendFiles,
   validateSurfaceExtractor,
   collectViaGatewayRefusals,
   collectRefusalTelemetry,
@@ -797,13 +798,18 @@ export function resolveAdapterSurfaceDigest(
     versions: readonly string[]
     routes: readonly { requiresSurface?: unknown }[]
     surfaceExtractor?: unknown
+    backendFiles?: unknown
   },
   installedVersion: string,
   found: { dir?: unknown } | undefined,
   warn: (text: string) => void,
 ): string | undefined {
   const unlisted = !adapter.versions.includes(installedVersion)
-  const needsSurface = unlisted || adapter.routes.some((route) => route.requiresSurface !== undefined)
+  const hasBackendFiles = Array.isArray(adapter.backendFiles) && adapter.backendFiles.length > 0
+  const needsSurface =
+    unlisted
+    || adapter.routes.some((route) => route.requiresSurface !== undefined)
+    || (hasBackendFiles && adapter.surfaceExtractor !== undefined)
   if (!needsSurface) return undefined
   const extractor = validateSurfaceExtractor(adapter.surfaceExtractor)
   if (extractor === undefined) {
@@ -853,6 +859,63 @@ export function resolveAdapterSurfaceDigest(
     return undefined
   }
   return digest
+}
+
+/** Hash an adapter's declared host-side `backendFiles` relative to `found.dir`
+ * into a 16-hex digest. The primary entry (`backendFiles[0]`) must exist and be
+ * readable; additional files are hashed when present and skipped on `ENOENT`.
+ * Any unsafe path or read error warns and returns `undefined`. */
+export function resolveAdapterBackendDigest(
+  adapter: {
+    plugin: string
+    backendFiles?: unknown
+  },
+  found: { dir?: unknown } | undefined,
+  warn: (text: string) => void,
+): string | undefined {
+  if (adapter.backendFiles === undefined) return undefined
+  let files: readonly string[] | undefined
+  try {
+    files = validateBackendFiles(adapter.backendFiles)
+  } catch (error) {
+    warn(`${adapter.plugin}: invalid backendFiles descriptor: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  if (files === undefined || files.length === 0) return undefined
+  const dir = typeof found?.dir === 'string' && found.dir !== '' ? found.dir : undefined
+  if (dir === undefined) {
+    warn(`${adapter.plugin}: packageOf gave no dir; no backend digest to offer`)
+    return undefined
+  }
+  const entries: Array<{ relPath: string; buf: Buffer }> = []
+  const primaryRel = files[0]!
+  const primaryPath = join(dir, primaryRel)
+  try {
+    entries.push({ relPath: primaryRel, buf: readFileSync(primaryPath) })
+  } catch (error) {
+    warn(`${adapter.plugin}: cannot read primary backend file ${primaryPath}: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  for (const relPath of files.slice(1)) {
+    const filePath = join(dir, relPath)
+    try {
+      entries.push({ relPath, buf: readFileSync(filePath) })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') continue
+      warn(`${adapter.plugin}: cannot read backend file ${filePath}: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
+  }
+  entries.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+  const hash = createHash('sha256')
+  for (const entry of entries) {
+    hash.update(entry.relPath, 'utf8')
+    hash.update('\0', 'utf8')
+    hash.update(String(entry.buf.byteLength), 'utf8')
+    hash.update('\0', 'utf8')
+    hash.update(entry.buf)
+  }
+  return hash.digest('hex').slice(0, 16)
 }
 
 /**
@@ -1046,7 +1109,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // closed inside normalizeAdapter rather than bridging half a table.
         const unlisted = !adapter.versions.includes(installedVersion)
         const surfaceDigest = resolveAdapterSurfaceDigest(adapter, installedVersion, found, adapterWarn)
-        const normalized = normalizeAdapter(adapter, installedVersion, surfaceDigest === undefined ? undefined : { surfaceDigest })
+        const backendDigest = resolveAdapterBackendDigest(adapter, found, adapterWarn)
+        const normalizeOptions =
+          surfaceDigest === undefined && backendDigest === undefined
+            ? undefined
+            : {
+                ...(surfaceDigest !== undefined ? { surfaceDigest } : {}),
+                ...(backendDigest !== undefined ? { backendDigest } : {}),
+              }
+        const normalized = normalizeAdapter(adapter, installedVersion, normalizeOptions)
         if (registry.get(normalized.plugin) !== undefined) {
           adapterWarn(`${normalized.plugin}: the plugin registers its own bridge declaration; the adapter yields`)
           continue
@@ -1062,6 +1133,18 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         adapterWarn(`${adapter.plugin} refused: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+  }
+  const localPluginsSnapshot = (): Array<{ plugin: string; version: string; adapted: boolean }> => {
+    const adapted = new Set(
+      adapters
+        .filter((adapter) => adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin)))
+        .map((adapter) => adapter.plugin),
+    )
+    return registry.list().map((declaration) => ({
+      plugin: declaration.plugin,
+      version: declaration.version,
+      adapted: adapted.has(declaration.plugin),
+    }))
   }
   // CU-3: the debug-report route's profile fact — read per call through the
   // reflection layer's store lookup (a composition without profileContext
@@ -2581,6 +2664,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                   version: declaration.version,
                   digest: declaration.digest,
                   serverScopeConsent: consent[declaration.plugin] === true,
+                  ...(declaration.adapterCompat === true ? { adapterCompat: true } : {}),
+                  ...(declaration.routeTableDigest !== undefined ? { routeTableDigest: declaration.routeTableDigest } : {}),
+                  ...(declaration.surfaceDigest !== undefined ? { surfaceDigest: declaration.surfaceDigest } : {}),
+                  ...(declaration.backendDigest !== undefined ? { backendDigest: declaration.backendDigest } : {}),
                 }
               }
               return table
@@ -2710,6 +2797,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             getGatewaySummary: gatewaySummary,
             getProfileName: profileName,
             getPluginVersion: () => pluginVersion,
+            getLocalPlugins: localPluginsSnapshot,
             getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
             lang: resolveActiveLang,
             telemetry: telemetryClient,
@@ -2730,6 +2818,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         getGatewaySummary: gatewaySummary,
         getProfileName: profileName,
         getPluginVersion: () => pluginVersion,
+        getLocalPlugins: localPluginsSnapshot,
         getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
         lang: resolveActiveLang,
         telemetry: telemetryClient,
@@ -3565,6 +3654,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       pairingStateFile: clientStateFile,
       pairingClient: sharedPairingClient,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,
+      getLocalPlugins: localPluginsSnapshot,
       getIntercept: interceptDiagnostics,
       getFetchRouteIntercept: fetchRouteDiagnostics,
       getServiceProbe: uploadServiceProbe(probeCtx),

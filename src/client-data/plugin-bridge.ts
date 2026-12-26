@@ -5,12 +5,44 @@
  * fetch, no clock, no context — so test/settings-form.test.mjs pins
  * every copy and every toggle shape.
  *
- * Deliberately import-free: this file rides the BROWSER bundle, and the
- * bridge's own module (src/plugin-bridge.ts) drags node:crypto in. The
- * status shape is therefore restated structurally here — it mirrors
- * lib/plugin-bridge.js's `BridgeStatus` verbatim, and a drifted wire is
- * handled by the tolerant mapping, not by the type system.
+ * Imports only pure browser-safe compatibility helpers from `../compat-policy.ts`
+ * (zero Node.js imports); the bridge's host module (`src/plugin-bridge.ts`)
+ * carries `node:crypto` and stays off the browser bundle.
  */
+
+import {
+  BETTER_SIDEBAR_COMPAT_POLICY,
+  compareVersionDirection,
+  evaluateBetterSidebarSupport,
+  type SupportVerdict,
+} from '../compat-policy.ts'
+
+export type PluginBridgeCompatibility = 'patch-drift' | 'backend-identical'
+
+export type PluginOlderSide = 'local' | 'server' | 'unknown'
+
+export interface LocalPluginInfo {
+  readonly plugin: string
+  readonly version: string
+  readonly adapted?: boolean
+}
+
+export function parseLocalPlugins(value: unknown): LocalPluginInfo[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const rows: LocalPluginInfo[] = []
+  for (const entry of value) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const record = entry as Record<string, unknown>
+    if (typeof record.plugin !== 'string' || record.plugin === '') continue
+    const version = typeof record.version === 'string' ? record.version : ''
+    rows.push({
+      plugin: record.plugin,
+      version,
+      ...(typeof record.adapted === 'boolean' ? { adapted: record.adapted } : {}),
+    })
+  }
+  return rows
+}
 
 /** One plugin's bridge verdict, exactly the shape `client/status`'s
  * `pluginBridge` array carries (PB-2). */
@@ -20,6 +52,8 @@ export interface PluginBridgeStatusLike {
   reason?: string
   localVersion: string
   serverVersion?: string
+  compatibility?: PluginBridgeCompatibility
+  olderSide?: PluginOlderSide
 }
 
 export interface PluginBridgeStatusView {
@@ -27,6 +61,10 @@ export interface PluginBridgeStatusView {
   localVersion: string
   stateKey: PluginBridgeStateKey
   serverVersion: string | undefined
+  compatibility?: PluginBridgeCompatibility
+  olderSide?: PluginOlderSide
+  localSupport?: SupportVerdict
+  serverSupport?: SupportVerdict
 }
 
 export type PluginBridgeStateKey =
@@ -98,15 +136,37 @@ export function derivePluginBridgeStatuses(value: unknown): PluginBridgeStatusVi
     if (typeof record.plugin !== 'string' || record.plugin === '') continue
     const bridged = record.bridged === true
     const reason = typeof record.reason === 'string' ? record.reason : undefined
+    const localVersion = typeof record.localVersion === 'string' ? record.localVersion : ''
+    const serverVersion = typeof record.serverVersion === 'string' ? record.serverVersion : undefined
+    const compatibility: PluginBridgeCompatibility | undefined =
+      record.compatibility === 'patch-drift' || record.compatibility === 'backend-identical'
+        ? record.compatibility
+        : undefined
+    let olderSide: PluginOlderSide | undefined
+    if (serverVersion !== undefined && serverVersion !== '' && localVersion !== '' && serverVersion !== localVersion) {
+      const direction = compareVersionDirection(localVersion, serverVersion)
+      olderSide = direction === 'local-older' ? 'local' : direction === 'server-older' ? 'server' : 'unknown'
+    } else if (record.olderSide === 'local' || record.olderSide === 'server' || record.olderSide === 'unknown') {
+      olderSide = record.olderSide
+    }
+    const isBetterSidebar = record.plugin === BETTER_SIDEBAR_COMPAT_POLICY.plugin
+    const localSupportRaw = isBetterSidebar ? evaluateBetterSidebarSupport(localVersion) : 'unknown'
+    const serverSupportRaw = isBetterSidebar && serverVersion !== undefined
+      ? evaluateBetterSidebarSupport(serverVersion)
+      : 'unknown'
     rows.push({
       plugin: record.plugin,
-      localVersion: typeof record.localVersion === 'string' ? record.localVersion : '',
+      localVersion,
       stateKey: bridged
         ? 'settings.bridge.stateBridged'
         : reason !== undefined && REASON_KEYS[reason] !== undefined
           ? REASON_KEYS[reason]
           : 'settings.bridge.stateOffline',
-      serverVersion: typeof record.serverVersion === 'string' ? record.serverVersion : undefined,
+      serverVersion,
+      ...(compatibility !== undefined ? { compatibility } : {}),
+      ...(olderSide !== undefined ? { olderSide } : {}),
+      ...(localSupportRaw !== 'unknown' ? { localSupport: localSupportRaw } : {}),
+      ...(serverSupportRaw !== 'unknown' ? { serverSupport: serverSupportRaw } : {}),
     })
   }
   return rows

@@ -2516,3 +2516,38 @@ test('KMN-39 M26: a failed clearOAuth stops the serial retry chain until the nex
   await new Promise((resolve) => setTimeout(resolve, 150))
   assert.equal(clearRequests.length, 2, 'a confirmed clear ends further clearOAuth requests')
 })
+
+test('GET admin/status includes localPlugins read-only metadata on both local and via-gateway requests', async (t) => {
+  const { createBridgeRegistry } = require('../lib/plugin-bridge.js')
+  const registry = createBridgeRegistry()
+  registry.registerNormalized({
+    plugin: 'dsh-better-sidebar',
+    version: '0.35.1',
+    routes: [{ path: '/sidebar/api', scope: 'server', sessionParam: 'sessionId', stream: false, methods: ['POST'], maxBody: undefined, upgrade: undefined }],
+    digest: '0123456789abcdef',
+  })
+  registry.register({
+    plugin: 'coop-panel',
+    version: '1.2.0',
+    routes: [{ path: '/coop/data', scope: 'session' }],
+  })
+  const { server, port } = await startAdminServer({
+    ...makeOptions(gwPort),
+    pluginBridge: {
+      registry,
+      getConsent: () => ({ 'dsh-better-sidebar': true }),
+      adaptedPlugins: () => new Set(['dsh-better-sidebar']),
+    },
+  })
+  t.after(() => closeServer(server))
+
+  for (const headers of [{}, { 'x-zen-remote-via': 'gateway' }]) {
+    const res = await request(port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE, headers })
+    assert.equal(res.status, 200)
+    const body = JSON.parse(res.body)
+    assert.deepEqual(body.localPlugins, [
+      { plugin: 'coop-panel', version: '1.2.0', adapted: false },
+      { plugin: 'dsh-better-sidebar', version: '0.35.1', adapted: true },
+    ])
+  }
+})

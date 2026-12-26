@@ -1074,3 +1074,167 @@ test('Unit 1B: confirmed-unbridged remote /sidebar/ws/* circuit-breaker skips ne
   assert.equal(electronConstructed.length, 1, 'Electron streamBaseUrl allows explicit local session WS')
   uninstallElectron()
 })
+
+test('matchPluginIdentity & compareBridges: multi-digest patch-drift and backend-identical matching fail closed elsewhere', () => {
+  const { matchPluginIdentity } = require('../lib/plugin-bridge.js')
+  const ROUTE_A = '1111111111111111'
+  const ROUTE_B = '2222222222222222'
+  const SURF_34 = '7614a30a431915da'
+  const SURF_36 = '2a00a0507b8e4e25'
+  const SURF_30 = '394de9f588d37092'
+  const BACK_34 = '21af913e2c25be70'
+  const BACK_34_PATCH = 'aaaaaaaaaaaaaaaa'
+  const BACK_30 = '6d11bd8f21cb60c0'
+  const BACK_31 = '356b5012e7c4a4df'
+  const BACK_36 = '4f3a0c489f227138'
+
+  const makeAdaptedDecl = (version, { digest, routeTableDigest = ROUTE_A, surfaceDigest, backendDigest }) => ({
+    plugin: 'dsh-better-sidebar',
+    version,
+    routes: [{ path: '/sidebar/api', scope: 'server', sessionParam: 'sessionId', stream: false, methods: ['POST'], maxBody: undefined, upgrade: undefined }],
+    digest,
+    adapterCompat: true,
+    routeTableDigest,
+    ...(surfaceDigest !== undefined ? { surfaceDigest } : {}),
+    ...(backendDigest !== undefined ? { backendDigest } : {}),
+  })
+
+  const d0340 = makeAdaptedDecl('0.34.0', { digest: '0000000000000340', surfaceDigest: SURF_34, backendDigest: BACK_34 })
+  const d0341DiffBack = makeAdaptedDecl('0.34.1', { digest: '0000000000000341', surfaceDigest: SURF_34, backendDigest: BACK_34_PATCH })
+  const d0351 = makeAdaptedDecl('0.35.1', { digest: '0000000000000351', surfaceDigest: SURF_34, backendDigest: BACK_34 })
+  const d0360 = makeAdaptedDecl('0.36.0', { digest: '0000000000000360', surfaceDigest: SURF_36, backendDigest: BACK_36 })
+  const d0301 = makeAdaptedDecl('0.30.1', { digest: '0000000000000301', surfaceDigest: SURF_30, backendDigest: BACK_30 })
+  const d0310 = makeAdaptedDecl('0.31.0', { digest: '0000000000000310', surfaceDigest: SURF_30, backendDigest: BACK_31 })
+
+  // Cross-minor backend-identical (0.34.0 <-> 0.35.1) bridges with compatibility + olderSide.
+  assert.deepEqual(matchPluginIdentity(d0340, d0351), { ok: true, compatibility: 'backend-identical' })
+  const bridgedCrossMinor = compareBridges(
+    [d0340],
+    {
+      'dsh-better-sidebar': {
+        version: d0351.version,
+        digest: d0351.digest,
+        serverScopeConsent: true,
+        adapterCompat: true,
+        routeTableDigest: d0351.routeTableDigest,
+        surfaceDigest: d0351.surfaceDigest,
+        backendDigest: d0351.backendDigest,
+      },
+    },
+    true,
+  )
+  assert.deepEqual(bridgedCrossMinor, [{
+    plugin: 'dsh-better-sidebar',
+    bridged: true,
+    localVersion: '0.34.0',
+    serverVersion: '0.35.1',
+    compatibility: 'backend-identical',
+    olderSide: 'local',
+  }])
+
+  // Reverse direction reports olderSide: 'server'.
+  const bridgedReverse = compareBridges(
+    [d0351],
+    {
+      'dsh-better-sidebar': {
+        version: d0340.version,
+        digest: d0340.digest,
+        serverScopeConsent: true,
+        adapterCompat: true,
+        routeTableDigest: d0340.routeTableDigest,
+        surfaceDigest: d0340.surfaceDigest,
+        backendDigest: d0340.backendDigest,
+      },
+    },
+    true,
+  )
+  assert.equal(bridgedReverse[0].olderSide, 'server')
+
+  // Consent wall still applies to compatible drift.
+  const unconsented = compareBridges(
+    [d0340],
+    {
+      'dsh-better-sidebar': {
+        version: d0351.version,
+        digest: d0351.digest,
+        serverScopeConsent: false,
+        adapterCompat: true,
+        routeTableDigest: d0351.routeTableDigest,
+        surfaceDigest: d0351.surfaceDigest,
+        backendDigest: d0351.backendDigest,
+      },
+    },
+    true,
+  )
+  assert.equal(unconsented[0].bridged, false)
+  assert.equal(unconsented[0].reason, 'consent-off')
+
+  // Same major.minor patch-drift bridges even when backendDigest differs.
+  assert.deepEqual(matchPluginIdentity(d0340, d0341DiffBack), { ok: true, compatibility: 'patch-drift' })
+  const bridgedPatch = compareBridges(
+    [d0340],
+    {
+      'dsh-better-sidebar': {
+        version: d0341DiffBack.version,
+        digest: d0341DiffBack.digest,
+        serverScopeConsent: true,
+        adapterCompat: true,
+        routeTableDigest: d0341DiffBack.routeTableDigest,
+        surfaceDigest: d0341DiffBack.surfaceDigest,
+        backendDigest: d0341DiffBack.backendDigest,
+      },
+    },
+    true,
+  )
+  assert.deepEqual(bridgedPatch, [{
+    plugin: 'dsh-better-sidebar',
+    bridged: true,
+    localVersion: '0.34.0',
+    serverVersion: '0.34.1',
+    compatibility: 'patch-drift',
+    olderSide: 'local',
+  }])
+
+  // Wire-changing minor jumps MUST fail closed.
+  assert.deepEqual(matchPluginIdentity(d0301, d0310), { ok: false, reason: 'version-mismatch' })
+  assert.deepEqual(matchPluginIdentity(d0351, d0360), { ok: false, reason: 'version-mismatch' })
+  // Mismatched routeTableDigest fails closed even if backendDigest matches.
+  assert.deepEqual(
+    matchPluginIdentity(d0340, { ...d0351, routeTableDigest: ROUTE_B }),
+    { ok: false, reason: 'version-mismatch' },
+  )
+  // Missing surfaceDigest on one side when the other defines it fails closed.
+  assert.deepEqual(
+    matchPluginIdentity(d0340, { ...d0351, surfaceDigest: undefined }),
+    { ok: false, reason: 'version-mismatch' },
+  )
+  // Cooperative plugin (adapterCompat absent) strictly requires exact version + digest.
+  const coopLocal = normalizeDeclaration({ ...DECL, version: '1.0.0' })
+  const coopRemote = normalizeDeclaration({ ...DECL, version: '1.0.1' })
+  assert.deepEqual(
+    matchPluginIdentity(coopLocal, {
+      ...coopRemote,
+      adapterCompat: true,
+      routeTableDigest: ROUTE_A,
+      surfaceDigest: SURF_34,
+      backendDigest: BACK_34,
+    }),
+    { ok: false, reason: 'version-mismatch' },
+  )
+  // Older peer (missing adapterCompat) fails closed on drift, keeps exact match shape on exact version.
+  assert.deepEqual(
+    matchPluginIdentity(d0340, { version: '0.35.1', digest: d0351.digest }),
+    { ok: false, reason: 'version-mismatch' },
+  )
+  const exactOlderPeer = compareBridges(
+    [d0340],
+    { 'dsh-better-sidebar': { version: '0.34.0', digest: d0340.digest, serverScopeConsent: true } },
+    true,
+  )
+  assert.deepEqual(exactOlderPeer, [{
+    plugin: 'dsh-better-sidebar',
+    bridged: true,
+    localVersion: '0.34.0',
+    serverVersion: '0.34.0',
+  }])
+})

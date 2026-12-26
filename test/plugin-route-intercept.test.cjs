@@ -1135,3 +1135,97 @@ test('PR77-R3-L3: WebResourceRoute HEAD settles immediately and aborts unwanted 
   assert.equal(capturedSignal.aborted, true)
   assert.equal(upstreamCancelled, true)
 })
+
+test('ws-surrogate and ws-json-body propagate adapter multi-digest identity fields to relay.pluginTunnelOpen', async (t) => {
+  const { normalizeAdapter } = require('../lib/plugin-adapter-core.js')
+  const { encodeRfc6455Frame } = require('../lib/plugin-tunnel.js')
+  const { EventEmitter } = require('node:events')
+  const { PassThrough } = require('node:stream')
+
+  const SURF = '7614a30a431915da'
+  const BACK = '21af913e2c25be70'
+  const adapter = normalizeAdapter(
+    {
+      plugin: 'adapted-ws',
+      versions: ['0.34.0'],
+      surfaces: { [SURF]: 'gen' },
+      backendFiles: ['lib/index.js'],
+      routes: [
+        { path: '/adapted-ws/query', match: 'exact', methods: ['GET'], upgrade: true, locator: { in: 'query', name: 'sessionId' } },
+        { path: '/adapted-ws/body', match: 'exact', methods: ['GET'], upgrade: true, locator: { in: 'json-body', fields: ['threadIds'] } },
+      ],
+    },
+    '0.34.0',
+    { surfaceDigest: SURF, backendDigest: BACK },
+  )
+
+  const registry = createBridgeRegistry()
+  registry.registerNormalized(adapter.declaration)
+  const openedRequests = []
+  const relay = {
+    pluginTunnelOpen: async (req) => {
+      openedRequests.push(req)
+      return {
+        tunnel: `tun-${openedRequests.length}`,
+        frames: (async function* () {})(),
+      }
+    },
+    pluginTunnelSend: async () => {},
+    pluginTunnelClose: async () => {},
+  }
+  const upgrades = new Map([
+    ['/adapted-ws/query', { path: '/adapted-ws/query', handler: () => {} }],
+    ['/adapted-ws/body', { path: '/adapted-ws/body', handler: () => {} }],
+  ])
+  const webServer = {
+    exact: new Map(),
+    prefixes: new Map(),
+    upgrades,
+    match: () => undefined,
+  }
+  const handle = installPluginRouteIntercept({
+    webServer,
+    registry,
+    relay,
+    adapters: [adapter],
+    getServerId: () => SERVER_ID,
+    getStatus: () => [{
+      plugin: 'adapted-ws',
+      bridged: true,
+      localVersion: '0.34.0',
+      serverVersion: '0.35.1',
+      compatibility: 'backend-identical',
+    }],
+    log: () => {},
+  })
+  t.after(() => handle.uninstall())
+
+  // 1. Query-locator WS upgrade (ws-surrogate.ts)
+  const qReq = Object.assign(new EventEmitter(), {
+    url: `/adapted-ws/query?sessionId=${encodeURIComponent(VIRTUAL)}`,
+    method: 'GET',
+    headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' },
+  })
+  const qSock = new PassThrough()
+  webServer.upgrades.get('/adapted-ws/query').handler(qReq, qSock, Buffer.alloc(0))
+  await waitFor(() => openedRequests.length === 1)
+  assert.equal(openedRequests[0].adapterCompat, true)
+  assert.equal(openedRequests[0].routeTableDigest, adapter.declaration.routeTableDigest)
+  assert.equal(openedRequests[0].surfaceDigest, SURF)
+  assert.equal(openedRequests[0].backendDigest, BACK)
+
+  // 2. JSON-body WS upgrade (ws-json-body.ts)
+  const bReq = Object.assign(new EventEmitter(), {
+    url: '/adapted-ws/body',
+    method: 'GET',
+    headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' },
+  })
+  const bSock = new PassThrough()
+  webServer.upgrades.get('/adapted-ws/body').handler(bReq, bSock, Buffer.alloc(0))
+  bSock.emit('data', encodeRfc6455Frame(0x1, Buffer.from(JSON.stringify({ op: 'watch', threadIds: [VIRTUAL] }), 'utf8'), true, true))
+  await waitFor(() => openedRequests.length === 2)
+  assert.equal(openedRequests[1].adapterCompat, true)
+  assert.equal(openedRequests[1].routeTableDigest, adapter.declaration.routeTableDigest)
+  assert.equal(openedRequests[1].surfaceDigest, SURF)
+  assert.equal(openedRequests[1].backendDigest, BACK)
+})

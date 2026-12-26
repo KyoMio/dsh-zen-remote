@@ -365,6 +365,16 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     }
   }
   const dshVersion = options.getDshVersion?.()
+  const localPlugins = options.pluginBridge !== undefined
+    ? (() => {
+        const adapted = options.pluginBridge.adaptedPlugins?.() ?? new Set<string>()
+        return options.pluginBridge.registry.list().map((declaration) => ({
+          plugin: declaration.plugin,
+          version: declaration.version,
+          adapted: adapted.has(declaration.plugin),
+        }))
+      })()
+    : undefined
   const remoteEnvironmentsSupported = options.getRemoteEnvironmentsSupported?.()
   const hostedGuidance = options.getHostedGuidance?.() ?? null
   const peer = viaGateway && config.values.role === 'peer' ? options.getPeerStatus?.() : undefined
@@ -403,6 +413,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ...(!viaGateway ? { ingressMode: rawConfig.values.ingressMode } : {}),
     ...(peer !== undefined ? { peerOverview: peerOverview(peer) } : {}),
     ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),
+    ...(localPlugins !== undefined ? { localPlugins } : {}),
     ...(typeof remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported } : {}),
     ...(hostedGuidance !== null ? { hostedGuidance } : {}),
   })

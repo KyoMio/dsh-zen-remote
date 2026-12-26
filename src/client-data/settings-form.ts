@@ -1,8 +1,13 @@
 import { RESTART_FIELDS } from '../restart-fields.ts'
-import { derivePluginBridgeStatuses, type PluginBridgeStatusView } from './plugin-bridge.ts'
+import {
+  derivePluginBridgeStatuses,
+  parseLocalPlugins,
+  type LocalPluginInfo,
+  type PluginBridgeStatusView,
+} from './plugin-bridge.ts'
 import { isFullyQualifiedPath } from './remote-path.ts'
 import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance-types.ts'
-export type { HostedPwaGuidance, HostedPwaTunnelMode }
+export type { HostedPwaGuidance, HostedPwaTunnelMode, LocalPluginInfo }
 
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
 
@@ -140,6 +145,7 @@ export interface AdminStatusBody {
     mountedCount: number
   }
   dshVersion?: string
+  localPlugins?: readonly LocalPluginInfo[]
   remoteEnvironmentsSupported?: boolean
   hostedGuidance?: HostedPwaGuidance | null
 }
@@ -256,6 +262,9 @@ export interface ClientStatusBody {
    * server (or the row-probe fallback) answers without it. */
   servers?: unknown
   maxServers?: unknown
+  dshVersion?: unknown
+  localDshVersion?: unknown
+  localPlugins?: unknown
 }
 
 export interface ClientDiagFailureView {
@@ -286,6 +295,7 @@ export interface ClientServerView {
   lastError: string
   compat: ClientCompatView | undefined
   pluginBridge: PluginBridgeStatusView[]
+  dshVersion?: string
 }
 
 export interface ClientConnectionView {
@@ -305,6 +315,9 @@ export interface ClientConnectionView {
   servers: readonly ClientServerView[]
   maxServers: number
   limitReached: boolean
+  dshVersion?: string
+  localDshVersion?: string
+  localPlugins?: readonly LocalPluginInfo[]
 }
 
 const CLIENT_STATES: readonly ClientConnectionView['state'][] = ['unpaired', 'connected', 'revoked', 'unreachable', 'unexpected', 'invalid-url', 'incompatible']
@@ -329,6 +342,7 @@ function deriveClientServerView(value: unknown): ClientServerView | undefined {
   const record = asRecord(value)
   const entryId = asStringSet(record.entryId)
   if (entryId === '') return undefined
+  const dshVersion = asStringSet(record.dshVersion)
   return {
     entryId,
     serverId: asStringSet(record.serverId),
@@ -340,6 +354,7 @@ function deriveClientServerView(value: unknown): ClientServerView | undefined {
     lastError: asStringSet(record.lastError),
     compat: deriveCompatView(record.compat),
     pluginBridge: derivePluginBridgeStatuses(record.pluginBridge),
+    ...(dshVersion !== '' ? { dshVersion } : {}),
   }
 }
 
@@ -412,6 +427,9 @@ export function deriveClientStatusView(body: ClientStatusBody): ClientConnection
     .filter((row): row is ClientServerView => row !== undefined)
   const maxServersRaw = finiteOrUndefined(safe.maxServers)
   const maxServers = maxServersRaw !== undefined && maxServersRaw >= 1 ? maxServersRaw : MAX_PAIRED_SERVERS
+  const dshVersion = typeof safe.dshVersion === 'string' && safe.dshVersion !== '' ? safe.dshVersion : undefined
+  const localDshVersion = typeof safe.localDshVersion === 'string' && safe.localDshVersion !== '' ? safe.localDshVersion : undefined
+  const localPlugins = parseLocalPlugins(safe.localPlugins)
   return {
     state,
     serverUrl: typeof safe.serverUrl === 'string' ? safe.serverUrl : '',
@@ -429,6 +447,9 @@ export function deriveClientStatusView(body: ClientStatusBody): ClientConnection
     servers,
     maxServers,
     limitReached: servers.length >= maxServers,
+    ...(dshVersion !== undefined ? { dshVersion } : {}),
+    ...(localDshVersion !== undefined ? { localDshVersion } : {}),
+    ...(localPlugins !== undefined ? { localPlugins } : {}),
   }
 }
 
@@ -1246,6 +1267,8 @@ export interface SettingsView {
   fields: Record<SettingsFieldName, SettingsFieldView>
   devices: SettingsDeviceView[]
   pairing: SettingsPairingView | null
+  dshVersion?: string
+  localPlugins?: readonly LocalPluginInfo[]
 }
 
 export interface DeriveSettingsOptions {
@@ -1330,6 +1353,8 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
     : typeof gateway?.vapidSubject === 'string' && gateway.vapidSubject !== ''
       ? gateway.vapidSubject
       : configuredVapidSubject
+  const dshVersion = typeof status.dshVersion === 'string' && status.dshVersion !== '' ? status.dshVersion : undefined
+  const localPlugins = parseLocalPlugins(status.localPlugins)
   return {
     available: status.ok === true,
     role: values.role === 'client' ? 'client' : values.role === 'peer' ? 'peer' : 'host',
@@ -1344,6 +1369,8 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
     fields,
     devices,
     pairing,
+    ...(dshVersion !== undefined ? { dshVersion } : {}),
+    ...(localPlugins !== undefined ? { localPlugins } : {}),
   }
 }
 

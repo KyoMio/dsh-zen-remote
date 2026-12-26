@@ -501,6 +501,10 @@ export interface RelayPluginRequest {
   plugin: string
   version: string
   digest: string
+  adapterCompat?: boolean
+  routeTableDigest?: string
+  surfaceDigest?: string
+  backendDigest?: string
   path: string
   query: string
   /** The request method (PB-9); defaults to GET. Must be one the route
@@ -2068,6 +2072,15 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
    * request) — a browser hang-up mid-stream must tear the relay round-trip
    * down, and the server's own route then aborts its loopback in turn.
    */
+  function pluginCompatHeaders(request: RelayPluginRequest): Record<string, string> {
+    return {
+      ...(request.adapterCompat === true ? { 'x-zr-plugin-adapter-compat': '1' } : {}),
+      ...(request.routeTableDigest !== undefined ? { 'x-zr-plugin-route-digest': request.routeTableDigest } : {}),
+      ...(request.surfaceDigest !== undefined ? { 'x-zr-plugin-surface-digest': request.surfaceDigest } : {}),
+      ...(request.backendDigest !== undefined ? { 'x-zr-plugin-backend-digest': request.backendDigest } : {}),
+    }
+  }
+
   async function pluginRequest(request: RelayPluginRequest, signal?: AbortSignal): Promise<Response> {
     const creds = requireCredentials()
     const controller = new AbortController()
@@ -2120,6 +2133,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           'x-zr-plugin': request.plugin,
           'x-zr-plugin-version': request.version,
           'x-zr-plugin-digest': request.digest,
+          ...pluginCompatHeaders(request),
           'x-zr-path': request.path,
           'x-zr-query': request.query,
           // PB-9: the method travels in the HEADER (the wire protocol's
@@ -2213,6 +2227,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           'x-zr-plugin': request.plugin,
           'x-zr-plugin-version': request.version,
           'x-zr-plugin-digest': request.digest,
+          ...pluginCompatHeaders(request),
           'x-zr-path': request.path,
           'x-zr-query': request.query,
         },
