@@ -6,6 +6,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
+import { createCleanupStack, patchGlobals } from './helpers/cleanup.cjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
@@ -2184,7 +2185,7 @@ test('ModalDialog maps closeDisabled to aria-busy="true" while preserving explic
   })
 })
 
-test('installModalBack respects aria-busy on popTopLayer and restores tracking after busy popstate until unlocked', async (t) => {
+function setupModalBackFixture(t, { delayedPopstate = false } = {}) {
   const doc = new FakeDocument()
   const windowListeners = new Map()
   const phoneListeners = new Set()
@@ -2195,9 +2196,16 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
   }
   const entries = [{ state: null }]
   let historyIndex = 0
+  const pendingNavigations = []
   const dispatchPopstate = () => {
     const event = { state: entries[historyIndex].state }
     for (const fn of [...(windowListeners.get('popstate') ?? [])]) fn(event)
+  }
+  const flushPopstate = () => {
+    for (const delta of pendingNavigations.splice(0)) {
+      historyIndex = Math.max(0, Math.min(entries.length - 1, historyIndex + delta))
+      dispatchPopstate()
+    }
   }
   const historyStub = {
     pushState(state) {
@@ -2207,10 +2215,18 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
     },
     back() {
       if (historyIndex === 0) return
+      if (delayedPopstate) {
+        pendingNavigations.push(-1)
+        return
+      }
       historyIndex -= 1
       dispatchPopstate()
     },
     go(delta) {
+      if (delayedPopstate) {
+        pendingNavigations.push(delta)
+        return
+      }
       historyIndex = Math.max(0, Math.min(entries.length - 1, historyIndex + delta))
       dispatchPopstate()
     },
@@ -2218,22 +2234,6 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
 
   let observerCb = null
   let observerOpts = null
-  const prevDoc = globalThis.document
-  const prevWin = globalThis.window
-  const prevHist = globalThis.history
-  const prevLoc = globalThis.location
-  const prevMO = globalThis.MutationObserver
-  const prevKE = globalThis.KeyboardEvent
-
-  t.after(() => {
-    globalThis.document = prevDoc
-    globalThis.window = prevWin
-    globalThis.history = prevHist
-    globalThis.location = prevLoc
-    globalThis.MutationObserver = prevMO
-    globalThis.KeyboardEvent = prevKE
-  })
-
   const modals = new Set()
   doc.querySelectorAll = (sel) => {
     if (sel === '[aria-modal="true"]:not([data-mobile-nav])') {
@@ -2242,31 +2242,34 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
     return []
   }
 
-  globalThis.document = doc
-  globalThis.window = {
-    matchMedia: (q) => (q === '(max-width: 767px)' ? phoneMedia : { matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener(type, fn) {
-      const set = windowListeners.get(type) ?? new Set()
-      set.add(fn)
-      windowListeners.set(type, set)
+  const cleanup = createCleanupStack(t)
+  cleanup.add(patchGlobals({
+    document: doc,
+    window: {
+      matchMedia: (q) => (q === '(max-width: 767px)' ? phoneMedia : { matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener(type, fn) {
+        const set = windowListeners.get(type) ?? new Set()
+        set.add(fn)
+        windowListeners.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        windowListeners.get(type)?.delete(fn)
+      },
     },
-    removeEventListener(type, fn) {
-      windowListeners.get(type)?.delete(fn)
+    history: historyStub,
+    location: { href: 'https://example.test/' },
+    KeyboardEvent: class {
+      constructor(type, init = {}) {
+        this.type = type
+        Object.assign(this, init)
+      }
     },
-  }
-  globalThis.history = historyStub
-  globalThis.location = { href: 'https://example.test/' }
-  globalThis.KeyboardEvent = class {
-    constructor(type, init = {}) {
-      this.type = type
-      Object.assign(this, init)
-    }
-  }
-  globalThis.MutationObserver = class {
-    constructor(cb) { observerCb = cb }
-    observe(_target, opts) { observerOpts = opts }
-    disconnect() { observerCb = null }
-  }
+    MutationObserver: class {
+      constructor(cb) { observerCb = cb }
+      observe(_target, opts) { observerOpts = opts }
+      disconnect() { observerCb = null }
+    },
+  }))
 
   const { loadTs } = loadClientA11yModules()
   const historyMod = loadTs('client/history-nav.ts')
@@ -2276,12 +2279,39 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
   modalBackMod.installModalBack({
     effect(fn) { dispose = fn() },
   })
-  t.after(() => {
+  cleanup.add(() => {
     dispose()
+    if (delayedPopstate) flushPopstate()
     historyMod.resetLayers()
   })
 
-  assert.deepEqual(observerOpts?.attributeFilter, ['aria-modal', 'aria-busy'], 'MutationObserver must watch aria-busy alongside aria-modal')
+  return {
+    doc,
+    modals,
+    windowListeners,
+    phoneListeners,
+    phoneMedia,
+    historyStub,
+    flushPopstate,
+    historyMod,
+    cleanup,
+    dispose: () => dispose(),
+    triggerObserver: () => observerCb?.(),
+    getObserverOpts: () => observerOpts,
+  }
+}
+
+test('installModalBack respects aria-busy on popTopLayer and restores tracking after busy popstate until unlocked', async (t) => {
+  const {
+    doc,
+    modals,
+    historyStub,
+    historyMod,
+    triggerObserver,
+    getObserverOpts,
+  } = setupModalBackFixture(t)
+
+  assert.deepEqual(getObserverOpts()?.attributeFilter, ['aria-modal', 'aria-busy'], 'MutationObserver must watch aria-busy alongside aria-modal')
 
   const modalEl = doc.createElement('div', { role: 'dialog', 'aria-modal': 'true', 'aria-busy': 'true' })
   doc.body.appendChild(modalEl)
@@ -2296,7 +2326,7 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
     }
   })
 
-  observerCb?.()
+  triggerObserver()
   assert.equal(historyMod.layerDepth(), 1)
   assert.equal(historyMod.isTopLayerBusy(), true)
 
@@ -2315,7 +2345,7 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
 
   // Busy clears -> next back gesture closes the modal cleanly.
   modalEl.removeAttribute('aria-busy')
-  observerCb?.()
+  triggerObserver()
   assert.equal(historyMod.isTopLayerBusy(), false)
   assert.equal(historyMod.popTopLayer(), 'popped')
   assert.equal(modalEl.isConnected, false, 'modal closes once aria-busy clears')
@@ -2323,103 +2353,16 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
 })
 
 test('installModalBack silently untracks modals on breakpoint exit (!phone.matches) and disposal under delayed popstate', async (t) => {
-  const doc = new FakeDocument()
-  const windowListeners = new Map()
-  const phoneListeners = new Set()
-  const phoneMedia = {
-    matches: true,
-    addEventListener(_type, fn) { phoneListeners.add(fn) },
-    removeEventListener(_type, fn) { phoneListeners.delete(fn) },
-  }
-  const entries = [{ state: null }]
-  let historyIndex = 0
-  const pendingNavigations = []
-  const flushPopstate = () => {
-    for (const delta of pendingNavigations.splice(0)) {
-      historyIndex = Math.max(0, Math.min(entries.length - 1, historyIndex + delta))
-      const event = { state: entries[historyIndex].state }
-      for (const fn of [...(windowListeners.get('popstate') ?? [])]) fn(event)
-    }
-  }
-  const historyStub = {
-    pushState(state) {
-      entries.length = historyIndex + 1
-      entries.push({ state })
-      historyIndex += 1
-    },
-    back() {
-      if (historyIndex === 0) return
-      pendingNavigations.push(-1)
-    },
-    go(delta) {
-      pendingNavigations.push(delta)
-    },
-  }
-
-  let observerCb = null
-  const prevDoc = globalThis.document
-  const prevWin = globalThis.window
-  const prevHist = globalThis.history
-  const prevLoc = globalThis.location
-  const prevMO = globalThis.MutationObserver
-  const prevKE = globalThis.KeyboardEvent
-
-  t.after(() => {
-    globalThis.document = prevDoc
-    globalThis.window = prevWin
-    globalThis.history = prevHist
-    globalThis.location = prevLoc
-    globalThis.MutationObserver = prevMO
-    globalThis.KeyboardEvent = prevKE
-  })
-
-  const modals = new Set()
-  doc.querySelectorAll = (sel) => {
-    if (sel === '[aria-modal="true"]:not([data-mobile-nav])') {
-      return [...modals].filter((el) => el.isConnected && el.getAttribute('aria-modal') === 'true')
-    }
-    return []
-  }
-
-  globalThis.document = doc
-  globalThis.window = {
-    matchMedia: (q) => (q === '(max-width: 767px)' ? phoneMedia : { matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener(type, fn) {
-      const set = windowListeners.get(type) ?? new Set()
-      set.add(fn)
-      windowListeners.set(type, set)
-    },
-    removeEventListener(type, fn) {
-      windowListeners.get(type)?.delete(fn)
-    },
-  }
-  globalThis.history = historyStub
-  globalThis.location = { href: 'https://example.test/' }
-  globalThis.KeyboardEvent = class {
-    constructor(type, init = {}) {
-      this.type = type
-      Object.assign(this, init)
-    }
-  }
-  globalThis.MutationObserver = class {
-    constructor(cb) { observerCb = cb }
-    observe() {}
-    disconnect() { observerCb = null }
-  }
-
-  const { loadTs } = loadClientA11yModules()
-  const historyMod = loadTs('client/history-nav.ts')
-  const modalBackMod = loadTs('client/effects/modal-back.ts')
-
-  let dispose = () => {}
-  modalBackMod.installModalBack({
-    effect(fn) { dispose = fn() },
-  })
-  t.after(() => {
-    dispose()
-    flushPopstate()
-    historyMod.resetLayers()
-  })
+  const {
+    doc,
+    modals,
+    phoneListeners,
+    phoneMedia,
+    flushPopstate,
+    historyMod,
+    dispose,
+    triggerObserver,
+  } = setupModalBackFixture(t, { delayedPopstate: true })
 
   const modalEl = doc.createElement('div', { role: 'dialog', 'aria-modal': 'true' })
   doc.body.appendChild(modalEl)
@@ -2432,7 +2375,7 @@ test('installModalBack silently untracks modals on breakpoint exit (!phone.match
     modals.delete(modalEl)
   })
 
-  observerCb?.()
+  triggerObserver()
   assert.equal(historyMod.layerDepth(), 1)
 
   // Rotate phone past 767px -> !phone.matches triggers silent untrack; delayed popstate must NOT close modal.
@@ -2455,4 +2398,28 @@ test('installModalBack silently untracks modals on breakpoint exit (!phone.match
   assert.equal(escapeCount, 0, 'effect disposal must not dispatch Escape to open modal')
   assert.equal(modalEl.isConnected, true, 'open modal remains connected on effect disposal')
   assert.equal(historyMod.layerDepth(), 0)
+})
+
+test('installModalBack fixture tears down dispose and resetLayers before restoring globals even while modal is open', async (t) => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window')
+  const {
+    doc,
+    modals,
+    windowListeners,
+    historyMod,
+    cleanup,
+    triggerObserver,
+  } = setupModalBackFixture(t)
+
+  const modalEl = doc.createElement('div', { role: 'dialog', 'aria-modal': 'true' })
+  doc.body.appendChild(modalEl)
+  modals.add(modalEl)
+  triggerObserver()
+  assert.equal(historyMod.layerDepth(), 1)
+  assert.equal(windowListeners.get('popstate')?.size, 1)
+
+  await assert.doesNotReject(() => cleanup.run(), 'LIFO teardown must dispose and resetLayers while history/window are still active')
+  assert.equal(historyMod.layerDepth(), 0)
+  assert.equal(windowListeners.get('popstate')?.size ?? 0, 0, 'resetLayers must remove popstate listener before window is restored')
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, 'window'), hadWindow)
 })
