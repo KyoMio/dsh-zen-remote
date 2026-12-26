@@ -2161,7 +2161,7 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
     "if (pathname === '/pwa/direct/ice')",
     "if (key !== 'iceServers') sanitized[key] = body[key]",
     'function validHostedIceHost',
-    'if (hasTurn && username !== undefined) entry.username = username',
+    'ice-url-utils.cjs',
     'function sanitizeHostedStunServers',
     'HOSTED_STUN_SERVERS = sanitizeHostedStunServers(body.stunServers)',
     "const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'",
@@ -2170,6 +2170,11 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
   ]) {
     assert.ok(gatewaySrc.includes(needle), `lan-gate-server.cjs missing ${needle}`)
   }
+  const iceUrlUtilsSrc = read('pwa', 'ice-url-utils.cjs')
+  assert.ok(
+    iceUrlUtilsSrc.includes('if (hasTurn && username !== undefined) entry.username = username'),
+    'pwa/ice-url-utils.cjs missing TURN-only username guard',
+  )
   assert.ok(!gatewaySrc.includes('hostedObj.iceServers = HOSTED_ICE_SERVERS'), 'pwaBoot must never embed TURN credentials')
   const indexSrc = read('src', 'index.ts')
   for (const needle of [

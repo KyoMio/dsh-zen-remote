@@ -1787,10 +1787,21 @@
     document.head.appendChild(g)
   }
   if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted) {
-    var d = document.createElement('script')
-    d.src = '/pwa/direct-client.js'
-    d.async = true
-    document.head.appendChild(d)
+    var loadDirectClient = function () {
+      var d = document.createElement('script')
+      d.src = '/pwa/direct-client.js'
+      d.async = false
+      document.head.appendChild(d)
+    }
+    if (window.__DSH_ICE_URL_UTILS__) {
+      loadDirectClient()
+    } else {
+      var u = document.createElement('script')
+      u.src = '/pwa/ice-url-utils.js'
+      u.async = false
+      u.onload = loadDirectClient
+      document.head.appendChild(u)
+    }
   }
 
   if (isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {

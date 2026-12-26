@@ -584,7 +584,7 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
     if (u.endsWith('/pwa/app.css')) {
       return new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
     }
-    if (u.includes('/pwa/touch-gestures.js') || u.includes('/pwa/direct-client.js')) {
+    if (u.includes('/pwa/touch-gestures.js') || u.includes('/pwa/ice-url-utils.js') || u.includes('/pwa/direct-client.js')) {
       return new Response('//js', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
     }
     if (u.includes('/plugins/') || u.includes('/assets/')) {
@@ -1520,7 +1520,7 @@ test('sw: non-JS MIME is rejected by plugin caches and PWA_SWR prewarm', async (
         }
       })
     }
-    if (u.endsWith('/pwa/app.css') || u.endsWith('/pwa/touch-gestures.js') || u.endsWith('/pwa/direct-client.js')) {
+    if (u.endsWith('/pwa/app.css') || u.endsWith('/pwa/touch-gestures.js') || u.endsWith('/pwa/ice-url-utils.js') || u.endsWith('/pwa/direct-client.js')) {
       return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
     }
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
@@ -6789,7 +6789,7 @@ test('sw: bounded fetch pools enforce exact concurrency caps for fetchMissingDir
       assert.ok(await runtimeCache.match(ORIGIN + p), p + ' cached by prewarm')
     }
     const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v8')
-    for (const p of ['/pwa/app.css', '/pwa/touch-gestures.js', '/pwa/direct-client.js']) {
+    for (const p of ['/pwa/app.css', '/pwa/touch-gestures.js', '/pwa/ice-url-utils.js', '/pwa/direct-client.js']) {
       assert.ok(await shellCache.match(ORIGIN + p), p + ' SWR path cached by prewarm')
     }
   }

@@ -52,6 +52,7 @@ const SHELL_PATHS = new Set([
 const PWA_SWR_PATHS = new Set([
   '/pwa/app.css',
   '/pwa/touch-gestures.js',
+  '/pwa/ice-url-utils.js',
   '/pwa/direct-client.js'
 ])
 
