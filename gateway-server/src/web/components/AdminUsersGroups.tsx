@@ -361,7 +361,7 @@ function CreateUserModal(props: {
   );
 }
 
-function EditUserModal(props: {
+export function EditUserModal(props: {
   t: TranslateFn;
   client: ConsoleClient;
   groups: UserGroup[];
@@ -443,12 +443,18 @@ function EditUserModal(props: {
 
           {!isSelf && (
             <div className="setting-row">
-              <span id="admin-edit-active-label">{user.active ? t('admin.disable') : t('admin.enable')}</span>
+              <div>
+                <span id="admin-edit-active-label">{t('admin.accountActive')}</span>
+                <p id="admin-edit-active-status" className="field-hint" style={{ margin: '2px 0 0' }}>
+                  {active ? t('admin.activeTag') : t('admin.disabledTag')}
+                </p>
+              </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={active}
                 aria-labelledby="admin-edit-active-label"
+                aria-describedby="admin-edit-active-status"
                 className={active ? 'switch on' : 'switch'}
                 onClick={() => setActive((v) => !v)}
               >

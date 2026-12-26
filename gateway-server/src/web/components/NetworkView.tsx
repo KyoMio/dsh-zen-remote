@@ -18,9 +18,11 @@
 // 弹窗只在组上限真的有限（非管理员）时展示组提示，管理员不再把系统硬上限
 // 64 误标成「当前用户组最多 64 台」。
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
 
 import { LOCALE_STORAGE_KEY, resolveLocale } from '../i18n/locales';
 import { FormField } from './FormField';
+import { FormError, StatusNotice } from './LiveRegion';
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
   buildHeadlessJoinCommand,
@@ -45,8 +47,9 @@ import {
   resolveInviteLinkState,
   summarizeMemberConnections,
   summarizeNetworkPairs,
+  validateNetworkSettingsDraft,
 } from '../format';
-import type { UsageLevel } from '../format';
+import type { NetworkDirectRttError, NetworkMaxPeersError, NetworkNameError, UsageLevel } from '../format';
 import { Modal } from './Modal';
 import { ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { DeviceDetail } from './DeviceDetail';
@@ -94,10 +97,10 @@ export interface NetworkViewProps {
   /** 已知最新插件版本（来自管理员运行态或 Releases）；缺省仅按同网络节点最高版本号比对 */
   latestPluginVersion?: string | null;
   isAdmin?: boolean;
-  onPatchNetwork: (patch: NetworkPatchInput) => Promise<boolean>;
-  onDeleteNetwork: () => Promise<void>;
-  onRotateInviteKey: () => Promise<void>;
-  onGenerateInvite?: () => Promise<void>;
+  onPatchNetwork: (patch: NetworkPatchInput) => Promise<LocaleKey | null | boolean>;
+  onDeleteNetwork: () => Promise<LocaleKey | null | void>;
+  onRotateInviteKey: () => Promise<LocaleKey | null | void>;
+  onGenerateInvite?: () => Promise<LocaleKey | null | void>;
   onMemberAction: (nodeId: string, action: MemberAction) => void;
   onRenameMember?: (nodeId: string, name: string) => void;
   onEditNote?: (nodeId: string, note: string) => void;
@@ -140,6 +143,24 @@ function maskHeadlessCommand(command: string): string {
   return `${command.slice(0, hashIndex)}#••••••••"`;
 }
 
+function formatNameFieldError(error: NetworkNameError | null, t: TranslateFn): string | undefined {
+  if (error === 'empty') return t('network.errorNameRequired');
+  if (error === 'tooLong') return t('network.errorNameTooLong');
+  return undefined;
+}
+
+function formatMaxPeersFieldError(error: NetworkMaxPeersError | null, max: number, t: TranslateFn): string | undefined {
+  if (error === 'invalid' || error === 'belowMin') return t('network.errorMaxPeersRange', { max });
+  if (error === 'aboveCap') return t('network.errorMaxPeersAboveCap', { max });
+  return undefined;
+}
+
+function formatDirectRttFieldError(error: NetworkDirectRttError | null, t: TranslateFn): string | undefined {
+  if (error === 'empty') return t('network.errorDirectRttRequired');
+  if (error === 'invalid' || error === 'outOfRange') return t('network.errorDirectRttRange');
+  return undefined;
+}
+
 interface SettingsModalProps {
   t: TranslateFn;
   network: NetworkSummary;
@@ -149,18 +170,21 @@ interface SettingsModalProps {
   /** 组上限 / 单设备限速展示与 maxPeers 校验边界（GC-9）；缺省维持旧 2..64 行为 */
   quota: UserQuotaSummary | null;
   onClose: () => void;
-  onPatch: (patch: NetworkPatchInput) => Promise<boolean>;
-  onDelete: () => Promise<void>;
-  onRotate: () => Promise<void>;
+  onPatch: (patch: NetworkPatchInput) => Promise<LocaleKey | null | boolean>;
+  onDelete: () => Promise<LocaleKey | null | void>;
+  onRotate: () => Promise<LocaleKey | null | void>;
 }
 
-function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPatch, onDelete, onRotate }: SettingsModalProps) {
+export function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPatch, onDelete, onRotate }: SettingsModalProps) {
   const [baseline] = useState(() => ({ ...network }));
   const [name, setName] = useState(baseline.name);
   const [maxPeersDraft, setMaxPeersDraft] = useState(String(baseline.maxPeers));
   const [rttCapDraft, setRttCapDraft] = useState(String(baseline.peerDirectMaxRttMs));
   const [admissionMode, setAdmissionMode] = useState(baseline.admissionMode);
   const [saving, setSaving] = useState(false);
+  const [actionErrorKey, setActionErrorKey] = useState<LocaleKey | null>(null);
+  const [actionStatusKey, setActionStatusKey] = useState<LocaleKey | null>(null);
+  const [statusSeq, setStatusSeq] = useState(0);
   const inFlight = useRef(false);
   const mounted = useRef(true);
   useEffect(() => {
@@ -178,20 +202,44 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
   const unlimitedPeers = isQuotaUnlimited(quota);
   const groupPeerCap = unlimitedPeers || quota === null ? 64 : quota.maxPeersPerNetwork;
   const grandfathered = quota !== null && !unlimitedPeers && network.maxPeers > groupPeerCap;
+  const effectivePeerCap = Math.min(64, Math.max(groupPeerCap, network.maxPeers, baseline.maxPeers));
+
+  const validation = validateNetworkSettingsDraft(name, maxPeersDraft, rttCapDraft, effectivePeerCap);
+  const nameError = formatNameFieldError(validation.name, t);
+  const maxPeersError = formatMaxPeersFieldError(validation.maxPeers, validation.maxPeersCap, t);
+  const rttCapError = formatDirectRttFieldError(validation.peerDirectMaxRttMs, t);
 
   const patch = buildNetworkSettingsPatch(baseline, {
     name, maxPeers: maxPeersDraft, peerDirectMaxRttMs: rttCapDraft, admissionMode,
-  }, Math.max(groupPeerCap, network.maxPeers));
+  }, effectivePeerCap);
   const close = (): void => {
     if (!busy && !inFlight.current) onClose();
   };
-  const runAction = async (action: () => Promise<boolean | void>, closeOnSuccess = false): Promise<void> => {
+  const runAction = async (
+    action: () => Promise<LocaleKey | null | boolean | void>,
+    options?: { closeOnSuccess?: boolean; successStatusKey?: LocaleKey },
+  ): Promise<void> => {
     if (busy || inFlight.current) return;
     inFlight.current = true;
     setSaving(true);
+    setActionErrorKey(null);
     try {
-      const success = await action();
-      if (mounted.current && closeOnSuccess && success === true) onClose();
+      const result = await action();
+      if (!mounted.current) return;
+      if (typeof result === 'string') {
+        setActionStatusKey(null);
+        setActionErrorKey(result);
+      } else if (options?.closeOnSuccess && (result === true || result === null)) {
+        onClose();
+      } else if (options?.successStatusKey !== undefined && result !== false) {
+        setActionStatusKey(options.successStatusKey);
+        setStatusSeq((seq) => seq + 1);
+      }
+    } catch {
+      if (mounted.current) {
+        setActionStatusKey(null);
+        setActionErrorKey('error.generic');
+      }
     } finally {
       inFlight.current = false;
       if (mounted.current) setSaving(false);
@@ -203,26 +251,33 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
       onClose();
       return;
     }
-    void runAction(() => onPatch(patch), true);
+    void runAction(() => onPatch(patch), { closeOnSuccess: true });
   };
 
   return (
     <Modal title={t('network.settingsTitle')} onClose={close}>
       <div className="modal-body">
-        <div className="field">
-          <label className="field-label" htmlFor="network-settings-name">
-            {t('network.name')}
-          </label>
-          <input
-            id="network-settings-name"
-            className="input"
-            type="text"
-            maxLength={32}
-            value={name}
-            disabled={busy || saving}
-            onChange={(e) => setName(e.target.value)}
-          />
-        </div>
+        <FormField
+          id="network-settings-name"
+          label={t('network.name')}
+          error={nameError}
+          invalid={nameError !== undefined}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input"
+              type="text"
+              maxLength={32}
+              value={name}
+              disabled={busy || saving}
+              onChange={(e) => {
+                setActionErrorKey(null);
+                setName(e.target.value);
+              }}
+            />
+          )}
+        </FormField>
 
         <FormField
           id="network-settings-max-peers"
@@ -232,6 +287,8 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
             unlimitedPeers ? t('account.adminQuotaNote') : null,
             grandfathered ? t('network.grandfatheredPeerCap') : null,
           ]}
+          error={maxPeersError}
+          invalid={maxPeersError !== undefined}
         >
           {(fieldProps) => (
             <input
@@ -239,11 +296,14 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
               className="input input-narrow mono"
               type="number"
               min={2}
-              max={Math.min(64, Math.max(groupPeerCap, network.maxPeers, baseline.maxPeers))}
+              max={effectivePeerCap}
               step={1}
               value={maxPeersDraft}
               disabled={busy || saving}
-              onChange={(e) => setMaxPeersDraft(e.target.value)}
+              onChange={(e) => {
+                setActionErrorKey(null);
+                setMaxPeersDraft(e.target.value);
+              }}
             />
           )}
         </FormField>
@@ -252,6 +312,8 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
           id="network-settings-rtt-cap"
           label={t('network.directRttCap')}
           hint={t('network.directRttCapHint')}
+          error={rttCapError}
+          invalid={rttCapError !== undefined}
         >
           {(fieldProps) => (
             <input
@@ -263,7 +325,10 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
               step={1}
               value={rttCapDraft}
               disabled={busy || saving}
-              onChange={(e) => setRttCapDraft(e.target.value)}
+              onChange={(e) => {
+                setActionErrorKey(null);
+                setRttCapDraft(e.target.value);
+              }}
             />
           )}
         </FormField>
@@ -282,7 +347,10 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
                 name="admission-mode"
                 checked={admissionMode === mode}
                 disabled={busy || saving}
-                onChange={() => setAdmissionMode(mode)}
+                onChange={() => {
+                  setActionErrorKey(null);
+                  setAdmissionMode(mode);
+                }}
               />
               <span>{label}</span>
             </label>
@@ -307,8 +375,9 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
                   if (busy || inFlight.current) return;
                   if (confirmingRotate) {
                     onUi({ confirmTarget: null });
-                    void runAction(onRotate);
+                    void runAction(onRotate, { successStatusKey: 'toast.inviteReset' });
                   } else {
+                    setActionErrorKey(null);
                     onUi({ confirmTarget: 'rotate-key' });
                   }
                 }}
@@ -333,6 +402,7 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
                   onUi({ confirmTarget: null });
                   void runAction(onDelete);
                 } else {
+                  setActionErrorKey(null);
                   onUi({ confirmTarget: 'delete-network' });
                 }
               }}
@@ -341,6 +411,12 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
             </button>
           </div>
         </div>
+
+        <StatusNotice className="form-status-ok" style={{ margin: 0 }} announceSeq={statusSeq}>
+          {actionStatusKey !== null ? t(actionStatusKey) : null}
+        </StatusNotice>
+
+        <FormError>{actionErrorKey !== null ? t(actionErrorKey) : null}</FormError>
 
         <div className="modal-foot">
           <button type="button" className="btn" disabled={busy || saving} onClick={close}>
@@ -371,7 +447,7 @@ export interface NewNetworkModalProps {
    * `(name) => void` 依然兼容（TypeScript 参数双变），未接线时上限与方式
    * 按后端默认落库（普通用户即所在组上限，管理员取系统默认上限）。
    */
-  onCreate: (name: string, details?: NewNetworkInput) => void;
+  onCreate: (name: string, details?: NewNetworkInput) => Promise<LocaleKey | null | void> | void;
   /** 登录态有效配额视图：组上限预填、建网额度与超限阻断都依赖它；缺省退回纯名称创建 */
   quota?: UserQuotaSummary | null;
 }
@@ -388,12 +464,45 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
   // 组件不卸载，输入不会被实时推送冲掉；每次打开重新挂载、按当次配额预填。
   const [maxPeersDraft, setMaxPeersDraft] = useState(() => String(peerCeiling >= 64 ? 8 : peerCeiling));
   const [admissionMode, setAdmissionMode] = useState<AdmissionMode>('both');
+  const [nameTouched, setNameTouched] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitErrorKey, setSubmitErrorKey] = useState<LocaleKey | null>(null);
+  const inFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
-  const name = ui.draftNetworkName.trim();
+  const validation = validateNetworkSettingsDraft(ui.draftNetworkName, maxPeersDraft, '0', peerCeiling);
   const maxPeers = Number(maxPeersDraft);
-  const maxPeersValid = Number.isInteger(maxPeers) && maxPeers >= 2 && maxPeers <= peerCeiling;
-  const valid = name.length >= 1 && name.length <= 32 && maxPeersValid && !quotaReached;
-  const close = (): void => onUi({ dialog: null });
+  const showNameError = validation.name === 'tooLong' || (nameTouched && validation.name !== null);
+  const nameError = showNameError ? formatNameFieldError(validation.name, t) : undefined;
+  const maxPeersError = formatMaxPeersFieldError(validation.maxPeers, validation.maxPeersCap, t);
+  const valid = validation.valid && !quotaReached;
+  const close = (): void => {
+    if (!busy && !inFlight.current) onUi({ dialog: null });
+  };
+
+  const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    setNameTouched(true);
+    if (!valid || busy || inFlight.current) return;
+    inFlight.current = true;
+    setSubmitting(true);
+    setSubmitErrorKey(null);
+    try {
+      const result = await onCreate(ui.draftNetworkName, { maxPeers, admissionMode });
+      if (mounted.current && typeof result === 'string') {
+        setSubmitErrorKey(result);
+      }
+    } catch {
+      if (mounted.current) setSubmitErrorKey('error.generic');
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setSubmitting(false);
+    }
+  };
 
   // 弹窗上方的建网额度（GC-9）：管理员上限标不限
   const quotaSubtitle =
@@ -409,32 +518,41 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
       <form
         className="modal-body"
         onSubmit={(event) => {
-          event.preventDefault();
-          if (valid && !busy) onCreate(ui.draftNetworkName, { maxPeers, admissionMode });
+          void submit(event);
         }}
       >
-        <div className="field">
-          <label className="field-label" htmlFor="new-network-name">
-            {t('network.name')}
-          </label>
-          <input
-            id="new-network-name"
-            className="input"
-            type="text"
-            required
-            maxLength={32}
-            placeholder={t('network.namePlaceholder')}
-            autoFocus
-            value={ui.draftNetworkName}
-            onChange={(e) => onUi({ draftNetworkName: e.target.value })}
-          />
-        </div>
+        <FormField
+          id="new-network-name"
+          label={t('network.name')}
+          error={nameError}
+          invalid={nameError !== undefined}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input"
+              type="text"
+              required
+              maxLength={32}
+              placeholder={t('network.namePlaceholder')}
+              autoFocus
+              value={ui.draftNetworkName}
+              disabled={busy || submitting}
+              onBlur={() => setNameTouched(true)}
+              onChange={(e) => {
+                setNameTouched(true);
+                setSubmitErrorKey(null);
+                onUi({ draftNetworkName: e.target.value });
+              }}
+            />
+          )}
+        </FormField>
         <FormField
           id="new-network-max-peers"
           label={t('network.deviceLimit')}
           hint={!unlimited && quotaView !== null ? t('network.groupPeerCap', { n: peerCeiling }) : undefined}
-          error={!maxPeersValid ? t('error.peerLimitByGroup') : undefined}
-          invalid={!maxPeersValid}
+          error={maxPeersError}
+          invalid={maxPeersError !== undefined}
         >
           {(fieldProps) => (
             <input
@@ -442,10 +560,14 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
               className="input input-narrow mono"
               type="number"
               min={2}
-              max={peerCeiling}
+              max={validation.maxPeersCap}
               step={1}
               value={maxPeersDraft}
-              onChange={(e) => setMaxPeersDraft(e.target.value)}
+              disabled={busy || submitting}
+              onChange={(e) => {
+                setSubmitErrorKey(null);
+                setMaxPeersDraft(e.target.value);
+              }}
             />
           )}
         </FormField>
@@ -462,7 +584,11 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
                 type="radio"
                 name="new-network-admission"
                 checked={admissionMode === mode}
-                onChange={() => setAdmissionMode(mode)}
+                disabled={busy || submitting}
+                onChange={() => {
+                  setSubmitErrorKey(null);
+                  setAdmissionMode(mode);
+                }}
               />
               <span>{label}</span>
             </label>
@@ -477,11 +603,12 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
             </p>
           </>
         )}
+        <FormError>{submitErrorKey !== null ? t(submitErrorKey) : null}</FormError>
         <div className="modal-foot">
-          <button type="button" className="btn" onClick={close}>
+          <button type="button" className="btn" disabled={busy || submitting} onClick={close}>
             {t('common.cancel')}
           </button>
-          <button type="submit" className="btn primary" disabled={!valid || busy}>
+          <button type="submit" className="btn primary" disabled={!valid || busy || submitting}>
             {t('common.create')}
           </button>
         </div>

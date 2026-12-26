@@ -18,6 +18,8 @@ import type { ReactNode } from 'react';
 import { LOCALE_STORAGE_KEY, resolveLocale, translate } from '../i18n/locales';
 import { CloseIcon } from './Icons';
 
+export const MODAL_OPENED_EVENT = 'zen-gateway:modal-opened';
+
 export interface ModalProps {
   title: string;
   /** 可选副标题：标题下的一句说明 */
@@ -52,6 +54,9 @@ export function Modal({ title, subtitle, onClose, children }: ModalProps) {
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialog.showModal();
+    if (typeof document.dispatchEvent === 'function' && typeof Event === 'function') {
+      document.dispatchEvent(new Event(MODAL_OPENED_EVENT));
+    }
     // 子内容带 autoFocus 时 React 已在 commit 阶段聚焦它——contains 为真就不动
     if (!dialog.contains(document.activeElement)) {
       titleRef.current?.focus();

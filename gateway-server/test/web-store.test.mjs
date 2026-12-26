@@ -41,6 +41,7 @@ import {
   memberStatusView,
   missingPluginVersionLabel,
   validNetworkSettingsDraft,
+  validateNetworkSettingsDraft,
   quotaUsageLevel,
   resolveInviteLinkState,
   resolvePairLink,
@@ -237,6 +238,51 @@ describe('console settings and device copy', () => {
       ['Home', '8', '', 8], ['Home', '8', '-1', 8], ['Home', '8', '10001', 8],
       ['Home', '8', 'NaN', 8], ['Home', '8', '0.5', 8],
     ]) assert.equal(validNetworkSettingsDraft(...values), false, JSON.stringify(values));
+  });
+
+  test('validateNetworkSettingsDraft exposes field-level error reasons and clamps cap at 64', () => {
+    assert.deepEqual(validateNetworkSettingsDraft(' Home ', '8', '0', 12), {
+      valid: true,
+      maxPeersCap: 12,
+      name: null,
+      maxPeers: null,
+      peerDirectMaxRttMs: null,
+    });
+    assert.deepEqual(validateNetworkSettingsDraft('   ', '1', '', 100), {
+      valid: false,
+      maxPeersCap: 64,
+      name: 'empty',
+      maxPeers: 'belowMin',
+      peerDirectMaxRttMs: 'empty',
+    });
+    assert.deepEqual(validateNetworkSettingsDraft('x'.repeat(33), '9', '10001', 8), {
+      valid: false,
+      maxPeersCap: 8,
+      name: 'tooLong',
+      maxPeers: 'aboveCap',
+      peerDirectMaxRttMs: 'outOfRange',
+    });
+    assert.deepEqual(validateNetworkSettingsDraft('Home', '2.5', '12.5', 8), {
+      valid: false,
+      maxPeersCap: 8,
+      name: null,
+      maxPeers: 'invalid',
+      peerDirectMaxRttMs: 'invalid',
+    });
+    assert.deepEqual(validateNetworkSettingsDraft('Home', '', '-1', 8), {
+      valid: false,
+      maxPeersCap: 8,
+      name: null,
+      maxPeers: 'invalid',
+      peerDirectMaxRttMs: 'outOfRange',
+    });
+    assert.deepEqual(validateNetworkSettingsDraft('Home', '65', '10000', 100), {
+      valid: false,
+      maxPeersCap: 64,
+      name: null,
+      maxPeers: 'aboveCap',
+      peerDirectMaxRttMs: null,
+    });
   });
 
   for (const locale of ['zh', 'en']) {
