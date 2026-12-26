@@ -21,7 +21,7 @@ function xorMask32(
   const len = src.byteLength
   const mask32 = (m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)) | 0
   let i = 0
-  const alignedEnd = len & ~3
+  const alignedEnd = len - (len % 4)
   while (i < alignedEnd) {
     const val = src[i]! | (src[i + 1]! << 8) | (src[i + 2]! << 16) | (src[i + 3]! << 24)
     const x = val ^ mask32

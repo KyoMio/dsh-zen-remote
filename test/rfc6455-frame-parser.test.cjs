@@ -281,5 +281,5 @@ test('encodeRfc6455Frame: masks high dirty opcode bits, supports Uint8Array offs
     assert.deepEqual(parsed.frame.payload, sample, `pool frame ${i} payload mismatch`)
   }
   assert.equal(q.length, 0)
-  assert.ok(seenMasks.size > 1000, `expected fresh masks across pool refills, got ${seenMasks.size} unique`)
+  assert.ok(seenMasks.size > 1024, `expected > 1024 unique masks across 4096-byte pool refill, got ${seenMasks.size}`)
 })
