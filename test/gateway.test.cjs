@@ -2047,6 +2047,7 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
           this.parentNode = null
         },
         setAttribute(k, v) { this.attributes[k] = String(v) },
+        removeAttribute(k) { delete this.attributes[k] },
         getAttribute(k) { return this.attributes[k] ?? null },
         hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
         addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
@@ -2181,7 +2182,57 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
     }
     const notify = () => { for (const obs of observers) { if (!obs.disconnected) obs.cb() } }
     const tick = () => { for (const iv of intervals) { if (!iv.cleared) iv.fn() } }
-    return { body, home, head, win, navigations, emitSw, notify, tick, findById, observers, intervals, posted, winListeners, docListeners, scriptEl }
+    return { body, root, home, head, win, makeEl, navigations, emitSw, notify, tick, findById, observers, intervals, posted, winListeners, docListeners, scriptEl }
+  }
+
+  const parseBannerCss = (css, media = null, out = []) => {
+    let i = 0
+    while (i < css.length) {
+      while (i < css.length && /\s/.test(css[i])) i++
+      if (i >= css.length) break
+      if (css.startsWith('@media', i)) {
+        const openIdx = css.indexOf('{', i)
+        if (openIdx === -1) break
+        const cond = css.slice(i + 6, openIdx).trim().replace(/\s+/g, ' ')
+        let depth = 1
+        let j = openIdx + 1
+        while (j < css.length && depth > 0) {
+          if (css[j] === '{') depth++
+          else if (css[j] === '}') depth--
+          j++
+        }
+        parseBannerCss(css.slice(openIdx + 1, j - 1), cond, out)
+        i = j
+        continue
+      }
+      const openIdx = css.indexOf('{', i)
+      if (openIdx === -1) break
+      const closeIdx = css.indexOf('}', openIdx + 1)
+      if (closeIdx === -1) break
+      const rawSelector = css.slice(i, openIdx).trim()
+      const decls = css.slice(openIdx + 1, closeIdx).split(';').map((part) => part.trim()).filter(Boolean).map((part) => {
+        const colon = part.indexOf(':')
+        return colon === -1 ? null : { prop: part.slice(0, colon).trim().toLowerCase(), value: part.slice(colon + 1).trim() }
+      }).filter(Boolean)
+      const selectors = rawSelector.split(',').map((s) => s.trim().replace(/\s+/g, ' '))
+      out.push({ media, selectors, decls, order: out.length })
+      i = closeIdx + 1
+    }
+    return out
+  }
+  const effectiveCssDecl = (rules, media, selector, prop) => {
+    let value = null
+    let lastOrder = -1
+    for (const r of rules) {
+      if (r.media !== media || !r.selectors.includes(selector)) continue
+      for (const d of r.decls) {
+        if (d.prop === prop) {
+          value = d.value
+          lastOrder = r.order
+        }
+      }
+    }
+    return { value, lastOrder }
   }
 
   // Chinese active session: banner appears, no reload until Home becomes idle.
@@ -2191,11 +2242,38 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   assert.ok(banner, 'active-session update shows #dsh-zen-update-banner')
   const style = zh.findById(zh.head, 'dsh-zen-update-banner-style')
   assert.ok(style, 'banner injects its stylesheet')
-  assert.match(style.textContent, /@media \(min-width:1024px\)\{#dsh-zen-update-banner\{display:none!important\}\}/, 'banner hidden at desktop width')
-  assert.match(style.textContent, /top:max\(80px,calc\(env\(safe-area-inset-top\) \+ 80px\)\)/, 'banner sits below the 76px mobile conversation header')
-  assert.match(style.textContent, /env\(safe-area-inset-top\)/, 'banner respects the top safe area')
-  assert.match(style.textContent, /prefers-color-scheme:dark/, 'banner carries a dark theme')
-  assert.match(style.textContent, /#dsh-zen-update-banner button\[data-act="dismiss"\]/, 'banner styles the secondary dismiss button')
+  const bannerRules = parseBannerCss(style.textContent)
+  assert.equal(effectiveCssDecl(bannerRules, '(min-width:1024px)', '#dsh-zen-update-banner', 'display').value, 'none!important', 'banner hidden at desktop width')
+  assert.equal(effectiveCssDecl(bannerRules, null, '#dsh-zen-update-banner', 'position').value, 'fixed', 'banner uses fixed positioning')
+  assert.equal(
+    effectiveCssDecl(bannerRules, null, '#dsh-zen-update-banner', 'top').value,
+    'max(80px,calc(env(safe-area-inset-top) + 80px))',
+    'banner effective top sits below the 76px mobile conversation header and respects safe-area-inset-top'
+  )
+  assert.equal(
+    effectiveCssDecl(bannerRules, null, '#dsh-zen-update-banner[data-avoid-conn="1"]', 'top').value,
+    'max(130px,calc(env(safe-area-inset-top) + 130px))',
+    'banner shifts below session-conn-banner when data-avoid-conn is active'
+  )
+  assert.equal(
+    effectiveCssDecl(bannerRules, '(min-width:768px) and (max-width:1023px)', '#dsh-zen-update-banner', 'left').value,
+    'max(58px,calc(env(safe-area-inset-left) + 58px))',
+    'banner clears the 768-1023px sidebar FAB on tablet/landscape viewports'
+  )
+  for (const [media, prefix, expectedBg, expectedColor] of [
+    [null, '', 'rgba(15,17,21,.08)', '#111318'],
+    ['(prefers-color-scheme:dark)', '', 'rgba(255,255,255,.12)', '#f4f5f7'],
+    [null, 'body[data-ds-dark-theme] ', 'rgba(255,255,255,.12)', '#f4f5f7'],
+    [null, 'html[data-ds-theme-source="light"] ', 'rgba(15,17,21,.08)', '#111318'],
+    [null, 'html[data-ds-theme-source="dark"] ', 'rgba(255,255,255,.12)', '#f4f5f7']
+  ]) {
+    const primaryBg = effectiveCssDecl(bannerRules, media, `${prefix}#dsh-zen-update-banner button`, 'background')
+    const dismissBg = effectiveCssDecl(bannerRules, media, `${prefix}#dsh-zen-update-banner button[data-act="dismiss"]`, 'background')
+    const dismissColor = effectiveCssDecl(bannerRules, media, `${prefix}#dsh-zen-update-banner button[data-act="dismiss"]`, 'color')
+    assert.equal(dismissBg.value, expectedBg, `dismiss background set for ${media || prefix || 'default'}`)
+    assert.equal(dismissColor.value, expectedColor, `dismiss color set for ${media || prefix || 'default'}`)
+    assert.ok(dismissBg.lastOrder > primaryBg.lastOrder, `dismiss rule overrides primary button for ${media || prefix || 'default'}`)
+  }
   assert.ok(banner.children.some((c) => c.textContent === '发现新版本'), 'zh title')
   assert.ok(banner.children.some((c) => c.textContent === '刷新'), 'zh refresh action')
   assert.ok(banner.children.some((c) => c.getAttribute('data-act') === 'dismiss' && c.textContent === '稍后'), 'zh dismiss action')
@@ -2458,22 +2536,17 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   assert.strictEqual((throttledVis.winListeners.popstate || []).length, throttledBasePop,
     'popstate listener removed after post-throttle reload')
 
-  // Dismissing ("Later") hides the banner, suppresses the same version, re-shows on a newer version,
-  // and still reloads once when returning to idle Home.
+  // Dismissing ("Later") hides the banner, suppresses the same version, re-shows on any single-field
+  // version change, normalizes same-origin entry URLs, dedupes across SW message types, handles
+  // version bumps while open, and still reloads once when returning to idle Home.
   const dismissVersioned = await buildFixture('zh', false)
-  const v1 = {
+  const baseVer = {
     assets: 'https://d.example/assets/style-v1.css',
     bootSig: 'v1-boot-sig',
-    entry: dismissVersioned.scriptEl.src,
+    entry: 'https://d.example/assets/index-HashV1.js',
     etag: 'W/"v1"'
   }
-  const v2 = {
-    assets: 'https://d.example/assets/style-v2.css',
-    bootSig: 'v2-boot-sig',
-    entry: dismissVersioned.scriptEl.src,
-    etag: 'W/"v2"'
-  }
-  dismissVersioned.emitSw('dsh-pwa-shell-updated', v1)
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', baseVer)
   const v1Banner = dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner')
   assert.ok(v1Banner, 'v1 update shows banner')
   const v1Buttons = v1Banner.children.filter((c) => c.tagName === 'BUTTON')
@@ -2488,21 +2561,85 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   assert.deepStrictEqual(dismissVersioned.navigations, [], 'clicking dismiss does not reload immediately')
   assert.strictEqual(dismissObs.disconnected, false, 'dismiss keeps #root observer running for idle-home reload')
   assert.strictEqual(dismissInterval.cleared, false, 'dismiss keeps polling interval running for idle-home reload')
-  dismissVersioned.emitSw('dsh-pwa-shell-updated', v1)
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', baseVer)
   assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
     'repeat shell-updated for the dismissed version does not re-show the banner')
-  dismissVersioned.emitSw('dsh-pwa-shell-updated', v2)
-  const v2Banner = dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner')
-  assert.ok(v2Banner, 'a newer version resets dismissal and re-shows the banner')
-  v2Banner.children.find((c) => c.getAttribute('data-act') === 'dismiss').listeners.click[0]()
+  // Same-origin relative entry normalizes to the same version key and stays suppressed.
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', Object.assign({}, baseVer, { entry: '/assets/index-HashV1.js' }))
   assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
-    'dismissing v2 hides the banner again')
+    'same-origin relative entry normalizes to the same version key and stays suppressed')
+  // Cross-event repetition (dsh-pwa-entry-changed with the same version) stays suppressed.
+  dismissVersioned.emitSw('dsh-pwa-entry-changed', Object.assign({}, baseVer, { entry: '/assets/index-HashV1.js' }))
+  assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
+    'cross-message dsh-pwa-entry-changed for the dismissed version stays suppressed')
+
+  // Independent single-field mutations: changing ONLY one of assets / bootSig / entry / etag must re-show.
+  let currentVer = Object.assign({}, baseVer)
+  for (const [field, nextVal] of [
+    ['assets', 'https://d.example/assets/style-v2.css'],
+    ['bootSig', 'v2-boot-sig'],
+    ['entry', 'https://d.example/assets/index-HashV2.js'],
+    ['etag', 'W/"v2"']
+  ]) {
+    currentVer = Object.assign({}, currentVer, { [field]: nextVal })
+    dismissVersioned.emitSw('dsh-pwa-shell-updated', currentVer)
+    const nextBanner = dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner')
+    assert.ok(nextBanner, `changing only ${field} resets dismissal and re-shows the banner`)
+    nextBanner.children.find((c) => c.getAttribute('data-act') === 'dismiss').listeners.click[0]()
+    assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
+      `dismissing ${field}-updated version hides the banner again`)
+    dismissVersioned.emitSw('dsh-pwa-entry-changed', currentVer)
+    assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
+      `repeat entry-changed after dismissing ${field}-updated version stays suppressed`)
+  }
+
+  // Newer version arrives while banner is already open; clicking "Later" dismisses the newer version.
+  const openV1 = Object.assign({}, currentVer, { etag: 'W/"open-v1"' })
+  const openV2 = Object.assign({}, currentVer, { etag: 'W/"open-v2"' })
+  const openV3 = Object.assign({}, currentVer, { etag: 'W/"open-v3"' })
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', openV1)
+  const openBanner = dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner')
+  assert.ok(openBanner, 'openV1 shows the banner')
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', openV2)
+  assert.strictEqual(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), openBanner,
+    'openV2 while banner is open keeps the existing banner element mounted')
+  openBanner.children.find((c) => c.getAttribute('data-act') === 'dismiss').listeners.click[0]()
+  assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
+    'dismissing after openV2 arrived hides the banner')
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', openV2)
+  assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
+    'openV2 stays suppressed because dismiss recorded the latest pending version')
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', openV3)
+  const openV3Banner = dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner')
+  assert.ok(openV3Banner, 'openV3 re-shows after openV2 was dismissed')
+  openV3Banner.children.find((c) => c.getAttribute('data-act') === 'dismiss').listeners.click[0]()
+
   dismissVersioned.home.setAttribute('aria-hidden', 'false')
   dismissVersioned.notify()
   assert.deepStrictEqual(dismissVersioned.navigations, ['/?__dsh_pwa_retry=1'],
     'returning to idle Home after dismiss still auto-reloads once')
   assert.strictEqual(dismissObs.disconnected, true, 'post-dismiss idle reload disconnects observer')
   assert.strictEqual(dismissInterval.cleared, true, 'post-dismiss idle reload clears interval')
+
+  // Coexistence with session-conn-banner: shifts below retry bar when visible and restores when cleared.
+  const connCoexist = await buildFixture('zh', false)
+  const connBanner = connCoexist.makeEl('div')
+  connBanner.setAttribute('data-mobile-nav', 'session-conn-banner')
+  connBanner.setAttribute('data-state', 'disconnected')
+  connCoexist.root.appendChild(connBanner)
+  connCoexist.emitSw('dsh-pwa-shell-updated', { etag: 'W/"conn-1"' })
+  const coexistBanner = connCoexist.findById(connCoexist.body, 'dsh-zen-update-banner')
+  assert.ok(coexistBanner, 'update banner still renders alongside session-conn-banner')
+  assert.strictEqual(coexistBanner.getAttribute('data-avoid-conn'), '1',
+    'update banner sets data-avoid-conn="1" when session-conn-banner is already mounted')
+  connBanner.remove()
+  connCoexist.notify()
+  assert.equal(coexistBanner.getAttribute('data-avoid-conn'), null,
+    'update banner clears data-avoid-conn once session-conn-banner unmounts')
+  connCoexist.root.appendChild(connBanner)
+  connCoexist.notify()
+  assert.strictEqual(coexistBanner.getAttribute('data-avoid-conn'), '1',
+    'update banner sets data-avoid-conn="1" when session-conn-banner mounts later')
 
   // Anonymous shell-updated (no version fields) stays suppressed after dismiss until idle Home reload.
   const dismissAnon = await buildFixture('en', false)
