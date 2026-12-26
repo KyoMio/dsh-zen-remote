@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createCleanupStack, patchGlobals } from './helpers/cleanup.cjs'
 
 import {
   REMOTE_HIDDEN_WORKSPACE_ATTR,
@@ -139,21 +140,18 @@ test('installRemoteWorkspaceVisibility stamps inactive sidebar treeitems and upd
   const pickerMenu = body.appendChild(makeElement('div', { role: 'menu' }))
   const pickerRow = pickerMenu.appendChild(makeElement('div', { role: 'menuitem', 'data-row-key': `workspace:zr~${srv}~empty` }))
 
-  const originalDoc = globalThis.document
-  const originalWin = globalThis.window
+  const cleanup = createCleanupStack(t)
   const winListeners = new Map()
-  globalThis.document = {
-    body,
-    querySelectorAll: (sel) => body.querySelectorAll(sel),
-  }
-  globalThis.window = {
-    addEventListener: (ev, fn) => { winListeners.set(ev, fn) },
-    removeEventListener: (ev) => { winListeners.delete(ev) },
-  }
-  t.after(() => {
-    globalThis.document = originalDoc
-    globalThis.window = originalWin
-  })
+  cleanup.add(patchGlobals({
+    document: {
+      body,
+      querySelectorAll: (sel) => body.querySelectorAll(sel),
+    },
+    window: {
+      addEventListener: (ev, fn) => { winListeners.set(ev, fn) },
+      removeEventListener: (ev) => { winListeners.delete(ev) },
+    },
+  }))
 
   let wsSnap = {
     items: [
@@ -189,6 +187,9 @@ test('installRemoteWorkspaceVisibility stamps inactive sidebar treeitems and upd
     },
   }
   const cleanups = []
+  cleanup.add(() => {
+    for (const fn of cleanups) fn()
+  })
   const ctx = {
     get: (name) => services[name],
     effect: (fn) => {
@@ -232,7 +233,8 @@ test('installRemoteWorkspaceVisibility stamps inactive sidebar treeitems and upd
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.equal(nestedParentRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), null)
 
-  for (const fn of cleanups) fn()
+  await cleanup.run()
+  assert.equal(winListeners.size, 0, 'effect cleanup must remove window listener before window is restored')
 })
 
 test('REMOTE_SESSION_CSS hides stamped sidebar workspace rows and locales define settings copy', () => {
@@ -247,49 +249,42 @@ test('REMOTE_SESSION_CSS hides stamped sidebar workspace rows and locales define
 })
 
 test('T9: MutationObserver coalesces burst DOM mutations into a single syncDom per animation frame', async (t) => {
-  const origDoc = globalThis.document
-  const origWin = globalThis.window
-  const origMo = globalThis.MutationObserver
-  const origRaf = globalThis.requestAnimationFrame
-  const origCaf = globalThis.cancelAnimationFrame
+  const cleanup = createCleanupStack(t)
 
   let queryCount = 0
   let moCallback = null
   const rafQueue = []
   let rafId = 0
 
-  globalThis.document = {
-    body: {},
-    querySelectorAll: () => { queryCount += 1; return [] },
-  }
-  globalThis.window = {
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  }
-  globalThis.MutationObserver = class {
-    constructor(cb) { moCallback = cb }
-    observe() {}
-    disconnect() { moCallback = null }
-  }
-  globalThis.requestAnimationFrame = (cb) => {
-    const id = ++rafId
-    rafQueue.push({ id, cb })
-    return id
-  }
-  globalThis.cancelAnimationFrame = (id) => {
-    const idx = rafQueue.findIndex((item) => item.id === id)
-    if (idx >= 0) rafQueue.splice(idx, 1)
-  }
-
-  t.after(() => {
-    globalThis.document = origDoc
-    globalThis.window = origWin
-    globalThis.MutationObserver = origMo
-    globalThis.requestAnimationFrame = origRaf
-    globalThis.cancelAnimationFrame = origCaf
-  })
+  cleanup.add(patchGlobals({
+    document: {
+      body: {},
+      querySelectorAll: () => { queryCount += 1; return [] },
+    },
+    window: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    MutationObserver: class {
+      constructor(cb) { moCallback = cb }
+      observe() {}
+      disconnect() { moCallback = null }
+    },
+    requestAnimationFrame: (cb) => {
+      const id = ++rafId
+      rafQueue.push({ id, cb })
+      return id
+    },
+    cancelAnimationFrame: (id) => {
+      const idx = rafQueue.findIndex((item) => item.id === id)
+      if (idx >= 0) rafQueue.splice(idx, 1)
+    },
+  }))
 
   const cleanups = []
+  cleanup.add(() => {
+    for (const stop of cleanups) stop()
+  })
   const ctx = {
     get: (name) => {
       if (name === 'workspaces') return { list: { getSnapshot: () => ({ items: [], archivedSessionIds: [] }), subscribe: () => () => {} } }
@@ -326,8 +321,9 @@ test('pinned remote workspace stays visible with only a blank session while unpi
   const srv = 'feedface'
   const pinnedWsId = `zr~${srv}~created-ws`
   const defaultWsId = `zr~${srv}~default-workspace`
+  const cleanup = createCleanupStack(t)
   clearPinnedVisibleRemoteWorkspaces()
-  t.after(() => clearPinnedVisibleRemoteWorkspaces())
+  cleanup.add(() => clearPinnedVisibleRemoteWorkspaces())
 
   const body = makeElement('body')
   const tree = body.appendChild(makeElement('div', { role: 'tree' }))
@@ -336,14 +332,14 @@ test('pinned remote workspace stays visible with only a blank session while unpi
   const defaultSection = tree.appendChild(makeElement('div'))
   const defaultRow = defaultSection.appendChild(makeElement('div', { role: 'treeitem', 'data-row-key': `workspace:${defaultWsId}` }))
 
-  const originalDoc = globalThis.document
-  const originalWin = globalThis.window
-  globalThis.document = { body, querySelectorAll: (sel) => body.querySelectorAll(sel) }
-  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} }
-  t.after(() => {
-    globalThis.document = originalDoc
-    globalThis.window = originalWin
-  })
+  const winListeners = new Map()
+  cleanup.add(patchGlobals({
+    document: { body, querySelectorAll: (sel) => body.querySelectorAll(sel) },
+    window: {
+      addEventListener: (ev, fn) => { winListeners.set(ev, fn) },
+      removeEventListener: (ev) => { winListeners.delete(ev) },
+    },
+  }))
 
   const wsSnap = {
     items: [
@@ -372,7 +368,7 @@ test('pinned remote workspace stays visible with only a blank session while unpi
       if (typeof stop === 'function') cleanups.push(stop)
     },
   }
-  t.after(() => {
+  cleanup.add(() => {
     for (const stop of cleanups) stop()
   })
 
@@ -391,4 +387,8 @@ test('pinned remote workspace stays visible with only a blank session while unpi
 
   unpinVisibleRemoteWorkspace(pinnedWsId)
   assert.equal(pinnedRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), '1', 'unpinning restores hide behavior')
+
+  assert.equal(winListeners.size, 1)
+  await cleanup.run()
+  assert.equal(winListeners.size, 0, 'LIFO cleanup must remove window listener before restoring globals')
 })

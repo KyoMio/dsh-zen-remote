@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createCleanupStack, patchGlobals } from './helpers/cleanup.cjs'
 
 import {
   REMOTE_WS_SECTION_COLLAPSED_KEY,
@@ -719,11 +720,6 @@ class FakeDocument {
 }
 
 function setupEnvironment(t) {
-  const original = {
-    document: globalThis.document,
-    window: globalThis.window,
-    MutationObserver: globalThis.MutationObserver,
-  }
   const doc = new FakeDocument()
   doc.documentElement.setAttribute('lang', 'zh-CN')
   const winListeners = new Map()
@@ -815,17 +811,16 @@ function setupEnvironment(t) {
       })
     }
   }
-  globalThis.document = doc
-  globalThis.window = windowObj
-  globalThis.MutationObserver = FakeMutationObserver
-  t.after(() => {
-    globalThis.document = original.document
-    globalThis.window = original.window
-    globalThis.MutationObserver = original.MutationObserver
-  })
+  const cleanup = createCleanupStack(t)
+  cleanup.add(patchGlobals({
+    document: doc,
+    window: windowObj,
+    MutationObserver: FakeMutationObserver,
+  }))
   return {
     doc,
     winListeners,
+    cleanup,
     activeObservers: () => doc.observers.filter((observer) => observer.observed),
   }
 }
@@ -1029,7 +1024,7 @@ async function installAnimationSidebar(t, env, fixture, overrides = {}) {
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1085,7 +1080,7 @@ test('desktop client role decorates remote workspace rows, header and session ti
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
 
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
@@ -1232,7 +1227,7 @@ test('remote workspace status indicators render only a dot for online, offline, 
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1293,7 +1288,7 @@ test('React re-renders do not break titles or duplicate decorations', async (t) 
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'peer',
     statusStore,
@@ -1363,7 +1358,7 @@ test('M27: desktop shell is active at any width; browser below 1024px (tablet dr
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => role,
     statusStore,
@@ -1450,13 +1445,12 @@ test('M27: default desktop shell marker activates narrow Electron windows withou
   }))
   const sessList = makeList(() => ({ byId: {} }))
   const statusStore = makeStatusStore(makeView())
-  globalThis.dshDesktop = {}
-  t.after(() => { delete globalThis.dshDesktop })
+  env.cleanup.add(patchGlobals({ dshDesktop: {} }))
   const { ctx, cleanups } = makeCtx({
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1517,7 +1511,7 @@ test('M28: multi-server status payload missing a server entry marks it unknown i
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1572,7 +1566,7 @@ test('M29: removing one whole remote subtree releases its title-restore referenc
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1620,7 +1614,7 @@ test('M29: a remote row reused as a local row drops its pill/state/timestamp res
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1682,7 +1676,7 @@ test('no remote rows is a strict no-op and decorations appear when remote rows a
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1743,7 +1737,7 @@ test('M30: observer mounts on a minimal mount point then narrows to the sidebar 
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1839,7 +1833,7 @@ test('M30: burst mutations coalesce into one sync and self-triggered writes do n
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1908,7 +1902,7 @@ test('M30: with no remote workspaces and no residue, store updates short-circuit
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -1971,7 +1965,7 @@ test('session rows never gain injected timestamps across periodic ticks or unmou
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -2008,7 +2002,7 @@ test('header disappears when no visible remote workspace remains and returns whe
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'peer',
     statusStore,
@@ -2393,7 +2387,7 @@ test('M29: last remote row removed, reused off-tree as local, and reinserted lea
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -2480,7 +2474,7 @@ test('M30: wholesale sidebar container replacement recovers observer and decorat
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -2633,7 +2627,7 @@ test('M30: simultaneous remote-row and sidebar-container removal with an unrelat
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -2782,7 +2776,7 @@ test('M29: a pure local workspace tree before the remote sidebar tree does not c
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -2862,7 +2856,7 @@ test('M30: empty tree staged mount with a local row reused as remote workspace i
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -2948,7 +2942,7 @@ test('M29/M30: same-batch row key reuse moves remote ownership from tree A to tr
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3066,7 +3060,7 @@ test('M29/M30: switching trees drains pending removal records before disconnecti
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3192,7 +3186,7 @@ test('M29/M30: tracked detached rows are cleaned when an observer lacks takeReco
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3253,7 +3247,7 @@ test('M29/M30: removing the old sidebar tree with a pending row removal restores
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3319,7 +3313,7 @@ test('M29/M30: detaching a decorated tree restores tracked titles even without t
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3372,7 +3366,7 @@ test('M29/M30: a detached title span keeps its raw title and loses its marker wi
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3434,7 +3428,7 @@ test('M29/M30: a detached title span keeps its raw title and loses its marker wi
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3495,7 +3489,7 @@ test('M29/M30: detached cleanup preserves host-modified title text and strips it
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3549,7 +3543,7 @@ test('M29/M30: removing one title span without takeRecords restores it while ano
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3606,7 +3600,7 @@ test('M29/M30 F09: host-rewritten title keeps its text and loses its marker with
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3669,7 +3663,7 @@ test('M29/M30 F09: a clean title host with no titleRestores entry still loses it
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
     statusStore,
@@ -3741,7 +3735,7 @@ test('meta pill + status dot mount directly after the title slot and keep native
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
 
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
@@ -3806,7 +3800,7 @@ test('fallback meta placement still stays before trailing native action buttons 
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
 
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
@@ -3943,7 +3937,7 @@ test('desktop remote header collapses/expands remote sections, persists state, s
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
 
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
@@ -4060,7 +4054,7 @@ test('desktop local header ignores ungrouped workspace: bucket, tracks dynamic l
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
 
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
@@ -4116,7 +4110,7 @@ test('desktop local header drops when all remote rows are hidden and moves HEADE
     workspaces: { list: wsList },
     sessions: { list: sessList },
   })
-  t.after(() => { for (const stop of cleanups) stop() })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
 
   installRemoteWorkspaceSidebar(ctx, {
     probeRole: async () => 'client',
@@ -4141,4 +4135,32 @@ test('desktop local header drops when all remote rows are hidden and moves HEADE
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
   assert.equal(env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`).length, 0)
   assert.equal(env.doc.querySelectorAll(`[${WS_COLLAPSED_ATTR}]`).length, 0)
+})
+
+test('setupEnvironment LIFO cleanup removes window listener before restoring globals', async (t) => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window')
+  const env = setupEnvironment(t)
+  makeSidebarFixture(env.doc)
+  const wsList = makeList(() => ({ items: [] }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  env.cleanup.add(() => { for (const stop of cleanups) stop() })
+
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+  assert.equal(env.winListeners.size, 1)
+
+  await env.cleanup.run()
+  assert.equal(env.winListeners.size, 0, 'effect cleanup must remove CLIENT_CONFIG_CHANGED_EVENT listener before window is restored')
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, 'window'), hadWindow)
 })
