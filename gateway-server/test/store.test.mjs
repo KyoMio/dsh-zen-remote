@@ -3144,25 +3144,92 @@ describe('buildSyntheticDefaultGroup and resolveEffectiveGroupFromMap', () => {
         assert.equal(executedSql.length, 1);
         assert.equal((executedSql[0].match(/\busers\b/g) ?? []).length, 1);
 
-        // Chunking > 500 IDs (520 unique IDs -> 2 queries)
+        // Chunking > 500 IDs: place real networks at 500th (index 499, chunk 1) and 501st (index 500, chunk 2)
+        store.db.prepare = origPrepare;
+        const chunk2Group = await store.createUserGroup({
+          code: 'batch_chunk2',
+          name: 'Batch Chunk 2',
+          maxNetworks: 10,
+          maxPeersPerNetwork: 8,
+          relayRateKbps: 3072,
+          monthlyRelayQuotaBytes: 333_333,
+        });
+        const chunk2User = await store.createUser({
+          email: 'batch-chunk2@local',
+          passwordHash: 'h',
+          role: 'user',
+          groupId: chunk2Group.id,
+        });
+        const netAt500 = await store.createNetwork({ ownerId: admin.id, name: 'net-pos-500', admissionMode: 'key', maxPeers: 4 });
+        const netAt501 = await store.createNetwork({ ownerId: chunk2User.id, name: 'net-pos-501', admissionMode: 'key', maxPeers: 4 });
+        const ids520 = [...fiftyNetIds.slice(0, 49)];
+        for (let i = 0; i < 450; i += 1) ids520.push(`ghost${String(i).padStart(11, '0')}`);
+        ids520.push(netAt500.id); // index 499 (500th ID, end of chunk 1)
+        ids520.push(netAt501.id); // index 500 (501st ID, start of chunk 2)
+        for (let i = 0; i < 19; i += 1) ids520.push(`tail${String(i).padStart(12, '0')}`);
+        assert.equal(ids520.length, 520);
+
+        store.db.prepare = (sql) => {
+          executedSql.push(sql);
+          return origPrepare(sql);
+        };
         executedSql.length = 0;
-        const ids520 = [...fiftyNetIds];
-        for (let i = 0; i < 470; i += 1) ids520.push(`ghost${String(i).padStart(11, '0')}`);
         const rates520 = await store.resolveNetworkRelayRates(ids520, T0);
-        assert.equal(rates520.size, 50);
+        assert.equal(rates520.size, 51);
         assert.equal(executedSql.length, 2);
+        assert.equal(rates520.get(netAt500.id), 2048);
+        assert.equal(rates520.get(netAt501.id), 3072);
+
+        executedSql.length = 0;
+        const quotas520 = await store.resolveNetworkOwnerQuotas(ids520, T0);
+        assert.equal(quotas520.size, 51);
+        assert.equal(executedSql.length, 2);
+        assert.equal(quotas520.get(netAt500.id)?.ownerId, admin.id);
+        assert.equal(quotas520.get(netAt500.id)?.relayRateKbps, 2048);
+        assert.equal(quotas520.get(netAt500.id)?.monthlyRelayQuotaBytes, 123_456);
+        assert.equal(quotas520.get(netAt501.id)?.ownerId, chunk2User.id);
+        assert.equal(quotas520.get(netAt501.id)?.relayRateKbps, 3072);
+        assert.equal(quotas520.get(netAt501.id)?.monthlyRelayQuotaBytes, 333_333);
       } finally {
         store.db.prepare = origPrepare;
       }
 
-      // Corrupted DB fallback 1: is_default = 0 on all groups -> falls back to grp_default
-      store.db.prepare('UPDATE user_groups SET is_default = 0').run();
-      assert.equal((await store.resolveNetworkRelayRates([missingNet.id], T0)).get(missingNet.id), 640);
-      assert.equal((await store.resolveNetworkOwnerQuotas([missingNet.id], T0)).get(missingNet.id)?.relayRateKbps, 640);
+      // Fallback priority chain with distinct rates and monthly quotas at every layer:
+      // 1) Active is_default=1 group (non-grp_default): rate 1111, quota 111_000
+      const customDefault = await store.createUserGroup({
+        code: 'batch_custom_def',
+        name: 'Batch Custom Default',
+        maxNetworks: 10,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 1111,
+        monthlyRelayQuotaBytes: 111_000,
+      });
+      await store.updateUserGroup(customDefault.id, { isDefault: true });
+      // 2) grp_default (is_default=0): rate 2222, quota 222_000 (distinct from both active default and synthetic settings)
+      store.db
+        .prepare("UPDATE user_groups SET relay_rate_kbps = 2222, monthly_relay_quota_bytes = 222000 WHERE id = 'grp_default'")
+        .run();
+      // 3) Synthetic default from system_settings: rate 640, quota null
+      store.db.prepare("UPDATE system_settings SET value = '640' WHERE key = 'relay_rate_kbps'").run();
 
-      // Corrupted DB fallback 2: user_groups empty -> falls back to buildSyntheticDefaultGroup(settings)
+      // Layer 1: active is_default=1 wins over grp_default and synthetic
+      assert.equal((await store.resolveNetworkRelayRates([missingNet.id], T0)).get(missingNet.id), 1111);
+      const activeDefQuota = (await store.resolveNetworkOwnerQuotas([missingNet.id], T0)).get(missingNet.id);
+      assert.equal(activeDefQuota?.relayRateKbps, 1111);
+      assert.equal(activeDefQuota?.monthlyRelayQuotaBytes, 111_000);
+
+      // Layer 2: is_default = 0 on all groups -> falls back to grp_default (NOT synthetic)
+      store.db.prepare('UPDATE user_groups SET is_default = 0').run();
+      assert.equal((await store.resolveNetworkRelayRates([missingNet.id], T0)).get(missingNet.id), 2222);
+      const grpDefQuota = (await store.resolveNetworkOwnerQuotas([missingNet.id], T0)).get(missingNet.id);
+      assert.equal(grpDefQuota?.relayRateKbps, 2222);
+      assert.equal(grpDefQuota?.monthlyRelayQuotaBytes, 222_000);
+
+      // Layer 3: user_groups empty -> falls back to buildSyntheticDefaultGroup(settings)
       store.db.prepare('DELETE FROM user_groups').run();
       const synthetic = buildSyntheticDefaultGroup(await store.getSettings());
+      assert.notEqual(synthetic.relayRateKbps, 2222);
+      assert.notEqual(synthetic.monthlyRelayQuotaBytes, 222_000);
       assert.equal((await store.resolveNetworkRelayRates([missingNet.id], T0)).get(missingNet.id), synthetic.relayRateKbps);
       const synthQuota = (await store.resolveNetworkOwnerQuotas([missingNet.id], T0)).get(missingNet.id);
       assert.equal(synthQuota?.relayRateKbps, synthetic.relayRateKbps);

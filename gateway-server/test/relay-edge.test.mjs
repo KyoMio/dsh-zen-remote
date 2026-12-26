@@ -442,3 +442,134 @@ test('relay-control heartbeat executes 1 SQL query for 50 active networks withou
     await closing;
   }
 });
+
+test('relay-control heartbeat isolates partial SQLite chunk failure and returns 503 on total batch failure across 501 networks', { timeout: 15000 }, async (t) => {
+  const { store, owner } = await setup(t, 'edge-hb-partial');
+  const relayId = 'edge-partial';
+  const credential = randomBytes(32).toString('base64url');
+  const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey);
+  const proGroup = await store.createUserGroup({
+    code: 'hb_partial_pro',
+    name: 'HB Partial Pro',
+    maxNetworks: 100,
+    maxPeersPerNetwork: 8,
+    relayRateKbps: 2048,
+    monthlyRelayQuotaBytes: 1_000_000,
+  });
+  const owners = [];
+  for (let u = 0; u < 6; u += 1) {
+    owners.push(await store.createUser({
+      email: `hb-partial-${u}@local`,
+      passwordHash: 'h',
+      role: 'user',
+      groupId: proGroup.id,
+    }));
+  }
+
+  const netIds = [];
+  for (let i = 0; i < 501; i += 1) {
+    const netOwner = owners[Math.floor(i / 100)];
+    const net = await store.createNetwork({
+      ownerId: netOwner.id,
+      name: `hb-pnet-${i}`,
+      admissionMode: 'key',
+      maxPeers: 4,
+    });
+    netIds.push(net.id);
+  }
+  const authority = new RelayAuthority(
+    signer,
+    [{ relayId, origin: 'http://127.0.0.1:9989', credential }],
+    new Set(netIds),
+    () => {},
+  );
+  for (const netId of netIds) {
+    const identity = generatePeerIdentity();
+    authority.register({ networkId: netId, nodeId: identity.nodeId, publicKeyHex: identity.publicKeyHex });
+  }
+  const server = createGatewayApiServer({
+    store,
+    masterKey: randomBytes(32),
+    relayAuthority: authority,
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const postHeartbeat = () => fetch(`${origin}/api/v1/relay-control/${relayId}/heartbeat`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ draining: false, live: [] }),
+    });
+    const expectedRate = authority.rateShare(2048);
+    assert.ok(expectedRate > 0);
+
+    // Warm up settings cache
+    assert.equal((await postHeartbeat()).status, 200);
+
+    const origPrepare = store.db.prepare.bind(store.db);
+
+    // Case 1: Chunk 2 permanent failure -> HTTP 200 preserving 500 healthy networks, isolating only net 501 to 0
+    store.db.prepare = (sql) => {
+      const stmt = origPrepare(sql);
+      const origAll = stmt.all.bind(stmt);
+      stmt.all = (...args) => {
+        if (args.includes(netIds[500])) throw new Error('injected chunk 2 failure');
+        return origAll(...args);
+      };
+      return stmt;
+    };
+    try {
+      const partialRes = await postHeartbeat();
+      assert.equal(partialRes.status, 200);
+      const partialBody = await partialRes.json();
+      for (let i = 0; i < 500; i += 1) {
+        assert.equal(partialBody.data.rates[netIds[i]], expectedRate, `chunk 1 network ${i} must not be zeroed`);
+      }
+      assert.equal(partialBody.data.rates[netIds[500]], 0, 'failed chunk 2 network degrades to 0 in isolation');
+    } finally {
+      store.db.prepare = origPrepare;
+    }
+
+    // Case 2: Chunk 2 transient 1-time failure -> bounded retry recovers all 501 networks
+    let failedOnce = false;
+    store.db.prepare = (sql) => {
+      const stmt = origPrepare(sql);
+      const origAll = stmt.all.bind(stmt);
+      stmt.all = (...args) => {
+        if (args.includes(netIds[500]) && !failedOnce) {
+          failedOnce = true;
+          throw new Error('transient chunk 2 error');
+        }
+        return origAll(...args);
+      };
+      return stmt;
+    };
+    try {
+      const recoveredRes = await postHeartbeat();
+      assert.equal(recoveredRes.status, 200);
+      const recoveredBody = await recoveredRes.json();
+      assert.equal(failedOnce, true);
+      for (const netId of netIds) {
+        assert.equal(recoveredBody.data.rates[netId], expectedRate);
+      }
+    } finally {
+      store.db.prepare = origPrepare;
+    }
+
+    // Case 3: Total batch failure (all chunks fail) -> HTTP 503 instead of HTTP 200 with all 501 rates zeroed
+    store.db.prepare = () => {
+      throw new Error('total sqlite outage');
+    };
+    try {
+      const failedRes = await postHeartbeat();
+      assert.equal(failedRes.status, 503, 'total batch failure must return 503 so relay-edge preserves last-known rates');
+    } finally {
+      store.db.prepare = origPrepare;
+    }
+  } finally {
+    const closing = new Promise((resolve) => server.close(resolve));
+    server.closeAllConnections?.();
+    await closing;
+  }
+});

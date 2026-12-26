@@ -503,8 +503,12 @@ export function registerStoreContractSuite(label, createFixture, options) {
       });
 
       const expiresIso = '2026-11-10T00:00:00.000Z';
+      const octEnd = Date.parse('2026-10-31T23:59:59.999Z');
       const beforeExpiry = Date.parse('2026-11-09T23:59:59.000Z');
+      const atExactExpiry = Date.parse(expiresIso);
       const afterExpiry = Date.parse('2026-11-10T00:00:01.000Z');
+      const decStart = Date.parse('2026-12-01T00:00:00.000Z');
+      const janEmpty = Date.parse('2027-01-15T00:00:00.000Z');
 
       const admin = await store.createUser({
         email: 'batch-admin@contract.test',
@@ -530,7 +534,7 @@ export function registerStoreContractSuite(label, createFixture, options) {
       const paidNet = await store.createNetwork({ ownerId: paidUser.id, name: 'Paid Net', admissionMode: 'key', maxPeers: 4 });
       const vipNet = await store.createNetwork({ ownerId: vipUser.id, name: 'VIP Net', admissionMode: 'key', maxPeers: 4 });
 
-      // Record monthly relay usage in 2026-11 for paidUser via member telemetry
+      // Record distinct monthly relay usage in adjacent UTC months for paidUser
       await store.upsertMemberJoinAttempt({
         networkId: paidNet.id,
         nodeId: 'b0000001',
@@ -541,8 +545,20 @@ export function registerStoreContractSuite(label, createFixture, options) {
         {
           networkId: paidNet.id,
           nodeId: 'b0000001',
+          relayBytesDelta: 7_777,
+          lastSeenAt: '2026-10-31T23:59:59.999Z',
+        },
+        {
+          networkId: paidNet.id,
+          nodeId: 'b0000001',
           relayBytesDelta: 12_345,
           lastSeenAt: '2026-11-09T12:00:00.000Z',
+        },
+        {
+          networkId: paidNet.id,
+          nodeId: 'b0000001',
+          relayBytesDelta: 99_999,
+          lastSeenAt: '2026-12-01T00:00:00.000Z',
         },
       ]);
 
@@ -595,6 +611,21 @@ export function registerStoreContractSuite(label, createFixture, options) {
         isExpiredFallback: false,
       });
 
+      // Exact expiry boundary (expiresAt === nowMs): must already fall back to default group
+      const ratesAtExactExpiry = await store.resolveNetworkRelayRates(queryIds, atExactExpiry);
+      const quotasAtExactExpiry = await store.resolveNetworkOwnerQuotas(queryIds, atExactExpiry);
+      assert.equal(ratesAtExactExpiry.get(paidNet.id), 512);
+      assert.deepEqual(quotasAtExactExpiry.get(paidNet.id), {
+        ownerId: paidUser.id,
+        isAdmin: false,
+        relayRateKbps: 512,
+        monthlyRelayQuotaBytes: 50_000,
+        dbUsedBytes: 12_345,
+        yearMonth: '2026-11',
+        groupExpiresAt: expiresIso,
+        isExpiredFallback: true,
+      });
+
       // After expiry: paidUser falls back to active default group with isExpiredFallback=true
       const ratesAfter = await store.resolveNetworkRelayRates(queryIds, afterExpiry);
       const quotasAfter = await store.resolveNetworkOwnerQuotas(queryIds, afterExpiry);
@@ -610,18 +641,33 @@ export function registerStoreContractSuite(label, createFixture, options) {
         isExpiredFallback: true,
       });
 
-      // Exact parity with resolveNetworkEffectiveQuota
-      for (const netId of [adminNet.id, paidNet.id, vipNet.id]) {
-        const single = await store.resolveNetworkEffectiveQuota(netId, afterExpiry);
-        const batch = quotasAfter.get(netId);
-        assert.ok(batch);
-        assert.equal(batch.relayRateKbps, single.group.relayRateKbps);
-        assert.equal(batch.monthlyRelayQuotaBytes, single.group.monthlyRelayQuotaBytes);
-        assert.equal(batch.dbUsedBytes, single.monthlyRelayUsedBytes);
-        assert.equal(batch.yearMonth, single.yearMonth);
-        assert.equal(batch.groupExpiresAt, single.groupExpiresAt);
-        assert.equal(batch.isExpiredFallback, single.isExpiredFallback);
-        assert.equal(ratesAfter.get(netId), single.group.relayRateKbps);
+      // Adjacent UTC months (month end, next month midnight, zero-usage month) + exact parity with single query
+      const monthCases = [
+        { atMs: octEnd, expectedMonth: '2026-10', expectedPaidUsed: 7_777, expectedExpired: false },
+        { atMs: beforeExpiry, expectedMonth: '2026-11', expectedPaidUsed: 12_345, expectedExpired: false },
+        { atMs: atExactExpiry, expectedMonth: '2026-11', expectedPaidUsed: 12_345, expectedExpired: true },
+        { atMs: afterExpiry, expectedMonth: '2026-11', expectedPaidUsed: 12_345, expectedExpired: true },
+        { atMs: decStart, expectedMonth: '2026-12', expectedPaidUsed: 99_999, expectedExpired: true },
+        { atMs: janEmpty, expectedMonth: '2027-01', expectedPaidUsed: 0, expectedExpired: true },
+      ];
+      for (const tc of monthCases) {
+        const ratesAt = await store.resolveNetworkRelayRates(queryIds, tc.atMs);
+        const quotasAt = await store.resolveNetworkOwnerQuotas(queryIds, tc.atMs);
+        assert.equal(quotasAt.get(paidNet.id)?.yearMonth, tc.expectedMonth);
+        assert.equal(quotasAt.get(paidNet.id)?.dbUsedBytes, tc.expectedPaidUsed);
+        assert.equal(quotasAt.get(paidNet.id)?.isExpiredFallback, tc.expectedExpired);
+        for (const netId of [adminNet.id, paidNet.id, vipNet.id]) {
+          const single = await store.resolveNetworkEffectiveQuota(netId, tc.atMs);
+          const batch = quotasAt.get(netId);
+          assert.ok(batch);
+          assert.equal(batch.relayRateKbps, single.group.relayRateKbps);
+          assert.equal(batch.monthlyRelayQuotaBytes, single.group.monthlyRelayQuotaBytes);
+          assert.equal(batch.dbUsedBytes, single.monthlyRelayUsedBytes);
+          assert.equal(batch.yearMonth, single.yearMonth);
+          assert.equal(batch.groupExpiresAt, single.groupExpiresAt);
+          assert.equal(batch.isExpiredFallback, single.isExpiredFallback);
+          assert.equal(ratesAt.get(netId), single.group.relayRateKbps);
+        }
       }
 
       // Switching active default group to a non-grp_default group is honored on expired fallback

@@ -39,7 +39,7 @@ export function buildRelayControlRoutes(authority: RelayAuthority, onNat?: (reco
       try {
         resolvedRates = networkIds.length > 0 ? await ctx.store.resolveNetworkRelayRates(networkIds) : new Map();
       } catch {
-        resolvedRates = new Map();
+        throw new ApiError(503, 'RELAY_RATE_UNAVAILABLE', 'failed to resolve relay rates');
       }
       const rates: Record<string, number> = {};
       for (const id of networkIds) {

@@ -923,12 +923,12 @@ export class SqliteStore implements GatewayStore {
     if (uniqueIds.length === 0) return rates;
     const at = nowMs ?? Date.now();
     let syntheticDefault: UserGroupRecord | undefined;
+    let succeededChunks = 0;
+    let lastChunkError: unknown;
     for (let offset = 0; offset < uniqueIds.length; offset += SQLITE_IN_CHUNK_SIZE) {
       const chunk = uniqueIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(', ');
-      const rows = this.db
-        .prepare(
-          `SELECT
+      const sql = `SELECT
              n.id AS network_id,
              u.group_expires_at AS group_expires_at,
              ug.relay_rate_kbps AS assigned_rate_kbps,
@@ -943,9 +943,23 @@ export class SqliteStore implements GatewayStore {
              ORDER BY is_default DESC
              LIMIT 1
            ) dg ON 1 = 1
-           WHERE n.id IN (${placeholders})`,
-        )
-        .all(DEFAULT_GROUP_ID, ...chunk) as Row[];
+           WHERE n.id IN (${placeholders})`;
+      let rows: Row[] | undefined;
+      let chunkError: unknown;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          rows = this.db.prepare(sql).all(DEFAULT_GROUP_ID, ...chunk) as Row[];
+          chunkError = undefined;
+          break;
+        } catch (err) {
+          chunkError = err;
+        }
+      }
+      if (rows === undefined) {
+        lastChunkError = chunkError;
+        continue;
+      }
+      succeededChunks += 1;
       for (const row of rows) {
         const groupExpiresAt = optText(row.group_expires_at);
         const isExpiredFallback = isUserGroupExpired(groupExpiresAt, at);
@@ -962,6 +976,9 @@ export class SqliteStore implements GatewayStore {
         rates.set(str(row.network_id), rateKbps);
       }
     }
+    if (succeededChunks === 0 && lastChunkError !== undefined) {
+      throw lastChunkError;
+    }
     return rates;
   }
 
@@ -975,12 +992,12 @@ export class SqliteStore implements GatewayStore {
     const at = nowMs ?? Date.now();
     const yearMonth = currentUtcYearMonth(at);
     let syntheticDefault: UserGroupRecord | undefined;
+    let succeededChunks = 0;
+    let lastChunkError: unknown;
     for (let offset = 0; offset < uniqueIds.length; offset += SQLITE_IN_CHUNK_SIZE) {
       const chunk = uniqueIds.slice(offset, offset + SQLITE_IN_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(', ');
-      const rows = this.db
-        .prepare(
-          `SELECT
+      const sql = `SELECT
              n.id AS network_id,
              n.owner_id AS owner_id,
              u.role AS owner_role,
@@ -1001,9 +1018,23 @@ export class SqliteStore implements GatewayStore {
              LIMIT 1
            ) dg ON 1 = 1
            LEFT JOIN monthly_relay_usage m ON m.user_id = n.owner_id AND m.year_month = ?
-           WHERE n.id IN (${placeholders})`,
-        )
-        .all(DEFAULT_GROUP_ID, yearMonth, ...chunk) as Row[];
+           WHERE n.id IN (${placeholders})`;
+      let rows: Row[] | undefined;
+      let chunkError: unknown;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          rows = this.db.prepare(sql).all(DEFAULT_GROUP_ID, yearMonth, ...chunk) as Row[];
+          chunkError = undefined;
+          break;
+        } catch (err) {
+          chunkError = err;
+        }
+      }
+      if (rows === undefined) {
+        lastChunkError = chunkError;
+        continue;
+      }
+      succeededChunks += 1;
       for (const row of rows) {
         const groupExpiresAt = optText(row.group_expires_at);
         const isExpiredFallback = isUserGroupExpired(groupExpiresAt, at);
@@ -1038,6 +1069,9 @@ export class SqliteStore implements GatewayStore {
           isExpiredFallback,
         });
       }
+    }
+    if (succeededChunks === 0 && lastChunkError !== undefined) {
+      throw lastChunkError;
     }
     return quotas;
   }

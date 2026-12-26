@@ -3525,10 +3525,10 @@ describe('GC-3 用户组限速与月度中转配额', () => {
       await gw.store.updateUserByAdmin(tenant.id, { groupId: vip.id, groupExpiresAt: new Date(clock.now + 1500).toISOString() });
 
       let quotaReads = 0;
-      const origQuota = gw.store.resolveEffectiveUserQuota.bind(gw.store);
-      gw.store.resolveEffectiveUserQuota = async (userId, nowMs) => {
+      const origQuota = gw.store.resolveNetworkOwnerQuotas.bind(gw.store);
+      gw.store.resolveNetworkOwnerQuotas = async (networkIds, nowMs) => {
         quotaReads += 1;
-        return origQuota(userId, nowMs);
+        return origQuota(networkIds, nowMs);
       };
 
       const net = await createNetwork(gw, { mode: 'key', maxPeers: 4 });
@@ -3540,9 +3540,11 @@ describe('GC-3 用户组限速与月度中转配额', () => {
       await gw.hub.flushTelemetry(); // db=64
 
       // 时钟跨过到期时刻：下一帧的快照检查发现 expiresAtMs 已过 → 作废重拉默认组
+      const readsBeforeExpiry = quotaReads;
       clock.now += 2000; // T0+2000 > T0+1500
       wsA.send(dataFrame(2n));
       assert.equal((await wsBinary(wsB)).length, 64, '到期当帧按无快照放行（作废重拉的窗口）');
+      assert.ok(quotaReads > readsBeforeExpiry, '到期后必须触发 resolveNetworkOwnerQuotas 重载');
       await gw.hub.refreshQuota(tenant.id); // 与在途加载去重并同步等待：快照=默认组（月度 2000）
 
       // 回落后默认组月度门禁生效：逐帧 flush 到耗尽（每帧 64B）
