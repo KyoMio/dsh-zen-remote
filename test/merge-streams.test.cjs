@@ -2780,7 +2780,6 @@ test('0.4.0-alpha.2 searchStream helpers: splitSearchStreamRequest, virtualizeSe
   const srvB = 'bbbb2222'
   const srvUnknown = 'cccc3333'
 
-  // When seen is omitted, keep it omitted on both local and remote
   const noSeen = splitSearchStreamRequest(
     { request: { query: 'deploy', archived: 'exclude', expanded: true, continuation: false } },
     [srvA, srvB],
@@ -2794,7 +2793,6 @@ test('0.4.0-alpha.2 searchStream helpers: splitSearchStreamRequest, virtualizeSe
     request: { query: 'deploy', archived: 'exclude', expanded: true, continuation: false },
   })
 
-  // When seen is an array, split local vs per-server raw IDs and drop unknown servers
   const withSeen = splitSearchStreamRequest(
     {
       request: {
@@ -2817,7 +2815,6 @@ test('0.4.0-alpha.2 searchStream helpers: splitSearchStreamRequest, virtualizeSe
     request: { query: 'deploy', archived: 'include', expanded: false, continuation: true, seen: ['r-b1'] },
   })
 
-  // virtualizeSearchStreamFrame virtualizes matches, drops empty/malformed, extracts done
   assert.deepEqual(
     virtualizeSearchStreamFrame(
       {
@@ -2853,7 +2850,6 @@ test('0.4.0-alpha.2 searchStream helpers: splitSearchStreamRequest, virtualizeSe
     },
   )
 
-  // mergeSearchStreamDone: hasMore OR, available OR, complete AND, progress selection
   assert.deepEqual(
     mergeSearchStreamDone(
       { hasMore: false, available: false, complete: true },

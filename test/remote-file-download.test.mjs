@@ -126,7 +126,6 @@ test('0.4.0-alpha.2 DocumentDownload and DocumentUnpreviewableDownload forward h
 test('0.4.0-alpha.2 DocumentDownload forwards hostId on iOS standalone share-save layout and legacy saveFile fallback, and stays compatible with 0.3.0 callers omitting hostId', async (t) => {
   setupBrowserEnv(t, { standalone: true })
 
-  // 1. iOS standalone share-save single button forwards hostId to share.
   const standaloneSpy = makeActionSpy()
   const standaloneRuntime = createHookRuntime({ expand: new Set(['DocumentFileActions', 'FileActionButton']) })
   const standaloneMod = loadRemoteFileDownload(standaloneRuntime)
@@ -151,7 +150,6 @@ test('0.4.0-alpha.2 DocumentDownload forwards hostId on iOS standalone share-sav
     standaloneRuntime.cleanup()
   }
 
-  // 2. Legacy saveFile prop (resolveActions wrapper) forwards hostId.
   const saveCalls = []
   const legacyRuntime = createHookRuntime({ expand: new Set(['DocumentFileActions', 'FileActionButton']) })
   const legacyMod = loadRemoteFileDownload(legacyRuntime)
@@ -172,7 +170,6 @@ test('0.4.0-alpha.2 DocumentDownload forwards hostId on iOS standalone share-sav
     legacyRuntime.cleanup()
   }
 
-  // 3. 0.3.0 caller without hostId still works cleanly with undefined hostId.
   const compatSpy = makeActionSpy()
   const compatRuntime = createHookRuntime({ expand: new Set(['DocumentFileActions', 'FileActionButton']) })
   const compatMod = loadRemoteFileDownload(compatRuntime)

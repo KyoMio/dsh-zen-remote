@@ -3847,7 +3847,6 @@ test('0.4.0-alpha.2 workspaceFiles location.hostId routing on invoke and stream 
   const { handle } = install(gateway, relay)
   t.after(() => handle.uninstall())
 
-  // Matching virtual server: unwrap both workspaceFileScopeId and location.hostId on invoke
   relay.invokeValue = { content: 'ok' }
   const okInvoke = await gateway.rpcBridge(
     'workspaceFiles/read',
@@ -3858,7 +3857,6 @@ test('0.4.0-alpha.2 workspaceFiles location.hostId routing on invoke and stream 
   assert.deepEqual(okInvoke, { ok: true, value: { content: 'ok' } })
   assert.deepEqual(relay.invokes[0].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/exec/a.ts', hostId: 'ssh-box' } })
 
-  // Cross-server virtual hostId: rejected remote-mismatch, never forwarded
   const mismatchInvoke = await gateway.rpcBridge(
     'workspaceFiles/stat',
     { args: { workspaceFileScopeId: VIRTUAL_ID, location: { path: '/exec/a.ts', hostId: toVirtual('ffffffff', 'ssh-box') } } },
@@ -3869,7 +3867,6 @@ test('0.4.0-alpha.2 workspaceFiles location.hostId routing on invoke and stream 
   assert.equal(mismatchInvoke.error.code, 'remote-mismatch')
   assert.equal(relay.invokes.length, 1)
 
-  // Local session + virtual remote hostId: rejected remote-unsupported, never reaches local gateway
   const localVirtualInvoke = await gateway.rpcBridge(
     'workspaceFiles/list',
     { args: { workspaceFileScopeId: 'local-session', location: { path: '.', hostId: toVirtual(SERVER_ID, 'ssh-box') } } },
@@ -3880,7 +3877,6 @@ test('0.4.0-alpha.2 workspaceFiles location.hostId routing on invoke and stream 
   assert.equal(localVirtualInvoke.error.code, 'remote-unsupported')
   assert.equal(gateway.rpcCalls.length, 0)
 
-  // Plain non-virtual hostId on remote session: passed through untouched
   const plainRemote = await gateway.rpcBridge(
     'workspaceFiles/readBytes',
     { args: { workspaceFileScopeId: VIRTUAL_ID, location: { path: '/exec/b.png', hostId: 'plain-host' }, options: {} } },
@@ -3890,7 +3886,6 @@ test('0.4.0-alpha.2 workspaceFiles location.hostId routing on invoke and stream 
   assert.equal(plainRemote.ok, true)
   assert.deepEqual(relay.invokes[1].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/exec/b.png', hostId: 'plain-host' }, options: {} })
 
-  // Plain non-virtual hostId on local session: passes through to local gateway untouched
   const plainLocal = await gateway.rpcBridge(
     'workspaceFiles/stat',
     { args: { workspaceFileScopeId: 'local-session', location: { path: '/local/a.txt', hostId: 'local-host' } } },
@@ -3900,7 +3895,6 @@ test('0.4.0-alpha.2 workspaceFiles location.hostId routing on invoke and stream 
   assert.equal(plainLocal.ok, true)
   assert.equal(gateway.rpcCalls.length, 1)
 
-  // Stream: workspaceFiles/changes unwraps matching virtual hostId, rejects mismatch & local+virtual
   relay.streamFrames = [{ type: 'changed', path: '/exec/a.ts' }]
   const streamOut = []
   for await (const f of await gateway.wireTap(
@@ -3953,7 +3947,6 @@ test('0.4.0-alpha.2 resolveRemoteFileScope: tracks workingDirectoryHost (raw hos
   const { handle } = install(gateway, relay)
   t.after(() => handle.uninstall())
 
-  // Open session/control merged stream and deliver baseline + projection frames with workingDirectoryHost
   const ctrlStream = await gateway.wireStream.open('session/control', { args: {} }, undefined, undefined, ac.signal)
   const ctrlIter = ctrlStream[Symbol.asyncIterator]()
   t.after(() => ctrlIter.return?.())
@@ -3963,7 +3956,6 @@ test('0.4.0-alpha.2 resolveRemoteFileScope: tracks workingDirectoryHost (raw hos
   localGate.push({ type: 'baseline', value: { projections: {} } })
   await firstCtrl
 
-  // Baseline sets workingDirectoryHost with virtualized-looking id -> stored raw (never zr~)
   remoteCtrl.gate.push({
     type: 'baseline',
     value: {
@@ -3982,7 +3974,6 @@ test('0.4.0-alpha.2 resolveRemoteFileScope: tracks workingDirectoryHost (raw hos
     hostId: 'ssh-alpha',
   })
 
-  // Projection updates workingDirectoryHost on another session, then clears s-exec-1
   remoteCtrl.gate.push({
     type: 'projection',
     sessionId: 's-exec-2',
@@ -4005,7 +3996,6 @@ test('0.4.0-alpha.2 resolveRemoteFileScope: tracks workingDirectoryHost (raw hos
   await ctrlIter.next()
   assert.equal(handle.resolveRemoteFileScope('/remote/alpha/chart.png'), undefined, 'cleared host removes execCwd match')
 
-  // session/follow snapshot also records workingDirectoryHost alongside header.cwd
   const followAc = new AbortController()
   t.after(() => followAc.abort())
   const followStream = await gateway.wireTap(
@@ -4047,7 +4037,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
   assert.equal(REMOTE_READ_METHODS.has('session/searchStream'), true)
   assert.equal(isRemoteWrite('session/searchStream'), false)
 
-  // 1. Concurrent local + remote streaming, seen splitting, virtualization, dedupe, single merged done
   {
     const localGate = createGate()
     const gateway = new FakeTypertGateway()
@@ -4074,7 +4063,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     const firstPromise = iter.next()
     await waitForStream(relay, 1)
 
-    // Verify local never received zr~ IDs and remote got unwrapped raw IDs
     assert.deepEqual(gateway.streamCalls[0].payload.args, {
       request: { query: 'auth', archived: 'include', seen: ['local-seen'] },
     })
@@ -4082,7 +4070,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
       request: { query: 'auth', archived: 'include', seen: ['rem-seen'] },
     })
 
-    // Remote yields BEFORE local finishes -> consumer receives remote matches immediately
     relay.streams[0].gate.push({
       type: 'matches',
       items: [{ sessionId: 'r1', field: 'prompt', snippet: 'remote hit', highlights: [] }],
@@ -4093,7 +4080,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
       items: [{ sessionId: toVirtual(SERVER_ID, 'r1'), field: 'prompt', snippet: 'remote hit', highlights: [] }],
     })
 
-    // Duplicate remote id is deduplicated
     relay.streams[0].gate.push({
       type: 'matches',
       items: [{ sessionId: 'r1', field: 'response', snippet: 'dup', highlights: [] }],
@@ -4116,7 +4102,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     ])
   }
 
-  // 2. Legacy server returning forbidden-method falls back to unary session/search (with seen filtering + defaults)
   {
     const gateway = new FakeTypertGateway({
       stream: {
@@ -4157,7 +4142,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     )
     assert.deepEqual(frames[frames.length - 1], { type: 'done', hasMore: true, available: true, complete: true })
 
-    // archived: 'only' on legacy server skips invoke and does not record failure
     const archivedFrames = []
     for await (const f of await gateway.wireStream.open(
       'session/searchStream',
@@ -4172,7 +4156,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     assert.equal(archivedFrames[archivedFrames.length - 1].type, 'done')
   }
 
-  // 3. Remote non-fallback error degrades gracefully; local error propagates; caller abort cleans up remote stream
   {
     const gateway = new FakeTypertGateway({
       stream: {
@@ -4204,7 +4187,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     assert.equal(handle.diagnostics().recentFailures.some((f) => f.endpoint === 'session/searchStream' && f.code === 'offline'), true)
   }
 
-  // 3b. Local stream error propagates cleanly and aborts in-flight remote stream
   {
     const localGate = createGate()
     const gateway = new FakeTypertGateway()
@@ -4232,7 +4214,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     assert.equal(relay.streams[0].aborted, true, 'local failure aborts in-flight remote stream')
   }
 
-  // 4. Abort and early consumer return() both clean up remote child streams without yielding bogus done
   {
     let currentLocalGate = createGate()
     const gateway = new FakeTypertGateway()
@@ -4261,7 +4242,6 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     assert.equal(res.done, true)
     assert.equal(relay.streams[0].aborted, true)
 
-    // Early consumer return() also aborts child remote stream
     currentLocalGate = createGate()
     const stream2 = await gateway.wireStream.open(
       'session/searchStream',

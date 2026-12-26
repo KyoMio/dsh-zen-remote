@@ -3127,7 +3127,6 @@ test('MobileHome unmount while home-sheet is open pops HOME_SHEET_LAYER and remo
 })
 
 test('0.4.0-alpha.2 MobileHome openSettings prefers openSettingsDirect and falls back to 0.3.0 DOM path when unavailable', () => {
-  // 1. When openSettingsDirect returns true, DOM settings area is never touched.
   let directCalls = 0
   let domAreaLookups = 0
   const directHarness = renderHarness({
@@ -3154,7 +3153,6 @@ test('0.4.0-alpha.2 MobileHome openSettings prefers openSettingsDirect and falls
     directHarness.cleanup()
   }
 
-  // 2. When openSettingsDirect returns false, falls back to 0.3.0 DOM button[aria-haspopup="dialog"].
   let fallbackDirectCalls = 0
   let legacyDialogClicks = 0
   const fallbackHarness = renderHarness({
@@ -3183,7 +3181,6 @@ test('0.4.0-alpha.2 MobileHome openSettings prefers openSettingsDirect and falls
     fallbackHarness.cleanup()
   }
 
-  // 3. When openSettingsDirect is omitted (0.3.0 caller), falls back to account menu launcher -> settings item.
   let launcherClicks = 0
   let menuItemClicks = 0
   let menuOpen = false
@@ -3268,10 +3265,8 @@ test('0.4.0-alpha.2 client index mobile-home slot injects openSettingsDirect wir
     const injected = mobileHomeReg.options.inject()
     assert.equal(typeof injected.openSettingsDirect, 'function')
 
-    // Absent settingsNavigation (0.3.0) returns false.
     assert.equal(injected.openSettingsDirect(), false)
 
-    // Present settingsNavigation (0.4.0-alpha.2) opens general section and returns true.
     const opened = []
     settingsNavigation = { open: (target) => { opened.push(target) } }
     assert.equal(injected.openSettingsDirect(), true)

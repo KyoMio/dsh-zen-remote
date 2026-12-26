@@ -1265,7 +1265,6 @@ test('0.4.0-alpha.2 remote-file-save: self-heals path <-> location on arguments-
   const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
   const bytes = new TextEncoder().encode('%PDF-1.4 healed')
 
-  // Direction 1: default 'path' -> remote requires { path } (envelope error) -> caches 'location' on that face.
   const locationOnlyCalls = []
   const locationOnlyFace = {
     async stat(_sid, target) {
@@ -1294,14 +1293,12 @@ test('0.4.0-alpha.2 remote-file-save: self-heals path <-> location on arguments-
     ['stat', '/ws/a.pdf'],
     ['stat', { path: '/ws/a.pdf' }],
   ])
-  // Subsequent readBytes on the same face uses cached 'location' with zero retries.
   assert.equal(await actions1.download('zr~aaaa1111~s1', '/ws/a.pdf'), 'downloaded')
   assert.deepEqual(locationOnlyCalls.slice(2), [
     ['readBytes', { path: '/ws/a.pdf' }],
   ])
   actions1.dispose()
 
-  // Independent second face does not inherit the first face's WeakMap entry; also covers thrown .code error.
   const thrownHealCalls = []
   const thrownHealFace = {
     async readBytes(_sid, target) {
@@ -1323,7 +1320,6 @@ test('0.4.0-alpha.2 remote-file-save: self-heals path <-> location on arguments-
   assert.deepEqual(thrownHealCalls, ['/ws/b.pdf', { path: '/ws/b.pdf' }, { path: '/ws/b.pdf' }])
   actionsThrown.dispose()
 
-  // Direction 2: typert advertises 'location' -> face requires legacy string 'path' -> flips to 'path' and caches.
   const pathOnlyCalls = []
   const pathOnlyFace = {
     async stat(_sid, target) {
@@ -1372,7 +1368,6 @@ test('0.4.0-alpha.2 remote-file-save: self-heals path <-> location on arguments-
 test('0.4.0-alpha.2 remote-file-save: explicit hostId & workingDirectoryHost fallback fail closed, skip file-ticket, and isolate readyCache', async () => {
   const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
 
-  // 1. Explicit hostId sends { path, hostId }, skips /_dsh/zen-remote/file-ticket on non-virtual viaGateway session, and never strips hostId.
   const seenTargets = []
   const ticketCalls = []
   const savedBlobs = []
@@ -1445,19 +1440,16 @@ test('0.4.0-alpha.2 remote-file-save: explicit hostId & workingDirectoryHost fal
     revokeObjectURL: () => {},
   })
 
-  // Explicit hostId overrides workingDirectoryHost projection and skips local file-ticket.
   assert.equal(await actions.download('local-session', '/ws/report.pdf', 'host-a'), 'downloaded')
   assert.deepEqual(ticketCalls, [], 'explicit hostId must skip local file-ticket route')
   assert.deepEqual(seenTargets.at(-1), ['readBytes', { path: '/ws/report.pdf', hostId: 'host-a' }])
   assert.equal(await savedBlobs.at(-1).text(), 'BYTES-HOST-A')
 
-  // Omitted hostId falls back to session workingDirectoryHost projection and also skips local file-ticket.
   assert.equal(await actions.download('local-session', '/ws/report.pdf'), 'downloaded')
   assert.deepEqual(ticketCalls, [], 'session workingDirectoryHost fallback must skip local file-ticket route')
   assert.deepEqual(seenTargets.at(-1), ['readBytes', { path: '/ws/report.pdf', hostId: 'proj-host' }])
   assert.equal(await savedBlobs.at(-1).text(), 'BYTES-PROJ-HOST')
 
-  // Fail closed: gateway/arguments-invalid (return envelope) and arguments-invalid (thrown) NEVER strip hostId.
   const countBeforeBad = seenTargets.length
   assert.equal(await actions.statSize('local-session', '/ws/report.pdf', 'bad-host'), undefined)
   assert.equal(seenTargets.length, countBeforeBad + 1, 'statSize with hostId must not retry without hostId')
@@ -1477,7 +1469,6 @@ test('0.4.0-alpha.2 remote-file-save: explicit hostId & workingDirectoryHost fal
   )
   assert.equal(seenTargets.length, countBeforeThrowRead + 1, 'readBytes thrown error with hostId must fail closed')
 
-  // readyCache isolates identical (sessionId, path) across different hostIds.
   shareMode = 'not-allowed'
   assert.equal(await actions.smart('local-session', '/ws/same.pdf', 'host-a'), 'ready')
   shareMode = 'ok'
@@ -1487,19 +1478,16 @@ test('0.4.0-alpha.2 remote-file-save: explicit hostId & workingDirectoryHost fal
   assert.equal(readsAfterHostB, readsBeforeHostB + 1, 'host-b must not hit host-a readyCache entry')
   assert.equal(sharedPayloads.at(-1).text, 'BYTES-HOST-B')
 
-  // host-a cached entry is still intact and reused without re-reading.
   const readsBeforeHostARetry = seenTargets.filter(([op]) => op === 'readBytes').length
   assert.equal(await actions.smart('local-session', '/ws/same.pdf', 'host-a'), 'shared')
   assert.equal(seenTargets.filter(([op]) => op === 'readBytes').length, readsBeforeHostARetry, 'host-a reuses its own cached File')
   assert.equal(sharedPayloads.at(-1).text, 'BYTES-HOST-A')
 
-  // Empty/missing workingDirectoryHost projection safely resolves to undefined and allows local file-ticket again.
   projectedHost = { id: '' }
   assert.equal(await actions.download('local-session', '/ws/local.pdf'), 'downloaded')
   assert.deepEqual(ticketCalls, ['/_dsh/zen-remote/file-ticket'])
   actions.dispose()
 
-  // Throwing sessions.binding never crashes resolveSessionHostId.
   const throwingActions = createRemoteFileActions({
     get(name) {
       if (name === 'remote.workspaceFiles') return makeRemoteFiles().files

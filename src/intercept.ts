@@ -4375,20 +4375,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     for (const waiter of toWake) waiter()
   }
-  // P55-2: the /api/file attribution state. `remoteSessionCwds` maps each
-  // remote session's VIRTUAL id to its cwd as last seen (snapshot header,
-  // session/list rows); `activeRemoteFollows` holds every live remote
-  // `session/follow` this process opened (symbol-keyed so concurrent pages
-  // each hold their own); `lastFollowedSession` is the follow the wrapper
-  // answered MOST RECENTLY, local or remote — together they resolve a
-  // path-only image request to its owning session without waiting for the
-  // browser's 1s current-session report. All in-memory, session-scale
-  // (the cwd map is capped like the closed-session registry). The
-  // `session/control` merge is deliberately NOT a source: its frame
-  // vocabulary (RT dsh-api-session-controller lib/typert.remote-client.js —
-  // `baseline` with value.projections, `projection` with sessionId/seq/
-  // changes) carries no session summary and no cwd, so a scan there could
-  // never record anything.
   type RemoteSessionCwd = {
     serverId: string
     sessionId: string

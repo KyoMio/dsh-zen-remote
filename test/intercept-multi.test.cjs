@@ -2943,7 +2943,6 @@ test('0.4.0-alpha.2 session/searchStream pool fan-out: splits seen per server, s
   const relayB = createMultiRelay(SID_B)
   const relayC = createMultiRelay(SID_C)
 
-  // Server B is an older relay returning forbidden-method on searchStream -> falls back to unary session/search
   relayB.openStream = (namespace, method, args, signal) => {
     relayB.streams.push({ namespace, method, args, signal })
     return (async function* () {
@@ -2958,7 +2957,6 @@ test('0.4.0-alpha.2 session/searchStream pool fan-out: splits seen per server, s
     hasMore: false,
   }
 
-  // Server C fails with offline -> degrades gracefully without breaking local or A/B
   relayC.openStream = (namespace, method, args, signal) => {
     relayC.streams.push({ namespace, method, args, signal })
     return (async function* () {

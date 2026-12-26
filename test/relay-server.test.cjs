@@ -3938,7 +3938,6 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment and workspace/chec
 })
 
 test('0.4.0-alpha.2 relay-server: session/searchStream filtering and bidirectional search <-> searchStream fallback', async () => {
-  // 1. Native session/searchStream filters unshared items, drops all-unshared matches frames, passes done, leaves viewerCount at 0
   {
     const parts = makeParts('alpha2-search-stream-filter', {
       stream: async function* (call) {
@@ -3981,7 +3980,6 @@ test('0.4.0-alpha.2 relay-server: session/searchStream filtering and bidirection
     }
   }
 
-  // 2. session/searchStream -> legacy unary session/search fallback (seen filtering, field/highlights defaults, archived:only short-circuit)
   {
     const parts = makeParts('alpha2-search-stream-to-unary', {
       stream: async () => {
@@ -4030,7 +4028,6 @@ test('0.4.0-alpha.2 relay-server: session/searchStream filtering and bidirection
       assert.equal(parts.calls.length, 1)
       assert.deepEqual(parts.calls[0].args, { request: { query: 'match' } })
 
-      // archived: 'only' yields empty done without calling legacy unary search
       const sArchived = await openStream(server, {
         namespace: 'session',
         method: 'searchStream',
@@ -4047,7 +4044,6 @@ test('0.4.0-alpha.2 relay-server: session/searchStream filtering and bidirection
     }
   }
 
-  // 3. Legacy unary session/search -> 0.4.0-alpha.2 session/searchStream fallback (passes archived:include, aggregates & filters)
   {
     const parts = makeParts('alpha2-unary-to-search-stream', {
       invokeImpl: async () => {
@@ -4098,7 +4094,6 @@ test('0.4.0-alpha.2 relay-server: session/searchStream filtering and bidirection
 })
 
 test('0.4.0-alpha.2 relay-server: workspaceFiles/* bidirectional bridge on invoke & stream never strips explicit location.hostId', async () => {
-  // 1. Legacy path -> location:{path} on 0.4.0-alpha.2 host (invoke + stream)
   {
     const parts = makeParts('alpha2-wf-legacy-to-new', {
       invokeImpl: async (call) => {
@@ -4143,7 +4138,6 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* bidirectional bridge on invok
     }
   }
 
-  // 2. New location:{path} -> legacy path on 0.3.x host, while explicit location.hostId FAILS CLOSED (never stripped!)
   {
     const parts = makeParts('alpha2-wf-new-to-legacy', {
       invokeImpl: async (call) => {
@@ -4164,7 +4158,6 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* bidirectional bridge on invok
     parts.store.share('S-a')
     const server = await startServer(parts.handler)
     try {
-      // Without hostId -> bridges cleanly to legacy path
       const okRes = await server.fetch(
         '/_dsh/zen-remote/relay/v1/invoke',
         post('/i', { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: 'S-a', location: { path: 'README.md' } } }, AUTH),
@@ -4175,7 +4168,6 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* bidirectional bridge on invok
       })
       assert.equal(parts.calls.length, 2)
 
-      // Stream without hostId -> bridges cleanly to legacy path
       const sOk = await openStream(server, {
         namespace: 'workspaceFiles',
         method: 'changes',
@@ -4188,7 +4180,6 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* bidirectional bridge on invok
       )
       assert.equal(parts.streamCalls.length, 2)
 
-      // CRITICAL SECURITY INVARIANT: explicit location.hostId (even empty string) MUST NOT be stripped on invoke or stream
       for (const hostId of ['ssh-prod', '']) {
         const beforeInvoke = parts.calls.length
         const failInvoke = await server.fetch(
@@ -4211,7 +4202,6 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* bidirectional bridge on invok
         assert.equal(parts.streamCalls.length, beforeStream + 1, `stream with hostId=${JSON.stringify(hostId)} must not retry stripped`)
       }
 
-      // Non-arguments-invalid errors (e.g. workspace-file/not-found) must not trigger fallback retry
       parts.gateway.invoke = async (call) => {
         parts.calls.push(call)
         throw Object.assign(new Error('not found'), { code: 'workspace-file/not-found' })

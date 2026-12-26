@@ -1018,21 +1018,18 @@ test('0.4.0-alpha.2 file: dual-format fallback (location <-> path) with WeakMap 
   }
   const handle = installFile(connection, relay)
   try {
-    // 1. First GET probes `location`, receives gateway/arguments-invalid, falls back to `path` and caches style
     let res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/a.png'))
     assert.equal(res.status, 200)
     assert.equal(invokes.length, 2)
     assert.deepEqual(invokes[0].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/a.png' }, options: {} })
     assert.deepEqual(invokes[1].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/a.png', options: {} })
 
-    // 2. Subsequent HEAD reuses cached `path` style directly in 1 call (no extra probe)
     res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/a.png', { method: 'HEAD' }))
     assert.equal(res.status, 200)
     assert.equal(res.headers.get('content-length'), String(PNG.length))
     assert.equal(invokes.length, 3)
     assert.deepEqual(invokes[2].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/a.png' })
 
-    // 3. Remote upgrades to 0.4.0-alpha.2: `path` fails arguments-invalid -> self-heals back to `location`
     acceptShape = 'location'
     res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/b.png'))
     assert.equal(res.status, 200)
@@ -1040,7 +1037,6 @@ test('0.4.0-alpha.2 file: dual-format fallback (location <-> path) with WeakMap 
     assert.deepEqual(invokes[3].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/b.png', options: {} })
     assert.deepEqual(invokes[4].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/b.png' }, options: {} })
 
-    // 4. Subsequent GET stays on `location` in 1 call
     res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/c.png'))
     assert.equal(res.status, 200)
     assert.equal(invokes.length, 6)
@@ -1049,7 +1045,6 @@ test('0.4.0-alpha.2 file: dual-format fallback (location <-> path) with WeakMap 
     handle.uninstall()
   }
 
-  // 5. Explicit scope.hostId always sends location.hostId and NEVER falls back to legacy path
   const connectionHost = fakeConnection()
   const hostInvokes = []
   const relayHost = {
@@ -1088,7 +1083,6 @@ test('0.4.0-alpha.2 file: dual-format fallback (location <-> path) with WeakMap 
     handleHost.uninstall()
   }
 
-  // 6. New 0.4.0-alpha.2 host error codes map to 403 / 503
   for (const [code, expectedStatus] of [
     ['workspace-file/host-not-authorized', 403],
     ['workspace-file/host-unavailable', 503],

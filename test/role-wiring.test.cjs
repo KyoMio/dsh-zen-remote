@@ -2537,14 +2537,12 @@ test('0.4.0-alpha.2 host role: workspace/session-deleted unshares deleted sessio
   assert.ok(state.sessions['del-s2'])
   assert.ok(state.sessions['keep-s3'])
 
-  // Deleting del-s1 and del-s2 removes both from share store while keeping keep-s3; ignores empty/non-string ids
   onDeleted({ sessionIds: ['del-s1', '', 42, 'del-s2', 'never-shared'] })
   state = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
   assert.equal(state.sessions['del-s1'], undefined)
   assert.equal(state.sessions['del-s2'], undefined)
   assert.ok(state.sessions['keep-s3'])
 
-  // manuallyUnshared was also cleared for del-s1, so a subsequent live Turn 1 blank event is not blocked
   onEvent(
     { id: 'del-s1', header: { version: 4, id: 'del-s1', createdAt: stamp, isSeeded: false } },
     { type: 'turn/start', data: { turn: 1 } },
@@ -2552,14 +2550,12 @@ test('0.4.0-alpha.2 host role: workspace/session-deleted unshares deleted sessio
   state = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
   assert.ok(state.sessions['del-s1'], 'deleted session id was purged from manuallyUnshared')
 
-  // Malformed/undefined payloads and throwing getter are swallowed cleanly
   assert.doesNotThrow(() => onDeleted(undefined))
   assert.doesNotThrow(() => onDeleted({ sessionIds: 'not-an-array' }))
   const warnsBefore = warns.length
   assert.doesNotThrow(() => onDeleted({ get sessionIds() { throw new Error('boom') } }))
   assert.equal(warns.length, warnsBefore + 1)
 
-  // Client role never subscribes workspace/session-deleted
   const client = makeCtx()
   index.apply(client.ctx, { role: 'client' })
   assert.equal(client.listeners.filter((l) => l.event === 'workspace/session-deleted').length, 0)

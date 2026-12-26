@@ -604,7 +604,6 @@ function resolveSessionHostId(ctx: ClientContext, sessionId: SessionId): string 
       return snap.id
     }
   } catch {
-    // Missing projection or session binding on older hosts; fall back to default host.
   }
   return undefined
 }
@@ -653,7 +652,6 @@ function detectWorkspaceFilesWireStyle(ctx: ClientContext): WorkspaceFilesWireSt
       return 'location'
     }
   } catch {
-    // Missing or incompatible typert registry; default to legacy path wire shape.
   }
   return 'path'
 }

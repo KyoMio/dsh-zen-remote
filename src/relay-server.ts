@@ -2899,8 +2899,6 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               void writeLine({ type: 'frame', frame: { type: 'changed', state } }, false, sessionStatusPrepare)
             }
           })
-        } else if (decision.filter === 'session-search') {
-          // Finite search stream filtered per frame without share-table subscription.
         } else if (eventsSub !== undefined) {
           unsubscribe = store.subscribe((event) => {
             if (event.type !== 'unshared' || finished || clientGone) return
@@ -2913,7 +2911,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               })
             }
           })
-        } else {
+        } else if (decision.filter === undefined) {
           for (const id of decision.sessionIds) viewers.set(id, (viewers.get(id) ?? 0) + 1)
           unsubscribe = store.subscribe((event) => {
             if (event.type !== 'unshared' || finished || clientGone) return
