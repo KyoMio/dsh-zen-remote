@@ -904,13 +904,13 @@ test('invoke: more than 32 in-flight invokes on one device get 429 too-many-invo
     return { echo: call.method }
   }
   const server = await startServer(parts.handler)
+  const inFlight = []
   try {
     const args = { request: { address: { kind: 'session', sessionId: 'session-a' } } }
-    const inFlight = []
     for (let i = 0; i < 32; i++) {
       inFlight.push(server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH)))
     }
-    await new Promise((r) => setTimeout(r, 120))
+    await waitFor(() => parts.calls.length === 32, { timeoutMs: 2000, label: '32 in-flight invokes to reach gateway' })
     assert.equal(parts.calls.length, 32, 'the first thirty-two sit at the gateway')
 
     const over = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH))
@@ -919,12 +919,28 @@ test('invoke: more than 32 in-flight invokes on one device get 429 too-many-invo
     assert.equal(parts.calls.length, 32, 'the refused one never reached the gateway')
 
     release()
-    for (const res of await Promise.all(inFlight)) assert.equal(res.status, 200)
-    await new Promise((r) => setTimeout(r, 30))
-    const again = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH))
+    for (const res of await Promise.all(inFlight)) {
+      assert.equal(res.status, 200)
+      await res.arrayBuffer()
+    }
+    const again = await waitFor(async () => {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH))
+      if (res.status === 429) {
+        await res.arrayBuffer()
+        return false
+      }
+      return res
+    }, { timeoutMs: 2000, label: 'invoke budget to free after drain' })
     assert.equal(again.status, 200, 'after the drain the budget is free again')
+    await again.arrayBuffer()
   } finally {
     release()
+    const settled = await Promise.allSettled(inFlight)
+    await Promise.allSettled(
+      settled
+        .filter((entry) => entry.status === 'fulfilled' && !entry.value.bodyUsed)
+        .map((entry) => entry.value.arrayBuffer()),
+    )
     await server.stop()
   }
 })

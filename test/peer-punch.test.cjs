@@ -1851,7 +1851,7 @@ test('keepalive loss fires at exactly lastSeen+15000 across receive phases, not 
     try {
       clockA.advance(2_000)
       mgrB.frameSenderFor(pair.A.nodeId)(PeerFrameType.DATA, 1, Buffer.from('late-frame'), 0)
-      await sleep(10)
+      await waitFor(() => mgrA.peerState(B.nodeId)?.recentRxAgeMs === 0, { timeoutMs: 2000 })
       await closeManager({ mgr: mgrB, socket: sockB })
       clockA.advance(14_999)
       assert.deepEqual(events.aLost, [], 'not lost before lastSeen+15000 even across a PING tick')
@@ -1869,7 +1869,7 @@ test('keepalive loss fires at exactly lastSeen+15000 across receive phases, not 
     const { B, clockA, mgrA, mgrB, sockB, events } = pair
     try {
       clockA.advance(5_200)
-      await sleep(10)
+      await waitFor(() => mgrA.peerState(B.nodeId)?.recentRxAgeMs === 0, { timeoutMs: 2000 })
       await closeManager({ mgr: mgrB, socket: sockB })
       clockA.advance(14_999)
       assert.deepEqual(events.aLost, [], 'silent PING ticks before the deadline never declare loss')
