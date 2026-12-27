@@ -1410,4 +1410,265 @@ describe('HubRelayQuotaManager', () => {
       await store.close();
     }
   });
+
+  test('full refreshQuota isolates owner flush barriers so an exhausted owner stays enforced while another owner flush hangs', async () => {
+    const store = new SqliteStore();
+    const nowMs = Date.UTC(2026, 4, 15, 12, 0, 0);
+    const masterKey = deriveMasterKeyFromSecret('full-refresh-owner-barrier-isolation-test');
+    const hub = new PeerWsHub({ store, masterKey, now: () => nowMs, rateTickMs: null, flushMs: null });
+    let releaseHungFlush;
+    const hungFlushP = new Promise((resolve) => { releaseHungFlush = resolve; });
+    let flushP = null;
+    try {
+      const def = await store.getUserGroupByCode('default');
+      assert.ok(def);
+      await store.updateUserGroup(def.id, { relayRateKbps: 1024, monthlyRelayQuotaBytes: 1500 });
+
+      const userA = await store.createUser({ email: 'iso-full-a@local', passwordHash: 'h', role: 'user' });
+      const userB = await store.createUser({ email: 'iso-full-b@local', passwordHash: 'h', role: 'user' });
+      const netA = await store.createNetwork({ ownerId: userA.id, name: 'iso-full-net-a', admissionMode: 'key', maxPeers: 4 });
+      const netB = await store.createNetwork({ ownerId: userB.id, name: 'iso-full-net-b', admissionMode: 'key', maxPeers: 4 });
+      for (const [net, user] of [[netA, userA], [netB, userB]]) {
+        const mSrc = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '11111111', name: 'src', publicKeyHex: 'a'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
+        const mDst = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '22222222', name: 'dst', publicKeyHex: 'b'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
+        assert.ok(mSrc && mSrc.status === 'authorized');
+        assert.ok(mDst && mDst.status === 'authorized');
+      }
+
+      const aSrcWs = makeFakeWs();
+      const aDstWs = makeFakeWs();
+      const bSrcWs = makeFakeWs();
+      const bDstWs = makeFakeWs();
+      const aSrc = makeConn(netA.id, '11111111', userA.id, aSrcWs);
+      const aDst = makeConn(netA.id, '22222222', userA.id, aDstWs);
+      const bSrc = makeConn(netB.id, '11111111', userB.id, bSrcWs);
+      const bDst = makeConn(netB.id, '22222222', userB.id, bDstWs);
+      hub.conns.set(netA.id, new Map([[aSrc.nodeId, aSrc], [aDst.nodeId, aDst]]));
+      hub.conns.set(netB.id, new Map([[bSrc.nodeId, bSrc], [bDst.nodeId, bDst]]));
+
+      // Warm caches and exhaust owner A's 1500B monthly quota (2 × 750B <= RELAY_MAX_FRAME_BYTES)
+      await hub.relayQuota.loadOwnerQuota(netA.id);
+      await hub.relayQuota.loadOwnerQuota(netB.id);
+      hub.relayQuota.relayBinary(aSrc, makeRelayFrame(aSrc.nodeId, aDst.nodeId, FRAME_TYPE_DATA, 750));
+      hub.relayQuota.relayBinary(aSrc, makeRelayFrame(aSrc.nodeId, aDst.nodeId, FRAME_TYPE_DATA, 750));
+      await hub.flushTelemetry();
+      assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(netA.id)?.dbUsedBytes, 1500);
+
+      // Start an in-flight flush for owner B and hang store.flushMemberTelemetry
+      hub.relayQuota.relayBinary(bSrc, makeRelayFrame(bSrc.nodeId, bDst.nodeId, FRAME_TYPE_DATA, 250));
+      const origFlush = store.flushMemberTelemetry.bind(store);
+      let flushEntered;
+      const flushEnteredP = new Promise((resolve) => { flushEntered = resolve; });
+      store.flushMemberTelemetry = async (updates) => {
+        flushEntered();
+        await hungFlushP;
+        return origFlush(updates);
+      };
+      flushP = hub.flushTelemetry();
+      await flushEnteredP;
+
+      // Simulate admin settings change (clears cache) + full refreshQuota() while owner B flush is hung
+      hub.hooks.onSettingsChanged({ ...(await store.getSettings()), relayRateKbps: 512 });
+      assert.equal(hub.relayQuota.ownerQuotaByNetwork.size, 0, 'onSettingsChanged clears cached snapshots');
+      const refreshP = hub.refreshQuota();
+
+      // Owner A must load immediately without waiting on owner B's flush barrier
+      await new Promise((resolve) => setImmediate(resolve));
+      const snapA = hub.relayQuota.ownerQuotaByNetwork.get(netA.id);
+      assert.ok(snapA !== undefined, 'owner A snapshot must publish while owner B flush is hung');
+      assert.equal(snapA.dbUsedBytes, 1500);
+      assert.equal(hub.relayQuota.ownerQuotaLoading.has(netA.id), false, 'owner A loading entry must clear independently of owner B');
+      assert.equal(hub.relayQuota.ownerQuotaLoading.has(netB.id), true, 'owner B loading entry must remain blocked on owner B barrier');
+
+      // Exhausted owner A must still reject over-quota DATA frames immediately while owner B flush is hung
+      const sentBefore = aDstWs.sent.length;
+      hub.relayQuota.relayBinary(aSrc, makeRelayFrame(aSrc.nodeId, aDst.nodeId, FRAME_TYPE_DATA, 64));
+      assert.equal(aDstWs.sent.length, sentBefore, 'exhausted owner A must reject DATA frame during unrelated owner B flush');
+      assert.equal(hub.relayQuota.getMonthlyQuotaDroppedCount(netA.id), 1);
+
+      // Release owner B flush -> full refresh completes cleanly with owner B's post-flush 250B usage
+      releaseHungFlush();
+      await flushP;
+      await refreshP;
+      assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(netB.id)?.dbUsedBytes, 250);
+      assert.equal(hub.relayQuota.ownerQuotaLoading.size, 0);
+    } finally {
+      releaseHungFlush?.();
+      await flushP?.catch(() => {});
+      await hub.close();
+      await store.close();
+    }
+  });
+
+  test('cold-cache retry exhaustion after 4 racing flushes preserves exact post-flush usage and enforces quota without undercounting', async () => {
+    const nowMs = Date.UTC(2026, 4, 15, 12, 0, 0);
+    const yearMonth = '2026-05';
+
+    // Part A: fresh hub (zero prior owner baseline), 500B historical DB usage + 4 racing 250B flushes during cold loadOwnerQuota
+    {
+      const store = new SqliteStore();
+      const masterKey = deriveMasterKeyFromSecret('cold-retry-exhaustion-load-test');
+      const def = await store.getUserGroupByCode('default');
+      assert.ok(def);
+      await store.updateUserGroup(def.id, { relayRateKbps: 1024, monthlyRelayQuotaBytes: 1500 });
+      const user = await store.createUser({ email: 'cold-exhaust-a@local', passwordHash: 'h', role: 'user' });
+      const net = await store.createNetwork({ ownerId: user.id, name: 'cold-exhaust-net-a', admissionMode: 'key', maxPeers: 4 });
+      const mSrc = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '11111111', name: 'src', publicKeyHex: 'a'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
+      const mDst = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '22222222', name: 'dst', publicKeyHex: 'b'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
+      assert.ok(mSrc && mSrc.status === 'authorized');
+      assert.ok(mDst && mDst.status === 'authorized');
+
+      // Seed 500B historical usage in DB before constructing the fresh hub (true cold start)
+      await store.flushMemberTelemetry([{ networkId: net.id, nodeId: '11111111', relayBytesDelta: 500, lastSeenAt: new Date(nowMs).toISOString() }]);
+      assert.equal(await store.getMonthlyRelayUsage(user.id, yearMonth), 500);
+
+      const hub = new PeerWsHub({ store, masterKey, now: () => nowMs, rateTickMs: null, flushMs: null });
+      try {
+        const srcWs = makeFakeWs();
+        const dstWs = makeFakeWs();
+        const src = makeConn(net.id, '11111111', user.id, srcWs);
+        const dst = makeConn(net.id, '22222222', user.id, dstWs);
+        hub.conns.set(net.id, new Map([[src.nodeId, src], [dst.nodeId, dst]]));
+        hub.relayQuota.recordNetworkOwner(net.id, user.id);
+
+        const origResolve = store.resolveNetworkOwnerQuotas.bind(store);
+        let calls = 0;
+        store.resolveNetworkOwnerQuotas = async (ids, atMs) => {
+          calls += 1;
+          const preFlush = await origResolve(ids, atMs);
+          if (calls <= 4) {
+            // Relay 250B and flush after reading pre-commit DB (500 -> 750 -> 1000 -> 1250 -> 1500)
+            hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 250));
+            await hub.flushTelemetry();
+          }
+          return preFlush;
+        };
+
+        const snap = await hub.relayQuota.loadOwnerQuota(net.id);
+        store.resolveNetworkOwnerQuotas = origResolve;
+
+        assert.equal(calls, 4, 'cold load should exhaust all 4 bounded retry attempts');
+        assert.equal(await store.getMonthlyRelayUsage(user.id, yearMonth), 1500, 'DB usage must equal 500 + 4*250 = 1500B');
+        assert.equal(hub.relayQuota.pendingRelayBytesByOwner.get(user.id) ?? 0, 0, 'all flushed bytes must clear pending');
+        assert.ok(snap !== null);
+        assert.equal(snap.dbUsedBytes, 1500, 'fallback snapshot must not drop the 4th flushed 250B batch');
+        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1500);
+
+        // Next 64B DATA frame must be rejected immediately (1500 >= 1500)
+        const sentBefore = dstWs.sent.length;
+        hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 64));
+        assert.equal(dstWs.sent.length, sentBefore, 'over-quota 64B frame must be rejected after cold retry exhaustion');
+        assert.equal(hub.relayQuota.getMonthlyQuotaDroppedCount(net.id), 1);
+      } finally {
+        await hub.close();
+        await store.close();
+      }
+    }
+
+    // Part B: fresh hub cold refreshQuota() with 4 pre-commit racing flushes
+    {
+      const store = new SqliteStore();
+      const masterKey = deriveMasterKeyFromSecret('cold-retry-exhaustion-refresh-test');
+      const def = await store.getUserGroupByCode('default');
+      assert.ok(def);
+      await store.updateUserGroup(def.id, { relayRateKbps: 1024, monthlyRelayQuotaBytes: 1500 });
+      const user = await store.createUser({ email: 'cold-exhaust-b@local', passwordHash: 'h', role: 'user' });
+      const net = await store.createNetwork({ ownerId: user.id, name: 'cold-exhaust-net-b', admissionMode: 'key', maxPeers: 4 });
+      const mSrc = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '11111111', name: 'src', publicKeyHex: 'a'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
+      const mDst = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '22222222', name: 'dst', publicKeyHex: 'b'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
+      assert.ok(mSrc && mSrc.status === 'authorized');
+      assert.ok(mDst && mDst.status === 'authorized');
+      await store.flushMemberTelemetry([{ networkId: net.id, nodeId: '11111111', relayBytesDelta: 500, lastSeenAt: new Date(nowMs).toISOString() }]);
+
+      const hub = new PeerWsHub({ store, masterKey, now: () => nowMs, rateTickMs: null, flushMs: null });
+      try {
+        const srcWs = makeFakeWs();
+        const dstWs = makeFakeWs();
+        const src = makeConn(net.id, '11111111', user.id, srcWs);
+        const dst = makeConn(net.id, '22222222', user.id, dstWs);
+        hub.conns.set(net.id, new Map([[src.nodeId, src], [dst.nodeId, dst]]));
+        hub.relayQuota.recordNetworkOwner(net.id, user.id);
+
+        const origResolve = store.resolveNetworkOwnerQuotas.bind(store);
+        let calls = 0;
+        store.resolveNetworkOwnerQuotas = async (ids, atMs) => {
+          calls += 1;
+          const preFlush = await origResolve(ids, atMs);
+          if (calls <= 4) {
+            hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 250));
+            await hub.flushTelemetry();
+          }
+          return preFlush;
+        };
+
+        await hub.refreshQuota(user.id);
+        store.resolveNetworkOwnerQuotas = origResolve;
+
+        assert.equal(calls, 4);
+        assert.equal(await store.getMonthlyRelayUsage(user.id, yearMonth), 1500);
+        assert.equal(hub.relayQuota.pendingRelayBytesByOwner.get(user.id) ?? 0, 0);
+        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1500);
+
+        const sentBefore = dstWs.sent.length;
+        hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 64));
+        assert.equal(dstWs.sent.length, sentBefore);
+        assert.equal(hub.relayQuota.getMonthlyQuotaDroppedCount(net.id), 1);
+      } finally {
+        await hub.close();
+        await store.close();
+      }
+    }
+
+    // Part C: fresh hub where all 4 reads execute post-commit -> fail-closed provisional upper bound reconciles back to exact 1500B on next quiet load
+    {
+      const store = new SqliteStore();
+      const masterKey = deriveMasterKeyFromSecret('cold-retry-exhaustion-postcommit-test');
+      const def = await store.getUserGroupByCode('default');
+      assert.ok(def);
+      await store.updateUserGroup(def.id, { relayRateKbps: 1024, monthlyRelayQuotaBytes: 2000 });
+      const user = await store.createUser({ email: 'cold-exhaust-c@local', passwordHash: 'h', role: 'user' });
+      const net = await store.createNetwork({ ownerId: user.id, name: 'cold-exhaust-net-c', admissionMode: 'key', maxPeers: 4 });
+      const mSrc = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '11111111', name: 'src', publicKeyHex: 'a'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
+      const mDst = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '22222222', name: 'dst', publicKeyHex: 'b'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
+      assert.ok(mSrc && mSrc.status === 'authorized');
+      assert.ok(mDst && mDst.status === 'authorized');
+      await store.flushMemberTelemetry([{ networkId: net.id, nodeId: '11111111', relayBytesDelta: 500, lastSeenAt: new Date(nowMs).toISOString() }]);
+
+      const hub = new PeerWsHub({ store, masterKey, now: () => nowMs, rateTickMs: null, flushMs: null });
+      try {
+        const srcWs = makeFakeWs();
+        const dstWs = makeFakeWs();
+        const src = makeConn(net.id, '11111111', user.id, srcWs);
+        const dst = makeConn(net.id, '22222222', user.id, dstWs);
+        hub.conns.set(net.id, new Map([[src.nodeId, src], [dst.nodeId, dst]]));
+        hub.relayQuota.recordNetworkOwner(net.id, user.id);
+
+        const origResolve = store.resolveNetworkOwnerQuotas.bind(store);
+        let calls = 0;
+        store.resolveNetworkOwnerQuotas = async (ids, atMs) => {
+          calls += 1;
+          if (calls <= 4) {
+            hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 250));
+            await hub.flushTelemetry();
+          }
+          return origResolve(ids, atMs);
+        };
+
+        await hub.relayQuota.loadOwnerQuota(net.id);
+        store.resolveNetworkOwnerQuotas = origResolve;
+
+        assert.equal(await store.getMonthlyRelayUsage(user.id, yearMonth), 1500);
+        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1750, 'all-post-commit cold exhaustion fails closed without undercounting');
+
+        // Next traffic check triggers quiet background reload and reconciles provisional 1750B back to exact 1500B
+        assert.ok(hub.relayQuota.currentOwnerQuota(net.id) !== null);
+        await new Promise((resolve) => setImmediate(resolve));
+        await hub.relayQuota.loadOwnerQuota(net.id);
+        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1500, 'quiet reload must reconcile provisional upper bound back to exact DB total');
+      } finally {
+        await hub.close();
+        await store.close();
+      }
+    }
+  });
 });
