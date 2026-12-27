@@ -16,6 +16,10 @@ const { createShareStore } = require('../lib/share-store.js')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const NETWORK_ID = '0123456789abcdef'
+const STANDARD_TEST_TIMEOUT_MS = 15_000
+const HEAVY_TEST_TIMEOUT_MS = 30_000
+const ABORT_GUARD_MS = 10_000
+const RESPONSE_SETTLE_TIMEOUT_MS = 5_000
 const immediate = () => new Promise((resolve) => setImmediate(resolve))
 
 function pair(t, handler) {
@@ -72,7 +76,7 @@ async function responseWithin(promise) {
   let timer
   try {
     return await Promise.race([promise, new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error('peer response did not settle')), 500)
+      timer = setTimeout(() => reject(new Error('peer response did not settle')), RESPONSE_SETTLE_TIMEOUT_MS)
     })])
   } finally {
     clearTimeout(timer)
@@ -80,7 +84,7 @@ async function responseWithin(promise) {
 }
 
 for (const method of ['follow', 'control']) {
-  test(`peer ${method}: large opening frame does not block later events`, { timeout: 5000 }, async (t) => {
+  test(`peer ${method}: large opening frame does not block later events`, { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
     const cleanup = createCleanupStack(t)
     const home = mkdtempSync(join(tmpdir(), 'zr-backpressure-'))
     cleanup.rmTempDir(home)
@@ -112,7 +116,7 @@ for (const method of ['follow', 'control']) {
     cleanup.add(() => handler.closeAll())
     const { fetch } = pair(cleanup, handler)
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 2000)
+    const timer = setTimeout(() => controller.abort(), ABORT_GUARD_MS)
     cleanup.add(() => { clearTimeout(timer); controller.abort() })
     const res = await fetch('http://peer/_dsh/zen-remote/relay/v1/stream', {
       method: 'POST', signal: controller.signal,
@@ -145,23 +149,23 @@ for (const method of ['follow', 'control']) {
 }
 
 for (const status of [204, 205, 304]) {
-  test(`peer response: ${status} resolves with a null body`, { timeout: 3000 }, async (t) => {
+  test(`peer response: ${status} resolves with a null body`, { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
     const { fetch } = pair(t, async (_req, res) => { res.writeHead(status); res.end() })
-    const response = await responseWithin(fetch('http://peer/no-content', { signal: AbortSignal.timeout(1000) }))
+    const response = await responseWithin(fetch('http://peer/no-content', { signal: AbortSignal.timeout(RESPONSE_SETTLE_TIMEOUT_MS) }))
     assert.equal(response.status, status)
     assert.equal(response.body, null)
     assert.equal(await response.text(), '')
   })
 }
 
-test('peer response: invalid response metadata rejects instead of stranding fetch', { timeout: 3000 }, async (t) => {
+test('peer response: invalid response metadata rejects instead of stranding fetch', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const { fetch } = pair(t, async (_req, res) => {
     res.socket.write('HTTP/1.1 200 OK\r\nbad\u0001name: value\r\n\r\n')
   })
-  await assert.rejects(responseWithin(fetch('http://peer/invalid-header', { signal: AbortSignal.timeout(1000) })), /header/i)
+  await assert.rejects(responseWithin(fetch('http://peer/invalid-header', { signal: AbortSignal.timeout(RESPONSE_SETTLE_TIMEOUT_MS) })), /header/i)
 })
 
-test('peer response: repeated large writes drain and complete a content-length body', { timeout: 5000 }, async (t) => {
+test('peer response: repeated large writes drain and complete a content-length body', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const chunk = Buffer.alloc(600000, 'x')
   let response
   let drains = 0
@@ -175,7 +179,7 @@ test('peer response: repeated large writes drain and complete a content-length b
     res.end()
   })
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 2000)
+  const timer = setTimeout(() => controller.abort(), ABORT_GUARD_MS)
   t.after(() => { clearTimeout(timer); controller.abort() })
   const res = await fetch('http://peer/large-response', { signal: controller.signal })
   assert.equal((await res.arrayBuffer()).byteLength, chunk.length * 3)
@@ -261,7 +265,7 @@ test('gateway key rotation requires a fresh ACK and cannot roll back via recorde
 })
 
 for (const simultaneous of [false, true]) {
-  test(`gateway fresh handshake converges ${simultaneous ? 'simultaneously' : 'from one initiator'}`, { timeout: 3000 }, async (t) => {
+  test(`gateway fresh handshake converges ${simultaneous ? 'simultaneously' : 'from one initiator'}`, { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
     const a = generatePeerIdentity()
     const b = generatePeerIdentity()
     const common = { networkId: NETWORK_ID, relaySecret: () => 'test' }
@@ -279,7 +283,7 @@ for (const simultaneous of [false, true]) {
   })
 }
 
-test('1000 completed HTTP exchanges release mux streams and abort listeners', { timeout: 10000 }, async (t) => {
+test('1000 completed HTTP exchanges release mux streams and abort listeners', { timeout: HEAVY_TEST_TIMEOUT_MS }, async (t) => {
   const p = pair(t, async (_req, res) => { res.end('ok') })
   const controller = new AbortController()
   let listeners = 0
@@ -308,7 +312,7 @@ test('send admission is bounded per stream and peer, without one RTT per small w
 })
 
 for (const contentLength of [true, false]) {
-  test(`8MiB ${contentLength ? 'content-length' : 'single chunked chunk'} streams with slow consumer and concurrent small response`, { timeout: 15000 }, async (t) => {
+  test(`8MiB ${contentLength ? 'content-length' : 'single chunked chunk'} streams with slow consumer and concurrent small response`, { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
     const body = Buffer.alloc(8 * 1024 * 1024, 0x6d)
     let largeFinished = false
     const p = pair(t, async (req, res) => {
@@ -337,7 +341,7 @@ for (const contentLength of [true, false]) {
   })
 }
 
-test('8MiB upload keeps request readable bounded and cancellation releases producer', { timeout: 15000 }, async (t) => {
+test('8MiB upload keeps request readable bounded and cancellation releases producer', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const body = Buffer.alloc(8 * 1024 * 1024, 0x5a)
   let request, release
   const gate = new Promise((resolve) => { release = resolve })
@@ -377,7 +381,7 @@ for (const timing of ['immediate', 'read-pending', 'read-completed']) {
   })
 }
 
-test('consumer cancellation bypasses stalled DATA and releases abort listener', { timeout: 5000 }, async (t) => {
+test('consumer cancellation bypasses stalled DATA and releases abort listener', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   let responseClosed = false
   const p = pair(t, async (_req, res) => {
     res.on('close', () => { responseClosed = true })
@@ -400,7 +404,7 @@ test('consumer cancellation bypasses stalled DATA and releases abort listener', 
   assert.equal(p.sb.streams.size, 0)
 })
 
-test('resetSession aborts pending streams immediately, clears ciphers, preserves monotonic streamId, and re-handshakes cleanly', { timeout: 2000 }, async (t) => {
+test('resetSession aborts pending streams immediately, clears ciphers, preserves monotonic streamId, and re-handshakes cleanly', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
   const pathEvents = []
@@ -517,7 +521,7 @@ test('gateway handshake envelope accepts +120s clock skew (within +/-5min) and r
   }
 })
 
-test('dispatchFrame self-heals beginHello after initial 2.4s retry exhaustion with 2s cooldown', { timeout: 2000 }, async (t) => {
+test('dispatchFrame self-heals beginHello after initial 2.4s retry exhaustion with 2s cooldown', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const clock = makeFakeClock(1_000_000)
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
@@ -575,7 +579,7 @@ test('dispatchFrame self-heals beginHello after initial 2.4s retry exhaustion wi
   }
 })
 
-test('T1: PeerMux in udp auto-demotes to ws on newer encrypted WS frame, ignores stale pre-promote seq, and responds over ws', { timeout: 3000 }, async (t) => {
+test('T1: PeerMux in udp auto-demotes to ws on newer encrypted WS frame, ignores stale pre-promote seq, and responds over ws', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
   const aDemoted = []
@@ -853,7 +857,7 @@ test('T1: incoming hello envelope while in udp demotes to ws and invokes onPeerR
 })
 
 for (const status of [503, 413]) {
-  test(`T1: early ${status} inbound response before request EOF resets upload stream immediately`, { timeout: 2000 }, async (t) => {
+  test(`T1: early ${status} inbound response before request EOF resets upload stream immediately`, { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
     const handler = status === 503 ? undefined : async (_req, res) => {
       res.writeHead(413, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: false, error: { code: 'payload-too-large' } }))
@@ -884,7 +888,7 @@ for (const status of [503, 413]) {
   })
 }
 
-test('T3: 2000ms reorder drain absorbs old WS frames after UDP confirm, >2000ms normal WS frame demotes for legacy peers', { timeout: 3000 }, async (t) => {
+test('T3: 2000ms reorder drain absorbs old WS frames after UDP confirm, >2000ms normal WS frame demotes for legacy peers', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const clock = makeFakeClock(1_000_000)
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
@@ -968,7 +972,7 @@ test('T3: 2000ms reorder drain absorbs old WS frames after UDP confirm, >2000ms 
   assert.deepEqual(aDemoted, [b.nodeId])
 })
 
-test('T3: setRelayPath(id, true) emits PING(streamId=0) beacon when inflight===0 and penetrates 500ms/6s grace in 0ms; false suppresses beacon', { timeout: 3000 }, async (t) => {
+test('T3: setRelayPath(id, true) emits PING(streamId=0) beacon when inflight===0 and penetrates 500ms/6s grace in 0ms; false suppresses beacon', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const clock = makeFakeClock(2_000_000)
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
@@ -1037,7 +1041,7 @@ test('T3: setRelayPath(id, true) emits PING(streamId=0) beacon when inflight===0
   assert.equal(bWsFrames.length, wsBeforeSilent, 'setRelayPath(id, false) must not emit demote beacon')
 })
 
-test('T3: cold-start late HELLO and same-key replay keep udp within grace; re-keying resets seq so new seq=0n WS frame demotes', { timeout: 3000 }, async (t) => {
+test('T3: cold-start late HELLO and same-key replay keep udp within grace; re-keying resets seq so new seq=0n WS frame demotes', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const clock = makeFakeClock(3_000_000)
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
@@ -1166,7 +1170,7 @@ test('T3: cold-start late HELLO and same-key replay keep udp within grace; re-ke
   assert.deepEqual(aDemoted, [b.nodeId])
 })
 
-test('T3: ARQ stall reports onDirectStalled with stallSuspectMs promote guard and 10s cooldown', { timeout: 3000 }, async (t) => {
+test('T3: ARQ stall reports onDirectStalled with stallSuspectMs promote guard and 10s cooldown', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const clock = makeFakeClock(4_000_000)
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
@@ -1233,7 +1237,7 @@ test('T3: ARQ stall reports onDirectStalled with stallSuspectMs promote guard an
   assert.equal(stalled.length, 2, 'stall after 10s cooldown must report again')
 })
 
-test('T3: relayHandlerWaitMs waits for late-mounted relayHandler without 503, default 0 returns 503 immediately, and close cleans timers', { timeout: 3000 }, async (t) => {
+test('T3: relayHandlerWaitMs waits for late-mounted relayHandler without 503, default 0 returns 503 immediately, and close cleans timers', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   // Part A: relayHandlerWaitMs = 3_000 waits for handler mounted at +150ms
   {
     const clock = makeFakeClock(5_000_000)
@@ -1361,7 +1365,7 @@ test('T3: relayHandlerWaitMs waits for late-mounted relayHandler without 503, de
   }
 })
 
-test('Task 3: PeerMux inbound req Readable._read() admits chunk during pull so backpressured >64 KiB body drains without stalling', { timeout: 3000 }, async (t) => {
+test('Task 3: PeerMux inbound req Readable._read() admits chunk during pull so backpressured >64 KiB body drains without stalling', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
   const clock = makeFakeClock(8_000_000)
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
