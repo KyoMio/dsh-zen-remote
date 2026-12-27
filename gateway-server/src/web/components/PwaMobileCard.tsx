@@ -20,7 +20,7 @@ export interface PwaMobileCardProps {
   member: TopologyMemberRow;
   isAdmin?: boolean;
   busy?: boolean;
-  onCopyField?: (value: string, toastKey: LocaleKey) => void;
+  onCopyField?: (value: string, toastKey: LocaleKey) => Promise<boolean> | boolean | void;
   onEditSubdomain?: (nodeId: string, pwaSubdomain: string | null) => Promise<LocaleKey | null>;
   onMintGrant?: (nodeId: string, autoApprove: boolean) => Promise<DevicePwaGrantResult>;
   onOpenAdminGateway?: () => void;
@@ -196,14 +196,17 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
   };
 
   const handleCopyLogin = async (url: string): Promise<void> => {
-    if (onCopyField !== undefined) {
-      onCopyField(url, 'devices.pwaLoginLinkCopied');
-      setCopiedLogin(true);
-      scheduleCopiedReset();
-      return;
+    const reqTargetKey = activeTargetKeyRef.current;
+    let copied = false;
+    try {
+      copied =
+        onCopyField !== undefined
+          ? (await onCopyField(url, 'devices.pwaLoginLinkCopied')) === true
+          : await copyTextToClipboard(url);
+    } catch {
+      copied = false;
     }
-    const ok = await copyTextToClipboard(url);
-    if (ok && isMountedRef.current) {
+    if (copied && isMountedRef.current && activeTargetKeyRef.current === reqTargetKey) {
       setCopiedLogin(true);
       scheduleCopiedReset();
     }

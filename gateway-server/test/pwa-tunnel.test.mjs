@@ -2492,6 +2492,308 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
     assert.equal(fallbackHints.length, 1);
   });
 
+  test('PwaMobileCard copy login link waits for clipboard result and discards stale device copy', async (t) => {
+    const gatewayRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const localReq = createRequire(path.join(gatewayRoot, 'package.json'));
+    const cache = new Map();
+
+    let hookStates = [];
+    let hookIndex = 0;
+    let pendingEffects = [];
+    const mountedEffects = [];
+    let forceRender = () => {};
+
+    const createElement = (type, props, ...children) => ({
+      type,
+      props: { ...(props ?? {}), children: children.length <= 1 ? children[0] : children },
+      key: props?.key ?? null,
+    });
+    const fakeReact = {
+      createElement,
+      Fragment: ({ children }) => children,
+      useId: () => `id-${hookIndex++}`,
+      useCallback: (fn) => fn,
+      useRef: (init) => {
+        const idx = hookIndex++;
+        if (hookStates[idx] === undefined) hookStates[idx] = { current: init };
+        return hookStates[idx];
+      },
+      useState: (init) => {
+        const idx = hookIndex++;
+        if (hookStates[idx] === undefined) {
+          hookStates[idx] = typeof init === 'function' ? init() : init;
+        }
+        const set = (updater) => {
+          hookStates[idx] = typeof updater === 'function' ? updater(hookStates[idx]) : updater;
+          forceRender();
+        };
+        return [hookStates[idx], set];
+      },
+      useMemo: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = hookStates[idx];
+        const changed =
+          prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          const value = fn();
+          hookStates[idx] = { value, deps };
+          return value;
+        }
+        return prev.value;
+      },
+      useEffect: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = mountedEffects[idx];
+        const changed = prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          pendingEffects.push({ idx, fn, deps });
+        }
+      },
+    };
+
+    const loadTsx = (absPath) => {
+      if (cache.has(absPath)) return cache.get(absPath).exports;
+      const mod = new Module(absPath);
+      cache.set(absPath, mod);
+      mod.require = (id) => {
+        if (id === 'react') return fakeReact;
+        if (id === 'react/jsx-runtime') {
+          const jsx = (type, props, key) => ({ type, props: props ?? {}, key: key ?? null });
+          return { Fragment: fakeReact.Fragment, jsx, jsxs: jsx };
+        }
+        if (id.startsWith('.')) {
+          const resolved = path.resolve(path.dirname(absPath), id);
+          for (const ext of ['.tsx', '.ts', '.js']) {
+            if (fs.existsSync(resolved + ext)) return loadTsx(resolved + ext);
+          }
+        }
+        return localReq(id);
+      };
+      const source = fs.readFileSync(absPath, 'utf8');
+      const transpiled = ts.transpileModule(source, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+          esModuleInterop: true,
+        },
+        fileName: absPath,
+      }).outputText;
+      mod._compile(transpiled, absPath);
+      return mod.exports;
+    };
+
+    const { PwaMobileCard } = loadTsx(path.join(gatewayRoot, 'src/web/components/PwaMobileCard.tsx'));
+    const { AdminView } = loadTsx(path.join(gatewayRoot, 'src/web/components/AdminView.tsx'));
+
+    if (!Object.hasOwn(globalThis, 'window')) {
+      globalThis.window = { setTimeout, clearTimeout };
+      t.after(() => { delete globalThis.window; });
+    }
+
+    const findNodes = (node, pred, acc = []) => {
+      if (node === null || node === undefined || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) {
+        for (const item of node) findNodes(item, pred, acc);
+        return acc;
+      }
+      if (pred(node)) acc.push(node);
+      if (node.props?.children !== undefined) findNodes(node.props.children, pred, acc);
+      return acc;
+    };
+
+    const resetHarness = () => {
+      for (const eff of mountedEffects) {
+        eff?.cleanup?.();
+      }
+      hookStates = [];
+      hookIndex = 0;
+      pendingEffects = [];
+      mountedEffects.length = 0;
+    };
+    t.after(resetHarness);
+
+    let currentProps = null;
+    let lastTree = null;
+    const renderComponent = (Component, nextProps) => {
+      currentProps = nextProps;
+      hookIndex = 0;
+      pendingEffects = [];
+      lastTree = Component(currentProps);
+      for (const eff of pendingEffects) {
+        mountedEffects[eff.idx]?.cleanup?.();
+        const cleanup = eff.fn();
+        mountedEffects[eff.idx] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+      }
+      return lastTree;
+    };
+
+    const makeDev = (id, url) => ({
+      networkId: 'net-1',
+      nodeId: id,
+      name: id.toUpperCase(),
+      note: null,
+      online: true,
+      status: 'authorized',
+      cumulativeRelayBytes: 0,
+      pluginVersion: '1.0.0',
+      natType: 'unknown',
+      pwaSubdomain: null,
+      pwaUrl: url,
+    });
+    const makeGrant = (id, url) => ({
+      grantId: `g-${id}`,
+      routeId: `r-${id}`,
+      fqdn: `${id}.example.test`,
+      publicUrl: url,
+      token: `tok-${id}`,
+      loginUrl: `${url}/redeem?grant=tok-${id}`,
+      autoApprove: true,
+      expiresAt: '2026-12-11T12:10:00Z',
+    });
+
+    const devA = makeDev('dev-a', 'https://dev-a.example.test');
+    const devB = makeDev('dev-b', 'https://dev-b.example.test');
+    const readyTunnel = {
+      status: 'ready',
+      reason: 'ok',
+      mode: 'gateway-tls',
+      tlsMode: 'native',
+      baseDomain: 'example.test',
+      suggestedBaseDomain: null,
+      consoleHost: null,
+      publicPort: null,
+      allowUserSubdomain: true,
+      tutorialUrl: 'https://example.test',
+    };
+
+    const findCopyLoginBtn = (tree) =>
+      findNodes(
+        tree,
+        (n) =>
+          n.type === 'button' &&
+          (n.props?.children === 'devices.pwaCopyLoginLink' || n.props?.children === 'common.copied'),
+      )[0];
+
+    // 1) onCopyField returning Promise.resolve(false) keeps uncopied label
+    resetHarness();
+    forceRender = () => {
+      if (currentProps !== null) {
+        hookIndex = 0;
+        pendingEffects = [];
+        lastTree = PwaMobileCard(currentProps);
+      }
+    };
+    const cardPropsFalse = {
+      t: (k) => k,
+      networkId: 'net-1',
+      pwaTunnel: readyTunnel,
+      member: devA,
+      onMintGrant: async () => makeGrant('a', devA.pwaUrl),
+      onCopyField: () => Promise.resolve(false),
+    };
+    renderComponent(PwaMobileCard, cardPropsFalse);
+    await findNodes(lastTree, (n) => n.type === 'button' && n.props?.children === 'devices.pwaGenerateQr')[0].props.onClick();
+    let copyBtn = findCopyLoginBtn(lastTree);
+    assert.equal(copyBtn.props.children, 'devices.pwaCopyLoginLink');
+    await copyBtn.props.onClick();
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+
+    // 2) onCopyField rejecting keeps uncopied label without throwing
+    renderComponent(PwaMobileCard, {
+      ...cardPropsFalse,
+      onCopyField: () => Promise.reject(new Error('clipboard denied')),
+    });
+    await findCopyLoginBtn(lastTree).props.onClick();
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+
+    // 3) onCopyField returning Promise.resolve(true) switches to copied label
+    renderComponent(PwaMobileCard, {
+      ...cardPropsFalse,
+      onCopyField: () => Promise.resolve(true),
+    });
+    await findCopyLoginBtn(lastTree).props.onClick();
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'common.copied');
+
+    // 4) Switching device while onCopyField is pending discards stale copy result
+    resetHarness();
+    let resolveCopyA;
+    const cardPropsSwitch = {
+      t: (k) => k,
+      networkId: 'net-1',
+      pwaTunnel: readyTunnel,
+      member: devA,
+      onMintGrant: async (nodeId) => makeGrant(nodeId, nodeId === 'dev-a' ? devA.pwaUrl : devB.pwaUrl),
+      onCopyField: () => new Promise((resolve) => { resolveCopyA = resolve; }),
+    };
+    renderComponent(PwaMobileCard, cardPropsSwitch);
+    await findNodes(lastTree, (n) => n.type === 'button' && n.props?.children === 'devices.pwaGenerateQr')[0].props.onClick();
+    const pendingCopyA = findCopyLoginBtn(lastTree).props.onClick();
+
+    renderComponent(PwaMobileCard, { ...cardPropsSwitch, member: devB });
+    await findNodes(lastTree, (n) => n.type === 'button' && n.props?.children === 'devices.pwaGenerateQr')[0].props.onClick();
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+
+    resolveCopyA(true);
+    await pendingCopyA;
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+
+    // 5) AdminView honors omitted initialTab ('users') and initialTab="gateway", and syncs on prop change
+    resetHarness();
+    forceRender = () => {
+      if (currentProps !== null) {
+        hookIndex = 0;
+        pendingEffects = [];
+        lastTree = AdminView(currentProps);
+      }
+    };
+    const baseAdminProps = {
+      t: (k) => k,
+      client: { getAdminUpdate: () => Promise.resolve(null), getAdminRuntime: () => Promise.resolve(null) },
+      runtime: null,
+      settings: null,
+      groups: [],
+      users: [],
+      tls: null,
+      adminLoad: { runtime: 'idle', settings: 'idle', groups: 'idle', users: 'idle', tls: 'idle' },
+      adminError: { runtime: null, settings: null, groups: null, users: null, tls: null },
+      currentUserId: 'admin-1',
+      ui: { dialog: null, confirmTarget: null },
+      onUi: () => {},
+      onPatchSettings: () => {},
+      onSetUserActive: () => {},
+      onRefreshUsers: async () => {},
+      onRefreshGroups: async () => {},
+      onRefreshRuntime: async () => {},
+      onSettingsChanged: () => {},
+      onTlsChanged: () => {},
+    };
+
+    const getTabSelected = (tree, id) =>
+      findNodes(tree, (n) => n.type === 'button' && n.props?.id === `admin-tab-${id}`)[0]?.props?.['aria-selected'];
+    const getPanelHidden = (tree, id) =>
+      findNodes(tree, (n) => n.type === 'div' && n.props?.id === `admin-panel-${id}`)[0]?.props?.hidden;
+
+    renderComponent(AdminView, baseAdminProps);
+    assert.equal(getTabSelected(lastTree, 'users'), true);
+    assert.equal(getTabSelected(lastTree, 'gateway'), false);
+    assert.equal(getPanelHidden(lastTree, 'users'), false);
+    assert.equal(getPanelHidden(lastTree, 'gateway'), true);
+
+    resetHarness();
+    renderComponent(AdminView, { ...baseAdminProps, initialTab: 'gateway' });
+    assert.equal(getTabSelected(lastTree, 'gateway'), true);
+    assert.equal(getTabSelected(lastTree, 'users'), false);
+    assert.equal(getPanelHidden(lastTree, 'gateway'), false);
+    assert.equal(getPanelHidden(lastTree, 'users'), true);
+
+    renderComponent(AdminView, { ...baseAdminProps, initialTab: 'users' });
+    assert.equal(getTabSelected(lastTree, 'users'), true);
+    assert.equal(getTabSelected(lastTree, 'gateway'), false);
+    assert.equal(getPanelHidden(lastTree, 'users'), false);
+    assert.equal(getPanelHidden(lastTree, 'gateway'), true);
+  });
+
   test('R4 Blocker: console host reservation and custom subdomain suspension across unset/cleared/colliding publicUrl', async () => {
     const startMockUpstream = async (tag) => {
       const srv = http.createServer((_req, res) => {
