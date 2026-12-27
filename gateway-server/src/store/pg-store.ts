@@ -82,6 +82,8 @@ import type {
 const HOSTED_ROUTE_BACKFILL_BATCH_SIZE = 500;
 /** hosted_route_id 索引创建的事务级咨询锁 key：双实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
 const HOSTED_ROUTE_INDEX_LOCK_KEY = 1515279694;
+/** 管理查询索引创建的事务级咨询锁 key：多实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
+const ADMIN_QUERY_INDEX_LOCK_KEY = 1515279695;
 
 const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `CREATE TABLE IF NOT EXISTS system_settings (
@@ -421,6 +423,17 @@ export class PgStore implements GatewayStore {
       await tx('SELECT pg_advisory_xact_lock($1::bigint)', [HOSTED_ROUTE_INDEX_LOCK_KEY]);
       await tx(
         'CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)',
+        [],
+      );
+    });
+    await this.inTransaction(async (tx) => {
+      await tx('SELECT pg_advisory_xact_lock($1::bigint)', [ADMIN_QUERY_INDEX_LOCK_KEY]);
+      await tx(
+        'CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_month_user ON monthly_relay_usage(year_month, user_id)',
+        [],
+      );
+      await tx(
+        'CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id)',
         [],
       );
     });
@@ -954,6 +967,21 @@ export class PgStore implements GatewayStore {
       }
       await tx('DELETE FROM user_groups WHERE id = $1', [id]);
     });
+  }
+
+  async countUsersByGroup(): Promise<Map<string, number>> {
+    const { rows } = await this.query('SELECT group_id, COUNT(*) AS count FROM users GROUP BY group_id', []);
+    const counts = new Map<string, number>();
+    for (const raw of rows) {
+      const row = raw as Row;
+      counts.set(str(row.group_id), toNum(row.count));
+    }
+    return counts;
+  }
+
+  async countUsersInGroup(groupId: string): Promise<number> {
+    const { rows } = await this.query('SELECT COUNT(*) AS count FROM users WHERE group_id = $1', [groupId]);
+    return rows.length > 0 ? toNum((rows[0] as Row).count) : 0;
   }
 
   /**

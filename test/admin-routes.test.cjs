@@ -21,6 +21,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { syncBuiltinESMExports } = require('node:module')
 const { request, startResetServer } = require('./util.cjs')
+const { waitFor: waitForCondition } = require('./helpers/wait.cjs')
 
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
@@ -2173,24 +2174,35 @@ test('KMN-39 M23: hot IPC does not follow redirects or trust invalid response bo
   const gatewayConfig = gatewayConfigOf(first.record)
   gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 1 })
   gatewayConfig.onGatewayPort(mockPort, 1)
-  assert.equal(await waitUntil(() => hotCount >= 1), true)
+  await waitForCondition(() => hotCount >= 1, { timeoutMs: 2500, label: 'first hot IPC redirect attempt' })
   await new Promise((resolve) => setTimeout(resolve, 150))
   assert.equal(targetHits, 0, 'redirect response must never be followed')
   assert.equal(gatewayVapidStatus, 'missing')
-  gatewayConfig.onGatewayPort(mockPort, 1)
-  assert.equal(await waitUntil(() => hotCount >= 2), true, 'unconfirmed redirect response is retried')
+  await waitForCondition(() => {
+    if (hotCount >= 2) return true
+    gatewayConfig.onGatewayPort(mockPort, 1)
+    return false
+  }, { timeoutMs: 2500, intervalMs: 20, label: 'unconfirmed redirect response is retried' })
 
   mode = 'invalid'
-  gatewayConfig.onGatewayPort(mockPort, 1)
-  assert.equal(await waitUntil(() => hotCount >= 3), true)
-  await new Promise((resolve) => setTimeout(resolve, 100))
-  gatewayConfig.onGatewayPort(mockPort, 1)
-  assert.equal(await waitUntil(() => hotCount >= 4), true, 'invalid response body is never confirmed')
+  await waitForCondition(() => {
+    if (hotCount >= 3) return true
+    gatewayConfig.onGatewayPort(mockPort, 1)
+    return false
+  }, { timeoutMs: 2500, intervalMs: 20, label: 'invalid response attempt' })
+  await waitForCondition(() => {
+    if (hotCount >= 4) return true
+    gatewayConfig.onGatewayPort(mockPort, 1)
+    return false
+  }, { timeoutMs: 2500, intervalMs: 20, label: 'invalid response body is never confirmed' })
 
   mode = 'ok'
-  gatewayConfig.onGatewayPort(mockPort, 1)
-  assert.equal(await waitUntil(() => hotCount >= 5), true)
-  assert.equal(await waitUntil(() => gatewayVapidStatus === 'oauth-auto'), true)
+  await waitForCondition(() => {
+    if (hotCount >= 5) return true
+    gatewayConfig.onGatewayPort(mockPort, 1)
+    return false
+  }, { timeoutMs: 2500, intervalMs: 20, label: 'confirmed hot IPC attempt' })
+  await waitForCondition(() => gatewayVapidStatus === 'oauth-auto', { timeoutMs: 2500, label: 'gatewayVapidStatus oauth-auto' })
 })
 
 test('KMN-39 M26: clearOAuth retries until confirmed and clears old contacts on logout, invalid email, and manual config', async (t) => {

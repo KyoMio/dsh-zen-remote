@@ -18,6 +18,7 @@ const http = require('node:http')
 const zlib = require('node:zlib')
 const { startResetServer } = require('./util.cjs')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { waitFor: waitForCondition } = require('./helpers/wait.cjs')
 const { createRelayClient, relayCredentialsDigest, volatileUpdateTouchesServerName, uploadBudgetMs, PEER_UPLOAD_RECOVERY_MARGIN_MS, RelayError } = require('../lib/relay-client.js')
 const { encodeBinaryEnvelope, BINARY_ENVELOPE_REQUEST_HEADER, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 
@@ -2100,8 +2101,9 @@ test('T59 queueDeviceName: online push, same-name no-op, offline queued for the 
     relay.scenario.handshake = HANDSHAKE_OK
     relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '假服务器', dshVersion: '9.9.9-test', fingerprints: {}, deviceName: '书房的新名字' }]
     await client.connect()
-    await waitFor(() => pushes() === 2, 2000)
+    await waitForCondition(() => pushes() === 2, { timeoutMs: 2000, label: 'queued offline rename push' })
     assert.deepEqual(relay.seen.filter((hit) => hit.url === DEVICE_NAME).at(-1).body, { name: '离线改名' }, 'the queued rename went out after the handshake')
+    await waitForCondition(() => client.handshakeInfo.deviceName === '离线改名', { timeoutMs: 2000, label: 'local handshakeInfo.deviceName updated after offline rename' })
 
     // A queued name EQUAL to the server's record is dropped, not pushed:
     // the flush above left '离线改名' as the table's record, so queuing it

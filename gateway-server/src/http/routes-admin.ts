@@ -32,7 +32,6 @@ import type {
   AdminUserPatch,
   CreateUserGroupInput,
   ExtendedSettingsPatch,
-  GatewayStore,
   SettingsPatch,
   UpdateUserGroupPatch,
   UserGroupRecord,
@@ -90,21 +89,6 @@ function requireIntField(body: Record<string, unknown>, key: string): number {
     throw new ApiError(400, 'INVALID_REQUEST', `${key} must be an integer`);
   }
   return value;
-}
-
-/** groupId → 用户计数表（/admin/groups 与单组行共用） */
-async function countUsersByGroup(store: GatewayStore): Promise<Map<string, number>> {
-  const users = await store.listUsers();
-  const counts = new Map<string, number>();
-  for (const u of users) {
-    counts.set(u.groupId, (counts.get(u.groupId) ?? 0) + 1);
-  }
-  return counts;
-}
-
-async function groupRowWithCount(ctx: RouteContext, group: UserGroupRecord): Promise<Record<string, unknown>> {
-  const counts = await countUsersByGroup(ctx.store);
-  return { ...group, userCount: counts.get(group.id) ?? 0 };
 }
 
 /**
@@ -458,8 +442,10 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
   }
 
   // 聚合在线设备 / 实时中转速率 / 累计中转字节（store 库值 + 注入的运行时统计）
-  const ext = await ctx.store.getExtendedSettings();
-  const cumulativeRelayBytes = await ctx.store.sumCumulativeRelayBytes();
+  const [ext, cumulativeRelayBytes] = await Promise.all([
+    ctx.store.getExtendedSettings(),
+    ctx.store.sumCumulativeRelayBytes(),
+  ]);
   let onlineDevices = 0;
   let totalLiveRelayKbps = 0;
   if (ctx.runtime.snapshotRuntimeStats !== undefined) {
@@ -641,7 +627,7 @@ async function handleRevokeApiKey(ctx: RouteContext): Promise<void> {
 
 async function handleListGroups(ctx: RouteContext): Promise<void> {
   await requireAdmin(ctx);
-  const [groups, counts] = await Promise.all([ctx.store.listUserGroups(), countUsersByGroup(ctx.store)]);
+  const [groups, counts] = await Promise.all([ctx.store.listUserGroups(), ctx.store.countUsersByGroup()]);
   sendOk(ctx.res, groups.map((group) => ({ ...group, userCount: counts.get(group.id) ?? 0 })));
 }
 
@@ -701,7 +687,7 @@ async function handleCreateGroup(ctx: RouteContext): Promise<void> {
     await runHook(ctx.hooks.onSettingsChanged, await ctx.store.getSettings());
     await runHook(ctx.hooks.onQuotaChanged);
   }
-  sendOk(ctx.res, await groupRowWithCount(ctx, group));
+  sendOk(ctx.res, { ...group, userCount: 0 });
 }
 
 async function handlePatchGroup(ctx: RouteContext, params: Record<string, string>): Promise<void> {
@@ -764,7 +750,8 @@ async function handlePatchGroup(ctx: RouteContext, params: Record<string, string
   if (current.isDefault || patch.isDefault === true || quotaTouched) {
     await runHook(ctx.hooks.onQuotaChanged); // 无条件通知 hub 刷新所有在线节点配额
   }
-  sendOk(ctx.res, await groupRowWithCount(ctx, updated));
+  const userCount = await ctx.store.countUsersInGroup(updated.id);
+  sendOk(ctx.res, { ...updated, userCount });
 }
 
 async function handleDeleteGroup(ctx: RouteContext, params: Record<string, string>): Promise<void> {
@@ -813,9 +800,11 @@ function formatAdminUserRow(input: {
 }
 
 async function adminUserRow(ctx: RouteContext, user: UserRecord): Promise<Record<string, unknown>> {
-  const networks = await ctx.store.listNetworksByOwner(user.id);
-  const quota = await ctx.store.resolveEffectiveUserQuota(user.id);
-  const assigned = await ctx.store.getUserGroup(user.groupId);
+  const [networks, quota, assigned] = await Promise.all([
+    ctx.store.listNetworksByOwner(user.id),
+    ctx.store.resolveEffectiveUserQuota(user.id),
+    ctx.store.getUserGroup(user.groupId),
+  ]);
   return formatAdminUserRow({
     user,
     assigned,

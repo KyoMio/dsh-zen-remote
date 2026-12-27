@@ -877,5 +877,63 @@ export function registerStoreContractSuite(label, createFixture, options) {
       assert.equal((await store.getSessionUser(s1.tokenHash, Date.now()))?.id, admin.id);
       assert.equal(await store.getSessionUser(s2.tokenHash, Date.now()), null);
     });
+
+    test('countUsersByGroup and countUsersInGroup aggregate accurately and omit empty groups', async (t) => {
+      const { store, cleanup } = await createFixture();
+      t.after(cleanup);
+
+      const emptyCounts = await store.countUsersByGroup();
+      assert.equal(emptyCounts.size, 0);
+      assert.equal(await store.countUsersInGroup('grp_default'), 0);
+      assert.equal(await store.countUsersInGroup('grp_nonexistent'), 0);
+
+      const teamA = await store.createUserGroup({
+        code: 'team-a',
+        name: 'Team A',
+        maxNetworks: 4,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 2048,
+      });
+      const emptyGroup = await store.createUserGroup({
+        code: 'empty-grp',
+        name: 'Empty Group',
+        maxNetworks: 2,
+        maxPeersPerNetwork: 4,
+        relayRateKbps: 1024,
+      });
+
+      const u1 = await store.createUser({ email: 'cnt-u1@contract.test', passwordHash: 'hash', role: 'admin' });
+      const u2 = await store.createUser({ email: 'cnt-u2@contract.test', passwordHash: 'hash', role: 'user', groupId: teamA.id });
+      const u3 = await store.createUser({ email: 'cnt-u3@contract.test', passwordHash: 'hash', role: 'user', groupId: teamA.id });
+
+      const counts1 = await store.countUsersByGroup();
+      assert.equal(counts1.size, 2);
+      assert.equal(counts1.get('grp_default'), 1);
+      assert.equal(counts1.get(teamA.id), 2);
+      assert.equal(counts1.has(emptyGroup.id), false);
+
+      assert.equal(await store.countUsersInGroup('grp_default'), 1);
+      assert.equal(await store.countUsersInGroup(teamA.id), 2);
+      assert.equal(await store.countUsersInGroup(emptyGroup.id), 0);
+      assert.equal(await store.countUsersInGroup('grp_nonexistent'), 0);
+
+      // Reassigning a user updates group counts immediately
+      await store.updateUserByAdmin(u2.id, { groupId: emptyGroup.id });
+      const counts2 = await store.countUsersByGroup();
+      assert.equal(counts2.size, 3);
+      assert.equal(counts2.get('grp_default'), 1);
+      assert.equal(counts2.get(teamA.id), 1);
+      assert.equal(counts2.get(emptyGroup.id), 1);
+      assert.equal(await store.countUsersInGroup(teamA.id), 1);
+      assert.equal(await store.countUsersInGroup(emptyGroup.id), 1);
+
+      // Deleting the only user in teamA removes teamA from the aggregate Map
+      await store.deleteUser(u3.id);
+      const counts3 = await store.countUsersByGroup();
+      assert.equal(counts3.size, 2);
+      assert.equal(counts3.has(teamA.id), false);
+      assert.equal(await store.countUsersInGroup(teamA.id), 0);
+      assert.equal(u1.groupId, 'grp_default');
+    });
   });
 }
