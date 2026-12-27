@@ -128,8 +128,8 @@ test('PB-15: the 0.26.0 additions carry the right dispositions; both versions no
   const { adapter, rawAdapter } = await loadAdapter()
   assert.equal(rawAdapter.defaultConsent, true, 'dsh-better-sidebar adapter defaults whole-machine consent ON')
   assert.equal(adapter.defaultConsent, true)
-  assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0'])
-  for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0']) {
+  assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0', '0.37.0'])
+  for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0', '0.37.0']) {
     const core = await importLib('plugin-adapter-core.js')
     const adaptersMod = await importLib('adapters/index.js')
     const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
@@ -221,6 +221,7 @@ const SURFACE_DIGEST_BY_VERSION = {
   '0.35.0': '7614a30a431915da',
   '0.35.1': '7614a30a431915da',
   '0.36.0': '2a00a0507b8e4e25',
+  '0.37.0': '2a00a0507b8e4e25',
 }
 
 async function loadAdapter(version = '0.25.0') {
@@ -1185,7 +1186,7 @@ test('0.34.0-alpha.0: the surface digest is whitelisted; the extractor widened n
   // byte-identical digest (excluding the requiresSurface-gated 0.34 routes).
   const pre34Only = { ...raw, routes: raw.routes.filter((route) => route.requiresSurface === undefined) }
   for (const version of raw.versions) {
-    if (version === '0.34.0-alpha.0' || version === '0.34.0-alpha.4' || version === '0.34.0' || version === '0.34.1' || version === '0.35.0' || version === '0.35.1' || version === '0.36.0') continue
+    if (version === '0.34.0-alpha.0' || version === '0.34.0-alpha.4' || version === '0.34.0' || version === '0.34.1' || version === '0.35.0' || version === '0.35.1' || version === '0.36.0' || version === '0.37.0') continue
     const gated = core.normalizeAdapter(raw, version, { surfaceDigest: SURFACE_DIGEST_BY_VERSION[version] })
     const baseline = core.normalizeAdapter(pre34Only, version)
     assert.equal(gated.digest, baseline.digest, `${version} keeps pre-0.34 digest byte-identical`)
@@ -1589,6 +1590,11 @@ test('0.36.0 generation: digest is whitelisted, gated share routes stay active, 
   assert.equal(normalized.declaration.version, '0.36.0')
   for (const sharePath of sharePaths) {
     assert.ok(normalized.routes.some((route) => route.path === sharePath), `0.36.0: ${sharePath} is retained`)
+  }
+  const normalized037 = core.normalizeAdapter(raw, '0.37.0', { surfaceDigest: '2a00a0507b8e4e25' })
+  assert.equal(normalized037.declaration.version, '0.37.0')
+  for (const sharePath of sharePaths) {
+    assert.ok(normalized037.routes.some((route) => route.path === sharePath), `0.37.0: ${sharePath} is retained`)
   }
   const unlisted = core.normalizeAdapter(raw, '0.36.1', { surfaceDigest: '2a00a0507b8e4e25' })
   assert.equal(unlisted.declaration.version, '0.36.1')

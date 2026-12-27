@@ -2265,9 +2265,10 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
   cleanup.rmTempDir(workspace)
 
   // Build a Cordis-faithful strict context where accessing `connection.admit`
-  // throws `cannot get property "connection.authentication" without inject`
-  // unless the calling fiber (or ancestor) declared `connection.authentication`.
-  function mountAllRoutes({ role, withAuthService }) {
+  // throws `cannot get property "<authServiceKey>" without inject`
+  // unless the calling fiber (or ancestor) declared `authServiceKey`.
+  function mountAllRoutes({ role, authServiceKey = 'connection.authentication' }) {
+    const withAuthService = authServiceKey !== null
     const routes = []
     const authCleanup = []
     const disposedAuthFibers = new Set()
@@ -2285,7 +2286,7 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
         },
       },
       connection: { __strict: true },
-      ...(withAuthService ? { 'connection.authentication': {} } : {}),
+      ...(withAuthService ? { [authServiceKey]: {} } : {}),
     }
 
     const makeScope = (mergedDeps, fiberId) => {
@@ -2295,7 +2296,7 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
         inject: (subDeps, subCb) => runInject(subDeps, subCb, mergedDeps),
         effect: (fn) => {
           const out = trackEffect(fn)
-          if (typeof out === 'function' && mergedDeps.includes('connection.authentication')) {
+          if (typeof out === 'function' && withAuthService && mergedDeps.includes(authServiceKey)) {
             authCleanup.push(() => {
               disposedAuthFibers.add(fiberId)
               out()
@@ -2313,12 +2314,12 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
               return {
                 admit: () => {
                   if (disposedAuthFibers.has(fiberId)) {
-                    throw new Error('admit called on disposed connection.authentication fiber')
+                    throw new Error(`admit called on disposed ${authServiceKey} fiber`)
                   }
-                  if (withAuthService && !mergedDeps.includes('connection.authentication')) {
-                    throw new Error('cannot get property "connection.authentication" without inject')
+                  if (withAuthService && !mergedDeps.includes(authServiceKey)) {
+                    throw new Error(`cannot get property "${authServiceKey}" without inject`)
                   }
-                  if (mergedDeps.includes('connection.authentication')) subFiberCalls += 1
+                  if (withAuthService && mergedDeps.includes(authServiceKey)) subFiberCalls += 1
                   else directCalls += 1
                   return currentAdmission
                 },
@@ -2374,14 +2375,11 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
     }
   }
 
-  // 1. DSH >=0.2.2-rc.2 host with `connection.authentication`: all 6 route groups
-  //    (5 on host role + full client route on client role) go through sub-fiber,
-  //    accept owner, reject non-owner with 403, map 503 to service-unavailable,
-  //    and fall back cleanly when `connection.authentication` unloads.
-  const host = mountAllRoutes({ role: 'host', withAuthService: true })
-  const hostBase = await listen(host.server)
-  cleanup.add(() => close(host.server))
-
+  // 1. DSH >=0.2.2-rc.2 hosts with `connection.authentication` (0.2.2–0.3.x) or
+  //    `connection:authentication` (>=0.4.0): all 6 route groups (5 on host role +
+  //    full client route on client role) go through sub-fiber, accept owner, reject
+  //    non-owner with 403, map 503 to service-unavailable, and fall back cleanly
+  //    when the auth service unloads.
   const makeHostProbes = (base) => [
     { name: 'admin', method: 'GET', path: '/_dsh/zen-remote/admin/status', okStatus: 200 },
     { name: 'wizard', method: 'GET', path: '/_dsh/zen-remote/admin/wizard/status', okStatus: 200 },
@@ -2389,57 +2387,61 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
     { name: 'upload', method: 'POST', path: `${index.UPLOAD_ROUTE}?session=s&name=a.txt`, body: 'hi', headers: { origin: base }, okStatus: 201 },
     { name: 'share-export', method: 'GET', path: `${share.SHARE_EXPORT_ROUTE}?session=s`, okStatus: 200 },
   ]
-  const hostProbes = makeHostProbes(hostBase)
 
-  for (const probe of hostProbes) {
+  for (const authServiceKey of ['connection.authentication', 'connection:authentication']) {
+    const host = mountAllRoutes({ role: 'host', authServiceKey })
+    const hostBase = await listen(host.server)
+    cleanup.add(() => close(host.server))
+    const hostProbes = makeHostProbes(hostBase)
+
+    for (const probe of hostProbes) {
+      host.setAdmission({ peer: { principal: { kind: 'owner' } } })
+      const ok = await fetch(`${hostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
+      assert.equal(ok.status, probe.okStatus, `${authServiceKey}: ${probe.name} admits owner`)
+
+      host.setAdmission({ peer: { principal: { kind: 'viewer' } } })
+      const nonOwner = await fetch(`${hostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
+      assert.equal(nonOwner.status, 403, `${authServiceKey}: ${probe.name} rejects non-owner principal with 403`)
+      assert.equal((await nonOwner.json()).error.code, 'forbidden')
+
+      host.setAdmission({ rejection: 503 })
+      const unavailable = await fetch(`${hostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
+      assert.equal(unavailable.status, 503, `${authServiceKey}: ${probe.name} maps 503 rejection`)
+      assert.equal((await unavailable.json()).error.code, 'service-unavailable')
+    }
+    assert.equal(host.counts().subFiberCalls, hostProbes.length * 3, `${authServiceKey}: every host route call used authCtx sub-fiber`)
+    assert.equal(host.counts().directCalls, 0, `${authServiceKey}: routeCtx.connection.admit was never called while auth service active`)
+
+    // Simulate auth service unloading: subFiberAdmit resets so the disposed
+    // authCtx fiber is never invoked, falling back to routeCtx.connection.admit.
+    host.unloadAuth()
     host.setAdmission({ peer: { principal: { kind: 'owner' } } })
-    const ok = await fetch(`${hostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
-    assert.equal(ok.status, probe.okStatus, `${probe.name} admits owner`)
+    const escapedKey = authServiceKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    await assert.rejects(async () => {
+      await host.routes.find((r) => r.path === '/_dsh/zen-remote/admin').handler(
+        { method: 'GET', url: '/_dsh/zen-remote/admin/status', headers: {} },
+        { setHeader() {}, writeHead() {}, end() {} },
+      )
+    }, new RegExp(`cannot get property "${escapedKey}" without inject`))
 
-    host.setAdmission({ peer: { principal: { kind: 'viewer' } } })
-    const nonOwner = await fetch(`${hostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
-    assert.equal(nonOwner.status, 403, `${probe.name} rejects non-owner principal with 403`)
-    assert.equal((await nonOwner.json()).error.code, 'forbidden')
+    const client = mountAllRoutes({ role: 'client', authServiceKey })
+    const clientBase = await listen(client.server)
+    cleanup.add(() => close(client.server))
 
-    host.setAdmission({ rejection: 503 })
-    const unavailable = await fetch(`${hostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
-    assert.equal(unavailable.status, 503, `${probe.name} maps 503 rejection`)
-    assert.equal((await unavailable.json()).error.code, 'service-unavailable')
+    client.setAdmission({ peer: { principal: { kind: 'owner' } } })
+    assert.equal((await fetch(`${clientBase}/_dsh/zen-remote/client/remote-status`)).status, 200)
+    client.setAdmission({ peer: { principal: { kind: 'peer' } } })
+    assert.equal((await fetch(`${clientBase}/_dsh/zen-remote/client/remote-status`)).status, 403)
+    client.setAdmission({ rejection: 503 })
+    const c503 = await fetch(`${clientBase}/_dsh/zen-remote/client/remote-status`)
+    assert.equal(c503.status, 503)
+    assert.equal((await c503.json()).error.code, 'service-unavailable')
+    assert.equal(client.counts().subFiberCalls, 3)
   }
-  assert.equal(host.counts().subFiberCalls, hostProbes.length * 3, 'every host route call used authCtx sub-fiber')
-  assert.equal(host.counts().directCalls, 0, 'routeCtx.connection.admit was never called while auth service active')
 
-  // Simulate `connection.authentication` unloading: subFiberAdmit resets so the
-  // disposed authCtx fiber is never invoked, falling back to routeCtx.connection.admit.
-  host.unloadAuth()
-  host.setAdmission({ peer: { principal: { kind: 'owner' } } })
-  await assert.rejects(async () => {
-    // Under our strict mock (which keeps requiring connection.authentication),
-    // falling back to routeCtx proves subFiberAdmit was cleared rather than
-    // calling the disposed authCtx (which would throw 'disposed' instead).
-    await host.routes.find((r) => r.path === '/_dsh/zen-remote/admin').handler(
-      { method: 'GET', url: '/_dsh/zen-remote/admin/status', headers: {} },
-      { setHeader() {}, writeHead() {}, end() {} },
-    )
-  }, /cannot get property "connection\.authentication" without inject/)
-
-  const client = mountAllRoutes({ role: 'client', withAuthService: true })
-  const clientBase = await listen(client.server)
-  cleanup.add(() => close(client.server))
-
-  client.setAdmission({ peer: { principal: { kind: 'owner' } } })
-  assert.equal((await fetch(`${clientBase}/_dsh/zen-remote/client/remote-status`)).status, 200)
-  client.setAdmission({ peer: { principal: { kind: 'peer' } } })
-  assert.equal((await fetch(`${clientBase}/_dsh/zen-remote/client/remote-status`)).status, 403)
-  client.setAdmission({ rejection: 503 })
-  const c503 = await fetch(`${clientBase}/_dsh/zen-remote/client/remote-status`)
-  assert.equal(c503.status, 503)
-  assert.equal((await c503.json()).error.code, 'service-unavailable')
-  assert.equal(client.counts().subFiberCalls, 3)
-
-  // 3. Legacy <=0.2.2-rc.1 host WITHOUT `connection.authentication`: all routes mount
+  // 3. Legacy <=0.2.2-rc.1 host WITHOUT an auth sub-service: all routes mount
   //    and fall back to routeCtx.connection.admit; peers without `principal` are allowed.
-  const legacy = mountAllRoutes({ role: 'host', withAuthService: false })
+  const legacy = mountAllRoutes({ role: 'host', authServiceKey: null })
   const legacyBase = await listen(legacy.server)
   cleanup.add(() => close(legacy.server))
 
