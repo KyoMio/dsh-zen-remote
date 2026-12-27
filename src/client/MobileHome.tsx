@@ -764,6 +764,9 @@ export function MobileHome({
     runningIdsRef.current = next
   }, [sessions.ids, sessions.byId])
 
+  const configMountedRef = useRef(true)
+  const configSeqRef = useRef(0)
+  const appliedConfigSeqRef = useRef(0)
   const applyClientConfigRef = useRef((cfg: ClientConfig): void => {
     setHideInactiveRemote(cfg.hideInactiveRemoteWorkspaces)
     setLocalCompatConfig((prev) => {
@@ -784,18 +787,20 @@ export function MobileHome({
   })
 
   useEffect(() => {
-    let cancelled = false
-    const apply = (cfg: ClientConfig): void => {
-      if (cancelled) return
+    configMountedRef.current = true
+    const applyOrdered = (token: number, cfg: ClientConfig | undefined): void => {
+      if (!configMountedRef.current || cfg === undefined || token < appliedConfigSeqRef.current) return
+      appliedConfigSeqRef.current = token
       applyClientConfigRef.current(cfg)
     }
     const load = (): void => {
-      void clientConfig().then(apply)
+      const token = ++configSeqRef.current
+      appliedConfigSeqRef.current = token
+      void clientConfig().then((cfg) => applyOrdered(token, cfg))
     }
     const refresh = (): void => {
-      void refreshClientConfig().then((cfg) => {
-        if (cfg !== undefined) apply(cfg)
-      })
+      const token = ++configSeqRef.current
+      void refreshClientConfig().then((cfg) => applyOrdered(token, cfg))
     }
     const onVisibility = (): void => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -809,7 +814,7 @@ export function MobileHome({
       document.addEventListener('visibilitychange', onVisibility)
     }
     return () => {
-      cancelled = true
+      configMountedRef.current = false
       window.removeEventListener(CLIENT_CONFIG_CHANGED_EVENT, load)
       window.removeEventListener('focus', refresh)
       if (typeof document !== 'undefined') {
@@ -817,18 +822,23 @@ export function MobileHome({
       }
     }
   }, [])
+  const hasConnectedRef = useRef(connectionState === 'connected')
   const prevConnectionStateRef = useRef(connectionState)
   useEffect(() => {
     const prev = prevConnectionStateRef.current
     prevConnectionStateRef.current = connectionState
-    if (prev === 'connected' || connectionState !== 'connected') return
-    let cancelled = false
-    void refreshClientConfig().then((cfg) => {
-      if (!cancelled && cfg !== undefined) applyClientConfigRef.current(cfg)
-    })
-    return () => {
-      cancelled = true
+    if (connectionState !== 'connected') return
+    if (!hasConnectedRef.current) {
+      hasConnectedRef.current = true
+      return
     }
+    if (prev === 'connected') return
+    const token = ++configSeqRef.current
+    void refreshClientConfig().then((cfg) => {
+      if (!configMountedRef.current || cfg === undefined || token < appliedConfigSeqRef.current) return
+      appliedConfigSeqRef.current = token
+      applyClientConfigRef.current(cfg)
+    })
   }, [connectionState])
   /** The one row whose archive action is swiped open (null = none). */
   const [swipeOpen, setSwipeOpen] = useState<SessionId | null>(null)

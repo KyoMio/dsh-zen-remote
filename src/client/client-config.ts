@@ -90,6 +90,9 @@ export const CLIENT_CONFIG_CHANGED_EVENT = 'zr:client-config-changed'
 let cached: Promise<ClientConfig> | undefined
 let refreshing: Promise<ClientConfig | undefined> | undefined
 let refreshEpoch = 0
+let requestSeq = 0
+let latestAppliedSeq = 0
+let lastGood: ClientConfig | undefined
 
 function fetchClientConfigRaw(): Promise<ClientConfig | undefined> {
   return fetch(CLIENT_CONFIG_ROUTE, { cache: 'no-store' })
@@ -98,23 +101,41 @@ function fetchClientConfigRaw(): Promise<ClientConfig | undefined> {
     .catch(() => undefined)
 }
 
-function fetchClientConfig(): Promise<ClientConfig> {
-  return fetchClientConfigRaw().then((cfg) => cfg ?? parseClientConfig(undefined))
-}
-
 /** The row config, fetched at most once per page load until invalidated. Never rejects. */
 export function clientConfig(): Promise<ClientConfig> {
-  cached ??= fetchClientConfig()
+  if (cached === undefined) {
+    const mySeq = ++requestSeq
+    const epoch = refreshEpoch
+    const pending = fetchClientConfigRaw().then((cfg) => {
+      if (cfg !== undefined) {
+        if (epoch === refreshEpoch && mySeq >= latestAppliedSeq) {
+          latestAppliedSeq = mySeq
+          lastGood = cfg
+          return cfg
+        }
+        return lastGood ?? cfg
+      }
+      if (mySeq < latestAppliedSeq && lastGood !== undefined) {
+        return lastGood
+      }
+      return parseClientConfig(undefined)
+    })
+    cached = pending
+  }
   return cached
 }
 
 export function refreshClientConfig(): Promise<ClientConfig | undefined> {
   if (refreshing !== undefined) return refreshing
+  const mySeq = ++requestSeq
   const epoch = refreshEpoch
   const next = fetchClientConfigRaw().then((cfg) => {
-    if (cfg !== undefined && epoch === refreshEpoch) {
-      cached = Promise.resolve(cfg)
+    if (cfg === undefined || epoch !== refreshEpoch || mySeq < latestAppliedSeq) {
+      return undefined
     }
+    latestAppliedSeq = mySeq
+    lastGood = cfg
+    cached = Promise.resolve(cfg)
     return cfg
   }).finally(() => {
     if (refreshing === next) refreshing = undefined
@@ -125,6 +146,7 @@ export function refreshClientConfig(): Promise<ClientConfig | undefined> {
 
 export function notifyClientConfigChanged(): void {
   refreshEpoch += 1
+  requestSeq += 1
   cached = undefined
   refreshing = undefined
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {

@@ -1734,3 +1734,198 @@ test('MF-01..MF-04: remote adapter unsupported hard banner, MIN/SUNSET snooze re
     mobileRuntime.cleanup()
   }
 })
+
+test('MF-03-R1: out-of-order client-config responses and initial connecting->connected never drop hard warnings on phone or tablet', async (t) => {
+  const savedWindow = globalThis.window
+  const savedDocument = globalThis.document
+  const savedFetch = globalThis.fetch
+  const savedLocalStorage = globalThis.localStorage
+  const savedLocation = globalThis.location
+  const savedHistory = globalThis.history
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+    if (savedDocument === undefined) delete globalThis.document
+    else globalThis.document = savedDocument
+    globalThis.fetch = savedFetch
+    if (savedLocalStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = savedLocalStorage
+    if (savedLocation === undefined) delete globalThis.location
+    else globalThis.location = savedLocation
+    if (savedHistory === undefined) delete globalThis.history
+    else globalThis.history = savedHistory
+  })
+
+  const softPolicy = {
+    dsh: { minSupported: '0.2.1-alpha.2', sunsetBefore: '0.3.0', nextMinSupported: '0.3.0', nextMinTrigger: '0.5.0-rc' },
+    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.25.0', sunsetBefore: '0.34.0', nextMinSupported: '0.34.0', nextMinTrigger: '0.5.0-rc' },
+  }
+  const hardPolicy = {
+    ...softPolicy,
+    dsh: { minSupported: '0.3.0', sunsetBefore: '0.3.0', nextMinSupported: '0.3.0', nextMinTrigger: '0.5.0-rc' },
+  }
+  const makeDeferred = () => {
+    let resolve
+    const promise = new Promise((r) => { resolve = r })
+    return { promise, resolve }
+  }
+  const jsonOk = (policy) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ localDshVersion: '0.2.3', compatPolicy: policy }),
+  })
+  const flush = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    await new Promise((r) => setTimeout(r, 10))
+  }
+
+  async function runViewportScenario({ width, height, mode }) {
+    const winListeners = new Map()
+    const docListeners = new Map()
+    const memLocal = makeMemoryStorage()
+    const memSession = makeMemoryStorage()
+    const isPhone = width <= 767
+    const win = {
+      innerWidth: width,
+      innerHeight: height,
+      matchMedia: (q) => ({
+        matches: isPhone ? q.includes('767px') : (q.includes('768px') && q.includes('1023px')),
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+      addEventListener(type, fn) {
+        const set = winListeners.get(type) ?? new Set()
+        set.add(fn)
+        winListeners.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        winListeners.get(type)?.delete(fn)
+      },
+      dispatchEvent(ev) {
+        for (const fn of [...(winListeners.get(ev.type) ?? [])]) fn(ev)
+        return true
+      },
+      location: { pathname: '/', search: '', hash: '', origin: 'http://127.0.0.1:3080', href: 'http://127.0.0.1:3080/' },
+      localStorage: memLocal,
+      sessionStorage: memSession,
+      navigator: { onLine: true },
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+      setInterval: globalThis.setInterval,
+      clearInterval: globalThis.clearInterval,
+    }
+    const fakeDoc = {
+      visibilityState: 'visible',
+      documentElement: { setAttribute() {}, removeAttribute() {}, style: { setProperty() {} } },
+      body: {},
+      head: { appendChild() {}, querySelector: () => null },
+      querySelector: () => null,
+      addEventListener(type, fn) {
+        const set = docListeners.get(type) ?? new Set()
+        set.add(fn)
+        docListeners.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn)
+      },
+    }
+    Object.defineProperty(globalThis, 'window', { value: win, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'document', { value: fakeDoc, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'localStorage', { value: memLocal, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'location', { value: win.location, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'history', { value: { pushState() {}, replaceState() {}, back() {} }, configurable: true, writable: true })
+
+    const pendingFetches = []
+    globalThis.fetch = (url) => {
+      if (String(url) === '/_dsh/mobile-nav/client-config') {
+        const d = makeDeferred()
+        pendingFetches.push(d)
+        return d.promise
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) })
+    }
+
+    const runtime = createHookRuntime()
+    const mods = loadClientModules({
+      home: './client/MobileHome.js',
+      cfg: './client/client-config.js',
+    }, {
+      react: runtime.react,
+      'react/jsx-runtime': makeJsxRuntime(),
+      '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+    }, win)
+    const storeState = { view: 'home', workspace: 'all' }
+    let connState = 'connecting'
+    const render = () => runtime.render(mods.home.MobileHome, {
+      useStore: (sel) => sel(storeState),
+      useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+      useWorkspaces: (sel) => sel({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+      useSessionPendingInteraction: (sel) => sel(new Map()),
+      useConnectionState: (sel) => sel(connState),
+      actions: { filter() {}, show(v) { storeState.view = v } },
+      openSession() {},
+      startSession() {},
+      downloadSessionLog() {},
+      archiveSession: async () => {},
+      t: makeTranslator(en),
+    })
+    const assertHardVisible = async (label) => {
+      const tree = render()
+      const hardNode = isPhone
+        ? findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner' && n.props?.['data-severity'] === 'hard')
+        : findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill' && n.props?.['data-severity'] === 'hard')
+      assert.ok(hardNode, `${label}: hard compat warning must stay visible (${width}px)`)
+      const cachedCfg = await mods.cfg.clientConfig()
+      assert.equal(cachedCfg.compatPolicy?.dsh.minSupported, '0.3.0', `${label}: cached policy must stay at 0.3.0 (${width}px)`)
+    }
+
+    try {
+      // Initial connecting -> connected keeps single client-config fetch.
+      render()
+      assert.equal(pendingFetches.length, 1, 'initial mount issues 1 client-config fetch')
+      connState = 'connected'
+      render()
+      assert.equal(pendingFetches.length, 1, 'first connecting->connected must not issue duplicate client-config fetch')
+
+      if (mode === 'late-initial-soft' || mode === 'late-initial-503') {
+        for (const fn of [...(docListeners.get('visibilitychange') ?? [])]) fn({ type: 'visibilitychange' })
+        assert.equal(pendingFetches.length, 2)
+        pendingFetches[1].resolve(jsonOk(hardPolicy))
+        await flush()
+        await assertHardVisible(`${mode} after refresh`)
+
+        // Stale initial fetch resolves late with soft or 503.
+        pendingFetches[0].resolve(mode === 'late-initial-soft' ? jsonOk(softPolicy) : { ok: false, status: 503, json: async () => ({}) })
+        await flush()
+        await assertHardVisible(`${mode} after stale initial resolves`)
+      } else if (mode === 'stale-refresh-after-notify') {
+        pendingFetches[0].resolve(jsonOk(softPolicy))
+        await flush()
+
+        // Start a refresh that will resolve late with stale soft policy.
+        for (const fn of [...(docListeners.get('visibilitychange') ?? [])]) fn({ type: 'visibilitychange' })
+        assert.equal(pendingFetches.length, 2)
+
+        // Config change notification invalidates the in-flight refresh and triggers fresh load returning hard.
+        mods.cfg.notifyClientConfigChanged()
+        assert.equal(pendingFetches.length, 3)
+        pendingFetches[2].resolve(jsonOk(hardPolicy))
+        await flush()
+        await assertHardVisible('after notifyClientConfigChanged hard load')
+
+        // Stale pre-notification refresh resolves late with soft; must not revert UI or cache.
+        pendingFetches[1].resolve(jsonOk(softPolicy))
+        await flush()
+        await assertHardVisible('after invalidated refresh resolves late')
+      }
+    } finally {
+      runtime.cleanup()
+    }
+  }
+
+  for (const vp of [{ width: 390, height: 844 }, { width: 820, height: 1180 }]) {
+    for (const mode of ['late-initial-soft', 'late-initial-503', 'stale-refresh-after-notify']) {
+      await runViewportScenario({ ...vp, mode })
+    }
+  }
+})
