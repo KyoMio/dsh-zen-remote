@@ -1861,6 +1861,7 @@ test('keepalive loss fires at exactly lastSeen+15000 across receive phases, not 
       assert.equal(events.aLost.length, 1, 'no duplicate loss at the old 5s tick moment')
     } finally {
       await closeManager({ mgr: mgrA, socket: pair.sockA })
+      await closeManager({ mgr: mgrB, socket: sockB })
     }
   }
   // Phase 3: last valid receive at t=5200 (just after a PING tick) → loss at exactly 20200.
@@ -1877,6 +1878,7 @@ test('keepalive loss fires at exactly lastSeen+15000 across receive phases, not 
       assert.deepEqual(events.aLost.map((entry) => entry.id), [B.nodeId], 'loss at exactly lastReceived(5200)+15000')
     } finally {
       await closeManager({ mgr: mgrA, socket: pair.sockA })
+      await closeManager({ mgr: mgrB, socket: sockB })
     }
   }
 })

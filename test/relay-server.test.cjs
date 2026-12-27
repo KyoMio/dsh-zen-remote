@@ -903,17 +903,34 @@ test('invoke: more than 32 in-flight invokes on one device get 429 too-many-invo
     await drained
     return { echo: call.method }
   }
-  const server = await startServer(parts.handler)
+  let activeHandlers = 0
+  const server = await startServer(async (req, res) => {
+    activeHandlers += 1
+    try {
+      await parts.handler(req, res)
+    } finally {
+      activeHandlers -= 1
+    }
+  })
   const inFlight = []
+  const teardownAbort = new AbortController()
   try {
     const args = { request: { address: { kind: 'session', sessionId: 'session-a' } } }
     for (let i = 0; i < 32; i++) {
-      inFlight.push(server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH)))
+      const reqPromise = server.fetch('/_dsh/zen-remote/relay/v1/invoke', {
+        ...post('/i', { namespace: 'session', method: 'page', args }, AUTH),
+        signal: teardownAbort.signal,
+      })
+      reqPromise.catch(() => {})
+      inFlight.push(reqPromise)
     }
     await waitFor(() => parts.calls.length === 32, { timeoutMs: 2000, label: '32 in-flight invokes to reach gateway' })
     assert.equal(parts.calls.length, 32, 'the first thirty-two sit at the gateway')
 
-    const over = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH))
+    const over = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', {
+      ...post('/i', { namespace: 'session', method: 'page', args }, AUTH),
+      signal: AbortSignal.timeout(2000),
+    })
     assert.equal(over.status, 429, 'the thirty-third concurrent invoke is over the device budget')
     assert.deepEqual(await over.json(), { ok: false, error: { code: 'too-many-invokes' } })
     assert.equal(parts.calls.length, 32, 'the refused one never reached the gateway')
@@ -923,24 +940,32 @@ test('invoke: more than 32 in-flight invokes on one device get 429 too-many-invo
       assert.equal(res.status, 200)
       await res.arrayBuffer()
     }
-    const again = await waitFor(async () => {
-      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH))
-      if (res.status === 429) {
-        await res.arrayBuffer()
-        return false
-      }
-      return res
-    }, { timeoutMs: 2000, label: 'invoke budget to free after drain' })
+    await waitFor(() => activeHandlers === 0, { timeoutMs: 2000, label: 'server handlers to release invoke budget' })
+    const again = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', {
+      ...post('/i', { namespace: 'session', method: 'page', args }, AUTH),
+      signal: AbortSignal.timeout(2000),
+    })
     assert.equal(again.status, 200, 'after the drain the budget is free again')
     await again.arrayBuffer()
   } finally {
     release()
-    const settled = await Promise.allSettled(inFlight)
-    await Promise.allSettled(
-      settled
-        .filter((entry) => entry.status === 'fulfilled' && !entry.value.bodyUsed)
-        .map((entry) => entry.value.arrayBuffer()),
-    )
+    teardownAbort.abort()
+    const drain = (async () => {
+      const settled = await Promise.allSettled(inFlight)
+      await Promise.allSettled(
+        settled
+          .filter((entry) => entry.status === 'fulfilled' && !entry.value.bodyUsed)
+          .map((entry) => entry.value.arrayBuffer()),
+      )
+    })()
+    let drainTimer
+    await Promise.race([
+      drain,
+      new Promise((resolve) => {
+        drainTimer = setTimeout(resolve, 2000)
+      }),
+    ])
+    clearTimeout(drainTimer)
     await server.stop()
   }
 })
