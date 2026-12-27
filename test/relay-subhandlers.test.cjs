@@ -318,6 +318,7 @@ test('createStreamRouteHandler: standalone unit tests for NDJSON streaming, $eve
   let streamFrames = []
   let eventFrames = []
   let holdStreamResolve
+  let streamEnteredResolve
 
   const handler = createStreamRouteHandler({
     prefix: PREFIX,
@@ -325,6 +326,7 @@ test('createStreamRouteHandler: standalone unit tests for NDJSON streaming, $eve
     gateway: {
       invoke: async () => ({}),
       stream: async () => (async function* () {
+        streamEnteredResolve?.()
         for (const frame of streamFrames) yield frame
         if (holdStreamResolve !== undefined) {
           await new Promise((resolve) => { holdStreamResolve = resolve })
@@ -411,6 +413,7 @@ test('createStreamRouteHandler: standalone unit tests for NDJSON streaming, $eve
   // closeAll terminates an open stream with server-restart error frame
   streamFrames = []
   holdStreamResolve = () => {}
+  const streamEntered = new Promise((resolve) => { streamEnteredResolve = resolve })
   {
     const res = makeFakeRes()
     const pending = handler(
@@ -427,7 +430,7 @@ test('createStreamRouteHandler: standalone unit tests for NDJSON streaming, $eve
       res,
       `${PREFIX}/v1/stream`,
     )
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await streamEntered
     assert.equal(state.viewerCount('sess-1'), 1)
     state.closeAll('maintenance')
     holdStreamResolve()

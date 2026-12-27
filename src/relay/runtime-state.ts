@@ -1,6 +1,14 @@
 import { isPlainObject } from '../plain-object.js'
 import type { ShareStore } from '../share-store.js'
 
+/**
+ * The duplex uplink's buffering ceiling (TA-1): how many bytes of
+ * not-yet-consumed uplink frames one live stream may hold — the same budget
+ * the host's own stream inbox applies (`DEFAULT_STREAM_INBOX_BYTES`), so a
+ * stalled terminal consumer backs up at exactly the point the local session
+ * would have. Past it the `/v1/stream-uplink` route answers 413
+ * `uplink-overflow` and the stream is aborted.
+ */
 export const MAX_STREAM_UPLINK_BYTES = 262_144
 
 const MAX_INVOKES_PER_DEVICE = 32

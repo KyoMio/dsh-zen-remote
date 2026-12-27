@@ -26,11 +26,11 @@ import {
 } from '../session-reference.js'
 import type { DeferredRewindTracker } from '../share-ops.js'
 import type { ShareStore } from '../share-store.js'
-import type { RelaySubHandler } from './control-routes.js'
 import {
   errorEnvelopeOf,
   headerValue,
   type RelayGateway,
+  type RelaySubHandler,
 } from './http-helpers.js'
 import type { RelayRuntimeState } from './runtime-state.js'
 
@@ -487,6 +487,19 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
           : {}),
       }
     }
+    // A canonical `dsh-session:` address in an injectable text makes DSH
+    // inject the referenced session's content with no access check of its own
+    // (dsh-session-reference prepareDirectMessages → readSurface). Every
+    // referenced session must pass the share table before the call is
+    // forwarded — the prompt-text sibling of the job/kill ownership probe
+    // above. Beyond prompt text, two additional injection surfaces must be
+    // scanned: a queue EDIT replaces a queued USER message's content verbatim
+    // (RT dsh-api-session-controller updateQueue), and a slash command's raw
+    // input is steered in as a USER message by its handler (`/plan <text>`
+    // does exactly that, RT dsh-plan-mode) — both are parsed at the next turn
+    // start, exactly like prompt text. WHERE the injectable texts live is the
+    // shared rule (session-reference.ts), the same one the sub-client rewrites
+    // by; everything else in the arguments is not parsed by the host.
     if (referencedSessionIds(namespace, method, args).some((id) => !isAccessible(id))) {
       sendJson(res, 403, { ok: false, error: { code: 'not-shared' } })
       return false
@@ -494,6 +507,10 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
     return true
   }
 
+  // Dual-endpoint translation between `models/catalog` ↔ `session/modelCatalog`
+  // and `session/events` ↔ `session/page` (0.4.0 removed `session/page`):
+  // retry with the sibling endpoint only on missing-endpoint codes so
+  // business and permission errors pass through.
   async function invokeWithSiblingFallback(
     namespace: string,
     method: string,
@@ -526,6 +543,8 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
         }
       }
     }
+    // Try explicit null defaults first so 0.3 SRC hosts never receive
+    // undefined args; only fall back on strict schema rejection.
     const expandedArgs = { ...(isPlainObject(args) ? args : {}), from: null, name: null }
     try {
       return await gateway.invoke(

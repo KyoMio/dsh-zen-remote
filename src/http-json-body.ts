@@ -38,6 +38,7 @@ function readViaEvents(
       req.off('data', onData)
       req.off('end', onEnd)
       req.off('error', onError)
+      req.off('close', onClose)
       resolve(result)
     }
 
@@ -68,9 +69,16 @@ function readViaEvents(
       finish({ kind: 'stream-error' })
     }
 
+    const onClose = (): void => {
+      if (!req.complete) {
+        finish({ kind: 'stream-error' })
+      }
+    }
+
     req.on('data', onData)
     req.once('end', onEnd)
     req.once('error', onError)
+    req.once('close', onClose)
   })
 }
 
@@ -87,9 +95,9 @@ export async function readJsonObjectBody(
 ): Promise<JsonObjectBodyResult> {
   const { maxBytes, emptyBodyMode, oversizeMode } = options
   const rawDeclared = req.headers['content-length']
-  const declared = Array.isArray(rawDeclared) ? rawDeclared[0] : rawDeclared
-  const expected = declared === undefined || declared.trim() === '' ? undefined : Number(declared)
-  const declaredTooLarge = expected !== undefined && Number.isSafeInteger(expected) && expected > maxBytes
+  const declared = (Array.isArray(rawDeclared) ? rawDeclared[0] : rawDeclared)?.trim()
+  const expected = declared !== undefined && /^\d+$/.test(declared) ? Number(declared) : undefined
+  const declaredTooLarge = expected !== undefined && expected > maxBytes
 
   if (declaredTooLarge && oversizeMode === 'abort') {
     return { kind: 'too-large' }

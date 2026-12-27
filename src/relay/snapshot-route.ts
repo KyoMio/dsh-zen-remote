@@ -2,12 +2,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { withPeer } from '../owner-peer.js'
 import { isPlainObject } from '../plain-object.js'
 import { decideStream } from '../relay-access.js'
-import type { RelaySubHandler } from './control-routes.js'
 import {
   evaluateKnownCursor,
   headerValue,
   isValidKnownCursor,
   type RelayGateway,
+  type RelaySubHandler,
 } from './http-helpers.js'
 
 const MAX_SNAPSHOTS_PER_DEVICE = 2

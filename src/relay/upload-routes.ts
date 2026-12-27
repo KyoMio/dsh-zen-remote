@@ -1,7 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { decideUploadQuery } from '../relay-access.js'
-import type { RelaySubHandler } from './control-routes.js'
-import { drainUpload, headerValue, PAYLOAD_TOO_LARGE } from './http-helpers.js'
+import {
+  drainUpload,
+  headerValue,
+  PAYLOAD_TOO_LARGE,
+  type RelaySubHandler,
+} from './http-helpers.js'
 import type { ActiveUplinkStream } from './runtime-state.js'
 
 const MAX_UPLOADS_PER_DEVICE = 8
@@ -161,6 +165,10 @@ export function createUploadRoutesHandler(options: UploadRoutesHandlerOptions): 
         body: pump.body,
         signal: hangUp.signal,
       }
+      // `duplex: 'half'` is mandatory for a streaming request body; the
+      // resolved RequestInit type hides the field (the DOM-vs-undici
+      // conditional in @types/node), so the assignment carries its own
+      // cast.
       ;(init as { duplex?: string }).duplex = 'half'
       request = new Request(`http://relay.local${uploadHttpPath}?${decision.query}`, init)
     } catch {

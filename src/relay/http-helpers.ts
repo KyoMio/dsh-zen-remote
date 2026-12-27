@@ -28,11 +28,37 @@ export const PAYLOAD_TOO_LARGE = Object.freeze({
   error: { code: 'payload-too-large', details: {} },
 })
 
+/** The per-stream uplink window the client may advertise (TA-1): how many
+ * bytes the host's uplink inbox buffers before it stops draining, and the
+ * per-frame framing overhead it charges against that budget. The relay
+ * forwards it verbatim — only the shape is validated, the numbers are the
+ * host's own contract with itself. */
 export interface RelayUplinkWindow {
   maxBytes: number
   frameOverheadBytes: number
 }
 
+/** Shape of the `typertGateway` service this route needs (measured live,
+ * docs/spike-relay.md §2.1: invoke returns the unwrapped business value and
+ * throws errors carrying a string `code`; stream opens one `mode: 'stream'`
+ * method and resolves to an async iterable of its frames). Declared
+ * structurally instead of augmenting `Context`: the providing package is not
+ * a devDependency here, and a local augmentation could collide with its own
+ * once that changes.
+ *
+ * T32 adds the two event surfaces, both OPTIONAL: only `$zr/events` and
+ * `relay/v1/event-result` touch them, so a composition (or test fake) without
+ * them keeps every other route working and the event routes answer
+ * `gateway/service-unavailable`.
+ *
+ * - `wireStream.open('$events', …)` is the ONLY way to the forwarded-event
+ *   stream — `gw.stream({namespace:'$events'})` refuses with
+ *   `gateway/invocation-unavailable` (docs/spike-relay.md §2.1 坑 1). It
+ *   resolves to an async iterable whose first frame is the `ready` frame.
+ * - `dispatchRpc('$events/result', payload, signal, peer)` is the only way to
+ *   answer a forwarded waterfall — the gateway special-cases the endpoint
+ *   before its typert dispatch — and returns the `{ok,…}` envelope itself.
+ */
 export interface RelayGateway {
   invoke(call: { namespace: string; method: string; args: unknown; signal?: AbortSignal; peer?: unknown }): Promise<unknown>
   stream(call: {
@@ -41,12 +67,19 @@ export interface RelayGateway {
     args: unknown
     signal?: AbortSignal
     peer?: unknown
+    /** TA-1: the duplex uplink queue (a duplex method like `terminal/attach`
+     * reads keystrokes/resize frames from it). Absent on one-direction
+     * streams — the field's presence IS the duplex flag. */
     uplink?: AsyncIterable<unknown>
+    /** TA-1: the client's advertised uplink window, forwarded verbatim. */
     uplinkWindow?: RelayUplinkWindow
   }): Promise<AsyncIterable<unknown>>
+  /** The host's wire adapter, shared by the WebSocket mux and the local
+   * transports. `open` is the async 0.2.0 method. */
   wireStream?: {
     open(endpoint: string, payload: unknown, uplink: unknown, peer: unknown, signal: AbortSignal | undefined): unknown
   }
+  /** The host's `/api` dispatch, owning the `$events/result` special case. */
   dispatchRpc?(
     endpoint: string,
     payload: unknown,
@@ -55,6 +88,18 @@ export interface RelayGateway {
   ): Promise<unknown>
 }
 
+/** What the handshake reports about this server. `serverName` is a CALLBACK
+ * on purpose: the row value is a volatile (`{ get() }` wrapped) setting that
+ * can change without restarting the plugin row, so it must be recomputed at
+ * handshake time, not snapshotted at registration. `fingerprints` is a
+ * callback too (T42), awaited per handshake so a just-restarted server never
+ * serves a stale map; a THROWN compute degrades to the empty map here so a
+ * broken fingerprint source can never fail the handshake itself — the
+ * client's comparison judges every group `unavailable`, never `different`.
+ * `plugins` is the same discipline for the plugin bridge (PB-2): computed
+ * FRESH per handshake (the local registry and the row's consent map are both
+ * live), a THROWN compute degrades to the empty table — the handshake still
+ * succeeds and the client reads every local plugin `not-on-server`. */
 export interface RelayServerInfo {
   serverId: string
   serverName: () => string
@@ -64,12 +109,26 @@ export interface RelayServerInfo {
 }
 
 export interface RelayPluginBridge {
+  /** THIS process's bridge declaration registry (the `zenRemote` service's
+   * backing table) — the source of truth for "which plugin, which version,
+   * which routes". */
   registry: BridgeRegistry
+  /** The row's per-plugin whole-machine-data consent, read LIVE per request
+   * (a volatile row field — never snapshotted). */
   getConsent: (device?: string) => Record<string, boolean>
+  /** The loopback executor performing the actual plugin GET. */
   loopback: PluginLoopback
+  /** The WebSocket byte tunnel's server half (PB-10). Absent — a wiring
+   * that predates the tunnels — and the three `plugin-tunnel` routes
+   * answer 501 `unsupported` like an unwired bridge. */
   tunnel?: PluginTunnelRoutes
+  /** The validated adapters (PB-11), as the wiring registered them.
+   * Absent/empty — the pluggable default — and `v1/plugin` serves
+   * cooperative declarations only, exactly as before. */
   adapters?: readonly NormalizedAdapter[]
 }
+
+export type RelaySubHandler = (req: IncomingMessage, res: ServerResponse, pathname: string) => Promise<void> | false
 
 export type KnownCursorEvalResult =
   | { mode: 'full'; snapshot: Record<string, unknown> }
@@ -123,6 +182,7 @@ export function responseJson(res: ServerResponse, status: number, body: unknown)
   responseJsonBytes(res, status, Buffer.from(JSON.stringify(body)))
 }
 
+/** Whether the client opted into negotiated `x-zr-content-encoding: gzip`. */
 export function acceptsZrGzip(req: IncomingMessage): boolean {
   const raw = req.headers['x-zr-accept-encoding']
   const text = Array.isArray(raw) ? raw.join(',') : raw
@@ -199,6 +259,10 @@ function unwrapSnapshotRecordSeq(record: unknown): number | undefined {
   return typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq) ? ev.seq : undefined
 }
 
+/**
+ * Shared pure evaluator for `knownCursor` incremental snapshot negotiation
+ * across `/v1/session-snapshot` and `/v1/stream` (`session/follow`).
+ */
 export function evaluateKnownCursor(frame: unknown, knownCursor: unknown): KnownCursorEvalResult {
   if (!isPlainObject(frame) || frame.type !== 'snapshot') {
     return { mode: 'full', snapshot: isPlainObject(frame) ? frame : {} }

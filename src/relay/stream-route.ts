@@ -22,7 +22,6 @@ import {
   parseForwardableSessionEmit,
 } from '../shared/events-forward-guard.js'
 import type { ShareStore } from '../share-store.js'
-import type { RelaySubHandler } from './control-routes.js'
 import {
   acceptsZrGzip,
   errorEnvelopeOf,
@@ -32,6 +31,7 @@ import {
   isValidKnownCursor,
   ZR_GZIP_MIN_BYTES,
   type RelayGateway,
+  type RelaySubHandler,
   type RelayUplinkWindow,
 } from './http-helpers.js'
 import {

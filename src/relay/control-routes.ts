@@ -10,6 +10,7 @@ import {
   headerValue,
   type RelayGateway,
   type RelayServerInfo,
+  type RelaySubHandler,
 } from './http-helpers.js'
 import type { EventsSubscription } from './runtime-state.js'
 
@@ -29,8 +30,6 @@ export interface ControlRoutesHandlerOptions {
   readonly readBody: (req: IncomingMessage, res: ServerResponse) => Promise<Record<string, unknown> | undefined>
   readonly sendJson: (res: ServerResponse, status: number, body: unknown) => void
 }
-
-export type RelaySubHandler = (req: IncomingMessage, res: ServerResponse, pathname: string) => Promise<void> | false
 
 export function createControlRoutesHandler(options: ControlRoutesHandlerOptions): RelaySubHandler {
   const {
@@ -83,6 +82,8 @@ export function createControlRoutesHandler(options: ControlRoutesHandlerOptions)
       dshVersion: serverInfo.dshVersion,
       fingerprints,
       plugins,
+      // Advertise supported relay capabilities so upgraded clients can target
+      // `models/catalog` directly while older relays stay on `session/modelCatalog`.
       capabilities,
       ...(allowWorkspaceManage ? { hostPlatform: process.platform, hostHome: canonicalHome() } : {}),
       ...(deviceName !== undefined ? { deviceName } : {}),

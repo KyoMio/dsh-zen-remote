@@ -19,11 +19,11 @@ import {
 } from '../plugin-bridge.js'
 import { isLoopbackAuthError } from '../plugin-loopback.js'
 import { validatePluginCall } from '../plugin-tunnel.js'
-import type { RelaySubHandler } from './control-routes.js'
 import {
   drainUpload,
   headerValue,
   type RelayPluginBridge,
+  type RelaySubHandler,
 } from './http-helpers.js'
 
 const MAX_PLUGIN_REQUESTS_PER_DEVICE = 8

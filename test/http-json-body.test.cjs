@@ -113,15 +113,28 @@ test('readJsonObjectBody: 16 KiB trimmed-whitespace abort mode accepts whitespac
   assert.deepEqual(chunkedRes, { kind: 'too-large' })
 })
 
-test('readJsonObjectBody: ignores non-safe-integer Content-Length pre-check and reports stream errors', async () => {
+test('readJsonObjectBody: rejects oversized Content-Length beyond MAX_SAFE_INTEGER and reports stream errors/abrupt close', async () => {
   const opts = { maxBytes: 16, emptyBodyMode: 'trimmed-whitespace', oversizeMode: 'abort' }
 
-  // Non-safe-integer Content-Length falls through to streaming cap.
+  // Pure-digit Content-Length exceeding Number.MAX_SAFE_INTEGER must still trigger early too-large rejection.
   const hugeHeader = await readJsonObjectBody(
-    makeStreamReq([Buffer.from('{"ok":true}')], { 'content-length': '999999999999999999999999' }),
+    makeStreamReq([Buffer.from('{"ok":true}')], { 'content-length': '10000000000000000' }),
     opts,
   )
-  assert.deepEqual(hugeHeader, { kind: 'ok', body: { ok: true } })
+  assert.deepEqual(hugeHeader, { kind: 'too-large' })
+
+  const hugeHeaderDrain = await readJsonObjectBody(
+    makeStreamReq([Buffer.from('{"ok":true}')], { 'content-length': '999999999999999999999999' }),
+    { maxBytes: 16, emptyBodyMode: 'zero-bytes', oversizeMode: 'drain' },
+  )
+  assert.deepEqual(hugeHeaderDrain, { kind: 'too-large' })
+
+  // Non-integer Content-Length falls through to streaming cap.
+  const malformedHeader = await readJsonObjectBody(
+    makeStreamReq([Buffer.from('{"ok":true}')], { 'content-length': 'not-a-number' }),
+    opts,
+  )
+  assert.deepEqual(malformedHeader, { kind: 'ok', body: { ok: true } })
 
   // Stream error in abort mode.
   const errReqAbort = new PassThrough()
@@ -140,6 +153,18 @@ test('readJsonObjectBody: ignores non-safe-integer Content-Length pre-check and 
   })
   errReqDrain.destroy(new Error('socket reset'))
   assert.deepEqual(await pendingDrain, { kind: 'invalid', reason: 'stream-error' })
+
+  // Abrupt destroy() without an error event in readViaEvents (drain mode) resolves via close fallback.
+  const abruptCloseReq = new PassThrough()
+  abruptCloseReq.headers = {}
+  abruptCloseReq.complete = false
+  const pendingClose = readJsonObjectBody(abruptCloseReq, {
+    maxBytes: 16,
+    emptyBodyMode: 'zero-bytes',
+    oversizeMode: 'drain',
+  })
+  abruptCloseReq.destroy()
+  assert.deepEqual(await pendingClose, { kind: 'invalid', reason: 'stream-error' })
 })
 
 test('readBodyOrRespond: maps too-large to 413 payload-too-large and invalid to 400 bad-request', async () => {
