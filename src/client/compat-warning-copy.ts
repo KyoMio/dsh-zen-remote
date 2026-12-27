@@ -71,6 +71,15 @@ export function formatCompatWarningCopy(
         }),
       }
     case 'remote_plugin_deprecated':
+      if (item.severity === 'hard') {
+        return {
+          title: t('compat.item.remotePluginUnsupportedTitle', { server, plugin, version: remote }),
+          detail: t('compat.item.remotePluginUnsupportedDetail', {
+            plugin,
+            min: item.nextMinSupported ?? BETTER_SIDEBAR_COMPAT_POLICY.minSupported,
+          }),
+        }
+      }
       return {
         title: t('compat.item.remotePluginDeprecatedTitle', { server, plugin, version: remote }),
         detail: t('compat.item.remotePluginDeprecatedDetail', {

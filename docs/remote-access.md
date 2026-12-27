@@ -378,8 +378,8 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `ZR_TELEMETRY` | `1`（默认开启） | 设为 `0`/`false`/`off`/`no` 时**强制关闭**全部匿名遥测与统计上报（现场清空内存队列、取消定时器，设置页开关禁用且零出站请求；设为 `1`/`true` 不会覆盖用户已持久化关闭的设置） |
 | `DO_NOT_TRACK` | 未设置 | 设为 `1`/`true` 时与 `ZR_TELEMETRY=0` 同样强制关闭全部匿名遥测 |
 | `ZR_OFFICIAL_PAIRING_ORIGIN` | （构建默认） | 运行期覆盖官方配对/遥测源地址；设为 `none` 或 `off` 时关闭官方配对源与匿名遥测上报 |
-| `ZR_COMPAT_DSH_MIN` / `ZR_COMPAT_DSH_SUNSET` / `ZR_COMPAT_DSH_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写 DSH 最低支持版本、退场预警阈值与下阶段最低支持版本（非法值自动忽略并回退默认），实时生效并同步下发至前台兼容提示与设置页诊断 |
-| `ZR_COMPAT_BETTER_SIDEBAR_MIN` / `ZR_COMPAT_BETTER_SIDEBAR_SUNSET` / `ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写 `dsh-better-sidebar` 适配器的最低支持版本、退场预警阈值与下阶段最低支持版本（非法值自动忽略并回退默认） |
+| `ZR_COMPAT_DSH_MIN` / `ZR_COMPAT_DSH_SUNSET` / `ZR_COMPAT_DSH_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写 DSH 最低支持版本、退场预警阈值与下阶段最低支持版本（非法值回退默认，且按 `minSupported <= sunsetBefore <= nextMinSupported` 单调归一），实时生效并同步下发至前台兼容提示与设置页诊断 |
+| `ZR_COMPAT_BETTER_SIDEBAR_MIN` / `ZR_COMPAT_BETTER_SIDEBAR_SUNSET` / `ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写 `dsh-better-sidebar` 适配器的最低支持版本、退场预警阈值与下阶段最低支持版本（非法值回退默认，同按单调顺序归一） |
 | `ZR_COMPAT_NEXT_TRIGGER` / `ZR_COMPAT_DSH_NEXT_TRIGGER` / `ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER` | `0.5.0-rc` | 运行期覆写下一窗口触发版本文案（≤ 32 字符可见 ASCII，不含空白或控制符）；`ZR_COMPAT_NEXT_TRIGGER` 同时作用于两端，分目标变量优先 |
 
 除了环境变量，**推荐在 DSH「插件」页的设置区块里改配置**（完整字段见下表）；`~/.dsh/lan-gate.config.json` 作为旧配置仍然生效。每个字段的优先级是 **环境变量 > 插件行设置 > `lan-gate.config.json` > 默认值**，某层的值不合法时该层视为未设置（手写坏 `port: "abc"` 会露出文件层的端口，而不是报错）。文件键名 = 环境变量去掉前缀转小驼峰：

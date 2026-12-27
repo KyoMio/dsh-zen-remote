@@ -137,7 +137,7 @@ test('compat-policy: parseCompatPolicyBundle and compatPolicyEquals tolerate mal
       plugin: 'dsh-better-sidebar',
       minSupported: '0.34.0',
       sunsetBefore: '0.36.0',
-      nextMinSupported: DEFAULT_COMPAT_POLICY.betterSidebar.nextMinSupported,
+      nextMinSupported: '0.36.0',
       nextMinTrigger: DEFAULT_COMPAT_POLICY.betterSidebar.nextMinTrigger,
     },
   })
@@ -161,6 +161,60 @@ test('compat-policy: parseCompatPolicyBundle and compatPolicyEquals tolerate mal
     ),
     false,
   )
+})
+
+test('compat-policy: monotonic window normalization prevents contradictory single-field overrides', async () => {
+  const { resolveCompatPolicy, parseCompatPolicyBundle, evaluateDshSupport, evaluateBetterSidebarSupport } = await importCompat()
+
+  const raisedDshSunset = resolveCompatPolicy({ ZR_COMPAT_DSH_SUNSET: '0.4.0' })
+  assert.deepEqual(raisedDshSunset.dsh, {
+    minSupported: '0.2.1-alpha.2',
+    sunsetBefore: '0.4.0',
+    nextMinSupported: '0.4.0',
+    nextMinTrigger: '0.5.0-rc',
+  })
+  assert.equal(evaluateDshSupport('0.3.0', raisedDshSunset.dsh), 'deprecated')
+
+  const raisedBsSunset = resolveCompatPolicy({ ZR_COMPAT_BETTER_SIDEBAR_SUNSET: '0.36.0' })
+  assert.deepEqual(raisedBsSunset.betterSidebar, {
+    plugin: 'dsh-better-sidebar',
+    minSupported: '0.25.0',
+    sunsetBefore: '0.36.0',
+    nextMinSupported: '0.36.0',
+    nextMinTrigger: '0.5.0-rc',
+  })
+  assert.equal(evaluateBetterSidebarSupport('0.35.0', raisedBsSunset.betterSidebar), 'deprecated')
+
+  const raisedMinOnly = resolveCompatPolicy({ ZR_COMPAT_DSH_MIN: '0.4.0' })
+  assert.deepEqual(raisedMinOnly.dsh, {
+    minSupported: '0.4.0',
+    sunsetBefore: '0.4.0',
+    nextMinSupported: '0.4.0',
+    nextMinTrigger: '0.5.0-rc',
+  })
+  assert.equal(evaluateDshSupport('0.3.9', raisedMinOnly.dsh), 'unsupported')
+  assert.equal(evaluateDshSupport('0.4.0', raisedMinOnly.dsh), 'supported')
+
+  const loweredNextOnly = resolveCompatPolicy({ ZR_COMPAT_DSH_NEXT_MIN: '0.2.0' })
+  assert.equal(loweredNextOnly.dsh.nextMinSupported, '0.3.0')
+
+  const invertedWire = parseCompatPolicyBundle({
+    dsh: { minSupported: '0.4.0', sunsetBefore: '0.3.0', nextMinSupported: '0.2.5', nextMinTrigger: '0.6.0-rc' },
+    betterSidebar: { minSupported: '0.35.0', sunsetBefore: '0.34.0', nextMinSupported: '0.33.0', nextMinTrigger: '0.6.0-rc' },
+  })
+  assert.deepEqual(invertedWire.dsh, {
+    minSupported: '0.4.0',
+    sunsetBefore: '0.4.0',
+    nextMinSupported: '0.4.0',
+    nextMinTrigger: '0.6.0-rc',
+  })
+  assert.deepEqual(invertedWire.betterSidebar, {
+    plugin: 'dsh-better-sidebar',
+    minSupported: '0.35.0',
+    sunsetBefore: '0.35.0',
+    nextMinSupported: '0.35.0',
+    nextMinTrigger: '0.6.0-rc',
+  })
 })
 
 test('compat-policy: parseSemver parses valid SemVer 2.0 strings and rejects malformed inputs', async () => {

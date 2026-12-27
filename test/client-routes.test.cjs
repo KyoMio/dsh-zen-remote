@@ -2472,6 +2472,7 @@ test('status and remote-status dynamically resolve ZR_COMPAT_* env overrides per
   const remoteBody = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
   assert.equal(statusBody.compatPolicy.dsh.minSupported, '0.3.0')
   assert.equal(statusBody.compatPolicy.betterSidebar.sunsetBefore, '0.36.0')
+  assert.equal(statusBody.compatPolicy.betterSidebar.nextMinSupported, '0.36.0')
   assert.equal(statusBody.compatPolicy.dsh.nextMinTrigger, '0.6.0-rc')
   assert.deepEqual(remoteBody.compatPolicy, statusBody.compatPolicy)
 

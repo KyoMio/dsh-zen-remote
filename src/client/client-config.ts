@@ -88,12 +88,18 @@ export function parseClientConfig(body: unknown): ClientConfig {
 export const CLIENT_CONFIG_CHANGED_EVENT = 'zr:client-config-changed'
 
 let cached: Promise<ClientConfig> | undefined
+let refreshing: Promise<ClientConfig | undefined> | undefined
+let refreshEpoch = 0
 
-function fetchClientConfig(): Promise<ClientConfig> {
+function fetchClientConfigRaw(): Promise<ClientConfig | undefined> {
   return fetch(CLIENT_CONFIG_ROUTE, { cache: 'no-store' })
     .then((res) => (res.ok ? res.json() as Promise<unknown> : undefined))
+    .then((body) => (body !== undefined ? parseClientConfig(body) : undefined))
     .catch(() => undefined)
-    .then(parseClientConfig)
+}
+
+function fetchClientConfig(): Promise<ClientConfig> {
+  return fetchClientConfigRaw().then((cfg) => cfg ?? parseClientConfig(undefined))
 }
 
 /** The row config, fetched at most once per page load until invalidated. Never rejects. */
@@ -102,8 +108,25 @@ export function clientConfig(): Promise<ClientConfig> {
   return cached
 }
 
+export function refreshClientConfig(): Promise<ClientConfig | undefined> {
+  if (refreshing !== undefined) return refreshing
+  const epoch = refreshEpoch
+  const next = fetchClientConfigRaw().then((cfg) => {
+    if (cfg !== undefined && epoch === refreshEpoch) {
+      cached = Promise.resolve(cfg)
+    }
+    return cfg
+  }).finally(() => {
+    if (refreshing === next) refreshing = undefined
+  })
+  refreshing = next
+  return next
+}
+
 export function notifyClientConfigChanged(): void {
+  refreshEpoch += 1
   cached = undefined
+  refreshing = undefined
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
     window.dispatchEvent(new CustomEvent(CLIENT_CONFIG_CHANGED_EVENT))
   }

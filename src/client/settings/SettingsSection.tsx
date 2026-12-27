@@ -126,6 +126,21 @@ function BridgeDiagnosticRow({
   const serverSupport = isTargetPlugin && row.serverVersion !== undefined && row.serverVersion !== ''
     ? evaluateBetterSidebarSupport(row.serverVersion, policy)
     : row.serverSupport
+  const localUnsupported = localSupport === 'unsupported'
+  const serverUnsupported = serverSupport === 'unsupported'
+  const unsupportedText = localUnsupported && serverUnsupported
+    ? t('settings.bridge.unsupportedBoth', { min: policy.minSupported })
+    : localUnsupported
+      ? t('settings.bridge.unsupportedLocal', {
+        version: row.localVersion !== '' ? row.localVersion : '?',
+        min: policy.minSupported,
+      })
+      : serverUnsupported
+        ? t('settings.bridge.unsupportedServer', {
+          version: row.serverVersion ?? '?',
+          min: policy.minSupported,
+        })
+        : undefined
   const localDeprecated = localSupport === 'deprecated'
   const serverDeprecated = serverSupport === 'deprecated'
   const sunsetText = localDeprecated && serverDeprecated
@@ -153,6 +168,7 @@ function BridgeDiagnosticRow({
         {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} · {statusText}
       </p>
       {hintText !== undefined && <p className="zr-settings-hint">{hintText}</p>}
+      {unsupportedText !== undefined && <p className="zr-settings-hint" data-invalid="true">{unsupportedText}</p>}
       {sunsetText !== undefined && <p className="zr-settings-hint">{sunsetText}</p>}
     </div>
   )

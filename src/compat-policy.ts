@@ -111,39 +111,60 @@ function validTriggerValue(raw: unknown): string | undefined {
   return COMPAT_TRIGGER_RE.test(trimmed) ? trimmed : undefined
 }
 
+function maxSemver(a: string, b: string): string {
+  const cmp = compareSemver(a, b)
+  return cmp !== null && cmp < 0 ? b : a
+}
+
+function normalizeWindowPolicy(policy: CompatWindowPolicy): CompatWindowPolicy {
+  const minSupported = policy.minSupported
+  const sunsetBefore = maxSemver(policy.sunsetBefore, minSupported)
+  const nextMinSupported = maxSemver(policy.nextMinSupported, sunsetBefore)
+  return {
+    minSupported,
+    sunsetBefore,
+    nextMinSupported,
+    nextMinTrigger: policy.nextMinTrigger,
+  }
+}
+
 export function resolveCompatPolicy(
   env?: Readonly<Record<string, string | undefined>>,
   base: CompatPolicyBundle = DEFAULT_COMPAT_POLICY,
 ): CompatPolicyBundle {
   const sharedTrigger = validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.nextMinTrigger])
+  const dsh = normalizeWindowPolicy({
+    minSupported: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshMinSupported], base.dsh.minSupported),
+    sunsetBefore: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshSunsetBefore], base.dsh.sunsetBefore),
+    nextMinSupported: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshNextMinSupported], base.dsh.nextMinSupported),
+    nextMinTrigger:
+      validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshNextMinTrigger])
+      ?? sharedTrigger
+      ?? base.dsh.nextMinTrigger,
+  })
+  const betterSidebarWindow = normalizeWindowPolicy({
+    minSupported: validSemverValue(
+      env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarMinSupported],
+      base.betterSidebar.minSupported,
+    ),
+    sunsetBefore: validSemverValue(
+      env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarSunsetBefore],
+      base.betterSidebar.sunsetBefore,
+    ),
+    nextMinSupported: validSemverValue(
+      env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarNextMinSupported],
+      base.betterSidebar.nextMinSupported,
+    ),
+    nextMinTrigger:
+      validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarNextMinTrigger])
+      ?? sharedTrigger
+      ?? base.betterSidebar.nextMinTrigger,
+  })
   return {
-    dsh: {
-      minSupported: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshMinSupported], base.dsh.minSupported),
-      sunsetBefore: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshSunsetBefore], base.dsh.sunsetBefore),
-      nextMinSupported: validSemverValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshNextMinSupported], base.dsh.nextMinSupported),
-      nextMinTrigger:
-        validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.dshNextMinTrigger])
-        ?? sharedTrigger
-        ?? base.dsh.nextMinTrigger,
-    },
+    dsh,
     betterSidebar: {
       plugin: base.betterSidebar.plugin,
-      minSupported: validSemverValue(
-        env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarMinSupported],
-        base.betterSidebar.minSupported,
-      ),
-      sunsetBefore: validSemverValue(
-        env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarSunsetBefore],
-        base.betterSidebar.sunsetBefore,
-      ),
-      nextMinSupported: validSemverValue(
-        env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarNextMinSupported],
-        base.betterSidebar.nextMinSupported,
-      ),
-      nextMinTrigger:
-        validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarNextMinTrigger])
-        ?? sharedTrigger
-        ?? base.betterSidebar.nextMinTrigger,
+      ...betterSidebarWindow,
     },
   }
 }
@@ -154,25 +175,32 @@ export function parseCompatPolicyBundle(
 ): CompatPolicyBundle {
   if (!isPlainObject(raw)) {
     return {
-      dsh: { ...fallback.dsh },
-      betterSidebar: { ...fallback.betterSidebar },
+      dsh: normalizeWindowPolicy(fallback.dsh),
+      betterSidebar: {
+        plugin: fallback.betterSidebar.plugin,
+        ...normalizeWindowPolicy(fallback.betterSidebar),
+      },
     }
   }
   const rawDsh = isPlainObject(raw.dsh) ? raw.dsh : undefined
   const rawBs = isPlainObject(raw.betterSidebar) ? raw.betterSidebar : undefined
+  const dsh = normalizeWindowPolicy({
+    minSupported: validSemverValue(rawDsh?.minSupported, fallback.dsh.minSupported),
+    sunsetBefore: validSemverValue(rawDsh?.sunsetBefore, fallback.dsh.sunsetBefore),
+    nextMinSupported: validSemverValue(rawDsh?.nextMinSupported, fallback.dsh.nextMinSupported),
+    nextMinTrigger: validTriggerValue(rawDsh?.nextMinTrigger) ?? fallback.dsh.nextMinTrigger,
+  })
+  const betterSidebarWindow = normalizeWindowPolicy({
+    minSupported: validSemverValue(rawBs?.minSupported, fallback.betterSidebar.minSupported),
+    sunsetBefore: validSemverValue(rawBs?.sunsetBefore, fallback.betterSidebar.sunsetBefore),
+    nextMinSupported: validSemverValue(rawBs?.nextMinSupported, fallback.betterSidebar.nextMinSupported),
+    nextMinTrigger: validTriggerValue(rawBs?.nextMinTrigger) ?? fallback.betterSidebar.nextMinTrigger,
+  })
   return {
-    dsh: {
-      minSupported: validSemverValue(rawDsh?.minSupported, fallback.dsh.minSupported),
-      sunsetBefore: validSemverValue(rawDsh?.sunsetBefore, fallback.dsh.sunsetBefore),
-      nextMinSupported: validSemverValue(rawDsh?.nextMinSupported, fallback.dsh.nextMinSupported),
-      nextMinTrigger: validTriggerValue(rawDsh?.nextMinTrigger) ?? fallback.dsh.nextMinTrigger,
-    },
+    dsh,
     betterSidebar: {
       plugin: fallback.betterSidebar.plugin,
-      minSupported: validSemverValue(rawBs?.minSupported, fallback.betterSidebar.minSupported),
-      sunsetBefore: validSemverValue(rawBs?.sunsetBefore, fallback.betterSidebar.sunsetBefore),
-      nextMinSupported: validSemverValue(rawBs?.nextMinSupported, fallback.betterSidebar.nextMinSupported),
-      nextMinTrigger: validTriggerValue(rawBs?.nextMinTrigger) ?? fallback.betterSidebar.nextMinTrigger,
+      ...betterSidebarWindow,
     },
   }
 }

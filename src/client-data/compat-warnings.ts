@@ -3,6 +3,7 @@ import {
   evaluateBetterSidebarSupport,
   evaluateDshSupport,
   type CompatPolicyBundle,
+  type CompatWindowPolicy,
 } from '../compat-policy.ts'
 import { fromVirtual } from '../virtual-id.ts'
 import type {
@@ -109,6 +110,10 @@ function isOnlineServerState(state: string | undefined): boolean {
   return state === 'online' || state === 'connected'
 }
 
+function policyWindowFingerprint(policy: CompatWindowPolicy): string {
+  return `${policy.minSupported}:${policy.sunsetBefore}:${policy.nextMinSupported}:${policy.nextMinTrigger}`
+}
+
 export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWarningItem[] {
   const policy = input.compatPolicy ?? DEFAULT_COMPAT_POLICY
   const dshPolicy = policy.dsh
@@ -139,7 +144,7 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
     } else if (verdict === 'deprecated') {
       addItem({
         id: 'local:dsh',
-        fingerprint: `local:dsh:deprecated:${localDsh}:${dshPolicy.nextMinSupported}:${dshPolicy.nextMinTrigger}`,
+        fingerprint: `local:dsh:deprecated:${localDsh}:${policyWindowFingerprint(dshPolicy)}`,
         severity: 'soft',
         kind: 'dsh_deprecated',
         localVersion: localDsh,
@@ -170,7 +175,7 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
     } else if (verdict === 'deprecated') {
       addItem({
         id: `local:plugin:${localPlugin.plugin}`,
-        fingerprint: `local:plugin:${localPlugin.plugin}:deprecated:${version}:${bsPolicy.nextMinSupported}:${bsPolicy.nextMinTrigger}`,
+        fingerprint: `local:plugin:${localPlugin.plugin}:deprecated:${version}:${policyWindowFingerprint(bsPolicy)}`,
         severity: 'soft',
         kind: 'plugin_deprecated',
         plugin: localPlugin.plugin,
@@ -212,7 +217,7 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
       } else if (verdict === 'deprecated') {
         addItem({
           id: `server:${serverKey}:dsh`,
-          fingerprint: `server:${serverKey}:dsh:deprecated:${remoteDsh}:${dshPolicy.nextMinSupported}:${dshPolicy.nextMinTrigger}`,
+          fingerprint: `server:${serverKey}:dsh:deprecated:${remoteDsh}:${policyWindowFingerprint(dshPolicy)}`,
           severity: 'soft',
           kind: 'remote_dsh_deprecated',
           ...(serverId !== undefined ? { serverId } : {}),
@@ -270,23 +275,36 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
         && row.serverVersion !== ''
         ? evaluateBetterSidebarSupport(row.serverVersion, bsPolicy)
         : row.serverSupport
-      if (
-        row.stateKey !== 'settings.bridge.stateOffline'
-        && effectiveServerSupport === 'deprecated'
-      ) {
-        addItem({
-          id: `server:${serverKey}:plugin:${row.plugin}:deprecated`,
-          fingerprint: `server:${serverKey}:plugin:${row.plugin}:deprecated:${row.serverVersion ?? ''}:${bsPolicy.nextMinSupported}:${bsPolicy.nextMinTrigger}`,
-          severity: 'soft',
-          kind: 'remote_plugin_deprecated',
-          plugin: row.plugin,
-          ...(serverId !== undefined ? { serverId } : {}),
-          ...(serverName !== undefined ? { serverName } : {}),
-          ...(row.serverVersion !== undefined && row.serverVersion !== '' ? { serverVersion: row.serverVersion } : {}),
-          nextMinSupported: bsPolicy.nextMinSupported,
-          nextMinTrigger: bsPolicy.nextMinTrigger,
-          canOpenPlugins: false,
-        })
+      if (row.stateKey !== 'settings.bridge.stateOffline') {
+        if (effectiveServerSupport === 'unsupported') {
+          addItem({
+            id: `server:${serverKey}:plugin:${row.plugin}:deprecated`,
+            fingerprint: `server:${serverKey}:plugin:${row.plugin}:unsupported:${row.serverVersion ?? ''}:${bsPolicy.minSupported}`,
+            severity: 'hard',
+            kind: 'remote_plugin_deprecated',
+            plugin: row.plugin,
+            ...(serverId !== undefined ? { serverId } : {}),
+            ...(serverName !== undefined ? { serverName } : {}),
+            ...(row.serverVersion !== undefined && row.serverVersion !== '' ? { serverVersion: row.serverVersion } : {}),
+            nextMinSupported: bsPolicy.minSupported,
+            reason: 'unsupported',
+            canOpenPlugins: false,
+          })
+        } else if (effectiveServerSupport === 'deprecated') {
+          addItem({
+            id: `server:${serverKey}:plugin:${row.plugin}:deprecated`,
+            fingerprint: `server:${serverKey}:plugin:${row.plugin}:deprecated:${row.serverVersion ?? ''}:${policyWindowFingerprint(bsPolicy)}`,
+            severity: 'soft',
+            kind: 'remote_plugin_deprecated',
+            plugin: row.plugin,
+            ...(serverId !== undefined ? { serverId } : {}),
+            ...(serverName !== undefined ? { serverName } : {}),
+            ...(row.serverVersion !== undefined && row.serverVersion !== '' ? { serverVersion: row.serverVersion } : {}),
+            nextMinSupported: bsPolicy.nextMinSupported,
+            nextMinTrigger: bsPolicy.nextMinTrigger,
+            canOpenPlugins: false,
+          })
+        }
       }
     }
   }
@@ -434,6 +452,10 @@ export function deriveSessionHardCompatBanner(
   })
   return warnings.find(
     (item) => item.severity === 'hard'
-      && (item.kind === 'remote_dsh_unsupported' || item.kind === 'plugin_bridge_blocked'),
+      && (
+        item.kind === 'remote_dsh_unsupported'
+        || item.kind === 'plugin_bridge_blocked'
+        || item.kind === 'remote_plugin_deprecated'
+      ),
   )
 }

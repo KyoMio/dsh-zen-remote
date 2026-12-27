@@ -38,7 +38,7 @@ import {
   type CompatWarningItem,
 } from '../client-data/compat-warnings.ts'
 import type { LocalPluginInfo } from '../client-data/plugin-bridge.ts'
-import type { CompatPolicyBundle } from '../compat-policy.ts'
+import { compatPolicyEquals, type CompatPolicyBundle } from '../compat-policy.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
 import { formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
@@ -60,7 +60,7 @@ import {
   shouldSubscribeRemoteWorkspaceStatus,
 } from './mobile-workspace-list.ts'
 import type { MobileWorkspaceGroups, MobileWorkspaceRow } from './mobile-workspace-list.ts'
-import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
+import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig, refreshClientConfig, type ClientConfig } from './client-config.ts'
 import { useFocusTrap } from './a11y/useFocusTrap.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
@@ -97,6 +97,22 @@ interface DshPwaRuntime extends StandaloneCheckWindow {
     pushFallback?: { active?: boolean; reason?: string } | null
     pushFailure?: { reason?: string } | null
   }
+}
+
+function localPluginsEqual(
+  a: readonly LocalPluginInfo[] | undefined,
+  b: readonly LocalPluginInfo[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i]
+    const bi = b[i]
+    if (ai === undefined || bi === undefined || ai.plugin !== bi.plugin || ai.version !== bi.version || ai.adapted !== bi.adapted) {
+      return false
+    }
+  }
+  return true
 }
 
 export type MobileConnectionBannerState = 'offline' | 'disconnected' | 'connecting'
@@ -748,26 +764,72 @@ export function MobileHome({
     runningIdsRef.current = next
   }, [sessions.ids, sessions.byId])
 
+  const applyClientConfigRef = useRef((cfg: ClientConfig): void => {
+    setHideInactiveRemote(cfg.hideInactiveRemoteWorkspaces)
+    setLocalCompatConfig((prev) => {
+      const next = {
+        ...(cfg.localDshVersion !== undefined ? { localDshVersion: cfg.localDshVersion } : {}),
+        ...(cfg.localPlugins !== undefined ? { localPlugins: cfg.localPlugins } : {}),
+        ...(cfg.compatPolicy !== undefined ? { compatPolicy: cfg.compatPolicy } : {}),
+      }
+      if (
+        prev.localDshVersion === next.localDshVersion
+        && compatPolicyEquals(prev.compatPolicy, next.compatPolicy)
+        && localPluginsEqual(prev.localPlugins, next.localPlugins)
+      ) {
+        return prev
+      }
+      return next
+    })
+  })
+
   useEffect(() => {
     let cancelled = false
+    const apply = (cfg: ClientConfig): void => {
+      if (cancelled) return
+      applyClientConfigRef.current(cfg)
+    }
     const load = (): void => {
-      void clientConfig().then((cfg) => {
-        if (cancelled) return
-        setHideInactiveRemote(cfg.hideInactiveRemoteWorkspaces)
-        setLocalCompatConfig({
-          ...(cfg.localDshVersion !== undefined ? { localDshVersion: cfg.localDshVersion } : {}),
-          ...(cfg.localPlugins !== undefined ? { localPlugins: cfg.localPlugins } : {}),
-          ...(cfg.compatPolicy !== undefined ? { compatPolicy: cfg.compatPolicy } : {}),
-        })
+      void clientConfig().then(apply)
+    }
+    const refresh = (): void => {
+      void refreshClientConfig().then((cfg) => {
+        if (cfg !== undefined) apply(cfg)
       })
+    }
+    const onVisibility = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refresh()
+      }
     }
     load()
     window.addEventListener(CLIENT_CONFIG_CHANGED_EVENT, load)
+    window.addEventListener('focus', refresh)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility)
+    }
     return () => {
       cancelled = true
       window.removeEventListener(CLIENT_CONFIG_CHANGED_EVENT, load)
+      window.removeEventListener('focus', refresh)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility)
+      }
     }
   }, [])
+  const prevConnectionStateRef = useRef(connectionState)
+  useEffect(() => {
+    const prev = prevConnectionStateRef.current
+    prevConnectionStateRef.current = connectionState
+    if (prev === 'connected' || connectionState !== 'connected') return
+    let cancelled = false
+    void refreshClientConfig().then((cfg) => {
+      if (!cancelled && cfg !== undefined) applyClientConfigRef.current(cfg)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [connectionState])
   /** The one row whose archive action is swiped open (null = none). */
   const [swipeOpen, setSwipeOpen] = useState<SessionId | null>(null)
   const pendingHook = useSessionPendingInteraction ?? EMPTY_PENDING_HOOK

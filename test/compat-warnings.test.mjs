@@ -1413,3 +1413,324 @@ test('custom compatPolicy dynamically changes verdicts, triggers, snooze fingerp
     form.dispose()
   }
 })
+
+test('MF-01..MF-04: remote adapter unsupported hard banner, MIN/SUNSET snooze reset, and local MobileHome client-config refresh', async (t) => {
+  const now = 1_700_000_000_000
+
+  // MF-01: remote better-sidebar bridged via patch-drift below raised minSupported surfaces hard warning, session banner, and Settings diagnostic.
+  const strictBsPolicy = {
+    dsh: { minSupported: '0.2.1-alpha.2', sunsetBefore: '0.3.0', nextMinSupported: '0.3.0', nextMinTrigger: '0.5.0-rc' },
+    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.34.1', sunsetBefore: '0.34.1', nextMinSupported: '0.34.1', nextMinTrigger: '0.5.0-rc' },
+  }
+  const remoteUnsupportedView = parseRemoteStatusBody({
+    state: 'online',
+    serverName: 'Studio',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+    compatPolicy: strictBsPolicy,
+    servers: {
+      aaaa1111: {
+        state: 'online',
+        serverName: 'Studio',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        dshVersion: '0.4.0',
+        pluginBridge: [{
+          plugin: 'dsh-better-sidebar',
+          bridged: true,
+          localVersion: '0.34.1',
+          serverVersion: '0.34.0',
+          compatibility: 'patch-drift',
+        }],
+      },
+    },
+  }, now)
+  const remoteWarnings = deriveCompatWarningsFromRemoteStatus(remoteUnsupportedView)
+  const hardRemotePlugin = remoteWarnings.find(
+    (w) => w.kind === 'remote_plugin_deprecated' && w.severity === 'hard' && w.reason === 'unsupported',
+  )
+  assert.ok(hardRemotePlugin, 'remote adapter below dynamic minSupported must emit a hard warning')
+  assert.equal(hardRemotePlugin.nextMinSupported, '0.34.1')
+  const zhCopy = formatCompatWarningCopy(hardRemotePlugin, makeTranslator(zh))
+  const enCopy = formatCompatWarningCopy(hardRemotePlugin, makeTranslator(en))
+  assert.match(zhCopy.title, /不再受支持/)
+  assert.match(zhCopy.detail, /v0\.34\.1/)
+  assert.match(enCopy.title, /unsupported dsh-better-sidebar v0\.34\.0/)
+  assert.match(enCopy.detail, /v0\.34\.1/)
+  const sessionBanner = deriveSessionHardCompatBanner(remoteUnsupportedView, 'zr~aaaa1111~sess1')
+  assert.ok(sessionBanner, 'session hard banner must surface unsupported remote adapter even when patch-drift bridged')
+  assert.equal(sessionBanner.kind, 'remote_plugin_deprecated')
+  assert.equal(sessionBanner.severity, 'hard')
+  assert.equal(sessionBanner.nextMinSupported, '0.34.1')
+
+  // MF-02: changing only minSupported or only sunsetBefore resets snoozed soft warnings.
+  const basePolicy = {
+    dsh: { minSupported: '0.2.1-alpha.2', sunsetBefore: '0.3.0', nextMinSupported: '0.3.0', nextMinTrigger: '0.5.0-rc' },
+    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.25.0', sunsetBefore: '0.34.0', nextMinSupported: '0.34.0', nextMinTrigger: '0.5.0-rc' },
+  }
+  const initialSoft = deriveCompatWarnings({
+    localDshVersion: '0.2.3',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0' }],
+    compatPolicy: basePolicy,
+  })
+  const sessionStore = makeMemoryStorage()
+  const localStore = makeMemoryStorage()
+  snoozeCompatWarningsSession(initialSoft, sessionStore)
+  snoozeCompatWarnings7Days(initialSoft, now, localStore)
+  assert.equal(filterVisibleCompatWarnings(initialSoft, now + 1000, sessionStore, localStore).visibleSoft.length, 0)
+
+  const minOnlyShifted = deriveCompatWarnings({
+    localDshVersion: '0.2.3',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0' }],
+    compatPolicy: {
+      ...basePolicy,
+      dsh: { ...basePolicy.dsh, minSupported: '0.2.2' },
+    },
+  })
+  assert.equal(
+    filterVisibleCompatWarnings(minOnlyShifted, now + 1000, sessionStore, localStore).visibleSoft.length,
+    1,
+    'changing only DSH minSupported must change fingerprint and reset snooze',
+  )
+
+  const sunsetOnlyShifted = deriveCompatWarnings({
+    localDshVersion: '0.2.3',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0' }],
+    compatPolicy: {
+      ...basePolicy,
+      betterSidebar: { ...basePolicy.betterSidebar, sunsetBefore: '0.33.5' },
+    },
+  })
+  assert.equal(
+    filterVisibleCompatWarnings(sunsetOnlyShifted, now + 1000, sessionStore, localStore).visibleSoft.length,
+    1,
+    'changing only adapter sunsetBefore must change fingerprint and reset snooze',
+  )
+
+  // MF-01 SettingsSection BridgeDiagnosticRow unsupported line + MF-03 local MobileHome live refresh on visibilitychange & reconnect.
+  const savedWindow = globalThis.window
+  const savedDocument = globalThis.document
+  const savedFetch = globalThis.fetch
+  const savedLocalStorage = globalThis.localStorage
+  const savedLocation = globalThis.location
+  const savedHistory = globalThis.history
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+    if (savedDocument === undefined) delete globalThis.document
+    else globalThis.document = savedDocument
+    globalThis.fetch = savedFetch
+    if (savedLocalStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = savedLocalStorage
+    if (savedLocation === undefined) delete globalThis.location
+    else globalThis.location = savedLocation
+    if (savedHistory === undefined) delete globalThis.history
+    else globalThis.history = savedHistory
+  })
+
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target.endsWith('/client/status')) {
+      return new Response(JSON.stringify({
+        state: 'connected',
+        localDshVersion: '0.4.0',
+        compatPolicy: strictBsPolicy,
+        servers: [{
+          entryId: 'e1',
+          serverId: 'aaaa1111',
+          serverUrl: 'http://192.168.1.10:3088',
+          serverName: 'Studio',
+          displayName: 'Studio',
+          state: 'online',
+          dshVersion: '0.4.0',
+          pluginBridge: [{
+            plugin: 'dsh-better-sidebar',
+            bridged: true,
+            localVersion: '0.34.1',
+            serverVersion: '0.34.0',
+            compatibility: 'patch-drift',
+          }],
+        }],
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const settingsRuntime = createHookRuntime({ expand: new Set(['SettingsSectionPage', 'BridgeDiagnosticRow']) })
+  const winSettings = {
+    setInterval: (...args) => globalThis.setInterval(...args),
+    clearInterval: (id) => globalThis.clearInterval(id),
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    confirm: () => true,
+    localStorage: makeMemoryStorage(),
+    location: { reload() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  const settingsMod = loadClientModule('./client/settings/SettingsSection.js', {
+    react: settingsRuntime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': {
+      Button: (p) => ({ type: 'Button', props: p }),
+      Switch: (p) => ({ type: 'Switch', props: p }),
+      SettingsValueField: (p) => ({ type: 'SettingsValueField', props: p }),
+      SettingsForm: (p) => ({ type: 'SettingsForm', props: p }),
+    },
+  }, winSettings)
+  const form = new ZenRemoteSettingsForm({
+    getSnapshot: () => ({ status: 'ready', value: { role: 'client' }, base: {}, user: { role: 'client' }, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  })
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'client', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const renderSettings = () => settingsRuntime.render(() => settingsMod.SettingsSection({
+    view: 'detail',
+    config: form,
+    shares,
+    t: makeTranslator(en),
+  }))
+  try {
+    await settingsRuntime.settle(renderSettings, 10)
+    const tree = renderSettings()
+    assert.match(textOf(tree), /Remote host v0\.34\.0 is no longer supported\. Upgrade to v0\.34\.1\+/)
+  } finally {
+    settingsRuntime.cleanup()
+    form.dispose()
+  }
+
+  // MF-03: pure local phone home refreshes client-config on visibilitychange and host reconnect without polling remote-status.
+  const winListeners = new Map()
+  const docListeners = new Map()
+  const memLocal = makeMemoryStorage()
+  const memSession = makeMemoryStorage()
+  const winMobile = {
+    innerWidth: 390,
+    innerHeight: 844,
+    matchMedia: (q) => ({ matches: q.includes('767px'), addEventListener() {}, removeEventListener() {} }),
+    addEventListener(type, fn) {
+      const set = winListeners.get(type) ?? new Set()
+      set.add(fn)
+      winListeners.set(type, set)
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn)
+    },
+    dispatchEvent() { return true },
+    location: { pathname: '/', search: '', hash: '', origin: 'http://127.0.0.1:3080', href: 'http://127.0.0.1:3080/' },
+    localStorage: memLocal,
+    sessionStorage: memSession,
+    navigator: { onLine: true },
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval,
+  }
+  const fakeDoc = {
+    visibilityState: 'visible',
+    documentElement: { setAttribute() {}, removeAttribute() {}, style: { setProperty() {} } },
+    body: {},
+    head: { appendChild() {}, querySelector: () => null },
+    querySelector: () => null,
+    addEventListener(type, fn) {
+      const set = docListeners.get(type) ?? new Set()
+      set.add(fn)
+      docListeners.set(type, set)
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn)
+    },
+  }
+  Object.defineProperty(globalThis, 'window', { value: winMobile, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'document', { value: fakeDoc, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'localStorage', { value: memLocal, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'location', { value: winMobile.location, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'history', { value: { pushState() {}, replaceState() {}, back() {} }, configurable: true, writable: true })
+
+  let activePolicy = basePolicy
+  let configShouldFail = false
+  let configFetchCount = 0
+  const seenUrls = []
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    seenUrls.push(target)
+    if (target === '/_dsh/mobile-nav/client-config') {
+      configFetchCount += 1
+      if (configShouldFail) return { ok: false, status: 503, json: async () => ({}) }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          localDshVersion: '0.2.3',
+          compatPolicy: activePolicy,
+        }),
+      }
+    }
+    return { ok: false, status: 404, json: async () => ({}) }
+  }
+  const mobileRuntime = createHookRuntime()
+  const mobileMods = loadClientModules({ home: './client/MobileHome.js' }, {
+    react: mobileRuntime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }, winMobile)
+  const storeState = { view: 'home', workspace: 'all' }
+  let connState = 'connected'
+  const renderMobile = () => mobileRuntime.render(mobileMods.home.MobileHome, {
+    useStore: (sel) => sel(storeState),
+    useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+    useWorkspaces: (sel) => sel({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+    useSessionPendingInteraction: (sel) => sel(new Map()),
+    useConnectionState: (sel) => sel(connState),
+    actions: { filter() {}, show(v) { storeState.view = v } },
+    openSession() {},
+    startSession() {},
+    downloadSessionLog() {},
+    archiveSession: async () => {},
+    t: makeTranslator(en),
+  })
+  try {
+    renderMobile()
+    await new Promise((r) => setTimeout(r, 15))
+    const initialTree = renderMobile()
+    assert.equal(configFetchCount, 1)
+    assert.equal(seenUrls.includes('/_dsh/zen-remote/client/remote-status'), false)
+    assert.equal(findOne(initialTree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')?.props['data-severity'], 'soft')
+
+    // Host restarts with stricter minSupported; returning tab to foreground refreshes config to hard banner.
+    activePolicy = {
+      ...basePolicy,
+      dsh: { minSupported: '0.3.0', sunsetBefore: '0.3.0', nextMinSupported: '0.3.0', nextMinTrigger: '0.5.0-rc' },
+    }
+    fakeDoc.visibilityState = 'visible'
+    for (const fn of [...(docListeners.get('visibilitychange') ?? [])]) fn({ type: 'visibilitychange' })
+    await new Promise((r) => setTimeout(r, 15))
+    const afterVis = renderMobile()
+    assert.equal(configFetchCount, 2)
+    assert.equal(findOne(afterVis, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')?.props['data-severity'], 'hard')
+
+    // Transient 503 during a later refresh preserves the last known good hard banner.
+    configShouldFail = true
+    for (const fn of [...(winListeners.get('focus') ?? [])]) fn({ type: 'focus' })
+    await new Promise((r) => setTimeout(r, 15))
+    const afterFail = renderMobile()
+    assert.equal(findOne(afterFail, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')?.props['data-severity'], 'hard')
+
+    // Reconnect after host restart refreshes back to soft policy when host relaxes minSupported.
+    configShouldFail = false
+    activePolicy = basePolicy
+    connState = 'disconnected'
+    renderMobile()
+    connState = 'connected'
+    renderMobile()
+    await new Promise((r) => setTimeout(r, 15))
+    const afterReconnect = renderMobile()
+    assert.equal(findOne(afterReconnect, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')?.props['data-severity'], 'soft')
+    assert.equal(seenUrls.includes('/_dsh/zen-remote/client/remote-status'), false)
+  } finally {
+    mobileRuntime.cleanup()
+  }
+})
