@@ -4,7 +4,7 @@
 #   runner：移除无用的全局包管理器，以非 root 用户跑
 #   `node --experimental-sqlite dist/bootstrap.js`，数据落挂载卷 /data。
 # 端口：19393/tcp（HTTP+WS+控制台）、19393/udp（STUN 主口）、19394/udp（STUN 辅口）。
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
+FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS builder
 WORKDIR /app
 # pnpm-workspace.yaml 必须随 manifest 一起进镜像：pnpm ≥10 的构建脚本裁决
 # （allowBuilds）住在那里，少这一份 install 会因 ERR_PNPM_IGNORED_BUILDS 退出 1
@@ -14,7 +14,7 @@ RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm build
 
-FROM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS prod-deps
+FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 AS prod-deps
 WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN corepack enable && corepack prepare pnpm@11 --activate \

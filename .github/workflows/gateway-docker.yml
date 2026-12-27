@@ -37,6 +37,7 @@ concurrency:
 jobs:
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
 
@@ -90,6 +91,9 @@ jobs:
               append_tag "edge"
             fi
             if [ "$ALSO_LATEST" = "true" ]; then
+              if [[ "$INPUT_TAG" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+                append_tag "${BASH_REMATCH[1]}"
+              fi
               append_tag "latest"
             fi
           fi
