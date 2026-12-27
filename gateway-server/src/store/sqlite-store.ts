@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS monthly_relay_usage (
   relay_bytes INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, year_month)
 );
+CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_ym ON monthly_relay_usage(year_month, user_id, relay_bytes);
 CREATE TABLE IF NOT EXISTS email_otps (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL,
@@ -293,6 +294,7 @@ export class SqliteStore implements GatewayStore {
     this.db.exec(SQLITE_SCHEMA);
     this.db.exec(RELAY_LEDGER_SCHEMA.join(';\n'));
     this.migrateUserColumns();
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id)');
     this.migrateNetworkColumns();
     const memberColumns = this.db.prepare('PRAGMA table_info(network_members)').all();
     if (!memberColumns.some((column) => column.name === 'device_role')) {
@@ -885,6 +887,24 @@ export class SqliteStore implements GatewayStore {
       }
       this.db.prepare('DELETE FROM user_groups WHERE id = ?').run(id);
     });
+  }
+
+  async countUsersByGroup(): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT group_id, COUNT(*) AS count FROM users GROUP BY group_id')
+      .all() as Row[];
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      counts.set(str(row.group_id), toNum(row.count));
+    }
+    return counts;
+  }
+
+  async countUsersInGroup(groupId: string): Promise<number> {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS count FROM users WHERE group_id = ?')
+      .get(groupId) as Row | undefined;
+    return row === undefined ? 0 : toNum(row.count);
   }
 
   async resolveEffectiveUserQuota(userId: string, nowMs?: number): Promise<EffectiveUserQuota> {

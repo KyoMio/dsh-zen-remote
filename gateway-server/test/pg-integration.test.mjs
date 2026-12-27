@@ -1795,12 +1795,105 @@ function runTestChild(mode, schema, deadlineMs) {
     const ownerCounts = await store.countNetworksByOwner();
     assert.ok((ownerCounts.get(net.ownerId) ?? 0) >= 1);
 
+    const groupCounts = await store.countUsersByGroup();
+    assert.ok((groupCounts.get('grp_default') ?? 0) >= 1);
+    assert.equal(await store.countUsersInGroup('grp_default'), groupCounts.get('grp_default'));
+    assert.equal(await store.countUsersInGroup('grp_nonexistent_pg'), 0);
+
     const memberStats = await store.countNetworkMemberStats([net.id, 'non-existent-net']);
     assert.deepEqual(memberStats.get(net.id), { totalDevices: 2, pendingCount: 0 });
     assert.equal(memberStats.get('non-existent-net'), undefined);
 
     const usage = await store.listMonthlyRelayUsage(ym);
     assert.equal((usage.get(net.ownerId) ?? 0) - usageBefore, delta);
+  });
+
+  test('PgStore creates idx_users_group_id & idx_monthly_relay_usage_ym, migrates legacy users, and EXPLAIN uses both indexes', { timeout: 30_000 }, async () => {
+    // 1. Verify both indexes exist in the primary test schema
+    const indexes = await withRootClient(rawUrl, async (c) => {
+      const { rows } = await c.query(
+        'SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND indexname = ANY($2::text[])',
+        [ownedSchema, ['idx_users_group_id', 'idx_monthly_relay_usage_ym']],
+      );
+      return new Set(rows.map((r) => r.indexname));
+    });
+    assert.equal(indexes.has('idx_users_group_id'), true, 'idx_users_group_id must exist on users');
+    assert.equal(indexes.has('idx_monthly_relay_usage_ym'), true, 'idx_monthly_relay_usage_ym must exist on monthly_relay_usage');
+
+    // 2. Verify PostgreSQL planner can use both indexes (with seqscan disabled in a local tx)
+    const plans = await withRootClient(rawUrl, async (c) => {
+      await c.query('BEGIN');
+      try {
+        await c.query(`SET LOCAL search_path TO ${ownedSchema}, public`);
+        await c.query('SET LOCAL enable_seqscan = off');
+        const explainText = async (sql, params = []) => {
+          const { rows } = await c.query(`EXPLAIN ${sql}`, params);
+          return rows.map((r) => r['QUERY PLAN']).join('\n');
+        };
+        const groupByPlan = await explainText('SELECT group_id, COUNT(*) AS count FROM users GROUP BY group_id');
+        const singleGroupPlan = await explainText('SELECT COUNT(*) AS count FROM users WHERE group_id = $1', ['grp_default']);
+        const monthlyPlan = await explainText(
+          'SELECT user_id, relay_bytes FROM monthly_relay_usage WHERE year_month = $1',
+          [new Date().toISOString().slice(0, 7)],
+        );
+        return { groupByPlan, singleGroupPlan, monthlyPlan };
+      } finally {
+        await c.query('ROLLBACK');
+      }
+    });
+    assert.match(plans.groupByPlan, /idx_users_group_id/, `expected idx_users_group_id in GROUP BY plan:\n${plans.groupByPlan}`);
+    assert.match(plans.singleGroupPlan, /idx_users_group_id/, `expected idx_users_group_id in single-group plan:\n${plans.singleGroupPlan}`);
+    assert.match(plans.monthlyPlan, /idx_monthly_relay_usage_ym/, `expected idx_monthly_relay_usage_ym in monthly usage plan:\n${plans.monthlyPlan}`);
+
+    // 3. Verify legacy schema migration (users table without group_id column) is idempotent
+    const legacySchema = await createOwnedSchema(rawUrl);
+    const appName = `zr_legacy_idx_${randomBytes(4).toString('hex')}`;
+    let migratedStore;
+    let reopenedStore;
+    try {
+      await withRootClient(rawUrl, async (c) => {
+        await c.query(`
+          CREATE TABLE ${legacySchema}.users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('admin','user')),
+            active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL
+          )
+        `);
+        await c.query(
+          `INSERT INTO ${legacySchema}.users (id, email, password_hash, role, active, created_at)
+           VALUES ('legacy-pg-1', 'legacy-pg@local', 'scrypt:aa:bb', 'user', TRUE, NOW())`,
+        );
+      });
+
+      migratedStore = await PgStore.connect(databaseUrlFor(legacySchema, appName));
+      assert.equal(await migratedStore.countUsersInGroup('grp_default'), 1);
+      assert.equal((await migratedStore.countUsersByGroup()).get('grp_default'), 1);
+
+      const legacyIndexes = await withRootClient(rawUrl, async (c) => {
+        const { rows } = await c.query(
+          'SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND indexname = ANY($2::text[])',
+          [legacySchema, ['idx_users_group_id', 'idx_monthly_relay_usage_ym']],
+        );
+        return new Set(rows.map((r) => r.indexname));
+      });
+      assert.equal(legacyIndexes.has('idx_users_group_id'), true);
+      assert.equal(legacyIndexes.has('idx_monthly_relay_usage_ym'), true);
+
+      // Re-connecting must be idempotent
+      reopenedStore = await PgStore.connect(databaseUrlFor(legacySchema, `${appName}_2`));
+      assert.equal(await reopenedStore.countUsersInGroup('grp_default'), 1);
+    } finally {
+      if (reopenedStore !== undefined) {
+        await bounded('reopenedStore.close', TEARDOWN_STEP_MS, reopenedStore.close());
+      }
+      if (migratedStore !== undefined) {
+        await bounded('migratedStore.close', TEARDOWN_STEP_MS, migratedStore.close());
+      }
+      await bounded('drop legacy schema', TEARDOWN_STEP_MS, dropOwnedSchema(rawUrl, legacySchema));
+    }
   });
 
   const ALLOWED_PG_MEMBER_RAW_COLUMNS = new Set([

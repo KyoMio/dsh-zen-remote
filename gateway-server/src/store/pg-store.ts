@@ -166,6 +166,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     relay_bytes BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, year_month)
   )`,
+  'CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_ym ON monthly_relay_usage(year_month, user_id, relay_bytes)',
   ...RELAY_LEDGER_SCHEMA,
   `CREATE TABLE IF NOT EXISTS email_otps (
     id TEXT PRIMARY KEY,
@@ -183,6 +184,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS group_id TEXT NOT NULL DEFAULT 'grp_default'`,
   'ALTER TABLE users ADD COLUMN IF NOT EXISTS group_expires_at TIMESTAMPTZ',
   'ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ',
+  'CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id)',
 ];
 
 /** 兼容 pg Pool.query 的最小查询接口（注入便于单测） */
@@ -954,6 +956,21 @@ export class PgStore implements GatewayStore {
       }
       await tx('DELETE FROM user_groups WHERE id = $1', [id]);
     });
+  }
+
+  async countUsersByGroup(): Promise<Map<string, number>> {
+    const { rows } = await this.query('SELECT group_id, COUNT(*) AS count FROM users GROUP BY group_id', []);
+    const counts = new Map<string, number>();
+    for (const raw of rows) {
+      const row = raw as Row;
+      counts.set(str(row.group_id), toNum(row.count));
+    }
+    return counts;
+  }
+
+  async countUsersInGroup(groupId: string): Promise<number> {
+    const { rows } = await this.query('SELECT COUNT(*) AS count FROM users WHERE group_id = $1', [groupId]);
+    return rows.length > 0 ? toNum((rows[0] as Row).count) : 0;
   }
 
   /**
