@@ -15,10 +15,17 @@
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { FILE_UPLOAD_PATH, SESSION_EXPORT_PATH, FILE_MEDIA_PATH, MAX_FILE_MEDIA_BYTES, checkFetchRouteShape, installFetchRouteIntercept, shouldFallbackInstall } = require('../lib/fetch-route-intercept.js')
+const { FILE_UPLOAD_PATH, SESSION_EXPORT_PATH, FILE_MEDIA_PATH, MAX_FILE_MEDIA_BYTES, checkFetchRouteShape, initialWorkspaceFilesWireStyle, installFetchRouteIntercept, shouldFallbackInstall } = require('../lib/fetch-route-intercept.js')
+const http = require('node:http')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const { toVirtual } = require('../lib/virtual-id.js')
-const { MAX_UPLOAD_BYTES } = require('../lib/relay-server.js')
-const { RelayError } = require('../lib/relay-client.js')
+const { installIntercept } = require('../lib/intercept.js')
+const { MAX_UPLOAD_BYTES, createRelayHandler } = require('../lib/relay-server.js')
+const { createRelayClient, RelayError } = require('../lib/relay-client.js')
+const { createShareStore } = require('../lib/share-store.js')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const SERVER_ID = '721b94fb'
 const LOCAL_ID = 'session-712828e2-492f-4ad1-8a88-ece10ecc4cc0'
@@ -742,7 +749,7 @@ test('file (P55-2): GET forwards readBytes, restores the $zr-u8 bytes and answer
     assert.equal(relay.invokes.length, 1)
     assert.deepEqual(
       { namespace: relay.invokes[0].namespace, method: relay.invokes[0].method, args: relay.invokes[0].args },
-      { namespace: 'workspaceFiles', method: 'readBytes', args: { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/chart.png', options: {} } },
+      { namespace: 'workspaceFiles', method: 'readBytes', args: { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/chart.png' }, options: {} } },
       'the REAL session id and the absolute path ride to the server',
     )
     assert.equal(relay.invokes[0].signal, request.signal, 'the browser abort rides along')
@@ -791,8 +798,8 @@ test('file (P55-2): HEAD forwards stat and answers Content-Length without a body
     assert.equal(relay.invokes.length, 1)
     assert.deepEqual(
       { namespace: relay.invokes[0].namespace, method: relay.invokes[0].method, args: relay.invokes[0].args },
-      { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/chart.png' } },
-      'stat takes the scope and the path, no options',
+      { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/chart.png' } } },
+      'stat takes the scope and the location, no options',
     )
     assert.equal(connection.seen.file.length, 0)
   } finally { handle.uninstall() }
@@ -993,4 +1000,464 @@ test('file (P55-2): with a resolver a late-registered media entry attaches via t
 test('file (P55-2): the pinned cap and the media route path name', () => {
   assert.equal(FILE_MEDIA_PATH, '/api/file')
   assert.equal(MAX_FILE_MEDIA_BYTES, 20 * 1024 * 1024)
+})
+
+test('0.4.0-alpha.2 file: dual-format fallback (location <-> path) with WeakMap caching, explicit hostId fail-closed, and host error mapping', async () => {
+  const connection = fakeConnection()
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47])
+  let acceptShape = 'path'
+  const invokes = []
+  const relay = {
+    state: 'online',
+    handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: 'Server', dshVersion: '', fingerprints: {} },
+    async upload() { throw new Error('unused') },
+    async invoke(namespace, method, args, signal) {
+      invokes.push({ namespace, method, args, signal })
+      if (acceptShape === 'path' && 'location' in args) {
+        throw new RelayError('gateway/arguments-invalid', 'unexpected location', 400)
+      }
+      if (acceptShape === 'location' && 'path' in args) {
+        throw new RelayError('gateway/arguments-invalid', 'expected location', 400)
+      }
+      if (method === 'stat') return { absolutePath: '/srv/work/a.png', version: 'v1', bytes: PNG.length }
+      return bytesAnswer(PNG)
+    },
+  }
+  const handle = installFile(connection, relay)
+  try {
+    let res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/a.png'))
+    assert.equal(res.status, 200)
+    assert.equal(invokes.length, 2)
+    assert.deepEqual(invokes[0].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/a.png' }, options: {} })
+    assert.deepEqual(invokes[1].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/a.png', options: {} })
+
+    res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/a.png', { method: 'HEAD' }))
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('content-length'), String(PNG.length))
+    assert.equal(invokes.length, 3)
+    assert.deepEqual(invokes[2].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/a.png' })
+
+    acceptShape = 'location'
+    res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/b.png'))
+    assert.equal(res.status, 200)
+    assert.equal(invokes.length, 5)
+    assert.deepEqual(invokes[3].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/b.png', options: {} })
+    assert.deepEqual(invokes[4].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/b.png' }, options: {} })
+
+    res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/c.png'))
+    assert.equal(res.status, 200)
+    assert.equal(invokes.length, 6)
+    assert.deepEqual(invokes[5].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/c.png' }, options: {} })
+  } finally {
+    handle.uninstall()
+  }
+
+  const connectionHost = fakeConnection()
+  const hostInvokes = []
+  const relayHost = {
+    state: 'online',
+    handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: 'Server', dshVersion: '0.3.0', fingerprints: {} },
+    async upload() { throw new Error('unused') },
+    async invoke(namespace, method, args) {
+      hostInvokes.push({ namespace, method, args })
+      if (args.location?.path === '/exec/ok.png') return bytesAnswer(PNG)
+      throw new RelayError('gateway/arguments-invalid', 'legacy host rejects location', 400)
+    },
+  }
+  const handleHost = installFile(connectionHost, relayHost, () => ({
+    serverId: SERVER_ID,
+    sessionId: LOCAL_ID,
+    hostId: 'ssh-prod',
+  }))
+  try {
+    const okRes = await connectionHost.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/exec/ok.png'))
+    assert.equal(okRes.status, 200)
+    assert.deepEqual(hostInvokes[0].args, {
+      workspaceFileScopeId: LOCAL_ID,
+      location: { path: '/exec/ok.png', hostId: 'ssh-prod' },
+      options: {},
+    })
+
+    const failRes = await connectionHost.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/exec/fail.png'))
+    assert.equal(failRes.status, 502)
+    assert.equal(hostInvokes.length, 2, 'explicit hostId must NEVER retry with legacy path')
+    assert.deepEqual(hostInvokes[1].args, {
+      workspaceFileScopeId: LOCAL_ID,
+      location: { path: '/exec/fail.png', hostId: 'ssh-prod' },
+      options: {},
+    })
+  } finally {
+    handleHost.uninstall()
+  }
+
+  for (const [code, expectedStatus] of [
+    ['workspace-file/host-not-authorized', 403],
+    ['workspace-file/host-unavailable', 503],
+  ]) {
+    const connErr = fakeConnection()
+    const relayErr = fakeRelay()
+    relayErr.setInvokePlay(new RelayError(code, 'host error', expectedStatus))
+    const handleErr = installFile(connErr, relayErr)
+    try {
+      const errRes = await connErr.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/err.png'))
+      assert.equal(errRes.status, expectedStatus, `${code} -> ${expectedStatus}`)
+    } finally {
+      handleErr.uninstall()
+    }
+  }
+})
+
+test('0.4.0-alpha.2 file: remote not-found with scope.hostId never falls back to local disk, while undefined hostId keeps fallback', async () => {
+  for (const code of ['workspace-file/not-found', 'FS_NOT_FOUND']) {
+    const connection = fakeConnection()
+    const relay = fakeRelay()
+    relay.setInvokePlay(new RelayError(code, 'missing on remote host', 404))
+    const handle = installFile(connection, relay, () => ({
+      serverId: SERVER_ID,
+      sessionId: LOCAL_ID,
+      hostId: 'ssh-prod',
+    }))
+    try {
+      const res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/etc/secret.png'))
+      assert.equal(res.status, 404, `${code} with scope.hostId returns 404`)
+      assert.equal(connection.seen.file.length, 0, `${code} with scope.hostId must NEVER call local /api/file`)
+      assert.equal(handle.diagnostics().fileRefused, 1)
+    } finally {
+      handle.uninstall()
+    }
+  }
+
+  const localConn = fakeConnection()
+  const localRelay = fakeRelay()
+  localRelay.setInvokePlay(new RelayError('workspace-file/not-found', 'missing on host', 404))
+  const localHandle = installFile(localConn, localRelay, () => ({
+    serverId: SERVER_ID,
+    sessionId: LOCAL_ID,
+  }))
+  try {
+    const res = await localConn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/both.png'))
+    assert.equal(res.status, 200)
+    assert.equal(await res.text(), 'local-file')
+    assert.equal(localConn.seen.file.length, 1, 'undefined hostId preserves local fallback')
+  } finally {
+    localHandle.uninstall()
+  }
+})
+
+test('0.4.0-alpha.2 file: handshakeInfo.dshVersion selects initial wire style (0.3.0 zero-retry e2e + 0.4.0-alpha.1/2 + self-heal)', async (t) => {
+  assert.equal(initialWorkspaceFilesWireStyle(undefined), 'location')
+  assert.equal(initialWorkspaceFilesWireStyle(''), 'location')
+  assert.equal(initialWorkspaceFilesWireStyle('0.0.0'), 'location')
+  assert.equal(initialWorkspaceFilesWireStyle('unknown'), 'location')
+  assert.equal(initialWorkspaceFilesWireStyle('0.2.9'), 'path')
+  assert.equal(initialWorkspaceFilesWireStyle('0.3.0'), 'path')
+  assert.equal(initialWorkspaceFilesWireStyle('0.3.0-rc.5'), 'path')
+  assert.equal(initialWorkspaceFilesWireStyle('0.4.0-alpha.1'), 'path')
+  assert.equal(initialWorkspaceFilesWireStyle('0.4.0-alpha.2'), 'location')
+  assert.equal(initialWorkspaceFilesWireStyle('0.4.0'), 'location')
+  assert.equal(initialWorkspaceFilesWireStyle('0.5.0'), 'location')
+
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  for (const [ver, expectedShape] of [
+    ['0.4.0-alpha.1', 'path'],
+    ['0.4.0-alpha.2', 'location'],
+  ]) {
+    const conn = fakeConnection()
+    const seen = []
+    const r = {
+      state: 'online',
+      handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: 'S', dshVersion: ver, fingerprints: {} },
+      async upload() { throw new Error('unused') },
+      async invoke(_ns, _method, args) {
+        seen.push(args)
+        return bytesAnswer(PNG)
+      },
+    }
+    const h = installFile(conn, r)
+    try {
+      const res = await conn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/pic.png'))
+      assert.equal(res.status, 200)
+      assert.equal(seen.length, 1)
+      if (expectedShape === 'path') assert.equal('path' in seen[0], true, `${ver} starts with path`)
+      else assert.equal('location' in seen[0], true, `${ver} starts with location`)
+    } finally {
+      h.uninstall()
+    }
+  }
+
+  {
+    const conn = fakeConnection()
+    const seen = []
+    const upgradedRelay = {
+      state: 'online',
+      handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: 'S', dshVersion: '0.3.0', fingerprints: {} },
+      async upload() { throw new Error('unused') },
+      async invoke(_ns, _method, args) {
+        seen.push(args)
+        if ('path' in args) throw new RelayError('gateway/arguments-invalid', 'expected location', 400)
+        return bytesAnswer(PNG)
+      },
+    }
+    const h = installFile(conn, upgradedRelay)
+    try {
+      const res = await conn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/up.png'))
+      assert.equal(res.status, 200)
+      assert.equal(seen.length, 2)
+      assert.equal('path' in seen[0], true)
+      assert.deepEqual(seen[1].location, { path: '/srv/work/up.png' })
+    } finally {
+      h.uninstall()
+    }
+  }
+
+  const cleanup = createCleanupStack(t)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-fetch-e2e-030-'))
+  cleanup.rmTempDir(tmpDir)
+  const secret = 'a1b2c3d4'.repeat(8)
+  const store = createShareStore({ file: path.join(tmpDir, 'shares.json'), idleHours: 48 })
+  store.share(LOCAL_ID)
+  const gatewayCalls = []
+  const relayHandler = createRelayHandler({
+    secret,
+    store,
+    serverInfo: {
+      serverId: SERVER_ID,
+      serverName: () => 'Legacy-030',
+      dshVersion: '0.3.0',
+    },
+    gateway: {
+      async invoke(call) {
+        gatewayCalls.push(call)
+        if (call.namespace === 'workspaceFiles' && 'location' in call.args) {
+          throw Object.assign(new Error('unexpected location'), { code: 'gateway/arguments-invalid' })
+        }
+        if (call.method === 'stat') {
+          return { absolutePath: '/srv/work/e2e.png', version: 'v1', bytes: PNG.length }
+        }
+        return { data: new Uint8Array(PNG), eof: true }
+      },
+      async stream() {
+        return (async function* () {})()
+      },
+    },
+  })
+  const server = http.createServer((req, res) => {
+    relayHandler(req, res).catch(() => { try { res.destroy() } catch {} })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  cleanup.add(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve) }))
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+  const client = createRelayClient({
+    getServerUrl: () => baseUrl,
+    getToken: () => 'unused',
+    fetchImpl: (url, init = {}) => fetch(url, {
+      ...init,
+      headers: {
+        'x-zen-remote-secret': secret,
+        'x-zen-remote-via': 'gateway',
+        'x-zen-remote-role': 'desktop-client',
+        'x-zen-remote-device': 'dev-1',
+        ...(init.headers ?? {}),
+      },
+    }),
+  })
+  cleanup.add(() => client.stop())
+  await client.connect()
+  assert.equal(client.state, 'online')
+  assert.equal(client.handshakeInfo?.dshVersion, '0.3.0')
+
+  const e2eConn = fakeConnection()
+  const e2eHandle = installFile(e2eConn, client)
+  cleanup.add(() => e2eHandle.uninstall())
+
+  const headRes = await e2eConn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/e2e.png', { method: 'HEAD' }))
+  assert.equal(headRes.status, 200)
+  assert.equal(headRes.headers.get('content-length'), String(PNG.length))
+
+  const getRes = await e2eConn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/e2e.png'))
+  assert.equal(getRes.status, 200)
+  assert.ok(Buffer.from(await getRes.arrayBuffer()).equals(PNG))
+
+  assert.equal(gatewayCalls.length, 2, '0.3.0 host gateway receives exactly 2 calls (0 location calls, 0 retries)')
+  assert.deepEqual(gatewayCalls[0].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/e2e.png' })
+  assert.deepEqual(gatewayCalls[1].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/e2e.png', options: {} })
+  assert.equal(gatewayCalls.some((c) => 'location' in c.args), false)
+})
+
+test('0.4.0-alpha.2 file e2e: chained installIntercept + installFetchRouteIntercept + createRelayHandler with workingDirectoryHost snapshot on 0.3.0 and 0.4.0-alpha.2', async (t) => {
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+  class MinimalTypertGateway {
+    constructor() {
+      this.wireStream = {
+        open: (endpoint, payload, uplink, peer, signal) => this.openWireStream(endpoint, payload, uplink, peer, signal, { signal }),
+      }
+      this.rpcBridge = (endpoint, payload, signal, peer) => this.dispatchRpc(endpoint, payload, signal, peer)
+      this.wireTap = (endpoint, payload, uplink, peer, signal, control, window) =>
+        this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window)
+    }
+    operatorPeer() { return { id: 'operator-peer' } }
+    dispatchRpc(endpoint) { return Promise.resolve({ ok: true, value: { endpoint } }) }
+    async openWireStream() { return (async function* () {})() }
+  }
+
+  const cleanup = createCleanupStack(t)
+  for (const scenario of [
+    {
+      dshVersion: '0.3.0',
+      hostId: 'local-host',
+      execCwd: '/srv/work',
+      filePath: '/srv/work/e2e.png',
+      expectLocation: false,
+    },
+    {
+      dshVersion: '0.4.0-alpha.2',
+      hostId: 'ssh-prod',
+      execCwd: '/remote/work',
+      filePath: '/remote/work/e2e.png',
+      expectLocation: true,
+    },
+  ]) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-chain-${scenario.dshVersion}-`))
+    cleanup.rmTempDir(tmpDir)
+    const secret = 'b2c3d4e5'.repeat(8)
+    const store = createShareStore({ file: path.join(tmpDir, 'shares.json'), idleHours: 48 })
+    store.share(LOCAL_ID)
+    const gatewayCalls = []
+    const relayHandler = createRelayHandler({
+      secret,
+      store,
+      serverInfo: {
+        serverId: SERVER_ID,
+        serverName: () => `Srv-${scenario.dshVersion}`,
+        dshVersion: scenario.dshVersion,
+      },
+      gateway: {
+        async invoke(call) {
+          gatewayCalls.push(call)
+          if (call.namespace === 'workspaceFiles') {
+            if (!scenario.expectLocation && 'location' in call.args) {
+              throw Object.assign(new Error('unexpected location on 0.3.0'), { code: 'gateway/arguments-invalid' })
+            }
+            if (scenario.expectLocation) {
+              if (!('location' in call.args) || call.args.location?.hostId !== scenario.hostId) {
+                throw Object.assign(new Error('expected location+hostId on 0.4.0-alpha.2'), { code: 'gateway/arguments-invalid' })
+              }
+            }
+            if (call.method === 'stat') {
+              return { absolutePath: scenario.filePath, version: 'v1', bytes: PNG.length }
+            }
+            return { data: new Uint8Array(PNG), eof: true }
+          }
+          return {}
+        },
+        async stream(call) {
+          if (call.namespace === 'session' && call.method === 'follow') {
+            return (async function* () {
+              yield {
+                type: 'snapshot',
+                cursor: 1,
+                records: [],
+                hasMore: false,
+                header: { id: LOCAL_ID, cwd: '/host/ws' },
+                projections: {
+                  asOfSeq: 1,
+                  values: { workingDirectoryHost: { id: scenario.hostId, cwd: scenario.execCwd } },
+                },
+              }
+              await new Promise((resolve) => {
+                if (call.signal?.aborted) resolve()
+                else call.signal?.addEventListener('abort', resolve, { once: true })
+              })
+            })()
+          }
+          return (async function* () {})()
+        },
+      },
+    })
+    const server = http.createServer((req, res) => {
+      relayHandler(req, res).catch(() => { try { res.destroy() } catch {} })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    cleanup.add(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve) }))
+    const baseUrl = `http://127.0.0.1:${server.address().port}`
+    const client = createRelayClient({
+      getServerUrl: () => baseUrl,
+      getToken: () => 'unused',
+      fetchImpl: (url, init = {}) => fetch(url, {
+        ...init,
+        headers: {
+          'x-zen-remote-secret': secret,
+          'x-zen-remote-via': 'gateway',
+          'x-zen-remote-role': 'desktop-client',
+          'x-zen-remote-device': 'dev-1',
+          ...(init.headers ?? {}),
+        },
+      }),
+    })
+    cleanup.add(() => client.stop())
+    await client.connect()
+    assert.equal(client.state, 'online')
+    assert.equal(client.handshakeInfo?.dshVersion, scenario.dshVersion)
+
+    const localGw = new MinimalTypertGateway()
+    const interceptHandle = installIntercept({
+      raw: localGw,
+      relay: client,
+      getServerId: () => client.handshakeInfo?.serverId,
+    })
+    cleanup.add(() => interceptHandle.uninstall())
+
+    const followAc = new AbortController()
+    cleanup.add(() => followAc.abort())
+    const followStream = await localGw.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, LOCAL_ID) } } } },
+      undefined,
+      undefined,
+      followAc.signal,
+      { signal: followAc.signal },
+    )
+    const followIter = followStream[Symbol.asyncIterator]()
+    cleanup.add(() => followIter.return?.())
+    const snap = await followIter.next()
+    assert.equal(snap.done, false)
+
+    const conn = fakeConnection()
+    const fetchHandle = installFetchRouteIntercept({
+      connection: conn,
+      relay: client,
+      getServerId: () => client.handshakeInfo?.serverId,
+      resolveRemoteFileScope: interceptHandle.resolveRemoteFileScope,
+      attachRetryMs: 10,
+      attachAttempts: 5,
+    })
+    cleanup.add(() => fetchHandle.uninstall())
+
+    const headRes = await conn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest(scenario.filePath, { method: 'HEAD' }))
+    assert.equal(headRes.status, 200, `${scenario.dshVersion}: HEAD returns 200`)
+    assert.equal(headRes.headers.get('content-length'), String(PNG.length))
+
+    const getRes = await conn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest(scenario.filePath))
+    assert.equal(getRes.status, 200, `${scenario.dshVersion}: GET returns 200`)
+    assert.ok(Buffer.from(await getRes.arrayBuffer()).equals(PNG))
+
+    const wfCalls = gatewayCalls.filter((c) => c.namespace === 'workspaceFiles')
+    assert.equal(wfCalls.length, 2, `${scenario.dshVersion}: exactly 1 stat + 1 readBytes`)
+    if (!scenario.expectLocation) {
+      assert.deepEqual(wfCalls[0].args, { workspaceFileScopeId: LOCAL_ID, path: scenario.filePath })
+      assert.deepEqual(wfCalls[1].args, { workspaceFileScopeId: LOCAL_ID, path: scenario.filePath, options: {} })
+      assert.equal(wfCalls.some((c) => 'location' in c.args), false)
+    } else {
+      assert.deepEqual(wfCalls[0].args, {
+        workspaceFileScopeId: LOCAL_ID,
+        location: { path: scenario.filePath, hostId: scenario.hostId },
+      })
+      assert.deepEqual(wfCalls[1].args, {
+        workspaceFileScopeId: LOCAL_ID,
+        location: { path: scenario.filePath, hostId: scenario.hostId },
+        options: {},
+      })
+    }
+  }
 })

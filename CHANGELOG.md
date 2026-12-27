@@ -3,6 +3,58 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 未发布
+
+### English
+
+#### Compatibility
+
+- **DeepSeek Harness 0.4.0-rc.1 support.** Works with DeepSeek Harness 0.4.0-rc.1 across remote search, file downloads, settings navigation, and the mobile composer, while keeping 0.3.0 working smoothly.
+- **Smoother sidebar plugin compatibility.** Minor `dsh-better-sidebar` version differences between computers now stay connected with a gentle notice instead of pausing.
+
+#### Added
+
+- **Upgrade and compatibility reminders.** Desktop, mobile, and Settings now show clear notices when a host or plugin is outdated or mismatched. Routine reminders can be dismissed or snoozed for 7 days.
+- **Mobile update dismiss and action feedback.** The mobile update banner now sits below the top bar with a Later button, and remote workspace actions show inline error messages and a Cancel button when editing paths.
+
+#### Improved
+
+- Direct connections and local page loading are faster, and hidden browser tabs pause background refresh to save CPU and battery.
+- Mobile workspace dialogs and the remote folder browser work more smoothly on small screens, with better keyboard and screen-reader support.
+- Self-hosted gateways handle many online devices more efficiently with lower database load.
+
+#### Fixed
+
+- Fixed direct connections failing on some VPN or IPv6 networks.
+- Fixed the iOS push reminder not staying dismissed for 7 days.
+- Fixed self-hosted gateway console notices appearing behind dialogs, form and account-switching glitches, narrow-screen sign-in wrapping, and light-mode error page colors.
+
+---
+
+### 中文
+
+#### 兼容
+
+- **支持 DeepSeek Harness 0.4.0-rc.1。** 完整适配 0.4.0-rc.1 的远程搜索、文件下载、设置跳转与手机输入区，同时保持 0.3.0 正常使用。
+- **放宽侧边栏插件跨版本兼容。** 两端 `dsh-better-sidebar` 存在小版本差异时继续保持可用并给出轻提示，不再轻易中断。
+
+#### 新增
+
+- **升级与版本兼容提醒。** 电脑端、手机端与设置页统一提示过旧版本或插件版本不一致，常规提醒可本次忽略或 7 天内不再提示。
+- **手机更新提示与操作反馈。** 更新横幅移至顶栏下方并新增「稍后」按钮；远程工作区操作新增内联错误提示，编辑路径时支持取消。
+
+#### 优化
+
+- 直连传输与页面加载更快，浏览器切到后台时自动暂停轮询以降低耗电。
+- 改善手机工作区弹窗在窄屏和 iOS 上的输入排版，完善远程目录浏览器的键盘与读屏操作。
+- 降低自建网关在多设备同时在线时的数据库负载。
+
+#### 修复
+
+- 修复部分 VPN 或 IPv6 网络下难以直连的问题。
+- 修复 iOS 推送提示关闭后未记住 7 天不再提示的问题。
+- 修复自建网关控制台提示被弹窗遮挡、表单校验与切账号异常、窄屏登录排版错位，以及浅色模式错误页配色异常的问题。
+
 ## 3.1.8（2026-12-25）
 
 ### English

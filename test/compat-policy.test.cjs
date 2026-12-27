@@ -1,0 +1,296 @@
+'use strict'
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const path = require('node:path')
+const { pathToFileURL } = require('node:url')
+
+const importCompat = () => import(pathToFileURL(path.join(__dirname, '..', 'lib', 'compat-policy.js')).href)
+
+test('compat-policy: policy constants match the Unit 2 governance contract', async () => {
+  const {
+    DEFAULT_COMPAT_POLICY,
+    DSH_COMPAT_POLICY,
+    BETTER_SIDEBAR_COMPAT_POLICY,
+    COMPAT_WINDOW_ENV_KEYS,
+  } = await importCompat()
+  assert.deepEqual(DSH_COMPAT_POLICY, {
+    minSupported: '0.2.1-alpha.2',
+    sunsetBefore: '0.3.0',
+    nextMinSupported: '0.3.0',
+    nextMinTrigger: '0.5.0-rc',
+  })
+  assert.deepEqual(BETTER_SIDEBAR_COMPAT_POLICY, {
+    plugin: 'dsh-better-sidebar',
+    minSupported: '0.25.0',
+    sunsetBefore: '0.34.0',
+    nextMinSupported: '0.34.0',
+    nextMinTrigger: '0.5.0-rc',
+  })
+  assert.deepEqual(DEFAULT_COMPAT_POLICY, {
+    dsh: DSH_COMPAT_POLICY,
+    betterSidebar: BETTER_SIDEBAR_COMPAT_POLICY,
+  })
+  assert.deepEqual(COMPAT_WINDOW_ENV_KEYS, {
+    dshMinSupported: 'ZR_COMPAT_DSH_MIN',
+    dshSunsetBefore: 'ZR_COMPAT_DSH_SUNSET',
+    dshNextMinSupported: 'ZR_COMPAT_DSH_NEXT_MIN',
+    nextMinTrigger: 'ZR_COMPAT_NEXT_TRIGGER',
+    dshNextMinTrigger: 'ZR_COMPAT_DSH_NEXT_TRIGGER',
+    betterSidebarMinSupported: 'ZR_COMPAT_BETTER_SIDEBAR_MIN',
+    betterSidebarSunsetBefore: 'ZR_COMPAT_BETTER_SIDEBAR_SUNSET',
+    betterSidebarNextMinSupported: 'ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN',
+    betterSidebarNextMinTrigger: 'ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER',
+  })
+})
+
+test('compat-policy: resolveCompatPolicy validates semver/trigger env overrides and applies trigger precedence', async () => {
+  const { DEFAULT_COMPAT_POLICY, resolveCompatPolicy } = await importCompat()
+
+  assert.deepEqual(resolveCompatPolicy(undefined), DEFAULT_COMPAT_POLICY)
+  assert.deepEqual(resolveCompatPolicy({}), DEFAULT_COMPAT_POLICY)
+
+  const sharedOnly = resolveCompatPolicy({
+    ZR_COMPAT_DSH_MIN: ' 0.3.0 ',
+    ZR_COMPAT_DSH_SUNSET: '0.4.0',
+    ZR_COMPAT_DSH_NEXT_MIN: '0.4.0',
+    ZR_COMPAT_NEXT_TRIGGER: ' 0.6.0-rc ',
+    ZR_COMPAT_BETTER_SIDEBAR_MIN: '0.34.0',
+    ZR_COMPAT_BETTER_SIDEBAR_SUNSET: '0.36.0',
+    ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN: '0.36.0',
+  })
+  assert.deepEqual(sharedOnly, {
+    dsh: {
+      minSupported: '0.3.0',
+      sunsetBefore: '0.4.0',
+      nextMinSupported: '0.4.0',
+      nextMinTrigger: '0.6.0-rc',
+    },
+    betterSidebar: {
+      plugin: 'dsh-better-sidebar',
+      minSupported: '0.34.0',
+      sunsetBefore: '0.36.0',
+      nextMinSupported: '0.36.0',
+      nextMinTrigger: '0.6.0-rc',
+    },
+  })
+
+  const perTarget = resolveCompatPolicy({
+    ZR_COMPAT_NEXT_TRIGGER: '0.6.0-rc',
+    ZR_COMPAT_DSH_NEXT_TRIGGER: '0.7.0-rc',
+    ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER: '0.6.5-rc',
+  })
+  assert.equal(perTarget.dsh.nextMinTrigger, '0.7.0-rc')
+  assert.equal(perTarget.betterSidebar.nextMinTrigger, '0.6.5-rc')
+
+  const invalidPerTargetFallsBackToShared = resolveCompatPolicy({
+    ZR_COMPAT_NEXT_TRIGGER: '0.6.0-rc',
+    ZR_COMPAT_DSH_NEXT_TRIGGER: 'has space',
+    ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER: 'x'.repeat(33),
+  })
+  assert.equal(invalidPerTargetFallsBackToShared.dsh.nextMinTrigger, '0.6.0-rc')
+  assert.equal(invalidPerTargetFallsBackToShared.betterSidebar.nextMinTrigger, '0.6.0-rc')
+
+  const allInvalid = resolveCompatPolicy({
+    ZR_COMPAT_DSH_MIN: 'not-semver',
+    ZR_COMPAT_DSH_SUNSET: '01.2.3',
+    ZR_COMPAT_DSH_NEXT_MIN: '',
+    ZR_COMPAT_NEXT_TRIGGER: 'bad trigger',
+    ZR_COMPAT_DSH_NEXT_TRIGGER: '0.6.0\u0007',
+    ZR_COMPAT_BETTER_SIDEBAR_MIN: '1.2',
+    ZR_COMPAT_BETTER_SIDEBAR_SUNSET: '   ',
+    ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN: 'unknown',
+    ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER: '中文触发',
+  })
+  assert.deepEqual(allInvalid, DEFAULT_COMPAT_POLICY)
+})
+
+test('compat-policy: parseCompatPolicyBundle and compatPolicyEquals tolerate malformed wire shapes', async () => {
+  const { DEFAULT_COMPAT_POLICY, parseCompatPolicyBundle, compatPolicyEquals } = await importCompat()
+
+  for (const garbage of [undefined, null, 42, 'bad', [], { dsh: 'bad', betterSidebar: [] }]) {
+    assert.deepEqual(parseCompatPolicyBundle(garbage), DEFAULT_COMPAT_POLICY)
+  }
+
+  const parsed = parseCompatPolicyBundle({
+    dsh: {
+      minSupported: '0.3.0',
+      sunsetBefore: 'invalid',
+      nextMinSupported: '0.4.0',
+      nextMinTrigger: '0.7.0-rc',
+    },
+    betterSidebar: {
+      plugin: 'spoofed-plugin',
+      minSupported: '0.34.0',
+      sunsetBefore: '0.36.0',
+      nextMinSupported: '',
+      nextMinTrigger: 'bad value',
+    },
+  })
+  assert.deepEqual(parsed, {
+    dsh: {
+      minSupported: '0.3.0',
+      sunsetBefore: DEFAULT_COMPAT_POLICY.dsh.sunsetBefore,
+      nextMinSupported: '0.4.0',
+      nextMinTrigger: '0.7.0-rc',
+    },
+    betterSidebar: {
+      plugin: 'dsh-better-sidebar',
+      minSupported: '0.34.0',
+      sunsetBefore: '0.36.0',
+      nextMinSupported: '0.36.0',
+      nextMinTrigger: DEFAULT_COMPAT_POLICY.betterSidebar.nextMinTrigger,
+    },
+  })
+
+  assert.equal(compatPolicyEquals(undefined, undefined), true)
+  assert.equal(compatPolicyEquals(DEFAULT_COMPAT_POLICY, undefined), false)
+  assert.equal(compatPolicyEquals(undefined, DEFAULT_COMPAT_POLICY), false)
+  assert.equal(compatPolicyEquals(DEFAULT_COMPAT_POLICY, parseCompatPolicyBundle({})), true)
+  assert.equal(compatPolicyEquals(DEFAULT_COMPAT_POLICY, parsed), false)
+  assert.equal(
+    compatPolicyEquals(
+      DEFAULT_COMPAT_POLICY,
+      parseCompatPolicyBundle({ dsh: { nextMinTrigger: '0.6.0-rc' } }),
+    ),
+    false,
+  )
+  assert.equal(
+    compatPolicyEquals(
+      DEFAULT_COMPAT_POLICY,
+      parseCompatPolicyBundle({ betterSidebar: { sunsetBefore: '0.36.0' } }),
+    ),
+    false,
+  )
+})
+
+test('compat-policy: monotonic window normalization prevents contradictory single-field overrides', async () => {
+  const { resolveCompatPolicy, parseCompatPolicyBundle, evaluateDshSupport, evaluateBetterSidebarSupport } = await importCompat()
+
+  const raisedDshSunset = resolveCompatPolicy({ ZR_COMPAT_DSH_SUNSET: '0.4.0' })
+  assert.deepEqual(raisedDshSunset.dsh, {
+    minSupported: '0.2.1-alpha.2',
+    sunsetBefore: '0.4.0',
+    nextMinSupported: '0.4.0',
+    nextMinTrigger: '0.5.0-rc',
+  })
+  assert.equal(evaluateDshSupport('0.3.0', raisedDshSunset.dsh), 'deprecated')
+
+  const raisedBsSunset = resolveCompatPolicy({ ZR_COMPAT_BETTER_SIDEBAR_SUNSET: '0.36.0' })
+  assert.deepEqual(raisedBsSunset.betterSidebar, {
+    plugin: 'dsh-better-sidebar',
+    minSupported: '0.25.0',
+    sunsetBefore: '0.36.0',
+    nextMinSupported: '0.36.0',
+    nextMinTrigger: '0.5.0-rc',
+  })
+  assert.equal(evaluateBetterSidebarSupport('0.35.0', raisedBsSunset.betterSidebar), 'deprecated')
+
+  const raisedMinOnly = resolveCompatPolicy({ ZR_COMPAT_DSH_MIN: '0.4.0' })
+  assert.deepEqual(raisedMinOnly.dsh, {
+    minSupported: '0.4.0',
+    sunsetBefore: '0.4.0',
+    nextMinSupported: '0.4.0',
+    nextMinTrigger: '0.5.0-rc',
+  })
+  assert.equal(evaluateDshSupport('0.3.9', raisedMinOnly.dsh), 'unsupported')
+  assert.equal(evaluateDshSupport('0.4.0', raisedMinOnly.dsh), 'supported')
+
+  const loweredNextOnly = resolveCompatPolicy({ ZR_COMPAT_DSH_NEXT_MIN: '0.2.0' })
+  assert.equal(loweredNextOnly.dsh.nextMinSupported, '0.3.0')
+
+  const invertedWire = parseCompatPolicyBundle({
+    dsh: { minSupported: '0.4.0', sunsetBefore: '0.3.0', nextMinSupported: '0.2.5', nextMinTrigger: '0.6.0-rc' },
+    betterSidebar: { minSupported: '0.35.0', sunsetBefore: '0.34.0', nextMinSupported: '0.33.0', nextMinTrigger: '0.6.0-rc' },
+  })
+  assert.deepEqual(invertedWire.dsh, {
+    minSupported: '0.4.0',
+    sunsetBefore: '0.4.0',
+    nextMinSupported: '0.4.0',
+    nextMinTrigger: '0.6.0-rc',
+  })
+  assert.deepEqual(invertedWire.betterSidebar, {
+    plugin: 'dsh-better-sidebar',
+    minSupported: '0.35.0',
+    sunsetBefore: '0.35.0',
+    nextMinSupported: '0.35.0',
+    nextMinTrigger: '0.6.0-rc',
+  })
+})
+
+test('compat-policy: parseSemver parses valid SemVer 2.0 strings and rejects malformed inputs', async () => {
+  const { parseSemver } = await importCompat()
+  assert.deepEqual(parseSemver('0.34.1'), { major: 0, minor: 34, patch: 1, prerelease: [] })
+  assert.deepEqual(parseSemver('v1.2.3+build.42'), { major: 1, minor: 2, patch: 3, prerelease: [] })
+  assert.deepEqual(parseSemver('  0.2.1-alpha.2+sha.abc  '), { major: 0, minor: 2, patch: 1, prerelease: ['alpha', 2] })
+  assert.deepEqual(parseSemver('0.4.0-0.rc.1'), { major: 0, minor: 4, patch: 0, prerelease: [0, 'rc', 1] })
+
+  for (const bad of [undefined, '', '   ', 'unknown', '1.2', '01.2.3', '1.2.3-alpha.01', '1.2.3-', 'a'.repeat(65)]) {
+    assert.equal(parseSemver(bad), null, `expected null for ${JSON.stringify(bad)}`)
+  }
+})
+
+test('compat-policy: compareSemver enforces SemVer 2.0 precedence and returns null on unparseable inputs', async () => {
+  const { compareSemver } = await importCompat()
+  assert.equal(compareSemver('0.2.0', '0.2.1-alpha.2'), -1)
+  assert.equal(compareSemver('0.2.1-alpha.1', '0.2.1-alpha.2'), -1)
+  assert.equal(compareSemver('0.2.1-alpha.2', '0.2.1-alpha.10'), -1)
+  assert.equal(compareSemver('0.2.1-alpha.2', '0.2.1-rc.1'), -1)
+  assert.equal(compareSemver('0.34.0-alpha.4', '0.34.0'), -1)
+  assert.equal(compareSemver('0.34.0-1', '0.34.0-alpha'), -1)
+  assert.equal(compareSemver('0.34.0-alpha', '0.34.0-alpha.1'), -1)
+  assert.equal(compareSemver('0.34.0+build1', 'v0.34.0+build2'), 0)
+  assert.equal(compareSemver('0.36.0', '0.35.1'), 1)
+  assert.equal(compareSemver('unknown', '0.3.0'), null)
+  assert.equal(compareSemver('0.3.0', undefined), null)
+})
+
+test('compat-policy: sameMajorMinorTrack groups same-minor releases and same-tag prereleases only', async () => {
+  const { sameMajorMinorTrack } = await importCompat()
+  assert.equal(sameMajorMinorTrack('0.34.0', '0.34.1'), true)
+  assert.equal(sameMajorMinorTrack('0.34.0', '0.34.9'), true)
+  assert.equal(sameMajorMinorTrack('0.34.0-alpha.0', '0.34.0-alpha.4'), true)
+  assert.equal(sameMajorMinorTrack('0.34.0-alpha.4', '0.34.0'), false)
+  assert.equal(sameMajorMinorTrack('0.34.0-alpha.4', '0.34.0-rc.1'), false)
+  assert.equal(sameMajorMinorTrack('0.34.0', '0.35.0'), false)
+  assert.equal(sameMajorMinorTrack('0.30.1', '0.31.0'), false)
+  assert.equal(sameMajorMinorTrack('0.35.1', '0.36.0'), false)
+  assert.equal(sameMajorMinorTrack('unknown', '0.34.0'), false)
+})
+
+test('compat-policy: evaluateDshSupport and evaluateBetterSidebarSupport classify default and custom policy ranges', async () => {
+  const { evaluateDshSupport, evaluateBetterSidebarSupport, compareVersionDirection } = await importCompat()
+
+  assert.equal(evaluateDshSupport('0.1.7'), 'unsupported')
+  assert.equal(evaluateDshSupport('0.2.0'), 'unsupported')
+  assert.equal(evaluateDshSupport('0.2.1-alpha.1'), 'unsupported')
+  assert.equal(evaluateDshSupport('0.2.1-alpha.2'), 'deprecated')
+  assert.equal(evaluateDshSupport('0.2.3'), 'deprecated')
+  assert.equal(evaluateDshSupport('0.3.0-rc.5'), 'deprecated')
+  assert.equal(evaluateDshSupport('0.3.0'), 'supported')
+  assert.equal(evaluateDshSupport('0.4.0-alpha.2'), 'supported')
+  assert.equal(evaluateDshSupport('unknown'), 'unknown')
+  assert.equal(evaluateDshSupport(undefined), 'unknown')
+
+  assert.equal(evaluateDshSupport('0.2.3', { minSupported: '0.3.0', sunsetBefore: '0.4.0' }), 'unsupported')
+  assert.equal(evaluateDshSupport('0.3.0', { minSupported: '0.3.0', sunsetBefore: '0.4.0' }), 'deprecated')
+  assert.equal(evaluateDshSupport('0.4.0', { minSupported: '0.3.0', sunsetBefore: '0.4.0' }), 'supported')
+
+  assert.equal(evaluateBetterSidebarSupport('0.24.0'), 'unsupported')
+  assert.equal(evaluateBetterSidebarSupport('0.25.0'), 'deprecated')
+  assert.equal(evaluateBetterSidebarSupport('0.33.0'), 'deprecated')
+  assert.equal(evaluateBetterSidebarSupport('0.34.0-alpha.4'), 'deprecated')
+  assert.equal(evaluateBetterSidebarSupport('0.34.0'), 'supported')
+  assert.equal(evaluateBetterSidebarSupport('0.35.1'), 'supported')
+  assert.equal(evaluateBetterSidebarSupport('0.36.0'), 'supported')
+  assert.equal(evaluateBetterSidebarSupport(''), 'unknown')
+  assert.equal(evaluateBetterSidebarSupport(undefined), 'unknown')
+
+  assert.equal(evaluateBetterSidebarSupport('0.33.0', { minSupported: '0.34.0', sunsetBefore: '0.36.0' }), 'unsupported')
+  assert.equal(evaluateBetterSidebarSupport('0.35.0', { minSupported: '0.34.0', sunsetBefore: '0.36.0' }), 'deprecated')
+  assert.equal(evaluateBetterSidebarSupport('0.36.0', { minSupported: '0.34.0', sunsetBefore: '0.36.0' }), 'supported')
+
+  assert.equal(compareVersionDirection('0.34.0', '0.35.1'), 'local-older')
+  assert.equal(compareVersionDirection('0.35.1', '0.34.0'), 'server-older')
+  assert.equal(compareVersionDirection('0.34.0', '0.34.0'), 'equal')
+  assert.equal(compareVersionDirection('unknown', '0.34.0'), 'unknown')
+})

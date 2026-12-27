@@ -138,4 +138,9 @@ content-type: application/json; charset=utf-8
 
 登记规则：适配器按宿主 `pluginPackages` 服务探测目标插件的**已装版本**，版本不在适配器声明的版本清单里就不登记——唯一例外：当已装版本未列入 `versions` 时，宿主接线层通过适配器声明的通用 `surfaceExtractor`（按其 `entryFile` 读取已装插件源码并调用纯函数 `extract`）将 wire 面还原成 16 位十六进制摘要，摘要命中适配器 `surfaces` 表里的某一代，就按已装版本登记（注册摘要仍是路由表哈希，含版本号）。若适配器任意路由声明了 `requiresSurface`，则**即使已装版本在 `versions` 清单内**也必须经 `surfaceExtractor` 提取并传入表面摘要：未声明抽取器、读取/抽取失败、返回非健康结果、或（当适配器声明了 `surfaces` 白名单时）摘要不在 `surfaces` 中均**失败关闭**（直接拒绝登记，避免只留半张路由表）。上游发了 wire 不变的补丁版时 zen-remote 不用发版即可桥接；抽取失败、表不命中都按未登记版本拒绝，只会更严不会更松。登记进与协作声明同一张注册表（版本 = 已装版本，摘要 = 适配器路由表的规范化哈希），握手同一个 `plugins` 字段，整机数据的同意开关逐插件生效（默认关；适配器可显式声明 `defaultConsent?: boolean`——当前仅内置 `dsh-better-sidebar` 适配器设为 `defaultConsent: true`，未显式配置时默认开启，仍可在设置页随时关闭；设置页条目标注「由 zen-remote 适配」）。若某插件既有适配器、自己又登记了协作声明，**以插件自己的声明为准**（适配器让位，记一条日志）。
 
+**跨版本多摘要放宽匹配与方向诊断**：握手与转发校验通过单源 `matchPluginIdentity`（`src/plugin-bridge.ts`）同时携带并比对三组 16 位摘要——`routeTableDigest`（不含版本号的规范化路由表摘要）、`surfaceDigest`（目标插件构建线面摘要）与 `backendDigest`（适配器 `backendFiles` 所列已装后端文件内容哈希，如 `dsh-better-sidebar` 的 `lib/index.js` 与可选 `lib/clues.js`）：
+- 协作声明保持严格同版本同声明摘要匹配；
+- 适配器声明在两端 `version` 不同时，若 `routeTableDigest` 与 `backendDigest` 一致且（任一端携带 `surfaceDigest` 时）`surfaceDigest` 也一致，按 `'backend-identical'` 放行桥接；若 `routeTableDigest` 与 `surfaceDigest` 一致且属于同一 `major.minor` 轨道，按 `'patch-drift'` 放行桥接；其余版本或摘要差异仍按 `version-mismatch` / `declaration-mismatch` 阻断；
+- 诊断视图同步返回 `compatibility`（`'patch-drift'` / `'backend-identical'`）、`olderSide`（`'local'` / `'server'` / `'unknown'`）与受管插件的支持评级（`localSupport` / `serverSupport`），用于在前台提示条与设置页诊断区给出指明升级方向的提示。
+
 2.4 起协作声明与适配器同规则——exact 与 `prefix: true` 前缀都支持，query / 路径段 / JSON 体三种定位两半共用同一套定位规则；适配器侧另外提供 `local: true` 的纯本机路由、按请求判定的 `deny` 钩子、请求/响应重写钩子、多版本 `versions` 清单与 `surfaces`/`surfaceExtractor` 线面抽取机制，以及静态的 `viaGatewayRefusals`/`refusalTelemetry` 声明（协作声明一次只登记当前版本）。

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { compareVersionDirection, olderSideOfDirection, sameMajorMinorTrack } from './compat-policy.js'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 import { isPlainObject } from './plain-object.js'
 
@@ -172,6 +173,95 @@ export interface NormalizedDeclaration {
   version: string
   routes: NormalizedBridgeRoute[]
   digest: string
+  routeTableDigest?: string
+  surfaceDigest?: string
+  backendDigest?: string
+  adapterCompat?: boolean
+}
+
+export type PluginBridgeCompatibility = 'exact' | 'patch-drift' | 'backend-identical'
+
+export type PluginOlderSide = 'local' | 'server' | 'unknown'
+
+export interface PluginCompatFields {
+  adapterCompat?: boolean
+  routeTableDigest?: string
+  surfaceDigest?: string
+  backendDigest?: string
+}
+
+export function pluginCompatFields(source: {
+  readonly adapterCompat?: unknown
+  readonly routeTableDigest?: unknown
+  readonly surfaceDigest?: unknown
+  readonly backendDigest?: unknown
+}): PluginCompatFields {
+  return {
+    ...(source.adapterCompat === true ? { adapterCompat: true } : {}),
+    ...(typeof source.routeTableDigest === 'string' ? { routeTableDigest: source.routeTableDigest } : {}),
+    ...(typeof source.surfaceDigest === 'string' ? { surfaceDigest: source.surfaceDigest } : {}),
+    ...(typeof source.backendDigest === 'string' ? { backendDigest: source.backendDigest } : {}),
+  }
+}
+
+export interface PluginIdentityDescriptor {
+  readonly version: string
+  readonly digest: string
+  readonly routeTableDigest?: string
+  readonly surfaceDigest?: string
+  readonly backendDigest?: string
+  readonly adapterCompat?: boolean
+}
+
+export type PluginIdentityMatch =
+  | { readonly ok: true; readonly compatibility: PluginBridgeCompatibility }
+  | { readonly ok: false; readonly reason: 'version-mismatch' | 'declaration-mismatch' }
+
+const HEX_16 = /^[0-9a-f]{16}$/u
+
+export function matchPluginIdentity(
+  local: PluginIdentityDescriptor,
+  remote: PluginIdentityDescriptor,
+): PluginIdentityMatch {
+  if (local.version === remote.version) {
+    return local.digest === remote.digest
+      ? { ok: true, compatibility: 'exact' }
+      : { ok: false, reason: 'declaration-mismatch' }
+  }
+  if (local.adapterCompat !== true || remote.adapterCompat !== true) {
+    return { ok: false, reason: 'version-mismatch' }
+  }
+  if (
+    typeof local.routeTableDigest !== 'string'
+    || !HEX_16.test(local.routeTableDigest)
+    || local.routeTableDigest !== remote.routeTableDigest
+  ) {
+    return { ok: false, reason: 'version-mismatch' }
+  }
+  const hasBackendMatch =
+    typeof local.backendDigest === 'string'
+    && HEX_16.test(local.backendDigest)
+    && local.backendDigest === remote.backendDigest
+  if (hasBackendMatch) {
+    const anySurface = local.surfaceDigest !== undefined || remote.surfaceDigest !== undefined
+    const surfaceOk =
+      !anySurface
+      || (typeof local.surfaceDigest === 'string'
+        && HEX_16.test(local.surfaceDigest)
+        && local.surfaceDigest === remote.surfaceDigest)
+    if (surfaceOk) {
+      return { ok: true, compatibility: 'backend-identical' }
+    }
+  }
+  if (
+    sameMajorMinorTrack(local.version, remote.version)
+    && typeof local.surfaceDigest === 'string'
+    && HEX_16.test(local.surfaceDigest)
+    && local.surfaceDigest === remote.surfaceDigest
+  ) {
+    return { ok: true, compatibility: 'patch-drift' }
+  }
+  return { ok: false, reason: 'version-mismatch' }
 }
 
 const MAX_PLUGIN_LENGTH = 214
@@ -506,6 +596,8 @@ export interface BridgeStatus {
   reason?: BridgeReason
   localVersion: string
   serverVersion?: string
+  compatibility?: 'patch-drift' | 'backend-identical'
+  olderSide?: PluginOlderSide
 }
 
 /** What the server reports about one plugin at handshake time (a later task
@@ -515,6 +607,10 @@ export interface ServerPluginEntry {
   version: string
   digest: string
   serverScopeConsent: boolean
+  routeTableDigest?: string
+  surfaceDigest?: string
+  backendDigest?: string
+  adapterCompat?: boolean
 }
 
 /**
@@ -523,9 +619,9 @@ export interface ServerPluginEntry {
  *
  * Judged in this order, first hit wins: offline → the server predates the
  * plugins handshake field (`undefined`, so nothing can match) → the plugin
- * is absent server-side → version differs → version equal but digest
- * differs (same release, different declaration — a skew worth naming) → a
- * `scope:'server'` route without the server owner's consent → bridged.
+ * is absent server-side → identity check via {@link matchPluginIdentity}
+ * (version/digest mismatch) → a `scope:'server'` route without the server
+ * owner's consent → bridged.
  *
  * Consent is judged `!== true` on purpose, not `=== false`: an entry without
  * the field (an older server that learned the field later) means UNKNOWN
@@ -544,12 +640,34 @@ export function compareBridges(
     if (typeof entry !== 'object' || entry === null) return { ...localStatus, reason: 'not-on-server' }
     const record = entry as Partial<ServerPluginEntry>
     const serverVersion = typeof record.version === 'string' ? record.version : undefined
-    if (serverVersion !== declaration.version) return { ...localStatus, reason: 'version-mismatch', serverVersion }
-    if (record.digest !== declaration.digest) return { ...localStatus, reason: 'declaration-mismatch', serverVersion }
+    if (serverVersion === undefined || typeof record.digest !== 'string') {
+      if (serverVersion !== declaration.version) return { ...localStatus, reason: 'version-mismatch', serverVersion }
+      return { ...localStatus, reason: 'declaration-mismatch', serverVersion }
+    }
+    const remoteDescriptor: PluginIdentityDescriptor = {
+      version: serverVersion,
+      digest: record.digest,
+      ...pluginCompatFields(record),
+    }
+    const match = matchPluginIdentity(declaration, remoteDescriptor)
+    if (!match.ok) return { ...localStatus, reason: match.reason, serverVersion }
     const hasServerScopeRoute = declaration.routes.some((route) => route.scope === 'server')
     if (hasServerScopeRoute && record.serverScopeConsent !== true) {
       return { ...localStatus, reason: 'consent-off', serverVersion }
     }
-    return { plugin: declaration.plugin, bridged: true, localVersion: declaration.version, serverVersion }
+    if (match.compatibility === 'exact') {
+      return { plugin: declaration.plugin, bridged: true, localVersion: declaration.version, serverVersion }
+    }
+    const olderSide: PluginOlderSide = olderSideOfDirection(
+      compareVersionDirection(declaration.version, serverVersion),
+    )
+    return {
+      plugin: declaration.plugin,
+      bridged: true,
+      localVersion: declaration.version,
+      serverVersion,
+      compatibility: match.compatibility,
+      olderSide,
+    }
   })
 }

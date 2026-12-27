@@ -1140,3 +1140,604 @@ test('iOS standalone PWAs collapse share-eligible document actions to a single S
   assert.equal(documentActionLayoutFor(true, androidStandaloneWin, {}, androidStandaloneNav), 'share-and-download')
   assert.equal(documentActionLayoutFor(false, androidStandaloneWin, {}, androidStandaloneNav), 'download')
 })
+
+test('0.4.0-alpha.2 remote-file-save: 0.3.0 string path uses zero retries across statSize, download, share, and smart', async () => {
+  const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
+  const statTargets = []
+  const readTargets = []
+  const bytes = new TextEncoder().encode('%PDF-1.4 legacy')
+  const files = {
+    async stat(sessionId, target) {
+      statTargets.push({ sessionId, target })
+      assert.equal(typeof target, 'string', '0.3.0 host must receive raw string path without retries')
+      return { ok: true, value: { absolutePath: target, bytes: bytes.byteLength } }
+    },
+    async readBytes(sessionId, target, options) {
+      readTargets.push({ sessionId, target })
+      assert.equal(typeof target, 'string', '0.3.0 host must receive raw string path without retries')
+      const offset = options.range?.offset ?? 0
+      const length = options.range?.length ?? bytes.byteLength
+      const slice = bytes.subarray(offset, offset + length)
+      return { ok: true, value: { data: slice, eof: offset + slice.byteLength >= bytes.byteLength } }
+    },
+  }
+  const shared = []
+  const doc = fakeDocument()
+  const actions = createRemoteFileActions({
+    get(name) {
+      if (name === 'remote.workspaceFiles') return files
+      return undefined
+    },
+  }, {
+    window: {},
+    document: doc,
+    navigator: {
+      userAgent: IOS_UA,
+      maxTouchPoints: 5,
+      canShare: () => true,
+      share: async (data) => { shared.push(data.files[0].name) },
+    },
+    createObjectURL: () => 'blob:legacy-030',
+    revokeObjectURL: () => {},
+  })
+
+  assert.equal(await actions.statSize('zr~aaaa1111~s1', '/ws/a.pdf'), bytes.byteLength)
+  assert.equal(await actions.download('zr~aaaa1111~s1', '/ws/a.pdf'), 'downloaded')
+  assert.equal(await actions.share('zr~aaaa1111~s1', '/ws/a.pdf'), 'shared')
+  assert.equal(await actions.smart('zr~aaaa1111~s1', '/ws/a.pdf'), 'shared')
+
+  assert.equal(statTargets.length, 3, 'stat called once each for statSize, share, and smart (zero retries)')
+  assert.equal(readTargets.length, 3, 'readBytes called once each for download, share, and smart (zero retries)')
+  assert.deepEqual(shared, ['a.pdf', 'a.pdf'])
+  actions.dispose()
+})
+
+test('0.4.0-alpha.2 remote-file-save: typert.remotes and typert.local detection send { path } with zero retries', async () => {
+  const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
+  for (const typert of [
+    {
+      remotes: {
+        get: (endpoint) => endpoint === 'workspaceFiles/readBytes'
+          ? { parameters: [{ name: 'workspaceFileScope', wire: 'workspaceFileScopeId' }, { name: 'location' }] }
+          : undefined,
+      },
+    },
+    {
+      remotes: {
+        list: () => [{ namespace: 'workspaceFiles', method: 'stat', parameters: [{ wire: 'workspaceFileScopeId' }, { name: 'location' }] }],
+      },
+    },
+    {
+      local: {
+        list: () => [{ endpoint: 'workspaceFiles/readBytes', parameters: [{ wire: 'workspaceFileScopeId' }, { wire: 'location' }] }],
+      },
+    },
+  ]) {
+    const seenStat = []
+    const seenRead = []
+    const bytes = new TextEncoder().encode('%PDF-1.4 alpha2')
+    const files = {
+      async stat(_sessionId, target) {
+        seenStat.push(target)
+        assert.deepEqual(target, { path: '/ws/doc.pdf' })
+        return { ok: true, value: { absolutePath: '/ws/doc.pdf', bytes: bytes.byteLength } }
+      },
+      async readBytes(_sessionId, target, options) {
+        seenRead.push(target)
+        assert.deepEqual(target, { path: '/ws/doc.pdf' })
+        const offset = options.range?.offset ?? 0
+        const length = options.range?.length ?? bytes.byteLength
+        const slice = bytes.subarray(offset, offset + length)
+        return { ok: true, value: { data: slice, eof: offset + slice.byteLength >= bytes.byteLength } }
+      },
+    }
+    const actions = createRemoteFileActions({
+      get(name) {
+        if (name === 'remote:workspaceFiles') return files
+        if (name === 'typert') return typert
+        return undefined
+      },
+    }, {
+      window: {},
+      document: fakeDocument(),
+      navigator: {
+        userAgent: IOS_UA,
+        maxTouchPoints: 5,
+        canShare: () => true,
+        share: async () => {},
+      },
+      createObjectURL: () => 'blob:alpha2',
+      revokeObjectURL: () => {},
+    })
+
+    assert.equal(await actions.statSize('zr~aaaa1111~s1', '/ws/doc.pdf'), bytes.byteLength)
+    assert.equal(await actions.download('zr~aaaa1111~s1', '/ws/doc.pdf'), 'downloaded')
+    assert.equal(await actions.share('zr~aaaa1111~s1', '/ws/doc.pdf'), 'shared')
+    assert.equal(await actions.smart('zr~aaaa1111~s1', '/ws/doc.pdf'), 'shared')
+    assert.equal(seenStat.length, 3, 'zero retries on stat when typert reports location')
+    assert.equal(seenRead.length, 3, 'zero retries on readBytes when typert reports location')
+    assert.equal('hostId' in seenStat[0], false, 'hostId omitted when unset')
+    actions.dispose()
+  }
+})
+
+test('0.4.0-alpha.2 remote-file-save: self-heals path <-> location on arguments-invalid (envelope and thrown) with per-face WeakMap cache', async () => {
+  const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
+  const bytes = new TextEncoder().encode('%PDF-1.4 healed')
+
+  const locationOnlyCalls = []
+  const locationOnlyFace = {
+    async stat(_sid, target) {
+      locationOnlyCalls.push(['stat', target])
+      if (typeof target === 'string') {
+        return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+      }
+      return { ok: true, value: { bytes: bytes.byteLength } }
+    },
+    async readBytes(_sid, target) {
+      locationOnlyCalls.push(['readBytes', target])
+      if (typeof target === 'string') {
+        return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+      }
+      return { ok: true, value: { data: bytes, eof: true } }
+    },
+  }
+  const actions1 = createRemoteFileActions(makeClientCtx(locationOnlyFace), {
+    window: {},
+    document: fakeDocument(),
+    createObjectURL: () => 'blob:healed-1',
+    revokeObjectURL: () => {},
+  })
+  assert.equal(await actions1.statSize('zr~aaaa1111~s1', '/ws/a.pdf'), bytes.byteLength)
+  assert.deepEqual(locationOnlyCalls, [
+    ['stat', '/ws/a.pdf'],
+    ['stat', { path: '/ws/a.pdf' }],
+  ])
+  assert.equal(await actions1.download('zr~aaaa1111~s1', '/ws/a.pdf'), 'downloaded')
+  assert.deepEqual(locationOnlyCalls.slice(2), [
+    ['readBytes', { path: '/ws/a.pdf' }],
+  ])
+  actions1.dispose()
+
+  const thrownHealCalls = []
+  const thrownHealFace = {
+    async readBytes(_sid, target) {
+      thrownHealCalls.push(target)
+      if (typeof target === 'string') {
+        throw Object.assign(new Error('invalid args'), { code: 'arguments-invalid' })
+      }
+      return { ok: true, value: { data: bytes, eof: true } }
+    },
+  }
+  const actionsThrown = createRemoteFileActions(makeClientCtx(thrownHealFace), {
+    window: {},
+    document: fakeDocument(),
+    createObjectURL: () => 'blob:healed-thrown',
+    revokeObjectURL: () => {},
+  })
+  assert.equal(await actionsThrown.download('zr~aaaa1111~s1', '/ws/b.pdf'), 'downloaded')
+  assert.equal(await actionsThrown.download('zr~aaaa1111~s1', '/ws/b.pdf'), 'downloaded')
+  assert.deepEqual(thrownHealCalls, ['/ws/b.pdf', { path: '/ws/b.pdf' }, { path: '/ws/b.pdf' }])
+  actionsThrown.dispose()
+
+  const pathOnlyCalls = []
+  const pathOnlyFace = {
+    async stat(_sid, target) {
+      pathOnlyCalls.push(['stat', target])
+      if (typeof target !== 'string') {
+        return { ok: false, error: { code: 'arguments-invalid' } }
+      }
+      return { ok: true, value: { bytes: bytes.byteLength } }
+    },
+    async readBytes(_sid, target) {
+      pathOnlyCalls.push(['readBytes', target])
+      if (typeof target !== 'string') {
+        throw Object.assign(new Error('invalid args'), { code: 'gateway/arguments-invalid' })
+      }
+      return { ok: true, value: { data: bytes, eof: true } }
+    },
+  }
+  const actions2 = createRemoteFileActions({
+    get(name) {
+      if (name === 'remote:workspaceFiles') return pathOnlyFace
+      if (name === 'typert') {
+        return {
+          local: {
+            list: () => [{ endpoint: 'workspaceFiles/readBytes', parameters: [{ wire: 'scope' }, { wire: 'location' }] }],
+          },
+        }
+      }
+      return undefined
+    },
+  }, {
+    window: {},
+    document: fakeDocument(),
+    createObjectURL: () => 'blob:healed-2',
+    revokeObjectURL: () => {},
+  })
+  assert.equal(await actions2.statSize('zr~aaaa1111~s1', '/ws/c.pdf'), bytes.byteLength)
+  assert.equal(await actions2.download('zr~aaaa1111~s1', '/ws/c.pdf'), 'downloaded')
+  assert.deepEqual(pathOnlyCalls, [
+    ['stat', { path: '/ws/c.pdf' }],
+    ['stat', '/ws/c.pdf'],
+    ['readBytes', '/ws/c.pdf'],
+  ])
+  actions2.dispose()
+})
+
+test('0.4.0-alpha.2 remote-file-save: explicit hostId & workingDirectoryHost fallback fail closed, skip file-ticket, and isolate readyCache', async () => {
+  const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
+
+  const seenTargets = []
+  const ticketCalls = []
+  const savedBlobs = []
+  const bytesByHost = {
+    'host-a': new TextEncoder().encode('BYTES-HOST-A'),
+    'host-b': new TextEncoder().encode('BYTES-HOST-B'),
+    'proj-host': new TextEncoder().encode('BYTES-PROJ-HOST'),
+  }
+  const face = {
+    async stat(_sid, target) {
+      seenTargets.push(['stat', target])
+      const key = typeof target === 'object' && target !== null ? target.hostId : undefined
+      if (key === 'bad-host') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+      const buf = bytesByHost[key] ?? new Uint8Array(4)
+      return { ok: true, value: { bytes: buf.byteLength } }
+    },
+    async readBytes(_sid, target) {
+      seenTargets.push(['readBytes', target])
+      const key = typeof target === 'object' && target !== null ? target.hostId : undefined
+      if (key === 'bad-host') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+      if (key === 'throw-host') throw Object.assign(new Error('bad args'), { code: 'arguments-invalid' })
+      const buf = bytesByHost[key] ?? new Uint8Array(4)
+      return { ok: true, value: { data: buf, eof: true } }
+    },
+  }
+  let projectedHost = { id: 'proj-host', cwd: '/remote/work' }
+  const ctx = {
+    get(name) {
+      if (name === 'remote:workspaceFiles') return face
+      if (name === 'typert') {
+        return {
+          remotes: {
+            get: (ep) => (ep === 'workspaceFiles/readBytes' ? { parameters: [{ wire: 'workspaceFileScopeId' }, { wire: 'location' }] } : undefined),
+          },
+        }
+      }
+      if (name === 'sessions') {
+        return {
+          binding: (sid) => (sid === 'local-session' ? {
+            session: {
+              projections: {
+                faceOf: (key) => (key === 'workingDirectoryHost' ? { getSnapshot: () => projectedHost } : undefined),
+              },
+            },
+          } : undefined),
+        }
+      }
+      return undefined
+    },
+  }
+  let shareMode = 'not-allowed'
+  const sharedPayloads = []
+  const actions = createRemoteFileActions(ctx, {
+    window: { __DSH_PWA__: {} },
+    document: fakeDocument(),
+    navigator: {
+      userAgent: IOS_UA,
+      maxTouchPoints: 5,
+      canShare: () => true,
+      share: async (data) => {
+        const text = await data.files[0].text()
+        sharedPayloads.push({ name: data.files[0].name, text })
+        if (shareMode === 'not-allowed') throw makeError('NotAllowedError')
+      },
+    },
+    fetch: async (url) => {
+      ticketCalls.push(url)
+      return new Response(JSON.stringify({ ok: true, ticket: 'should-not-be-used' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+    createObjectURL: (blob) => {
+      savedBlobs.push(blob)
+      return `blob:host-${savedBlobs.length}`
+    },
+    revokeObjectURL: () => {},
+  })
+
+  assert.equal(await actions.download('local-session', '/ws/report.pdf', 'host-a'), 'downloaded')
+  assert.deepEqual(ticketCalls, [], 'explicit hostId must skip local file-ticket route')
+  assert.deepEqual(seenTargets.at(-1), ['readBytes', { path: '/ws/report.pdf', hostId: 'host-a' }])
+  assert.equal(await savedBlobs.at(-1).text(), 'BYTES-HOST-A')
+
+  assert.equal(await actions.download('local-session', '/ws/report.pdf'), 'downloaded')
+  assert.deepEqual(ticketCalls, [], '0.4.0-alpha.2 session workingDirectoryHost fallback must skip local file-ticket route')
+  assert.deepEqual(seenTargets.at(-1), ['readBytes', { path: '/ws/report.pdf', hostId: 'proj-host' }])
+  assert.equal(await savedBlobs.at(-1).text(), 'BYTES-PROJ-HOST')
+
+  const countBeforeBad = seenTargets.length
+  assert.equal(await actions.statSize('local-session', '/ws/report.pdf', 'bad-host'), undefined)
+  assert.equal(seenTargets.length, countBeforeBad + 1, 'statSize with hostId must not retry without hostId')
+  assert.deepEqual(seenTargets.at(-1), ['stat', { path: '/ws/report.pdf', hostId: 'bad-host' }])
+
+  const countBeforeBadRead = seenTargets.length
+  await assert.rejects(
+    () => actions.download('local-session', '/ws/report.pdf', 'bad-host'),
+    /gateway\/arguments-invalid/,
+  )
+  assert.equal(seenTargets.length, countBeforeBadRead + 1, 'readBytes envelope error with hostId must fail closed')
+
+  const countBeforeThrowRead = seenTargets.length
+  await assert.rejects(
+    () => actions.download('local-session', '/ws/report.pdf', 'throw-host'),
+    (err) => err && err.code === 'arguments-invalid',
+  )
+  assert.equal(seenTargets.length, countBeforeThrowRead + 1, 'readBytes thrown error with hostId must fail closed')
+
+  shareMode = 'not-allowed'
+  assert.equal(await actions.smart('local-session', '/ws/same.pdf', 'host-a'), 'ready')
+  shareMode = 'ok'
+  const readsBeforeHostB = seenTargets.filter(([op]) => op === 'readBytes').length
+  assert.equal(await actions.smart('local-session', '/ws/same.pdf', 'host-b'), 'shared')
+  const readsAfterHostB = seenTargets.filter(([op]) => op === 'readBytes').length
+  assert.equal(readsAfterHostB, readsBeforeHostB + 1, 'host-b must not hit host-a readyCache entry')
+  assert.equal(sharedPayloads.at(-1).text, 'BYTES-HOST-B')
+
+  const readsBeforeHostARetry = seenTargets.filter(([op]) => op === 'readBytes').length
+  assert.equal(await actions.smart('local-session', '/ws/same.pdf', 'host-a'), 'shared')
+  assert.equal(seenTargets.filter(([op]) => op === 'readBytes').length, readsBeforeHostARetry, 'host-a reuses its own cached File')
+  assert.equal(sharedPayloads.at(-1).text, 'BYTES-HOST-A')
+
+  projectedHost = { id: '' }
+  assert.equal(await actions.download('local-session', '/ws/local.pdf'), 'downloaded')
+  assert.deepEqual(ticketCalls, ['/_dsh/zen-remote/file-ticket'])
+  actions.dispose()
+
+  const throwingActions = createRemoteFileActions({
+    get(name) {
+      if (name === 'remote.workspaceFiles') return makeRemoteFiles().files
+      if (name === 'sessions') return { binding() { throw new Error('unavailable') } }
+      return undefined
+    },
+  }, {
+    window: {},
+    document: fakeDocument(),
+    createObjectURL: () => 'blob:safe-fallback',
+    revokeObjectURL: () => {},
+  })
+  assert.equal(await throwingActions.download('zr~aaaa1111~s1', '/ws/safe.pdf'), 'downloaded')
+  throwingActions.dispose()
+})
+
+test('0.4.0-alpha.2 remote-file-save: 0.3.0 zero regression ignores workingDirectoryHost projection when wire style is path, while explicit hostId & unadvertised 0.4 self-heal work', async () => {
+  const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
+
+  for (const typert of [
+    undefined,
+    { remotes: { get: () => ({ parameters: [{ wire: 'workspaceFileScopeId' }, { wire: 'path' }] }) } },
+  ]) {
+    const calls = []
+    const ticketCalls = []
+    const legacyFace = {
+      async stat(_sid, target) {
+        calls.push(['stat', target])
+        if (typeof target !== 'string') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+        return { ok: true, value: { bytes: 77 } }
+      },
+      async readBytes(_sid, target) {
+        calls.push(['readBytes', target])
+        if (typeof target !== 'string') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+        return { ok: true, value: { data: new TextEncoder().encode('LEGACY-030'), eof: true } }
+      },
+    }
+    const ctx030 = {
+      get(name) {
+        if (name === 'remote:workspaceFiles') return legacyFace
+        if (name === 'typert') return typert
+        if (name === 'sessions') {
+          return {
+            binding: () => ({
+              session: {
+                projections: {
+                  faceOf: (k) => (k === 'workingDirectoryHost' ? { getSnapshot: () => ({ id: 'ssh-exec', cwd: '/exec' }) } : undefined),
+                },
+              },
+            }),
+          }
+        }
+        return undefined
+      },
+    }
+    const actions030 = createRemoteFileActions(ctx030, {
+      window: { __DSH_PWA__: {} },
+      document: fakeDocument(),
+      fetch: async (url) => {
+        ticketCalls.push(url)
+        return new Response(JSON.stringify({ ok: true, ticket: 't-030' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+      createObjectURL: () => 'blob:030',
+      revokeObjectURL: () => {},
+    })
+
+    assert.equal(await actions030.statSize('local-030', '/ws/a.txt'), 77)
+    assert.deepEqual(calls, [['stat', '/ws/a.txt']], '0.3.0 statSize sends string path with 0 retries despite workingDirectoryHost')
+
+    assert.equal(await actions030.download('local-030', '/ws/a.txt'), 'downloaded')
+    assert.deepEqual(ticketCalls, ['/_dsh/zen-remote/file-ticket'], '0.3.0 non-virtual viaGateway download still uses local file-ticket')
+
+    assert.equal(await actions030.download('zr~aaaa1111~s-030', '/ws/b.txt'), 'downloaded')
+    assert.deepEqual(calls[1], ['readBytes', '/ws/b.txt'], '0.3.0 virtual session download sends string path with 0 retries')
+    assert.equal(calls.length, 2)
+
+    const beforeExplicit = calls.length
+    await assert.rejects(
+      () => actions030.download('local-030', '/ws/c.txt', 'ssh-explicit'),
+      /gateway\/arguments-invalid/,
+    )
+    assert.deepEqual(calls[beforeExplicit], ['readBytes', { path: '/ws/c.txt', hostId: 'ssh-explicit' }])
+    assert.equal(calls.length, beforeExplicit + 1, 'explicit caller hostId always sends { path, hostId } and fails closed without typert')
+    assert.equal(ticketCalls.length, 1, 'explicit caller hostId skips file-ticket even without typert')
+    actions030.dispose()
+  }
+
+  const selfHealCalls = []
+  const selfHealTickets = []
+  const unadvertisedAlpha2Face = {
+    async stat(_sid, target) {
+      selfHealCalls.push(['stat', target])
+      if (typeof target === 'string') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+      return { ok: true, value: { bytes: target.hostId === 'ssh-exec' ? 99 : 1 } }
+    },
+    async readBytes(_sid, target) {
+      selfHealCalls.push(['readBytes', target])
+      if (typeof target === 'string') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+      return { ok: true, value: { data: new TextEncoder().encode(`HOST:${target.hostId}`), eof: true } }
+    },
+  }
+  const savedBlobs = []
+  const selfHealActions = createRemoteFileActions({
+    get(name) {
+      if (name === 'remote:workspaceFiles') return unadvertisedAlpha2Face
+      if (name === 'sessions') {
+        return {
+          binding: () => ({
+            session: {
+              projections: {
+                faceOf: (k) => (k === 'workingDirectoryHost' ? { getSnapshot: () => ({ id: 'ssh-exec', cwd: '/exec' }) } : undefined),
+              },
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+  }, {
+    window: { __DSH_PWA__: {} },
+    document: fakeDocument(),
+    fetch: async (url) => {
+      selfHealTickets.push(url)
+      return new Response(JSON.stringify({ ok: true, ticket: 'nope' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+    createObjectURL: (blob) => {
+      savedBlobs.push(blob)
+      return 'blob:heal'
+    },
+    revokeObjectURL: () => {},
+  })
+
+  assert.equal(await selfHealActions.statSize('local-s', '/exec/f.bin'), 99)
+  assert.deepEqual(selfHealCalls, [
+    ['stat', '/exec/f.bin'],
+    ['stat', { path: '/exec/f.bin', hostId: 'ssh-exec' }],
+  ], 'unadvertised 0.4 self-heal flips to location and attaches workingDirectoryHost on retry')
+
+  assert.equal(await selfHealActions.download('local-s', '/exec/f.bin'), 'downloaded')
+  assert.deepEqual(selfHealTickets, [], 'after self-heal caches location style, download skips local file-ticket')
+  assert.deepEqual(selfHealCalls[2], ['readBytes', { path: '/exec/f.bin', hostId: 'ssh-exec' }])
+  assert.equal(await savedBlobs[0].text(), 'HOST:ssh-exec')
+  selfHealActions.dispose()
+})
+
+test('0.4.0-alpha.2 remote-file-save: resolveFilesFace prefers remote:workspaceFiles over remote.workspaceFiles and remote.workspaceFiles fallback', async () => {
+  const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
+  const used = []
+  const makeLabeled = (label) => ({
+    async stat() {
+      used.push(label)
+      return { ok: true, value: { bytes: label.length } }
+    },
+    async readBytes() {
+      used.push(label)
+      return { ok: true, value: { data: new TextEncoder().encode(label), eof: true } }
+    },
+  })
+  const colonFace = makeLabeled('colon')
+  const dotFace = makeLabeled('dot')
+  const nestedFace = makeLabeled('nested')
+
+  const a1 = createRemoteFileActions({
+    get(name) {
+      if (name === 'remote:workspaceFiles') return colonFace
+      if (name === 'remote.workspaceFiles') return dotFace
+      if (name === 'remote') return { workspaceFiles: nestedFace }
+      return undefined
+    },
+  })
+  assert.equal(await a1.statSize('s1', '/ws/a.txt'), 'colon'.length)
+
+  const a2 = createRemoteFileActions({
+    get(name) {
+      if (name === 'remote.workspaceFiles') return dotFace
+      if (name === 'remote') return { workspaceFiles: nestedFace }
+      return undefined
+    },
+  })
+  assert.equal(await a2.statSize('s1', '/ws/a.txt'), 'dot'.length)
+
+  const a3 = createRemoteFileActions({
+    get(name) {
+      if (name === 'remote') return { workspaceFiles: nestedFace }
+      return undefined
+    },
+  })
+  assert.equal(await a3.statSize('s1', '/ws/a.txt'), 'nested'.length)
+
+  assert.deepEqual(used, ['colon', 'dot', 'nested'])
+  a1.dispose()
+  a2.dispose()
+  a3.dispose()
+})
+
+test('0.4.0-alpha.2 documentHeaderShareAvailable forwards hostId to actions.statSize', async () => {
+  const { documentHeaderShareAvailable, WEB_SHARE_MAX_BYTES } = await import('../src/client/remote-file-save.ts')
+  const nav = { userAgent: IOS_UA, maxTouchPoints: 5, canShare: () => true, share: async () => {} }
+  const seen = []
+  const okSmall = await documentHeaderShareAvailable(
+    {
+      statSize: async (...args) => {
+        seen.push(args)
+        return 1024
+      },
+    },
+    'sess-1',
+    '/ws/report.pdf',
+    nav,
+    'ssh-42',
+  )
+  assert.equal(okSmall, true)
+  const blockedLarge = await documentHeaderShareAvailable(
+    {
+      statSize: async (...args) => {
+        seen.push(args)
+        return WEB_SHARE_MAX_BYTES + 1
+      },
+    },
+    'sess-1',
+    '/ws/huge.pdf',
+    nav,
+    'ssh-42',
+  )
+  assert.equal(blockedLarge, false)
+  const legacyCall = await documentHeaderShareAvailable(
+    {
+      statSize: async (...args) => {
+        seen.push(args)
+        return 512
+      },
+    },
+    'sess-1',
+    '/ws/legacy.pdf',
+    nav,
+  )
+  assert.equal(legacyCall, true)
+  assert.deepEqual(seen, [
+    ['sess-1', '/ws/report.pdf', 'ssh-42'],
+    ['sess-1', '/ws/huge.pdf', 'ssh-42'],
+    ['sess-1', '/ws/legacy.pdf'],
+  ])
+})

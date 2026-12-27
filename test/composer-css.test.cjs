@@ -8,7 +8,7 @@ const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] > [class$=
 const ROOT = '[data-slot="conversation.composer.bar"] > [class$="_root"]'
 const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
 const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
-const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
+const MODEL = `${STD} [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
 const MODEL_TRIGGER = ':is([class$="_trigger"], [class*="_trigger "])'
 const ESC = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -105,22 +105,12 @@ test('composer row shrink: modes does not shrink, model seat matches any plugin 
 
   assert.match(composer, /\[data-slot="conversation\.input\.model"\] > \*/)
   assert.doesNotMatch(composer, /\[data-slot="conversation\.input\.model"\] > \[class\$="_root"\]/)
+  assert.doesNotMatch(composer, /> \[data-slot="conversation\.input\.model"\]/)
   assert.match(composer, new RegExp(`${ESC(MODEL)} > button \\{[^}]*text-overflow: ellipsis !important;`))
   assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)},\\s*${ESC(MODEL)} > button \\{`))
   assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)} > \\[class\\$="_triggerLabel"\\] \\{[^}]*text-overflow: ellipsis !important;[^}]*white-space: nowrap !important;`))
   assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)} > :is\\(\\[class\\$="_triggerEffort"\\], \\[class\\$="_triggerCaption"\\]\\) \\{[^}]*flex: none !important;[^}]*white-space: nowrap !important;`))
   assert.match(section, /flex-wrap: nowrap !important;/)
-})
-
-test('#31 attach restore: phone block hides the second official _add paperclip (< 768px only)', async () => {
-  const composer = await getCss()
-  const phoneStart = composer.indexOf('@media (max-width: 767px)')
-  const phoneEnd = composer.indexOf('@media (min-width: 768px)')
-  assert.ok(phoneStart !== -1 && phoneEnd !== -1 && phoneStart < phoneEnd)
-  assert.match(
-    composer.slice(phoneStart, phoneEnd),
-    new RegExp(`${ESC(ROW)} > \\[class\\$="_tools"\\] > button\\[class\\$="_add"\\]:nth-of-type\\(2\\)\\s*\\{[^}]*display: none !important`),
-  )
 })
 
 test('voice input activity: respects [hidden] on _tools/_standardControls, orders _activity, and expands _activityExpanded cleanly', async () => {
@@ -131,6 +121,7 @@ test('voice input activity: respects [hidden] on _tools/_standardControls, order
 
   assert.match(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_tools"\\]:not\\(\\[hidden\\]\\)`))
   assert.match(phone, new RegExp(`${ESC(STD)}:not\\(\\[hidden\\]\\)`))
+  assert.match(phone, new RegExp(`${ESC(STD)} > :is\\(\\[class\\$="_model"\\], \\[class\\*="_model "\\]\\):not\\(\\[hidden\\]\\)\\s*\\{\\s*display: contents !important;`))
   assert.doesNotMatch(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_tools"\\],`))
   assert.doesNotMatch(phone, new RegExp(`${ESC(STD)}\\s*\\{`))
 

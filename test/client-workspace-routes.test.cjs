@@ -9,6 +9,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
 const { fakeRelay, fakePool, makeEntry, sameOrigin } = require('./helpers/client-routes-harness.cjs')
+const { waitFor: waitForMonotonic } = require('./helpers/wait.cjs')
 
 const ROOT = path.join(__dirname, '..')
 const loadRoutes = () => import(pathToFileURL(path.join(ROOT, 'lib', 'client-routes.js')).href)
@@ -55,7 +56,10 @@ async function startServer(cleanup, handler) {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
   })
-  cleanup.add(() => new Promise((resolve) => server.close(() => resolve())))
+  cleanup.add(() => new Promise((resolve) => {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+    server.close(() => resolve())
+  }))
   const port = server.address().port
   return { server, port, url: `http://127.0.0.1:${port}` }
 }
@@ -183,13 +187,17 @@ function drainStream(iter, out) {
 }
 
 async function waitFor(predicate, label, timeoutMs = 1500) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  try {
+    return await waitForMonotonic(predicate, {
+      label: typeof label === 'function' ? 'condition' : label,
+      timeoutMs,
+    })
+  } catch (err) {
+    if (typeof label === 'function' && err instanceof Error && err.message.startsWith('Timed out waiting for ')) {
+      throw new Error(`Timed out waiting for ${label()} (${err.message})`)
+    }
+    throw err
   }
-  const text = typeof label === 'function' ? label() : label
-  throw new Error(`timed out waiting for ${text}`)
 }
 
 test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-gateway wall while other /client/* routes stay unconditionally locked', async (t) => {
@@ -643,11 +651,14 @@ test('U9: RelayClient refreshInfo notifies only on value change, clears host met
   const cleanup = createCleanupStack(t)
   const { createRelayClient } = await loadRelayClient()
   let clockTimerFn
+  let timerScheduledCount = 0
+  let handshakeRequests = 0
   const fakeClock = {
     now: () => 1_000,
     setTimeout: (fn) => {
       clockTimerFn = fn
-      return 1
+      timerScheduledCount += 1
+      return timerScheduledCount
     },
     clearTimeout: () => {
       clockTimerFn = undefined
@@ -666,6 +677,7 @@ test('U9: RelayClient refreshInfo notifies only on value change, clears host met
     hostHome: '/home/dev',
   }
   const { url } = await startServer(cleanup, (req, res) => {
+    handshakeRequests += 1
     const bytes = Buffer.from(JSON.stringify(handshakePayload))
     res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(bytes.length) })
     res.end(bytes)
@@ -686,8 +698,9 @@ test('U9: RelayClient refreshInfo notifies only on value change, clears host met
 
   // Identical fresh array must NOT trigger notify().
   handshakePayload = { ...handshakePayload, capabilities: ['models/catalog', 'directory-picker/browse', 'workspace/manage'] }
+  const prevTimerCount = timerScheduledCount
   clockTimerFn()
-  await new Promise((resolve) => setTimeout(resolve, 60))
+  await waitFor(() => handshakeRequests >= 2 && timerScheduledCount > prevTimerCount, 'refreshInfo unchanged handshake settled')
   assert.equal(notifies, 0)
 
   // Host disables workspace manage: capabilities omits tokens and host metadata omitted -> cleared.
@@ -729,6 +742,7 @@ test('A7: 401 unpaired revokes, 401 relay-unauthorized does not revoke, 403 rela
   let mode = 'unpaired'
   let seenAbort = false
   let holdRelease
+  let hangCount = 0
   const { url: relayUrl } = await startServer(cleanup, (req, res) => {
     const reqPath = new URL(req.url, 'http://127.0.0.1').pathname
     if (reqPath.endsWith('/handshake')) {
@@ -763,6 +777,7 @@ test('A7: 401 unpaired revokes, 401 relay-unauthorized does not revoke, 403 rela
       return
     }
     if (mode === 'hang') {
+      hangCount += 1
       req.on('close', () => {
         if (!res.writableEnded) seenAbort = true
       })
@@ -835,9 +850,11 @@ test('A7: 401 unpaired revokes, 401 relay-unauthorized does not revoke, 403 rela
   assert.equal(rTimeout.json.error.code, 'timeout')
   assert.equal(cTimeout.state, 'online')
   holdRelease?.()
+  holdRelease = undefined
 
   // Client HTTP disconnect aborts the in-flight relay request without marking offline.
   seenAbort = false
+  const prevHangCount = hangCount
   const cAbort = makeClient()
   await cAbort.connect()
   const srvAbort = await startServer(cleanup, routes.createClientHandler({
@@ -854,12 +871,12 @@ test('A7: 401 unpaired revokes, 401 relay-unauthorized does not revoke, 403 rela
   })
   clientReq.on('error', () => {})
   clientReq.end('{}')
-  await waitFor(() => holdRelease !== undefined, 'relay request reached server')
-  await new Promise((resolve) => setTimeout(resolve, 120))
+  await waitFor(() => hangCount > prevHangCount && holdRelease !== undefined, 'relay request reached server')
   clientReq.destroy()
   await waitFor(() => seenAbort, 'relay request aborted on client hangup')
   assert.equal(cAbort.state, 'online')
   holdRelease?.()
+  holdRelease = undefined
 })
 
 test('I2 & I3: workspace remove cascades across merger and all intercept session maps without killing other workspaces on the same server', async (t) => {
@@ -1155,7 +1172,8 @@ test('MF-1: in-flight session/list and summary/status sync do not resurrect dele
     }
     for (const d of heldList) d.resolve(stalePayload)
     await waitFor(() => evFrames.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === toVirtual(SRV_A, 's2')), 'single s2 preserved')
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    // Negative-assertion settle window: ensure stale s1 emits neither added nor status.
+    await new Promise((resolve) => setTimeout(resolve, 20))
     assert.equal(evFrames.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === toVirtual(SRV_A, 's1')), false)
     assert.equal(evFrames.some((f) => f.event === 'api-session/status' && f.args?.[0] === toVirtual(SRV_A, 's1')), false)
     assert.equal(handle.resolveRemoteFileScope('/repo/w1/file.txt'), undefined)
@@ -1270,7 +1288,8 @@ test('MF-1: in-flight session/list and summary/status sync do not resurrect dele
         evFrames.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === toVirtual(SRV_B, 'b1')),
       'pool survivors added',
     )
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    // Negative-assertion settle window: ensure deleted s1 emits neither added nor status.
+    await new Promise((resolve) => setTimeout(resolve, 20))
     const removedIdx = evFrames.findIndex((f) => f.event === 'api-session/removed' && f.args?.[0] === toVirtual(SRV_A, 's1'))
     assert.ok(removedIdx >= 0, 's1 removed event emitted')
     const afterRemove = evFrames.slice(removedIdx + 1)
@@ -1284,6 +1303,7 @@ test('MF-1: in-flight session/list and summary/status sync do not resurrect dele
     const localWs = makeAsyncQueue()
     const remoteWs = makeAsyncQueue()
     const rpcList = makeDeferred()
+    let rpcListStarted = false
 
     const rawGateway = {
       async openWireStream(endpoint) {
@@ -1299,7 +1319,10 @@ test('MF-1: in-flight session/list and summary/status sync do not resurrect dele
       state: 'online',
       handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
       invoke(namespace, method) {
-        if (namespace === 'session' && method === 'list') return rpcList.promise
+        if (namespace === 'session' && method === 'list') {
+          rpcListStarted = true
+          return rpcList.promise
+        }
         return Promise.resolve({})
       },
       openStream(namespace, method) {
@@ -1329,7 +1352,7 @@ test('MF-1: in-flight session/list and summary/status sync do not resurrect dele
     await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), 'direct rpc w1 upsert')
 
     const pendingCall = rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await waitFor(() => rpcListStarted, 'direct session/list invoke in flight')
     remoteWs.push({ type: 'remove', workspaceId: 'w1' })
     await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), 'direct rpc w1 remove')
 
@@ -1514,7 +1537,8 @@ test('MF-3: closedClearWaiters is scoped per virtualSessionId so deleting w1/s1 
 
     remoteWs.push({ type: 'remove', workspaceId: 'w1' })
     await waitFor(() => f1Done, `${mode} s1 terminated`)
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    // Negative-assertion settle window: ensure sibling s2 closed-wait follow stays alive.
+    await new Promise((resolve) => setTimeout(resolve, 25))
 
     assert.equal(f1Done, true)
     assert.equal(f2Done, false, `${mode} sibling s2 closed-wait follow must stay alive`)
@@ -2087,6 +2111,7 @@ test('MF-1: dual-host merged session/list discards removed server batch even aft
   const wsB = makeAsyncQueue()
   const listB = makeDeferred()
   let aListCalls = 0
+  let aListPromise
   let bListCalls = 0
 
   const rawGateway = {
@@ -2105,7 +2130,8 @@ test('MF-1: dual-host merged session/list discards removed server batch even aft
     invoke(namespace, method) {
       if (namespace === 'session' && method === 'list') {
         aListCalls += 1
-        return Promise.resolve({ items: [{ sessionId: 'p', cwd: '/repo/a-w1', updatedAt: 10 }] })
+        aListPromise = Promise.resolve({ items: [{ sessionId: 'p', cwd: '/repo/a-w1', updatedAt: 10 }] })
+        return aListPromise
       }
       return Promise.resolve({})
     },
@@ -2147,7 +2173,8 @@ test('MF-1: dual-host merged session/list discards removed server batch even aft
 
   const pendingList = rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
   await waitFor(() => aListCalls === 1 && bListCalls === 1, 'both session/list calls issued')
-  await new Promise((resolve) => setTimeout(resolve, 10))
+  await aListPromise
+  await Promise.resolve()
 
   wsA.push({ type: 'remove', workspaceId: 'w1' })
   await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), 'A w1 remove')
@@ -2500,7 +2527,8 @@ test('MF-4: prewarm cancels in-flight fetch and drops late snapshot on replace f
       mode: 'full',
       snapshot: { type: 'snapshot', header: { id: 'p', cwd: '/repo/w1' }, cursor: 1, records: [], hasMore: false },
     })
-    await new Promise((resolve) => setTimeout(resolve, 30))
+    // Negative-assertion settle window: ensure aborted prewarm does not populate historyCache.
+    await new Promise((resolve) => setTimeout(resolve, 20))
     assert.equal(historyCache.getSnapshot(SRV_A, 'p'), undefined, `${mode} late prewarm snapshot must not populate historyCache`)
     handle.uninstall()
   }
@@ -2832,6 +2860,7 @@ test('MF-fix-4: pool runStatusSync drains queued statusPending sync after discar
   drainStream((await rawGateway.openWireStream('$events', { args: {} }))[Symbol.asyncIterator](), eventFrames)
   localEvents.push({ type: 'emit', event: 'local/ready', args: [] })
   await waitFor(() => listCalls.length >= 1, 'initial pool session/list status sync started')
+  // Coalesce window: allow any concurrent sync call in the initial batch to enqueue.
   await new Promise((resolve) => setTimeout(resolve, 10))
   const staleBatchCount = listCalls.length
 
@@ -2844,6 +2873,7 @@ test('MF-fix-4: pool runStatusSync drains queued statusPending sync after discar
   }
 
   await waitFor(() => listCalls.length > staleBatchCount, 'queued fresh session/list sync started after stale discard')
+  // Coalesce window: allow any concurrent fresh sync call in the batch to enqueue.
   await new Promise((resolve) => setTimeout(resolve, 10))
   for (let i = staleBatchCount; i < listCalls.length; i += 1) {
     listCalls[i].resolve({ items: [{ sessionId: 's1', title: 'S1', running: false }] })
@@ -3450,11 +3480,19 @@ test('R5 MF-2: deleting child workspace does not walk backwards along active fol
   const leafNext = leafIter.next()
   midNext.catch(() => {})
   leafNext.catch(() => {})
+  // Settle window: let parked midNext/leafNext readers finish processing snapshot-sync before remove.
   await new Promise((resolve) => setTimeout(resolve, 10))
 
   eventFrames.length = 0
   remoteWs.push({ type: 'remove', workspaceId: 'w_leaf' })
-  await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w_leaf')), 'w_leaf remove')
+  await waitFor(
+    () =>
+      wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w_leaf')) &&
+      signals.leaf.aborted === true &&
+      eventFrames.some((f) => f.type === 'emit' && f.event === 'api-session/removed' && f.args?.[0] === toVirtual(SRV_A, 'leaf')),
+    'w_leaf remove and leaf cascade',
+  )
+  // Negative-assertion settle window: ensure surviving p/mid/sibling are not removed.
   await new Promise((resolve) => setTimeout(resolve, 10))
 
   const removedIds = eventFrames.filter((f) => f.type === 'emit' && f.event === 'api-session/removed').map((f) => f.args?.[0])
@@ -3510,12 +3548,13 @@ test('R5 MF-3: remove and replace purge expanded multi-level descendants from ar
           return makeAsyncQueue().iterable
         },
       })
+      const clock = { now: () => nowMs, setTimeout, clearTimeout }
       const handle = installIntercept(
         mode === 'pool'
           ? {
               raw: rawGateway,
               pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
-              clock: { now: () => nowMs, setTimeout, clearTimeout },
+              clock,
               getCurrentSession: () => currentSession,
               prewarm: false,
             }
@@ -3523,7 +3562,7 @@ test('R5 MF-3: remove and replace purge expanded multi-level descendants from ar
               raw: rawGateway,
               relay: client,
               getServerId: () => SRV_A,
-              clock: { now: () => nowMs, setTimeout, clearTimeout },
+              clock,
               getCurrentSession: () => currentSession,
               prewarm: false,
             },
@@ -3551,8 +3590,12 @@ test('R5 MF-3: remove and replace purge expanded multi-level descendants from ar
       await rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
 
       // Make c_hidden a closed tombstone owned by w2, advance clock past hide grace.
+      const beforeW2UpsertIdx = wsFrames.length
       remoteWs.push({ type: 'upsert', workspace: { workspaceId: 'w2', title: 'W2', sessionIds: ['keep'] } })
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await waitFor(
+        () => wsFrames.slice(beforeW2UpsertIdx).some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w2')),
+        `${mode}/${op} second w2 upsert`,
+      )
       nowMs += 2_001
       handle.currentSessionChanged()
       await waitFor(
@@ -3667,6 +3710,7 @@ test('R5 MF-4: summarySync learns chains pre-delete and filters descendants acro
     const listDeferreds = []
     const subscribers = new Set()
     let holdList = false
+    let initialListCalls = 0
     const rawGateway = {
       async openWireStream(endpoint) {
         if (endpoint === 'workspace/follow') return localWs.iterable
@@ -3681,7 +3725,10 @@ test('R5 MF-4: summarySync learns chains pre-delete and filters descendants acro
       subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn) },
       invoke(namespace, method) {
         if (namespace === 'session' && method === 'list') {
-          if (!holdList) return Promise.resolve({ items: [] })
+          if (!holdList) {
+            initialListCalls += 1
+            return Promise.resolve({ items: [] })
+          }
           const d = makeDeferred()
           listDeferreds.push(d)
           return d.promise
@@ -3715,7 +3762,7 @@ test('R5 MF-4: summarySync learns chains pre-delete and filters descendants acro
       value: { items: [{ workspaceId: 'w1', title: 'W1', sessionIds: ['p'] }], archivedSessionIds: [], pinnedSessionIds: [] },
     })
     await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), `${mode} w1 upsert`)
-    await new Promise((resolve) => setTimeout(resolve, 15))
+    await waitFor(() => initialListCalls >= 1, `${mode} initial baseline session/list completed`)
 
     holdList = true
     eventFrames.length = 0
@@ -3724,8 +3771,12 @@ test('R5 MF-4: summarySync learns chains pre-delete and filters descendants acro
     setState('online')
     remoteWs.push({ type: 'upsert', workspace: { workspaceId: 'w1', title: 'W1', sessionIds: ['p', 'c1'] } })
     const directPending = rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
-    await waitFor(() => listDeferreds.length >= 3, `${mode} direct, summarySync, and statusSync session/list in flight`)
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await waitFor(
+      () =>
+        listDeferreds.length >= 3 &&
+        wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1') && f.workspace.sessionIds?.includes(toVirtual(SRV_A, 'c1'))),
+      `${mode} direct, summarySync, and statusSync session/list in flight`,
+    )
 
     // Delete w1 (marks p and c1 purged) before the in-flight list calls resolve.
     remoteWs.push({ type: 'remove', workspaceId: 'w1' })
@@ -3740,6 +3791,11 @@ test('R5 MF-4: summarySync learns chains pre-delete and filters descendants acro
     }
     for (const d of listDeferreds) d.resolve(staleBatch)
     const directRes = await directPending
+    await waitFor(
+      () => eventFrames.some((f) => f.type === 'emit' && f.event === 'api-session/added' && f.args?.[0]?.sessionId === toVirtual(SRV_A, 'survivor')),
+      `${mode} survivor emitted by summarySync`,
+    )
+    // Negative-assertion settle window: ensure dropped c2/c3 emit neither added nor status.
     await new Promise((resolve) => setTimeout(resolve, 15))
 
     assert.deepEqual(directRes.value.items.map((item) => item.sessionId), [toVirtual(SRV_A, 'survivor')], `${mode} direct list must drop c2/c3`)

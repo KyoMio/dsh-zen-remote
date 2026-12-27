@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -123,6 +123,93 @@ if (existsSync(gatewayPkgPath)) {
   }
 }
 
+const COMPAT_WINDOW_FIELDS = ['minSupported', 'sunsetBefore', 'nextMinSupported', 'nextMinTrigger']
+const COMPAT_TRIGGER_RE = /^[\x21-\x7e]+$/u
+
+function tsSingleQuote(value) {
+  return `'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`
+}
+
+function readCompatWindowSection(section, label) {
+  if (!section || typeof section !== 'object' || Array.isArray(section)) {
+    missing.push(`compat-window.json: ${label} must be an object`)
+    return null
+  }
+  const out = {}
+  let ok = true
+  for (const field of COMPAT_WINDOW_FIELDS) {
+    const raw = section[field]
+    if (typeof raw !== 'string' || raw.trim() === '') {
+      missing.push(`compat-window.json: ${label}.${field} must be a non-empty string`)
+      ok = false
+      continue
+    }
+    const trimmed = raw.trim()
+    if (field === 'nextMinTrigger') {
+      if (trimmed.length > 32 || !COMPAT_TRIGGER_RE.test(trimmed)) {
+        missing.push(`compat-window.json: ${label}.${field} must be printable ASCII (<= 32 chars)`)
+        ok = false
+        continue
+      }
+    } else if (!parseSemver(trimmed)) {
+      missing.push(`compat-window.json: ${label}.${field} must be valid semver (${JSON.stringify(raw)})`)
+      ok = false
+      continue
+    }
+    out[field] = trimmed
+  }
+  return ok ? out : null
+}
+
+function renderCompatWindowDefaults(dsh, betterSidebar) {
+  return [
+    'export const COMPAT_WINDOW_DEFAULTS = {',
+    '  dsh: {',
+    `    minSupported: ${tsSingleQuote(dsh.minSupported)},`,
+    `    sunsetBefore: ${tsSingleQuote(dsh.sunsetBefore)},`,
+    `    nextMinSupported: ${tsSingleQuote(dsh.nextMinSupported)},`,
+    `    nextMinTrigger: ${tsSingleQuote(dsh.nextMinTrigger)},`,
+    '  },',
+    '  betterSidebar: {',
+    `    plugin: ${tsSingleQuote('dsh-better-sidebar')},`,
+    `    minSupported: ${tsSingleQuote(betterSidebar.minSupported)},`,
+    `    sunsetBefore: ${tsSingleQuote(betterSidebar.sunsetBefore)},`,
+    `    nextMinSupported: ${tsSingleQuote(betterSidebar.nextMinSupported)},`,
+    `    nextMinTrigger: ${tsSingleQuote(betterSidebar.nextMinTrigger)},`,
+    '  },',
+    '} as const',
+    '',
+  ].join('\n')
+}
+
+const compatWindowPath = join(root, 'compat-window.json')
+let nextCompatDefaults = null
+const compatDefaultsRel = 'src/compat-window-defaults.ts'
+if (existsSync(compatWindowPath)) {
+  let compatManifest = null
+  try {
+    compatManifest = JSON.parse(readFileSync(compatWindowPath, 'utf8'))
+  } catch (error) {
+    missing.push(`compat-window.json: invalid JSON (${error instanceof Error ? error.message : String(error)})`)
+  }
+  if (compatManifest !== null) {
+    const dshWindow = readCompatWindowSection(compatManifest?.dsh, 'dsh')
+    const bsWindow = readCompatWindowSection(
+      compatManifest?.adapters?.['dsh-better-sidebar'],
+      'adapters["dsh-better-sidebar"]',
+    )
+    if (dshWindow && bsWindow) {
+      const rendered = renderCompatWindowDefaults(dshWindow, bsWindow)
+      const defaultsPath = join(root, compatDefaultsRel)
+      const before = existsSync(defaultsPath) ? readFileSync(defaultsPath, 'utf8') : ''
+      if (before !== rendered) {
+        drifted.push(`${compatDefaultsRel}: out of sync with compat-window.json`)
+        nextCompatDefaults = rendered
+      }
+    }
+  }
+}
+
 const dshRange = resolveDshSupportRange(rootPkg)
 if (!dshRange) {
   missing.push('package.json: engines.dsh or peerDependencies["@deepseek-ai/dsh-session"] missing or unparsable')
@@ -182,6 +269,11 @@ if (checkOnly) {
 }
 
 if (nextRootPkgRaw !== null) writeFileSync(rootPkgPath, nextRootPkgRaw)
+if (nextCompatDefaults !== null) {
+  const defaultsPath = join(root, compatDefaultsRel)
+  mkdirSync(dirname(defaultsPath), { recursive: true })
+  writeFileSync(defaultsPath, nextCompatDefaults)
+}
 for (const [file, content] of edits) writeFileSync(join(root, file), content)
 console.log(
   drifted.length === 0

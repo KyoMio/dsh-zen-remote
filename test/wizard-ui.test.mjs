@@ -4,6 +4,7 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { createCleanupStack, patchGlobals } from './helpers/cleanup.cjs'
 import {
   caddyFailureCopy,
   configureReadiness,
@@ -154,7 +155,7 @@ test('the rejoin and self-hosted result back actions return to peer configuratio
 })
 
 test('PeerOAuthPairing does not kick joining or online back to select when initial props update during GatewayWizard polling', async (t) => {
-  const savedFetch = globalThis.fetch
+  const cleanup = createCleanupStack(t)
   const bundle = CLIENT_BUNDLE
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
@@ -163,44 +164,43 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
 
   let peerStatusPollCount = 0
   let finishJoinStatus = false
-  globalThis.fetch = async (url, init) => {
-    const target = String(url)
-    if (target.endsWith('/pairing')) {
-      const body = JSON.parse(String(init?.body ?? '{}'))
-      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
-      if (body.action === 'networks') {
-        return new Response(JSON.stringify({
-          ok: true,
-          networks: [{ id: 'net-1', name: 'Main', admissionMode: 'both' }],
+  cleanup.add(patchGlobals({
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/pairing')) {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+        if (body.action === 'networks') {
+          return new Response(JSON.stringify({
+            ok: true,
+            networks: [{ id: 'net-1', name: 'Main', admissionMode: 'both' }],
+          }), { status: 200 })
+        }
+        if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+        if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+        if (body.action === 'join') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/status')) {
+        peerStatusPollCount += 1
+        return new Response(JSON.stringify(finishJoinStatus ? {
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          preferredRelayId: 'tw-1',
+          peers: [],
+        } : {
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'connecting',
+          preferredRelayId: 'tw-1',
+          peers: [],
         }), { status: 200 })
       }
-      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
-      if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
-      if (body.action === 'join') return new Response(JSON.stringify({ ok: true }), { status: 200 })
-    }
-    if (target.endsWith('/status')) {
-      peerStatusPollCount += 1
-      return new Response(JSON.stringify(finishJoinStatus ? {
-        configured: true,
-        networkId: 'net-1',
-        nodeId: 'node-1',
-        gatewayState: 'authorized',
-        preferredRelayId: 'tw-1',
-        peers: [],
-      } : {
-        configured: true,
-        networkId: 'net-1',
-        nodeId: 'node-1',
-        gatewayState: 'connecting',
-        preferredRelayId: 'tw-1',
-        peers: [],
-      }), { status: 200 })
-    }
-    return new Response(JSON.stringify({ ok: false }), { status: 404 })
-  }
-  t.after(() => {
-    globalThis.fetch = savedFetch
-  })
+      return new Response(JSON.stringify({ ok: false }), { status: 404 })
+    },
+  }))
 
   const states = []
   const refs = []
@@ -301,8 +301,8 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
     renderCycle(nextProps)
   }
 
-  t.after(() => {
-    for (const cleanup of cleanups) cleanup?.()
+  cleanup.add(() => {
+    for (const fn of cleanups) fn?.()
   })
 
   await settle()
@@ -1127,98 +1127,89 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   assert.match(wizard, /useVisibilityPolling\(loadClientStatus,\s*5000,/)
   assert.match(WIZARD_CSS, /\[data-zen-remote="wizard"\] \.zr-wizard-lightName\s*\{[^}]*font-size:\s*13px;/)
 
-  const savedFetch = globalThis.fetch
-  const savedSetInterval = globalThis.setInterval
-  const savedClearInterval = globalThis.clearInterval
-  const savedDocument = globalThis.document
+  const cleanup = createCleanupStack(t)
   const intervals = []
   let nextIntervalId = 1
   const docListeners = new Map()
-  globalThis.document = {
-    addEventListener(type, fn) {
-      const set = docListeners.get(type) ?? new Set()
-      set.add(fn)
-      docListeners.set(type, set)
-    },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn)
-    },
-  }
-  globalThis.setInterval = (fn, ms) => {
-    const id = nextIntervalId++
-    intervals.push({ id, fn, ms, cleared: false })
-    return id
-  }
-  globalThis.clearInterval = (id) => {
-    const item = intervals.find((entry) => entry.id === id)
-    if (item) item.cleared = true
-  }
-
   let deferredPeerResolve = null
   let deferNextPeerFetch = false
   let adminDshVersion = '0.2.3-alpha.4'
   let adminRemoteEnvsSupported = true
-  globalThis.fetch = async (url) => {
-    const target = String(url)
-    if (target.endsWith('/client/peer/status')) {
-      if (deferNextPeerFetch) {
-        deferNextPeerFetch = false
-        return await new Promise((resolve) => {
-          deferredPeerResolve = () => resolve(new Response(JSON.stringify({
-            configured: true,
-            networkId: 'net-1',
-            nodeId: 'node-1',
-            gatewayState: 'authorized',
-            peers: [],
-          }), { status: 200 }))
-        })
+  cleanup.add(patchGlobals({
+    document: {
+      addEventListener(type, fn) {
+        const set = docListeners.get(type) ?? new Set()
+        set.add(fn)
+        docListeners.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn)
+      },
+    },
+    setInterval: (fn, ms) => {
+      const id = nextIntervalId++
+      intervals.push({ id, fn, ms, cleared: false })
+      return id
+    },
+    clearInterval: (id) => {
+      const item = intervals.find((entry) => entry.id === id)
+      if (item) item.cleared = true
+    },
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        if (deferNextPeerFetch) {
+          deferNextPeerFetch = false
+          return await new Promise((resolve) => {
+            deferredPeerResolve = () => resolve(new Response(JSON.stringify({
+              configured: true,
+              networkId: 'net-1',
+              nodeId: 'node-1',
+              gatewayState: 'authorized',
+              peers: [],
+            }), { status: 200 }))
+          })
+        }
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
       }
-      return new Response(JSON.stringify({
-        configured: true,
-        networkId: 'net-1',
-        nodeId: 'node-1',
-        gatewayState: 'authorized',
-        peers: [],
-      }), { status: 200 })
-    }
-    if (target.endsWith('/wizard/status')) {
-      return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
-    }
-    if (target.endsWith('/admin/status')) {
-      return new Response(JSON.stringify({
-        ok: true,
-        gatewayReachable: true,
-        viaGateway: false,
-        dshVersion: adminDshVersion,
-        remoteEnvironmentsSupported: adminRemoteEnvsSupported,
-        gateway: {
-          devices: [],
-          hosted: {
-            enabled: true,
-            certLoaded: true,
-            fqdn: 'd-test.pwa.example.com',
-            autoApproveSameAccount: true,
-            pendingApprovals: [],
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          dshVersion: adminDshVersion,
+          remoteEnvironmentsSupported: adminRemoteEnvsSupported,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              certLoaded: true,
+              fqdn: 'd-test.pwa.example.com',
+              autoApproveSameAccount: true,
+              pendingApprovals: [],
+            },
           },
-        },
-      }), { status: 200 })
-    }
-    if (target.endsWith('/admin/plugin-bridge')) {
-      return new Response(JSON.stringify({
-        value: {
-          plugins: [{ plugin: 'dsh-better-sidebar', version: '1.0.0', hasServerScope: true, consent: true, adapted: false }],
-        },
-      }), { status: 200 })
-    }
-    return new Response(JSON.stringify({ ok: true }), { status: 200 })
-  }
-  t.after(() => {
-    globalThis.fetch = savedFetch
-    globalThis.setInterval = savedSetInterval
-    globalThis.clearInterval = savedClearInterval
-    if (savedDocument === undefined) delete globalThis.document
-    else globalThis.document = savedDocument
-  })
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({
+          value: {
+            plugins: [{ plugin: 'dsh-better-sidebar', version: '1.0.0', hasServerScope: true, consent: true, adapted: false }],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+  }))
 
   const states = []
   const refs = []
@@ -1356,8 +1347,8 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
     }
     renderCycle()
   }
-  t.after(() => {
-    for (const cleanup of cleanups) cleanup?.()
+  cleanup.add(() => {
+    for (const fn of cleanups) fn?.()
   })
 
   await settle()
@@ -1604,6 +1595,7 @@ function createComponentHarness(t, opts) {
     setTimeout: (...args) => globalThis.setTimeout(...args),
     clearTimeout: (id) => globalThis.clearTimeout(id),
     open: (...args) => (typeof opts.windowOpen === 'function' ? opts.windowOpen(...args) : null),
+    confirm: (...args) => (typeof opts.confirm === 'function' ? opts.confirm(...args) : (globalThis.window?.confirm?.(...args) ?? true)),
     dispatchEvent(event) {
       return globalThis.window?.dispatchEvent?.(event) ?? true
     },
@@ -8016,4 +8008,1268 @@ test('R2-05: Advanced options normalizes whitespace/empty array items and leaves
       host.dispose()
     })
   }
+})
+
+test('Inline error feedback: SettingsSection shows and clears FormError for hosted ticket, reconnect, and legacy unpair', async (t) => {
+  // Part 1: Hosted direct QR failure (500, incomplete payload, network throw) + retry clear + network switch clear
+  let peerNet = 'net-A'
+  let ticketMode = 'http-500'
+  let pendingTicket = null
+  const peerScope = {
+    getSnapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  }
+  const peerForm = new ZenRemoteSettingsForm(peerScope)
+  const peerShares = { subscribe: () => () => {}, getSnapshot: () => ({ ready: true, role: 'peer', entries: [] }), unshare: async () => ({ ok: true }), unshareAll: async () => ({ ok: true }) }
+
+  const hPeer = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: peerNet,
+          gatewayOrigin: 'https://self.example.test',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              ready: true,
+              networkId: peerNet,
+              routeId: `route-${peerNet}`,
+              fqdn: `d-${peerNet}.example.test`,
+            },
+          },
+          config: { values: { role: 'peer' }, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        if (ticketMode === 'http-500') return new Response(JSON.stringify({ ok: false }), { status: 500 })
+        if (ticketMode === 'incomplete') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        if (ticketMode === 'throw') throw new Error('network down')
+        if (ticketMode === 'pending') {
+          return await new Promise((resolve) => { pendingTicket = resolve })
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          loginUrl: `https://d-${peerNet}.example.test/lan-gate/hosted/redeem?ticket=ok1`,
+          expiresAt: Date.now() + 300_000,
+          networkId: peerNet,
+          routeId: `route-${peerNet}`,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({ config: peerForm, shares: peerShares, t: (k) => k, runtime: { status: 'ready', writable: true }, view: 'full' })
+      return rootEl.type(rootEl.props)
+    },
+  })
+
+  await hPeer.settle()
+  const hostedCard = () => hPeer.collectNodes(hPeer.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-hosted-ready')[0]
+  const hostedAlerts = () => hPeer.collectNodes(
+    hostedCard(),
+    (n) => n.props?.className === 'zr-settings-hint' && n.props?.['data-invalid'] === 'true' && hPeer.textOf(n) === 'wizard.peer.actionFailed',
+  )
+  const clickDirectQr = () => {
+    const btn = hPeer.collectNodes(hostedCard(), (n) => hPeer.textOf(n) === 'wizard.peer.pwaDirectQr' && n.props?.onClick)[0]
+    assert.ok(btn, 'expected Direct QR button in SettingsSection')
+    btn.props.onClick()
+  }
+
+  // 500 shows inline error
+  clickDirectQr()
+  await hPeer.settle()
+  assert.equal(hostedAlerts().length, 1)
+  assert.equal(hPeer.textOf(hostedAlerts()[0]), 'wizard.peer.actionFailed')
+
+  // Clicking retry immediately clears stale error while request is in-flight
+  ticketMode = 'pending'
+  clickDirectQr()
+  await hPeer.settle()
+  assert.equal(hostedAlerts().length, 0, 'retrying hosted ticket must clear previous error')
+  pendingTicket(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+  await hPeer.settle()
+  assert.equal(hostedAlerts().length, 1, 'incomplete 200 payload must show inline error')
+
+  // Network throw shows error; retry ok renders actual ticket box and clears error; network switch clears error
+  ticketMode = 'throw'
+  clickDirectQr()
+  await hPeer.settle()
+  assert.equal(hostedAlerts().length, 1)
+
+  ticketMode = 'ok'
+  clickDirectQr()
+  await hPeer.settle()
+  assert.equal(hostedAlerts().length, 0, 'successful hosted ticket retry must clear error')
+  const ticketBox = hPeer.collectNodes(hPeer.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-hosted-ticket')
+  assert.equal(ticketBox.length, 1, 'successful hosted ticket retry must render settings-hosted-ticket box')
+  const ticketImg = hPeer.collectNodes(ticketBox[0], (n) => n.type === 'img')
+  assert.equal(ticketImg.length, 1)
+  assert.ok(String(ticketImg[0].props?.src).startsWith('data:image/png;base64,'))
+  assert.ok(hPeer.textOf(ticketBox[0]).includes('https://d-net-A.example.test/lan-gate/hosted/redeem?ticket=ok1'))
+
+  ticketMode = 'throw'
+  clickDirectQr()
+  await hPeer.settle()
+  assert.equal(hostedAlerts().length, 1)
+
+  peerNet = 'net-B'
+  hPeer.runIntervals()
+  await hPeer.settle()
+  assert.equal(hostedAlerts().length, 0, 'network switch must clear hosted ticket error')
+  hPeer.dispose()
+
+  // Part 2: Client reconnect (409 / throw) and legacy unpair (clearDeviceToken false / direct rejection)
+  let reconnectMode = 'http-409'
+  let clearMode = 'false'
+  const clientScope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: { role: 'client', deviceToken: 'tok-123' },
+      base: {},
+      user: { role: 'client', deviceToken: 'tok-123' },
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: () => () => {},
+    mutate: async () => clearMode === 'true',
+  }
+  const clientForm = new ZenRemoteSettingsForm(clientScope, () => true)
+  clientForm.clearDeviceToken = async () => {
+    if (clearMode === 'throw') throw new Error('storage error')
+    return clearMode === 'true'
+  }
+  const clientShares = { subscribe: () => () => {}, getSnapshot: () => ({ ready: true, role: 'client', entries: [] }), unshare: async () => ({ ok: true }), unshareAll: async () => ({ ok: true }) }
+
+  const hClient = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    confirm: () => true,
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/status')) {
+        return new Response(JSON.stringify({
+          state: 'offline',
+          serverUrl: 'https://host.example.test',
+          servers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/reconnect')) {
+        if (reconnectMode === 'http-409') return new Response(JSON.stringify({ ok: false }), { status: 409 })
+        if (reconnectMode === 'throw') throw new Error('offline')
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: false, viaGateway: false, config: { values: { role: 'client' }, sources: {} } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({ config: clientForm, shares: clientShares, t: (k) => k, runtime: { status: 'ready', writable: true }, view: 'full' })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  if (globalThis.window) globalThis.window.confirm = () => true
+
+  await hClient.settle()
+  const actionFailAlerts = () => hClient.collectNodes(
+    hClient.getTree(),
+    (n) => n.props?.className === 'zr-settings-hint' && n.props?.['data-invalid'] === 'true' && hClient.textOf(n) === 'settings.actionFail',
+  )
+  const reconnectBtn = () => hClient.collectNodes(hClient.getTree(), (n) => hClient.textOf(n) === 'settings.client.reconnect' && n.props?.onClick)[0]
+  const unpairBtn = () => hClient.collectNodes(hClient.getTree(), (n) => hClient.textOf(n) === 'settings.client.unpair' && n.props?.onClick)[0]
+
+  // Reconnect 409 -> shows settings.actionFail
+  assert.ok(reconnectBtn())
+  reconnectBtn().props.onClick()
+  await hClient.settle()
+  assert.equal(actionFailAlerts().length, 1, 'reconnect 409 must show inline settings.actionFail')
+
+  // Reconnect throw -> still shows error; retry 200 -> clears error
+  reconnectMode = 'throw'
+  reconnectBtn().props.onClick()
+  await hClient.settle()
+  assert.equal(actionFailAlerts().length, 1)
+
+  reconnectMode = 'ok'
+  reconnectBtn().props.onClick()
+  await hClient.settle()
+  assert.equal(actionFailAlerts().length, 0, 'successful reconnect retry must clear inline error')
+
+  // Legacy unpair returning false -> shows settings.actionFail, no unpairDone
+  assert.ok(unpairBtn())
+  unpairBtn().props.onClick()
+  await hClient.settle()
+  assert.equal(actionFailAlerts().length, 1, 'clearDeviceToken() === false must show inline settings.actionFail')
+  assert.equal(hClient.textOf(hClient.getTree()).includes('settings.client.unpairDone'), false)
+
+  // Legacy unpair throwing -> shows settings.actionFail
+  clearMode = 'throw'
+  unpairBtn().props.onClick()
+  await hClient.settle()
+  assert.equal(actionFailAlerts().length, 1, 'clearDeviceToken() throw must show inline settings.actionFail')
+
+  // Legacy unpair succeeding -> clears error and shows unpairDone
+  clearMode = 'true'
+  unpairBtn().props.onClick()
+  await hClient.settle()
+  assert.equal(actionFailAlerts().length, 0, 'successful unpair retry must clear inline error')
+  assert.equal(hClient.textOf(hClient.getTree()).includes('settings.client.unpairDone'), true)
+  hClient.dispose()
+})
+
+test('Inline error feedback: GatewayWizard and PeerSuccess show and clear FormError for hosted ticket, web pair, desktop pair, and legacy client unpair', async (t) => {
+  // Part 1: Overview hosted ticket & hosted web pair failures + retry/network-switch clear
+  let peerNet = 'net-A'
+  let ticketMode = 'http-500'
+  let pairMode = 'http-500'
+  const hOverview = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: peerNet,
+          gatewayOrigin: 'https://self.example.test',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              ready: true,
+              networkId: peerNet,
+              routeId: `route-${peerNet}`,
+              fqdn: `d-${peerNet}.example.test`,
+            },
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        if (ticketMode === 'http-500') return new Response(JSON.stringify({ ok: false }), { status: 500 })
+        if (ticketMode === 'throw') throw new Error('network down')
+        return new Response(JSON.stringify({
+          ok: true,
+          loginUrl: `https://d-${peerNet}.example.test/lan-gate/hosted/redeem?ticket=tk1`,
+          expiresAt: Date.now() + 300_000,
+          networkId: peerNet,
+          routeId: `route-${peerNet}`,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/pair')) {
+        if (pairMode === 'http-500') return new Response(JSON.stringify({ ok: false }), { status: 500 })
+        if (pairMode === 'throw') throw new Error('network down')
+        return new Response(JSON.stringify({ ok: true, code: '123456', expiresAt: Date.now() + 300_000 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+
+  await hOverview.settle()
+  const overviewErrors = () => hOverview.collectNodes(
+    hOverview.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hOverview.textOf(n) === 'wizard.peer.actionFailed',
+  )
+  const clickOverviewQr = () => hOverview.collectNodes(hOverview.getTree(), (n) => n.type === 'button' && hOverview.textOf(n) === 'wizard.peer.pwaDirectQr')[0].props.onClick()
+  const clickOverviewWebPair = () => hOverview.collectNodes(hOverview.getTree(), (n) => n.type === 'button' && hOverview.textOf(n) === 'wizard.peer.pwaPairCode')[0].props.onClick()
+
+  // Hosted ticket 500 -> shows error; retry ok -> clears error
+  clickOverviewQr()
+  await hOverview.settle()
+  assert.equal(overviewErrors().length, 1, 'overview hosted ticket 500 must show inline error')
+
+  ticketMode = 'ok'
+  clickOverviewQr()
+  await hOverview.settle()
+  assert.equal(overviewErrors().length, 0, 'successful hosted ticket retry must clear error')
+
+  // Verify the hosted ticket QR modal actually opened with QR image and loginUrl, then close it
+  const ticketModal = () => hOverview.collectNodes(
+    hOverview.getTree(),
+    (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.peer.pwaTicketTitle',
+  )
+  assert.equal(ticketModal().length, 1, 'successful hosted ticket retry must open the QR modal')
+  const qrImgs = hOverview.collectNodes(ticketModal()[0], (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr')
+  assert.equal(qrImgs.length, 1, 'opened QR modal must render QR image')
+  assert.ok(String(qrImgs[0].props?.src).startsWith('data:image/png;base64,'))
+  assert.ok(hOverview.textOf(ticketModal()[0]).includes('https://d-net-A.example.test/lan-gate/hosted/redeem?ticket=tk1'))
+  const closeTicketBtn = hOverview.collectNodes(
+    ticketModal()[0],
+    (n) => n.type === 'button' && n.props?.['aria-label'] === 'wizard.card.close',
+  )[0]
+  assert.ok(closeTicketBtn, 'QR modal must have wizard.card.close button')
+  closeTicketBtn.props.onClick()
+  await hOverview.settle()
+  assert.equal(ticketModal().length, 0, 'clicking wizard.card.close must close the QR modal')
+
+  // Hosted web pair 500 -> shows error; network switch -> clears error
+  clickOverviewWebPair()
+  await hOverview.settle()
+  assert.equal(overviewErrors().length, 1, 'hosted web pair 500 must show inline error')
+
+  peerNet = 'net-B'
+  hOverview.collectNodes(hOverview.getTree(), (n) => n.type === 'button' && hOverview.textOf(n) === 'settings.client.statusRefresh')[0].props.onClick()
+  await hOverview.settle()
+  assert.equal(overviewErrors().length, 0, 'network switch must clear overview hosted error')
+  hOverview.dispose()
+
+  // Part 2: End-to-end GatewayWizard -> PeerOAuthPairing -> PeerSuccess inline hosted ticket failure, retry, and expiry
+  let inlineTicketMode = 'http-500'
+  let inlineTicketExpiresAt = Date.now() + 300_000
+  const gwInlineFetch = async (url) => {
+    const target = String(url)
+    if (target.endsWith('/client/peer/status')) {
+      return new Response(JSON.stringify({
+        configured: true,
+        nodeId: 'aa11bb22',
+        gatewayState: 'authorized',
+        networkId: 'net-A',
+        gatewayOrigin: 'https://self.example.test',
+        peers: [],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/wizard/status')) {
+      return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+    }
+    if (target.endsWith('/admin/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        gatewayReachable: true,
+        viaGateway: false,
+        gateway: {
+          devices: [],
+          hosted: {
+            enabled: true,
+            ready: true,
+            networkId: 'net-A',
+            routeId: 'route-A',
+            fqdn: 'd-neta.example.test',
+          },
+        },
+      }), { status: 200 })
+    }
+    if (target.endsWith('/admin/hosted-ticket')) {
+      if (inlineTicketMode === 'http-500') return new Response(JSON.stringify({ ok: false }), { status: 500 })
+      return new Response(JSON.stringify({
+        ok: true,
+        loginUrl: 'https://d-neta.example.test/lan-gate/hosted/redeem?ticket=inline1',
+        expiresAt: inlineTicketExpiresAt,
+        networkId: 'net-A',
+        routeId: 'route-A',
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+  }
+  const hGwInline = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: gwInlineFetch,
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hGwInline.settle()
+  hGwInline.collectNodes(hGwInline.getTree(), (n) => n.type === 'button' && hGwInline.textOf(n) === 'wizard.peer.rejoin')[0].props.onClick()
+  await hGwInline.settle()
+
+  const getOAuthProps = () => hGwInline.collectNodes(
+    hGwInline.getTree(),
+    (n) => typeof n.type === 'function' && n.props?.onMintHostedTicket !== undefined && n.props?.onNetworkContextChange !== undefined,
+  )[0]?.props
+
+  assert.ok(getOAuthProps(), 'expected PeerOAuthPairing rendered inside GatewayWizard modal')
+  getOAuthProps().onNetworkContextChange('net-A')
+  await hGwInline.settle()
+
+  const hPeerSuccess = createComponentHarness(t, {
+    entry: './client/wizard/PeerSuccess.js',
+    fetch: gwInlineFetch,
+    render: (mod) => {
+      const latest = getOAuthProps()
+      return mod.PeerSuccess({
+        t: (k) => k,
+        status: {
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: 'net-A',
+          gatewayOrigin: 'https://self.example.test',
+          peers: [],
+        },
+        backLabel: 'back',
+        onBack: () => {},
+        onDone: () => {},
+        hostedStatus: latest.hostedStatus,
+        hostedStatusNetworkId: latest.hostedStatusNetworkId,
+        hostedPresentation: latest.hostedPresentation,
+        hostedTicket: latest.hostedTicket,
+        hostedTicketBusy: latest.hostedTicketBusy,
+        hostedTicketFailed: latest.hostedTicketFailed,
+        onMintHostedTicket: latest.onMintHostedTicket,
+      })
+    },
+  })
+  await hPeerSuccess.settle()
+  await hGwInline.settle()
+  await hPeerSuccess.settle()
+
+  const inlineErrors = () => hPeerSuccess.collectNodes(
+    hPeerSuccess.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hPeerSuccess.textOf(n) === 'wizard.peer.actionFailed',
+  )
+  // Auto-mint returned 500 -> GatewayWizard sets inlineHostedTicketFailed -> PeerSuccess renders FormError
+  assert.equal(getOAuthProps().hostedTicketFailed, true, 'GatewayWizard must pass hostedTicketFailed=true to PeerOAuthPairing')
+  assert.equal(inlineErrors().length, 1, 'failed auto-mint must propagate inlineHostedTicketFailed to PeerSuccess')
+
+  // Retry succeeds -> error clears and QR image + loginUrl render
+  inlineTicketMode = 'ok'
+  const retryInlineBtn = hPeerSuccess.collectNodes(hPeerSuccess.getTree(), (n) => n.type === 'button' && hPeerSuccess.textOf(n) === 'wizard.peer.success.qrMintBtn')[0]
+  assert.ok(retryInlineBtn, 'expected manual QR mint retry button after failure')
+  retryInlineBtn.props.onClick()
+  await hGwInline.settle()
+  await hPeerSuccess.settle()
+  assert.equal(getOAuthProps().hostedTicketFailed, false)
+  assert.equal(inlineErrors().length, 0, 'successful inline retry must clear FormError')
+  assert.equal(hPeerSuccess.collectNodes(hPeerSuccess.getTree(), (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 1)
+  assert.ok(hPeerSuccess.textOf(hPeerSuccess.getTree()).includes('https://d-neta.example.test/lan-gate/hosted/redeem?ticket=inline1'))
+
+  // Expired ticket: refresh returns expired ticket -> QR disappears; subsequent failed refresh shows FormError again
+  inlineTicketExpiresAt = Date.now() - 1000
+  const refreshInlineBtn = hPeerSuccess.collectNodes(hPeerSuccess.getTree(), (n) => n.type === 'button' && hPeerSuccess.textOf(n) === 'wizard.peer.success.qrRefreshBtn')[0]
+  assert.ok(refreshInlineBtn, 'expected refresh QR button when ticket is active')
+  refreshInlineBtn.props.onClick()
+  await hGwInline.settle()
+  await hPeerSuccess.settle()
+  assert.equal(hPeerSuccess.collectNodes(hPeerSuccess.getTree(), (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 0, 'expired inline ticket must not render QR')
+
+  inlineTicketMode = 'http-500'
+  const mintAfterExpiryBtn = hPeerSuccess.collectNodes(hPeerSuccess.getTree(), (n) => n.type === 'button' && hPeerSuccess.textOf(n) === 'wizard.peer.success.qrMintBtn')[0]
+  assert.ok(mintAfterExpiryBtn, 'expected QR mint button after ticket expires')
+  mintAfterExpiryBtn.props.onClick()
+  await hGwInline.settle()
+  await hPeerSuccess.settle()
+  assert.equal(inlineErrors().length, 1, 'failed refresh after expiry must show FormError')
+
+  hPeerSuccess.dispose()
+  hGwInline.dispose()
+
+  // Part 3: Desktop pair failure in GatewayWizard verify step
+  let desktopPairMode = 'http-500'
+  const hDesktop = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          mode: 'lan',
+          gatewayActualPort: 3088,
+          lanAddress: '192.168.1.10',
+          publicUrl: 'http://192.168.1.10:3088',
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
+      }
+      if (target.endsWith('/admin/pair')) {
+        if (desktopPairMode === 'http-500') return new Response(JSON.stringify({ ok: false }), { status: 500 })
+        return new Response(JSON.stringify({ ok: true, code: '654321', expiresAt: Date.now() + 300_000 }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/verify')) {
+        return new Response(JSON.stringify({ ok: false, reason: 'gateway-unreachable' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'host' : field === 'publicUrl' ? 'http://192.168.1.10:3088' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'host' }, base: {}, user: { role: 'host' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'host', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hDesktop.settle()
+  // Open wizard directly to desktop pair verify step
+  const pairDesktopBtn = hDesktop.collectNodes(hDesktop.getTree(), (n) => n.type === 'button' && hDesktop.textOf(n) === 'wizard.overview.pairDesktop')[0]
+  assert.ok(pairDesktopBtn, 'expected Pair Desktop button on host overview')
+  pairDesktopBtn.props.onClick()
+  await hDesktop.settle()
+  const genDesktopBtn = hDesktop.collectNodes(hDesktop.getTree(), (n) => n.type === 'button' && hDesktop.textOf(n) === 'wizard.desktop.generate')[0]
+  assert.ok(genDesktopBtn, 'expected Generate desktop pair code button')
+  genDesktopBtn.props.onClick()
+  await hDesktop.settle()
+  const desktopErrors = () => hDesktop.collectNodes(
+    hDesktop.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hDesktop.textOf(n) === 'wizard.peer.actionFailed',
+  )
+  assert.equal(desktopErrors().length, 1, 'desktop pair 500 must show inline FormError')
+
+  desktopPairMode = 'ok'
+  genDesktopBtn.props.onClick()
+  await hDesktop.settle()
+  assert.equal(desktopErrors().length, 0, 'successful desktop pair retry must clear inline FormError')
+  hDesktop.dispose()
+
+  // Part 4: Legacy client unpair failure (clearDeviceToken false / throw) must show FormError and NOT jump to configure
+  let legacyClearMode = 'false'
+  const hLegacyClient = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/status')) {
+        return new Response(JSON.stringify({
+          state: 'offline',
+          serverUrl: 'https://host.example.test',
+          servers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: true } }),
+        savedRoleIsClient: () => true,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'client' : field === 'clientServerUrl' ? 'https://host.example.test' : undefined),
+        clearDeviceToken: async () => {
+          if (legacyClearMode === 'throw') throw new Error('clear failed')
+          return legacyClearMode === 'true'
+        },
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'client', deviceToken: 'tok-legacy' }, base: {}, user: { role: 'client', deviceToken: 'tok-legacy' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'client', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: true } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hLegacyClient.settle()
+  // Open wizard modal on client overview, then jump from configure to verify step
+  const addServerBtn = hLegacyClient.collectNodes(
+    hLegacyClient.getTree(),
+    (n) => n.type === 'button' && hLegacyClient.textOf(n) === 'wizard.overview.addServer',
+  )[0]
+  assert.ok(addServerBtn, 'expected Add Server button on client overview')
+  addServerBtn.props.onClick()
+  await hLegacyClient.settle()
+  const skipToStatusBtn = hLegacyClient.collectNodes(
+    hLegacyClient.getTree(),
+    (n) => n.type === 'button' && hLegacyClient.textOf(n) === 'wizard.client.skipToStatus',
+  )[0]
+  assert.ok(skipToStatusBtn, 'expected skipToStatus button on client configure step')
+  skipToStatusBtn.props.onClick()
+  await hLegacyClient.settle()
+  const legacyUnpairBtn = () => hLegacyClient.collectNodes(
+    hLegacyClient.getTree(),
+    (n) => n.type === 'button' && hLegacyClient.textOf(n) === 'settings.client.unpair',
+  )[0]
+  assert.ok(legacyUnpairBtn(), 'expected legacy unpair button on client verify step')
+
+  const legacyErrors = () => hLegacyClient.collectNodes(
+    hLegacyClient.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hLegacyClient.textOf(n) === 'wizard.peer.actionFailed',
+  )
+
+  // clearDeviceToken() returns false -> shows error and stays on verify step (button still rendered)
+  legacyUnpairBtn().props.onClick()
+  await hLegacyClient.settle()
+  assert.equal(legacyErrors().length, 1, 'clearDeviceToken() === false must show inline FormError in GatewayWizard')
+  assert.ok(legacyUnpairBtn(), 'failed legacy unpair must NOT jump away from verify step')
+
+  // clearDeviceToken() throws -> shows error and stays on verify step
+  legacyClearMode = 'throw'
+  legacyUnpairBtn().props.onClick()
+  await hLegacyClient.settle()
+  assert.equal(legacyErrors().length, 1, 'clearDeviceToken() throw must show inline FormError in GatewayWizard')
+  assert.ok(legacyUnpairBtn(), 'throwing legacy unpair must NOT jump away from verify step')
+
+  // clearDeviceToken() returns true -> clears error and advances to configure step
+  legacyClearMode = 'true'
+  legacyUnpairBtn().props.onClick()
+  await hLegacyClient.settle()
+  assert.equal(legacyErrors().length, 0, 'successful legacy unpair must clear inline FormError')
+  assert.equal(legacyUnpairBtn(), undefined, 'successful legacy unpair must advance to configure step')
+  hLegacyClient.dispose()
+})
+
+test('M1–M3 async race guards: stale responses never pollute reopened modals, switched networks, refreshed status, or switched roles', async (t) => {
+  const createDeferred = () => {
+    let resolve
+    let reject
+    const promise = new Promise((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  // --- M1a: GatewayWizard runDesktopPair pending -> close modal -> reopen -> old 500 must be ignored ---
+  let desktopPairDeferred = null
+  const hDesktopRace = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'lan', gatewayActualPort: 3088, lanAddress: '192.168.1.10', publicUrl: 'http://192.168.1.10:3088' }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
+      }
+      if (target.endsWith('/admin/pair')) {
+        desktopPairDeferred = createDeferred()
+        return await desktopPairDeferred.promise
+      }
+      if (target.endsWith('/wizard/verify')) {
+        return new Response(JSON.stringify({ ok: false, reason: 'gateway-unreachable' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'host' : field === 'publicUrl' ? 'http://192.168.1.10:3088' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'host' }, base: {}, user: { role: 'host' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'host', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hDesktopRace.settle()
+  const openDesktopWizard = async () => {
+    const btn = hDesktopRace.collectNodes(hDesktopRace.getTree(), (n) => n.type === 'button' && hDesktopRace.textOf(n) === 'wizard.overview.pairDesktop')[0]
+    assert.ok(btn)
+    btn.props.onClick()
+    await hDesktopRace.settle()
+  }
+  const closeMainModal = async (h) => {
+    const closeBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && n.props?.['aria-label'] === 'wizard.card.close')[0]
+    assert.ok(closeBtn, 'expected modal close button')
+    closeBtn.props.onClick()
+    await h.settle()
+  }
+  await openDesktopWizard()
+  hDesktopRace.collectNodes(hDesktopRace.getTree(), (n) => n.type === 'button' && hDesktopRace.textOf(n) === 'wizard.desktop.generate')[0].props.onClick()
+  await hDesktopRace.settle()
+  assert.ok(desktopPairDeferred, 'expected in-flight desktop pair request')
+  const staleDesktopPair = desktopPairDeferred
+  await closeMainModal(hDesktopRace)
+  await openDesktopWizard()
+  staleDesktopPair.resolve(new Response(JSON.stringify({ ok: false }), { status: 500 }))
+  await hDesktopRace.settle()
+  const reopenedDesktopErrors = hDesktopRace.collectNodes(
+    hDesktopRace.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hDesktopRace.textOf(n) === 'wizard.peer.actionFailed',
+  )
+  assert.equal(reopenedDesktopErrors.length, 0, 'stale runDesktopPair 500 must not pollute reopened modal')
+  const genBtnAfterReopen = hDesktopRace.collectNodes(hDesktopRace.getTree(), (n) => n.type === 'button' && hDesktopRace.textOf(n) === 'wizard.desktop.generate')[0]
+  assert.ok(genBtnAfterReopen && !genBtnAfterReopen.props.disabled, 'desktop pair button must not remain stuck busy after modal reopen')
+  hDesktopRace.dispose()
+
+  // --- M1b/c/d: GatewayWizard runClientUnpair pending -> close & reopen to verify -> stale false/true/loadClientStatus must not show error or jump to configure ---
+  let unpairDeferred = null
+  let holdNextClientStatus = false
+  let clientStatusDeferred = null
+  const hUnpairRace = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/status')) {
+        if (holdNextClientStatus) {
+          holdNextClientStatus = false
+          clientStatusDeferred = createDeferred()
+          return await clientStatusDeferred.promise
+        }
+        return new Response(JSON.stringify({ state: 'offline', serverUrl: 'https://host.example.test', servers: [] }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: true } }),
+        savedRoleIsClient: () => true,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'client' : field === 'clientServerUrl' ? 'https://host.example.test' : undefined),
+        clearDeviceToken: async () => {
+          unpairDeferred = createDeferred()
+          return await unpairDeferred.promise
+        },
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'client', deviceToken: 'tok-legacy' }, base: {}, user: { role: 'client', deviceToken: 'tok-legacy' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'client', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: true } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hUnpairRace.settle()
+  const openClientVerify = async () => {
+    hUnpairRace.collectNodes(hUnpairRace.getTree(), (n) => n.type === 'button' && hUnpairRace.textOf(n) === 'wizard.overview.addServer')[0].props.onClick()
+    await hUnpairRace.settle()
+    hUnpairRace.collectNodes(hUnpairRace.getTree(), (n) => n.type === 'button' && hUnpairRace.textOf(n) === 'wizard.client.skipToStatus')[0].props.onClick()
+    await hUnpairRace.settle()
+  }
+  const getWizardUnpairBtn = () => hUnpairRace.collectNodes(hUnpairRace.getTree(), (n) => n.type === 'button' && hUnpairRace.textOf(n) === 'settings.client.unpair')[0]
+  const getWizardUnpairErrors = () => hUnpairRace.collectNodes(
+    hUnpairRace.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hUnpairRace.textOf(n) === 'wizard.peer.actionFailed',
+  )
+
+  // M1b: stale false after close/reopen
+  await openClientVerify()
+  getWizardUnpairBtn().props.onClick()
+  await hUnpairRace.settle()
+  const staleUnpairFalse = unpairDeferred
+  await closeMainModal(hUnpairRace)
+  await openClientVerify()
+  staleUnpairFalse.resolve(false)
+  await hUnpairRace.settle()
+  assert.equal(getWizardUnpairErrors().length, 0, 'stale runClientUnpair false must not pollute reopened modal')
+  assert.ok(getWizardUnpairBtn(), 'reopened modal must stay on verify step')
+
+  // M1c: stale true after close/reopen must NOT force step back to configure
+  getWizardUnpairBtn().props.onClick()
+  await hUnpairRace.settle()
+  const staleUnpairTrue = unpairDeferred
+  await closeMainModal(hUnpairRace)
+  await openClientVerify()
+  staleUnpairTrue.resolve(true)
+  await hUnpairRace.settle()
+  assert.ok(getWizardUnpairBtn(), 'stale runClientUnpair true must NOT force reopened modal to configure step')
+
+  // M1d: clearDeviceToken resolves true while open, then modal closes/reopens while loadClientStatus is pending
+  holdNextClientStatus = true
+  getWizardUnpairBtn().props.onClick()
+  await hUnpairRace.settle()
+  unpairDeferred.resolve(true)
+  await hUnpairRace.settle()
+  assert.ok(clientStatusDeferred, 'expected pending loadClientStatus inside runClientUnpair')
+  const staleLoadStatus = clientStatusDeferred
+  await closeMainModal(hUnpairRace)
+  await openClientVerify()
+  staleLoadStatus.resolve(new Response(JSON.stringify({ state: 'offline', serverUrl: 'https://host.example.test', servers: [] }), { status: 200 }))
+  await hUnpairRace.settle()
+  assert.ok(getWizardUnpairBtn(), 'stale loadClientStatus after close/reopen must NOT force step back to configure')
+  hUnpairRace.dispose()
+
+  // --- M2: mintHostedWebPair cross-network 500 + old hostedTicket 500 after hostedWebPair succeeds ---
+  let m2Net = 'net-A'
+  let m2TicketDeferred = null
+  let m2PairDeferred = null
+  let m2PairMode = 'deferred'
+  const hM2 = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: m2Net,
+          gatewayOrigin: 'https://self.example.test',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              ready: true,
+              networkId: m2Net,
+              routeId: `route-${m2Net}`,
+              fqdn: `d-${m2Net}.example.test`,
+            },
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        m2TicketDeferred = createDeferred()
+        return await m2TicketDeferred.promise
+      }
+      if (target.endsWith('/admin/pair')) {
+        if (m2PairMode === 'ok') {
+          return new Response(JSON.stringify({ ok: true, code: '778899', expiresAt: Date.now() + 300_000 }), { status: 200 })
+        }
+        m2PairDeferred = createDeferred()
+        return await m2PairDeferred.promise
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hM2.settle()
+  const m2Errors = () => hM2.collectNodes(
+    hM2.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hM2.textOf(n) === 'wizard.peer.actionFailed',
+  )
+  // M2a: net-A starts mintHostedWebPair -> switches to net-B -> net-A resolves 500 -> net-B has 0 errors
+  hM2.collectNodes(hM2.getTree(), (n) => n.type === 'button' && hM2.textOf(n) === 'wizard.peer.pwaPairCode')[0].props.onClick()
+  await hM2.settle()
+  const stalePairNetA = m2PairDeferred
+  m2Net = 'net-B'
+  hM2.collectNodes(hM2.getTree(), (n) => n.type === 'button' && hM2.textOf(n) === 'settings.client.statusRefresh')[0].props.onClick()
+  await hM2.settle()
+  stalePairNetA.resolve(new Response(JSON.stringify({ ok: false }), { status: 500 }))
+  await hM2.settle()
+  assert.equal(m2Errors().length, 0, 'stale net-A mintHostedWebPair 500 must not pollute net-B')
+
+  // M2b: start QR ticket (pending) -> succeed web pair (778899) -> old QR resolves 500 -> pair code stays, 0 errors
+  m2PairMode = 'ok'
+  hM2.collectNodes(hM2.getTree(), (n) => n.type === 'button' && hM2.textOf(n) === 'wizard.peer.pwaDirectQr')[0].props.onClick()
+  await hM2.settle()
+  const staleQrReq = m2TicketDeferred
+  hM2.collectNodes(hM2.getTree(), (n) => n.type === 'button' && hM2.textOf(n) === 'wizard.peer.pwaPairCode')[0].props.onClick()
+  await hM2.settle()
+  assert.ok(hM2.textOf(hM2.getTree()).includes('778899'), 'expected web pair code 778899')
+  staleQrReq.resolve(new Response(JSON.stringify({ ok: false }), { status: 500 }))
+  await hM2.settle()
+  assert.ok(hM2.textOf(hM2.getTree()).includes('778899'), 'web pair code must remain visible')
+  assert.equal(m2Errors().length, 0, 'stale QR failure must not write into shared error area after web pair succeeded')
+  hM2.dispose()
+
+  // --- M3a/b/c: SettingsSection runReconnect (manual refresh & role switch) and runUnpair (external token clear) ---
+  let m3Role = 'client'
+  let m3HasToken = true
+  let m3ClientState = 'offline'
+  let m3ClientStatusCalls = 0
+  let m3ReconnectDeferred = null
+  let m3UnpairDeferred = null
+  const m3Listeners = new Set()
+  const m3Scope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: { role: m3Role, ...(m3HasToken ? { deviceToken: 'tok-m3' } : {}) },
+      base: {},
+      user: { role: m3Role, ...(m3HasToken ? { deviceToken: 'tok-m3' } : {}) },
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: (cb) => {
+      m3Listeners.add(cb)
+      return () => { m3Listeners.delete(cb) }
+    },
+    mutate: async () => true,
+  }
+  const emitM3Scope = () => {
+    for (const cb of m3Listeners) cb()
+  }
+  const m3Form = new ZenRemoteSettingsForm(m3Scope, () => m3HasToken)
+  m3Form.clearDeviceToken = async () => {
+    m3UnpairDeferred = createDeferred()
+    return await m3UnpairDeferred.promise
+  }
+  const m3Shares = { subscribe: () => () => {}, getSnapshot: () => ({ ready: true, role: m3Role, entries: [] }), unshare: async () => ({ ok: true }), unshareAll: async () => ({ ok: true }) }
+  const hM3Client = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    confirm: () => true,
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/status')) {
+        m3ClientStatusCalls += 1
+        return new Response(JSON.stringify({ state: m3ClientState, serverUrl: 'https://host.example.test', servers: [] }), { status: 200 })
+      }
+      if (target.endsWith('/client/reconnect')) {
+        m3ReconnectDeferred = createDeferred()
+        return await m3ReconnectDeferred.promise
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: false, viaGateway: false, config: { values: { role: m3Role }, sources: {} } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({ config: m3Form, shares: m3Shares, t: (k) => k, runtime: { status: 'ready', writable: true }, view: 'full' })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hM3Client.settle()
+  const m3ActionFails = () => hM3Client.collectNodes(
+    hM3Client.getTree(),
+    (n) => n.props?.className === 'zr-settings-hint' && n.props?.['data-invalid'] === 'true' && hM3Client.textOf(n) === 'settings.actionFail',
+  )
+  const m3ReconnectBtn = () => hM3Client.collectNodes(hM3Client.getTree(), (n) => hM3Client.textOf(n) === 'settings.client.reconnect' && n.props?.onClick)[0]
+  const m3RefreshBtn = () => hM3Client.collectNodes(hM3Client.getTree(), (n) => hM3Client.textOf(n) === 'settings.client.statusRefresh' && n.props?.onClick)[0]
+  const m3UnpairBtn = () => hM3Client.collectNodes(hM3Client.getTree(), (n) => hM3Client.textOf(n) === 'settings.client.unpair' && n.props?.onClick)[0]
+
+  // M3a: reconnect pending -> manual refresh shows connected -> old reconnect 409 ignored
+  m3ReconnectBtn().props.onClick()
+  await hM3Client.settle()
+  const staleReconnect1 = m3ReconnectDeferred
+  m3ClientState = 'online'
+  m3RefreshBtn().props.onClick()
+  await hM3Client.settle()
+  staleReconnect1.resolve(new Response(JSON.stringify({ ok: false }), { status: 409 }))
+  await hM3Client.settle()
+  assert.equal(m3ActionFails().length, 0, 'stale reconnect 409 after manual refresh must not show settings.actionFail')
+
+  // M3b: reconnect pending -> switch client -> host -> client -> old reconnect 500 ignored
+  m3ClientState = 'offline'
+  m3RefreshBtn().props.onClick()
+  await hM3Client.settle()
+  m3ReconnectBtn().props.onClick()
+  await hM3Client.settle()
+  const staleReconnect2 = m3ReconnectDeferred
+  m3Role = 'host'
+  emitM3Scope()
+  await hM3Client.settle()
+  m3Role = 'client'
+  emitM3Scope()
+  await hM3Client.settle()
+  staleReconnect2.resolve(new Response(JSON.stringify({ ok: false }), { status: 500 }))
+  await hM3Client.settle()
+  assert.equal(m3ActionFails().length, 0, 'stale reconnect 500 after role round-trip must not show settings.actionFail')
+
+  // M3c: unpair pending -> token cleared externally -> old clearDeviceToken returns false -> no residual error
+  m3UnpairBtn().props.onClick()
+  await hM3Client.settle()
+  const staleUnpair = m3UnpairDeferred
+  m3HasToken = false
+  emitM3Scope()
+  await hM3Client.settle()
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.tokenSet'), false, 'token badge and unpair row must disappear once token is cleared')
+  staleUnpair.resolve(false)
+  await hM3Client.settle()
+  assert.equal(m3ActionFails().length, 0, 'stale unpair false after token cleared must not leave settings.actionFail')
+
+  // M3-2 path 1: runUnpair pending -> manual refresh shows connected -> old runUnpair resolves false -> no settings.actionFail
+  m3HasToken = true
+  m3ClientState = 'offline'
+  emitM3Scope()
+  m3RefreshBtn().props.onClick()
+  await hM3Client.settle()
+  m3UnpairBtn().props.onClick()
+  await hM3Client.settle()
+  const staleUnpairAfterRefresh = m3UnpairDeferred
+  m3ClientState = 'online'
+  m3RefreshBtn().props.onClick()
+  await hM3Client.settle()
+  staleUnpairAfterRefresh.resolve(false)
+  await hM3Client.settle()
+  assert.equal(m3ActionFails().length, 0, 'stale unpair false after manual refresh must not show settings.actionFail')
+
+  // M3-1 + M3-2 path 2: runReconnect pending -> normal runUnpair publishes configured:false snapshot BEFORE resolving true -> unpairDone + loadClientStatus() run, and late reconnect 409 is ignored
+  m3HasToken = true
+  m3ClientState = 'offline'
+  emitM3Scope()
+  m3RefreshBtn().props.onClick()
+  await hM3Client.settle()
+  assert.ok(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.statusUnreachable'), 'precondition: offline client displays unreachable status')
+  m3ReconnectBtn().props.onClick()
+  await hM3Client.settle()
+  const staleReconnectBeforeUnpair = m3ReconnectDeferred
+
+  m3UnpairBtn().props.onClick()
+  await hM3Client.settle()
+  const realUnpairDeferred = m3UnpairDeferred
+  // Host config controller publishes configured:false snapshot BEFORE clearDeviceToken() resolves true
+  m3HasToken = false
+  m3ClientState = 'unpaired'
+  emitM3Scope()
+  await hM3Client.settle()
+  const statusCallsBeforeResolve = m3ClientStatusCalls
+  // Now resolve clearDeviceToken() -> true
+  realUnpairDeferred.resolve(true)
+  await hM3Client.settle()
+  assert.ok(m3ClientStatusCalls > statusCallsBeforeResolve, 'runUnpair must actively call loadClientStatus() after clearDeviceToken() resolves true')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.tokenSet'), false, 'token badge must disappear after unpair')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.unpairDone'), true, 'unpairDone must remain visible when configured:false snapshot precedes clearDeviceToken() true')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.statusUnpaired'), true, 'loadClientStatus() must run after unpair to transition status from unreachable to unpaired')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.statusUnreachable'), false, 'page must not remain stuck on unreachable after normal unpair')
+  // Late reconnect 409 arriving after unpair + token clear must be ignored
+  staleReconnectBeforeUnpair.resolve(new Response(JSON.stringify({ ok: false }), { status: 409 }))
+  await hM3Client.settle()
+  assert.equal(m3ActionFails().length, 0, 'late reconnect 409 after unpair/token clear must not show settings.actionFail')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.unpairDone'), true, 'unpairDone must still be visible after stale reconnect 409 is ignored')
+  hM3Client.dispose()
+
+  // --- M3-2a: real ZenRemoteSettingsForm.clearDeviceToken() + deferred scope.mutate() ---
+  // Manual refresh invalidates unpairSeqRef & resets unpairBusy, but form.saving must keep the unpair button disabled
+  // and guard runUnpair until the in-flight host mutate() releases directWrite()'s write lock, after which retry works.
+  let m3aHasToken = true
+  let m3aClientState = 'offline'
+  let m3aConfirmCalls = 0
+  let m3aMutateCalls = 0
+  let m3aMutateDeferred = null
+  const m3aListeners = new Set()
+  const m3aScope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: { role: 'client', ...(m3aHasToken ? { deviceToken: 'tok-m3a' } : {}) },
+      base: {},
+      user: { role: 'client', ...(m3aHasToken ? { deviceToken: 'tok-m3a' } : {}) },
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: (cb) => {
+      m3aListeners.add(cb)
+      return () => { m3aListeners.delete(cb) }
+    },
+    mutate: async () => {
+      m3aMutateCalls += 1
+      m3aMutateDeferred = createDeferred()
+      return await m3aMutateDeferred.promise
+    },
+  }
+  const emitM3aScope = () => {
+    for (const cb of m3aListeners) cb()
+  }
+  // Keep the real ZenRemoteSettingsForm.clearDeviceToken() -> directWrite() lock path intact.
+  const m3aForm = new ZenRemoteSettingsForm(m3aScope, () => m3aHasToken)
+  const m3aShares = { subscribe: () => () => {}, getSnapshot: () => ({ ready: true, role: 'client', entries: [] }), unshare: async () => ({ ok: true }), unshareAll: async () => ({ ok: true }) }
+  const hM3a = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    confirm: () => {
+      m3aConfirmCalls += 1
+      return true
+    },
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/status')) {
+        return new Response(JSON.stringify({ state: m3aClientState, serverUrl: 'https://host.example.test', servers: [] }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: false, viaGateway: false, config: { values: { role: 'client' }, sources: {} } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({ config: m3aForm, shares: m3aShares, t: (k) => k, runtime: { status: 'ready', writable: true }, view: 'full' })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hM3a.settle()
+  const m3aActionFails = () => hM3a.collectNodes(
+    hM3a.getTree(),
+    (n) => n.props?.className === 'zr-settings-hint' && n.props?.['data-invalid'] === 'true' && hM3a.textOf(n) === 'settings.actionFail',
+  )
+  const m3aRefreshBtn = () => hM3a.collectNodes(hM3a.getTree(), (n) => hM3a.textOf(n) === 'settings.client.statusRefresh' && n.props?.onClick)[0]
+  const m3aUnpairBtn = () => hM3a.collectNodes(
+    hM3a.getTree(),
+    (n) => (hM3a.textOf(n) === 'settings.client.unpair' || hM3a.textOf(n) === 'settings.client.unpairBusy') && n.props?.onClick,
+  )[0]
+
+  // 1) Start unpair: host scope.mutate() is now pending and form.saving === true.
+  m3aUnpairBtn().props.onClick()
+  await hM3a.settle()
+  assert.equal(m3aConfirmCalls, 1)
+  assert.equal(m3aMutateCalls, 1)
+  assert.equal(m3aForm.getSnapshot().saving, true, 'real directWrite() must hold form.saving while scope.mutate() is pending')
+  assert.equal(m3aUnpairBtn().props.disabled, true, 'unpair button must be disabled while unpair is in-flight')
+  const firstMutate = m3aMutateDeferred
+
+  // 2) Manual refresh resets unpairBusy and invalidates unpairSeqRef, but form.saving is still true.
+  m3aClientState = 'online'
+  m3aRefreshBtn().props.onClick()
+  await hM3a.settle()
+  assert.equal(m3aForm.getSnapshot().saving, true, 'manual refresh must not clear host write lock')
+  assert.equal(m3aUnpairBtn().props.disabled, true, 'unpair button must remain disabled after manual refresh while form.saving is true')
+  // Even a direct onClick invocation must be ignored by runUnpair without confirming or triggering settings.actionFail.
+  m3aUnpairBtn().props.onClick()
+  await hM3a.settle()
+  assert.equal(m3aConfirmCalls, 1, 'runUnpair must ignore clicks while form.saving is true')
+  assert.equal(m3aMutateCalls, 1, 'runUnpair must not re-enter clearDeviceToken() while directWrite() lock is held')
+  assert.equal(m3aActionFails().length, 0, 'manual refresh during in-flight mutate() must not allow duplicate confirm to trigger settings.actionFail')
+
+  // 3) First host mutate() finishes with failure -> stale unpair is ignored, write lock releases, and button re-enables for retry.
+  firstMutate.resolve(false)
+  await hM3a.settle()
+  assert.equal(m3aForm.getSnapshot().saving, false, 'form.saving must return to false once scope.mutate() settles')
+  assert.equal(m3aActionFails().length, 0, 'invalidated first unpair failure after manual refresh must not show settings.actionFail')
+  assert.equal(m3aUnpairBtn().props.disabled, false, 'unpair button must re-enable for retry once failed write settles')
+
+  // 4) Retry unpair succeeds with real controller ordering (configured:false snapshot before mutate resolves true).
+  m3aUnpairBtn().props.onClick()
+  await hM3a.settle()
+  assert.equal(m3aConfirmCalls, 2)
+  assert.equal(m3aMutateCalls, 2)
+  const retryMutate = m3aMutateDeferred
+  m3aHasToken = false
+  m3aClientState = 'unpaired'
+  emitM3aScope()
+  await hM3a.settle()
+  retryMutate.resolve(true)
+  await hM3a.settle()
+  assert.equal(m3aForm.getSnapshot().saving, false)
+  assert.equal(m3aActionFails().length, 0, 'successful retry after failed write must not show settings.actionFail')
+  assert.equal(hM3a.textOf(hM3a.getTree()).includes('settings.client.unpairDone'), true, 'successful retry must display unpairDone')
+  assert.equal(hM3a.textOf(hM3a.getTree()).includes('settings.client.statusUnpaired'), true, 'successful retry must refresh client status to unpaired')
+  hM3a.dispose()
+
+  // --- M3d: SettingsSection hosted ticket pending in peer -> switch to host with identical network/route/readyUrl -> old 500 ignored ---
+  let m3dRole = 'peer'
+  let m3dTicketDeferred = null
+  const m3dListeners = new Set()
+  const m3dScope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: { role: m3dRole },
+      base: {},
+      user: { role: m3dRole },
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: (cb) => {
+      m3dListeners.add(cb)
+      return () => { m3dListeners.delete(cb) }
+    },
+    mutate: async () => true,
+  }
+  const m3dForm = new ZenRemoteSettingsForm(m3dScope)
+  const m3dShares = { subscribe: () => () => {}, getSnapshot: () => ({ ready: true, role: m3dRole, entries: [] }), unshare: async () => ({ ok: true }), unshareAll: async () => ({ ok: true }) }
+  const hM3d = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: 'net-same',
+          gatewayOrigin: 'https://self.example.test',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              ready: true,
+              networkId: 'net-same',
+              routeId: 'route-same',
+              fqdn: 'd-same.example.test',
+            },
+          },
+          config: { values: { role: m3dRole }, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        m3dTicketDeferred = createDeferred()
+        return await m3dTicketDeferred.promise
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({ config: m3dForm, shares: m3dShares, t: (k) => k, runtime: { status: 'ready', writable: true }, view: 'full' })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hM3d.settle()
+  const m3dHostedCard = () => hM3d.collectNodes(hM3d.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-hosted-ready')[0]
+  hM3d.collectNodes(m3dHostedCard(), (n) => hM3d.textOf(n) === 'wizard.peer.pwaDirectQr' && n.props?.onClick)[0].props.onClick()
+  await hM3d.settle()
+  const stalePeerTicket = m3dTicketDeferred
+  m3dRole = 'host'
+  for (const cb of m3dListeners) cb()
+  await hM3d.settle()
+  stalePeerTicket.resolve(new Response(JSON.stringify({ ok: false }), { status: 500 }))
+  await hM3d.settle()
+  const hostHostedAlerts = hM3d.collectNodes(
+    m3dHostedCard(),
+    (n) => n.props?.className === 'zr-settings-hint' && n.props?.['data-invalid'] === 'true' && hM3d.textOf(n) === 'wizard.peer.actionFailed',
+  )
+  assert.equal(hostHostedAlerts.length, 0, 'stale peer hosted ticket 500 must not pollute host view even with same network/route/readyUrl')
+  hM3d.dispose()
 })

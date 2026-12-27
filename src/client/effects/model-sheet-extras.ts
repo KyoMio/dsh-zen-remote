@@ -23,13 +23,14 @@ const EXTRAS_SELECTOR = [
   '[data-slot="conversation.input.left"] > *:not([data-mobile-nav]):not([data-slot-item])',
   '[data-slot="conversation.input.left"] > [data-slot-item] > *:not([data-mobile-nav])',
   '[class$="_tools"] > *:not(button[class$="_add"]):not(input[type="file"]):not([class$="_modes"]):not([data-slot="conversation.input.left"]):not([data-mobile-nav])',
-  '[class$="_standardControls"] > *:not([data-slot="conversation.input.model"]):not([data-slot="conversation.input.right"]):not([data-mobile-nav])',
+  '[class$="_standardControls"] > *:not([data-slot="conversation.input.model"]):not([data-slot="conversation.input.right"]):not([class$="_model"]):not([class*="_model "]):not([data-mobile-nav])',
   '[class$="_trailing"] > *:not([class$="_standardControls"]):not([class$="_activity"]):not([class$="_activityExpanded"]):not([class$="_primary"]):not([data-mobile-nav])',
   '[class*="_trailing "] > *:not([class$="_standardControls"]):not([class$="_activity"]):not([class$="_activityExpanded"]):not([class$="_primary"]):not([data-mobile-nav])',
   '[class$="_row"] > *:not([class$="_tools"]):not([class$="_trailing"]):not([class*="_trailing "]):not([data-mobile-nav])',
 ].join(', ')
 
 const VISION_SELECTOR = '[data-vision-router-mode-toggle]'
+const OFFICIAL_SLOT_SELECTOR = '[data-slot="conversation.input.model"], [data-slot="conversation.input.right"]'
 
 /**
  * On the input.right CONTAINER while the effect manages any of its children,
@@ -141,8 +142,11 @@ export function installModelSheetExtras(ctx: ClientContext): void {
 
     const collect = (bar: Element, state: BarState): Element[] => {
       const controls = Array.from(bar.querySelectorAll(EXTRAS_SELECTOR))
+        .filter((el) => el.querySelector(OFFICIAL_SLOT_SELECTOR) === null)
       for (const { node } of state.parked) {
-        if (node.isConnected && !controls.includes(node)) controls.push(node)
+        if (node.isConnected && node.querySelector(OFFICIAL_SLOT_SELECTOR) === null && !controls.includes(node)) {
+          controls.push(node)
+        }
       }
       return controls
     }

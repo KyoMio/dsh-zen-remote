@@ -16,6 +16,10 @@
  * value all fall back to the defaults rather than throwing into an effect.
  */
 
+import { parseLocalPlugins, type LocalPluginInfo } from '../client-data/plugin-bridge.ts'
+import { parseCompatPolicyBundle, type CompatPolicyBundle } from '../compat-policy.ts'
+import { isPlainObject } from '../plain-object.ts'
+
 export const CLIENT_CONFIG_ROUTE = '/_dsh/mobile-nav/client-config'
 
 /**
@@ -48,6 +52,9 @@ export interface ClientConfig {
   turnFoldDesktop: boolean
   hideInactiveRemoteWorkspaces: boolean
   keyboard: KeyboardTuning
+  localDshVersion?: string
+  localPlugins?: readonly LocalPluginInfo[]
+  compatPolicy?: CompatPolicyBundle
 }
 
 function num(value: unknown, fallback: number): number {
@@ -58,6 +65,12 @@ export function parseClientConfig(body: unknown): ClientConfig {
   const row: Record<string, unknown> = typeof body === 'object' && body !== null
     ? body as Record<string, unknown>
     : {}
+  const rawDshVersion = typeof row['localDshVersion'] === 'string' ? row['localDshVersion'].trim() : ''
+  const localDshVersion = rawDshVersion !== '' ? rawDshVersion : undefined
+  const localPlugins = parseLocalPlugins(row['localPlugins'])
+  const compatPolicy = row['compatPolicy'] !== undefined && isPlainObject(row['compatPolicy'])
+    ? parseCompatPolicyBundle(row['compatPolicy'])
+    : undefined
   return {
     turnFoldDesktop: row['turnFoldDesktop'] === true,
     hideInactiveRemoteWorkspaces: row['hideInactiveRemoteWorkspaces'] !== false,
@@ -66,28 +79,76 @@ export function parseClientConfig(body: unknown): ClientConfig {
       liftMaxPx: num(row['keyboardLiftMaxPx'], KEYBOARD_DEFAULTS.liftMaxPx),
       safetyPadPx: num(row['keyboardSafetyPadPx'], KEYBOARD_DEFAULTS.safetyPadPx),
     },
+    ...(localDshVersion !== undefined ? { localDshVersion } : {}),
+    ...(localPlugins !== undefined ? { localPlugins } : {}),
+    ...(compatPolicy !== undefined ? { compatPolicy } : {}),
   }
 }
 
 export const CLIENT_CONFIG_CHANGED_EVENT = 'zr:client-config-changed'
 
 let cached: Promise<ClientConfig> | undefined
+let refreshing: Promise<ClientConfig | undefined> | undefined
+let refreshEpoch = 0
+let requestSeq = 0
+let latestAppliedSeq = 0
+let lastGood: ClientConfig | undefined
 
-function fetchClientConfig(): Promise<ClientConfig> {
+function fetchClientConfigRaw(): Promise<ClientConfig | undefined> {
   return fetch(CLIENT_CONFIG_ROUTE, { cache: 'no-store' })
     .then((res) => (res.ok ? res.json() as Promise<unknown> : undefined))
+    .then((body) => (body !== undefined ? parseClientConfig(body) : undefined))
     .catch(() => undefined)
-    .then(parseClientConfig)
 }
 
 /** The row config, fetched at most once per page load until invalidated. Never rejects. */
 export function clientConfig(): Promise<ClientConfig> {
-  cached ??= fetchClientConfig()
+  if (cached === undefined) {
+    const mySeq = ++requestSeq
+    const epoch = refreshEpoch
+    const pending = fetchClientConfigRaw().then((cfg) => {
+      if (cfg !== undefined) {
+        if (epoch === refreshEpoch && mySeq >= latestAppliedSeq) {
+          latestAppliedSeq = mySeq
+          lastGood = cfg
+          return cfg
+        }
+        return lastGood ?? cfg
+      }
+      if (mySeq < latestAppliedSeq && lastGood !== undefined) {
+        return lastGood
+      }
+      return parseClientConfig(undefined)
+    })
+    cached = pending
+  }
   return cached
 }
 
+export function refreshClientConfig(): Promise<ClientConfig | undefined> {
+  if (refreshing !== undefined) return refreshing
+  const mySeq = ++requestSeq
+  const epoch = refreshEpoch
+  const next = fetchClientConfigRaw().then((cfg) => {
+    if (cfg === undefined || epoch !== refreshEpoch || mySeq < latestAppliedSeq) {
+      return undefined
+    }
+    latestAppliedSeq = mySeq
+    lastGood = cfg
+    cached = Promise.resolve(cfg)
+    return cfg
+  }).finally(() => {
+    if (refreshing === next) refreshing = undefined
+  })
+  refreshing = next
+  return next
+}
+
 export function notifyClientConfigChanged(): void {
+  refreshEpoch += 1
+  requestSeq += 1
   cached = undefined
+  refreshing = undefined
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
     window.dispatchEvent(new CustomEvent(CLIENT_CONFIG_CHANGED_EVENT))
   }

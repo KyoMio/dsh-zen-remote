@@ -3,10 +3,40 @@
   var pwa = window.__DSH_PWA__
   if (!pwa || !pwa.hosted) return
   if (typeof window.RTCPeerConnection !== 'function') return
+  if (window.__DSH_DIRECT_CLIENT_STARTED__) return
+
+  function getIceUrlUtils() {
+    return (window && window.__DSH_ICE_URL_UTILS__) ||
+      (typeof globalThis !== 'undefined' && globalThis.__DSH_ICE_URL_UTILS__) ||
+      null
+  }
+
+  function isPreloadAuthLost() {
+    try {
+      return Boolean(window.__DSH_PWA__ && window.__DSH_PWA__.authLost === true)
+    } catch (e) {
+      return false
+    }
+  }
+
+  var booted = false
+
+  function bootDirectClient(iceUrlUtils) {
+    if (booted || window.__DSH_DIRECT_CLIENT_STARTED__ || isPreloadAuthLost()) return
+    booted = true
+    window.__DSH_DIRECT_CLIENT_STARTED__ = true
 
   var NativeFetch = window.fetch.bind(window)
   var NativeWebSocket = window.WebSocket
   var MAX_CHUNK_BYTES = 16384
+  var BINARY_PROTOCOL_VERSION = 2
+  var BIN_MAGIC_0 = 0x5a
+  var BIN_MAGIC_1 = 0x52
+  var BIN_FRAME_REQ_CHUNK = 0x01
+  var BIN_FRAME_RES_CHUNK = 0x02
+  var BIN_FRAME_WS_FRAME = 0x03
+  var BIN_FRAME_WS_FRAME_CHUNK = 0x04
+  var BIN_FLAG_WS_BINARY = 0x01
   var WS_CONNECTING = 0
   var WS_OPEN = 1
   var WS_CLOSING = 2
@@ -14,6 +44,8 @@
   var mode = 'road-b' // 'road-b' | 'direct'
   var pc = null
   var dc = null
+  var dcBinaryEnabled = false
+  var dcHelloSent = false
   var sessionId = null
   var pendingHttp = new Map() // id -> { resolve, reject, controller, writer }
   var pendingWs = new Map()   // id -> wrapper
@@ -59,6 +91,18 @@
   var dcDrainTimer = null
   var dcDrainWaiters = []
   var dcPumping = false
+  var sharedTextEncoder = null
+  var sharedTextDecoder = null
+
+  function getTextEncoder() {
+    if (!sharedTextEncoder) sharedTextEncoder = new TextEncoder()
+    return sharedTextEncoder
+  }
+
+  function getTextDecoder() {
+    if (!sharedTextDecoder) sharedTextDecoder = new TextDecoder()
+    return sharedTextDecoder
+  }
 
   function emptyCandidateCounts() {
     return { host: 0, srflx: 0, prflx: 0, relay: 0, other: 0 }
@@ -278,7 +322,11 @@
     })
   }
 
+  var B64_CHUNK = 0x2000
+
   function b64ToBytes(b64) {
+    if (!b64) return new Uint8Array(0)
+    if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(b64)
     var bin = atob(b64)
     var arr = new Uint8Array(bin.length)
     for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
@@ -286,9 +334,49 @@
   }
 
   function bytesToB64(bytes) {
+    var len = bytes ? bytes.length : 0
+    if (len === 0) return ''
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64()
     var s = ''
-    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i])
+    for (var i = 0; i < len; i += B64_CHUNK) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(len, i + B64_CHUNK)))
+    }
     return btoa(s)
+  }
+
+  function encodeBinaryDataFrame(type, flags, id, payload, seq, total) {
+    var idBytes = getTextEncoder().encode(String(id))
+    if (idBytes.length === 0 || idBytes.length > 255) return null
+    var isChunk = type === BIN_FRAME_WS_FRAME_CHUNK
+    var headerLen = 5 + idBytes.length + (isChunk ? 8 : 0)
+    var payloadLen = payload ? payload.byteLength : 0
+    var out = new Uint8Array(headerLen + payloadLen)
+    out[0] = BIN_MAGIC_0
+    out[1] = BIN_MAGIC_1
+    out[2] = type
+    out[3] = flags & 0xff
+    out[4] = idBytes.length
+    out.set(idBytes, 5)
+    var off = 5 + idBytes.length
+    if (isChunk) {
+      var s = seq >>> 0
+      var t = total >>> 0
+      out[off] = (s >>> 24) & 0xff
+      out[off + 1] = (s >>> 16) & 0xff
+      out[off + 2] = (s >>> 8) & 0xff
+      out[off + 3] = s & 0xff
+      out[off + 4] = (t >>> 24) & 0xff
+      out[off + 5] = (t >>> 16) & 0xff
+      out[off + 6] = (t >>> 8) & 0xff
+      out[off + 7] = t & 0xff
+      off += 8
+    }
+    if (payloadLen > 0) out.set(payload, off)
+    return out
+  }
+
+  function readUint32BE(bytes, off) {
+    return (((bytes[off] << 24) >>> 0) + (bytes[off + 1] << 16) + (bytes[off + 2] << 8) + bytes[off + 3]) >>> 0
   }
 
   function getDcBufferedAmount(channel) {
@@ -560,6 +648,8 @@
     var peer = pc
     dc = null
     pc = null
+    dcBinaryEnabled = false
+    dcHelloSent = false
     var httpList = []
     pendingHttp.forEach(function (entry) { httpList.push(entry) })
     pendingHttp.clear()
@@ -682,9 +772,90 @@
     }, HEARTBEAT_INTERVAL_MS)
   }
 
+  function handleResChunk(id, bytes) {
+    var hc = pendingHttp.get(id)
+    if (hc && hc.controller && bytes && bytes.byteLength > 0) {
+      hc.controller.enqueue(bytes)
+    }
+  }
+
+  function handleWsFrame(id, bytes, isBin) {
+    var ws = pendingWs.get(id)
+    if (ws) ws._messageFromBridge(bytes, isBin)
+  }
+
+  function handleWsFrameChunk(id, seq, total, chunkBytes, isBin) {
+    var ws = pendingWs.get(id)
+    if (!ws) return
+    var entry = ws._rxChunks
+    if (!entry) {
+      if (seq !== 0 || total <= 0 || total > 8192) {
+        fallbackToRoadB('ws-chunk-mismatch', true)
+        return
+      }
+      entry = { total: total, binary: isBin, parts: new Array(total), received: 0, bytes: 0 }
+      ws._rxChunks = entry
+    }
+    if (total !== entry.total || seq !== entry.received || seq < 0 || seq >= entry.total || entry.bytes + chunkBytes.byteLength > 64 * 1024 * 1024) {
+      ws._rxChunks = null
+      fallbackToRoadB('ws-chunk-mismatch', true)
+      return
+    }
+    entry.parts[seq] = chunkBytes
+    entry.received += 1
+    entry.bytes += chunkBytes.byteLength
+    if (entry.received === entry.total) {
+      ws._rxChunks = null
+      var full = new Uint8Array(entry.bytes)
+      var offset = 0
+      for (var ci = 0; ci < entry.parts.length; ci += 1) {
+        var part = entry.parts[ci]
+        full.set(part, offset)
+        offset += part.byteLength
+      }
+      ws._messageFromBridge(full, entry.binary)
+    }
+  }
+
+  function handleDcBinaryMessage(bytes) {
+    if (!dcBinaryEnabled) return
+    if (!bytes || bytes.byteLength < 6 || bytes[0] !== BIN_MAGIC_0 || bytes[1] !== BIN_MAGIC_1) return
+    var type = bytes[2]
+    var flags = bytes[3]
+    var idLen = bytes[4]
+    if (idLen === 0 || 5 + idLen > bytes.byteLength) return
+    var id = getTextDecoder().decode(bytes.subarray(5, 5 + idLen))
+    var off = 5 + idLen
+    if (type === BIN_FRAME_RES_CHUNK) {
+      handleResChunk(id, bytes.subarray(off))
+      return
+    }
+    if (type === BIN_FRAME_WS_FRAME) {
+      handleWsFrame(id, bytes.subarray(off), (flags & BIN_FLAG_WS_BINARY) !== 0)
+      return
+    }
+    if (type === BIN_FRAME_WS_FRAME_CHUNK) {
+      if (off + 8 > bytes.byteLength) return
+      var seq = readUint32BE(bytes, off)
+      var total = readUint32BE(bytes, off + 4)
+      handleWsFrameChunk(id, seq, total, bytes.subarray(off + 8), (flags & BIN_FLAG_WS_BINARY) !== 0)
+    }
+  }
+
   function onDcMessage(ev) {
-    var msg
-    try { msg = JSON.parse(ev.data) } catch (e) { return }
+    var raw = ev ? ev.data : null
+    var msg = null
+    var binBytes = null
+    if (typeof raw === 'string') {
+      try { msg = JSON.parse(raw) } catch (e) { return }
+      if (!msg || typeof msg !== 'object') return
+    } else if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === '[object ArrayBuffer]') {
+      binBytes = new Uint8Array(raw)
+    } else if (raw && ArrayBuffer.isView(raw)) {
+      binBytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    } else {
+      return
+    }
     var settledResumeProbe = false
     if (resumeProbeTimer) {
       clearTimeout(resumeProbeTimer)
@@ -692,6 +863,11 @@
       settledResumeProbe = true
     }
     lastPongAt = Date.now()
+    if (binBytes !== null) {
+      if (settledResumeProbe) reconcileIceAfterResume()
+      handleDcBinaryMessage(binBytes)
+      return
+    }
     var t = msg.t
     if (t === 'pong') {
       if (settledResumeProbe) reconcileIceAfterResume()
@@ -699,6 +875,23 @@
       return
     }
     if (settledResumeProbe) reconcileIceAfterResume()
+    if (t === 'hello') {
+      var canBin = msg.v === BINARY_PROTOCOL_VERSION && msg.binary === true
+      var ackSent = false
+      try {
+        if (dc && dc.readyState === 'open') {
+          dc.send(JSON.stringify({ t: 'helloAck', v: BINARY_PROTOCOL_VERSION, binary: canBin }))
+          ackSent = true
+        }
+      } catch (e) {}
+      dcBinaryEnabled = canBin && ackSent
+      return
+    }
+    if (t === 'helloAck') {
+      if (!dcHelloSent) return
+      dcBinaryEnabled = msg.v === BINARY_PROTOCOL_VERSION && msg.binary === true
+      return
+    }
     var id = msg.id
     if (t === 'res') {
       var h = pendingHttp.get(id)
@@ -723,9 +916,8 @@
       return
     }
     if (t === 'resChunk') {
-      var hc = pendingHttp.get(id)
-      if (hc && hc.controller && msg.dataB64) {
-        hc.controller.enqueue(b64ToBytes(msg.dataB64))
+      if (msg.dataB64) {
+        handleResChunk(id, b64ToBytes(msg.dataB64))
       }
       return
     }
@@ -745,39 +937,12 @@
     var ws = pendingWs.get(id)
     if (ws) {
       if (t === 'wsOpenAck') ws._openFromBridge()
-      else if (t === 'wsFrame') ws._messageFromBridge(msg.dataB64 ? b64ToBytes(msg.dataB64) : new Uint8Array(0), Boolean(msg.binary))
+      else if (t === 'wsFrame') handleWsFrame(id, msg.dataB64 ? b64ToBytes(msg.dataB64) : new Uint8Array(0), Boolean(msg.binary))
       else if (t === 'wsFrameChunk') {
         var seq = msg.seq | 0
         var total = msg.total | 0
         var chunkBytes = msg.dataB64 ? b64ToBytes(msg.dataB64) : new Uint8Array(0)
-        var entry = ws._rxChunks
-        if (!entry) {
-          if (seq !== 0 || total <= 0 || total > 8192) {
-            fallbackToRoadB('ws-chunk-mismatch', true)
-            return
-          }
-          entry = { total: total, binary: Boolean(msg.binary), parts: new Array(total), received: 0, bytes: 0 }
-          ws._rxChunks = entry
-        }
-        if (total !== entry.total || seq !== entry.received || seq < 0 || seq >= entry.total || entry.bytes + chunkBytes.length > 64 * 1024 * 1024) {
-          ws._rxChunks = null
-          fallbackToRoadB('ws-chunk-mismatch', true)
-          return
-        }
-        entry.parts[seq] = chunkBytes
-        entry.received += 1
-        entry.bytes += chunkBytes.length
-        if (entry.received === entry.total) {
-          ws._rxChunks = null
-          var full = new Uint8Array(entry.bytes)
-          var offset = 0
-          for (var ci = 0; ci < entry.parts.length; ci += 1) {
-            var part = entry.parts[ci]
-            full.set(part, offset)
-            offset += part.length
-          }
-          ws._messageFromBridge(full, entry.binary)
-        }
+        handleWsFrameChunk(id, seq, total, chunkBytes, Boolean(msg.binary))
       } else if (t === 'wsClose') {
         pendingWs.delete(id)
         ws._rxChunks = null
@@ -789,112 +954,12 @@
     }
   }
 
-  var MAX_ICE_SERVERS = 16
-  var MAX_ICE_URLS_PER_SERVER = 8
-  var ICE_URL_RE = /^(stun|stuns|turn|turns):([^\s]+)$/i
-  var ICE_HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
-
-  function validIceHost(host) {
-    if (host.charAt(0) === '[' || host.charAt(host.length - 1) === ']') {
-      if (host.charAt(0) !== '[' || host.charAt(host.length - 1) !== ']') return false
-      var inner = host.slice(1, -1)
-      if (inner.indexOf('%') >= 0) return false
-      try { new URL('http://[' + inner + ']/'); return true } catch (e) { return false }
-    }
-    if (host.indexOf(':') >= 0) return false
-    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-      return host.split('.').every(function (part) { return Number(part) >= 0 && Number(part) <= 255 && String(Number(part)) === part })
-    }
-    if (host.length === 0 || host.length > 253 || /^[0-9.]+$/.test(host)) return false
-    return host.split('.').every(function (label) { return ICE_HOST_LABEL_RE.test(label) })
-  }
-
-  function parseIceUrl(raw) {
-    if (typeof raw !== 'string') return null
-    var value = raw.trim()
-    if (value === '' || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) return null
-    var match = ICE_URL_RE.exec(value)
-    if (!match) return null
-    var scheme = match[1].toLowerCase()
-    var rest = match[2]
-    var queryAt = rest.indexOf('?')
-    var authority = queryAt >= 0 ? rest.slice(0, queryAt) : rest
-    var query = queryAt >= 0 ? rest.slice(queryAt + 1) : ''
-    if (authority.indexOf('/') >= 0 || authority.indexOf('#') >= 0 || authority.indexOf('@') >= 0) return null
-    if (query !== '') {
-      if (scheme === 'stun' || scheme === 'stuns') return null
-      if (!/^transport=(udp|tcp)$/.test(query)) return null
-    }
-    var host
-    var portText = null
-    if (authority.charAt(0) === '[') {
-      var close = authority.indexOf(']')
-      if (close < 0) return null
-      host = authority.slice(0, close + 1)
-      var after = authority.slice(close + 1)
-      if (after !== '') {
-        if (after.charAt(0) !== ':') return null
-        portText = after.slice(1)
-      }
-    } else {
-      var colon = authority.indexOf(':')
-      if (colon >= 0) {
-        if (authority.lastIndexOf(':') !== colon) return null
-        host = authority.slice(0, colon)
-        portText = authority.slice(colon + 1)
-      } else {
-        host = authority
-      }
-    }
-    if (!validIceHost(host)) return null
-    var port = (scheme === 'stuns' || scheme === 'turns') ? 5349 : 3478
-    if (portText !== null) {
-      if (!/^[1-9]\d{0,4}$/.test(portText)) return null
-      port = Number(portText)
-      if (port < 1 || port > 65535) return null
-    }
-    return { scheme: scheme, host: host, port: port }
-  }
-
   function sanitizeIceServers(raw) {
-    if (!Array.isArray(raw)) return []
-    var out = []
-    for (var i = 0; i < raw.length && out.length < MAX_ICE_SERVERS; i++) {
-      var item = raw[i]
-      if (!item || typeof item !== 'object') continue
-      var rawUrls = typeof item.urls === 'string' ? [item.urls] : (Array.isArray(item.urls) ? item.urls : [])
-      if (rawUrls.length === 0 || rawUrls.length > MAX_ICE_URLS_PER_SERVER) continue
-      var urls = []
-      var valid = true
-      var hasTurn = false
-      for (var j = 0; j < rawUrls.length; j++) {
-        var parsed = parseIceUrl(rawUrls[j])
-        if (!parsed) { valid = false; break }
-        if (parsed.scheme === 'turn' || parsed.scheme === 'turns') hasTurn = true
-        urls.push(String(rawUrls[j]).trim())
-      }
-      if (!valid) continue
-      var username = typeof item.username === 'string' && item.username !== '' ? item.username : undefined
-      var credential = typeof item.credential === 'string' && item.credential !== '' ? item.credential : undefined
-      if (hasTurn && (username === undefined || credential === undefined)) continue
-      var entry = { urls: typeof item.urls === 'string' ? urls[0] : urls }
-      if (hasTurn && username !== undefined) entry.username = username
-      if (hasTurn && credential !== undefined) entry.credential = credential
-      out.push(entry)
-    }
-    return out
+    return iceUrlUtils.normalizeIceServerList(raw)
   }
 
   function sanitizeStunList(raw) {
-    if (!Array.isArray(raw)) return []
-    var out = []
-    for (var i = 0; i < raw.length && out.length < 8; i++) {
-      var parsed = parseIceUrl(raw[i])
-      if (!parsed || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) continue
-      var value = String(raw[i]).trim()
-      if (out.indexOf(value) < 0) out.push(value)
-    }
-    return out
+    return iceUrlUtils.normalizeStunServerList(raw)
   }
 
   function stunListToIceServers(stuns) {
@@ -902,17 +967,7 @@
   }
 
   function hasTurnIceServer(servers) {
-    if (!Array.isArray(servers)) return false
-    for (var i = 0; i < servers.length; i++) {
-      var item = servers[i]
-      if (!item || typeof item !== 'object') continue
-      var urls = typeof item.urls === 'string' ? [item.urls] : (Array.isArray(item.urls) ? item.urls : [])
-      for (var j = 0; j < urls.length; j++) {
-        var parsed = parseIceUrl(urls[j])
-        if (parsed && (parsed.scheme === 'turn' || parsed.scheme === 'turns')) return true
-      }
-    }
-    return false
+    return iceUrlUtils.hasTurnIceServer(servers)
   }
 
   function loadIceConfig(token, callback) {
@@ -1063,6 +1118,7 @@
     try {
       peer = new RTCPeerConnection({ iceServers: iceServers, iceTransportPolicy: iceTransportPolicy })
       channel = peer.createDataChannel('dsh-direct')
+      channel.binaryType = 'arraybuffer'
     } catch (e) {
       try { if (peer) peer.close() } catch (e2) {}
       connecting = false
@@ -1071,6 +1127,8 @@
     }
     pc = peer
     dc = channel
+    dcBinaryEnabled = false
+    dcHelloSent = false
     clearDcOutbound('channel-replaced')
     try { channel.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD } catch (e) {}
 
@@ -1373,7 +1431,7 @@
     }
     if (init && init.body != null) {
       if (typeof init.body === 'string') {
-        bodyPromise = Promise.resolve(new TextEncoder().encode(init.body))
+        bodyPromise = Promise.resolve(getTextEncoder().encode(init.body))
       } else if (init.body instanceof Uint8Array) {
         var copiedUint8 = init.body.slice()
         fallbackInit = Object.assign({}, init, { body: copiedUint8 })
@@ -1510,7 +1568,8 @@
                 return
               }
               var slice = bodyBytes.subarray(off, Math.min(bodyBytes.length, off + MAX_CHUNK_BYTES))
-              if (!sendHttpPayload(JSON.stringify({ t: 'reqChunk', id: id, dataB64: bytesToB64(slice) }), false)) {
+              var reqChunkWire = dcBinaryEnabled ? encodeBinaryDataFrame(BIN_FRAME_REQ_CHUNK, 0, id, slice) : null
+              if (!sendHttpPayload(reqChunkWire || JSON.stringify({ t: 'reqChunk', id: id, dataB64: bytesToB64(slice) }), false)) {
                 return
               }
               off += MAX_CHUNK_BYTES
@@ -1618,16 +1677,23 @@
         var isBin = typeof data !== 'string'
         var bytes = isBin
           ? (data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
-          : new TextEncoder().encode(String(data))
+          : getTextEncoder().encode(String(data))
         var frames = []
         var totalWireBytes = 0
+        var binFlags = isBin ? BIN_FLAG_WS_BINARY : 0
         if (bytes.length <= MAX_CHUNK_BYTES) {
-          var singlePayload = JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin })
+          var singlePayload = dcBinaryEnabled
+            ? encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, binFlags, id, bytes)
+            : null
+          if (!singlePayload) {
+            singlePayload = JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin })
+          }
           var singleBytes = bytes.length
-          totalWireBytes = singlePayload.length
+          var singleWireBytes = typeof singlePayload === 'string' ? singlePayload.length : singlePayload.byteLength
+          totalWireBytes = singleWireBytes
           frames.push({
             payload: singlePayload,
-            bytes: singlePayload.length,
+            bytes: singleWireBytes,
             errReason: 'ws-send-err',
             isCancelled: isWsCancelled,
             onSent: function () {
@@ -1643,12 +1709,18 @@
           var total = Math.ceil(bytes.length / MAX_CHUNK_BYTES)
           for (var seq = 0, off = 0; off < bytes.length; seq += 1, off += MAX_CHUNK_BYTES) {
             var slice = bytes.subarray(off, Math.min(bytes.length, off + MAX_CHUNK_BYTES))
-            var chunkPayload = JSON.stringify({ t: 'wsFrameChunk', id: id, seq: seq, total: total, binary: isBin, dataB64: bytesToB64(slice) })
+            var chunkPayload = dcBinaryEnabled
+              ? encodeBinaryDataFrame(BIN_FRAME_WS_FRAME_CHUNK, binFlags, id, slice, seq, total)
+              : null
+            if (!chunkPayload) {
+              chunkPayload = JSON.stringify({ t: 'wsFrameChunk', id: id, seq: seq, total: total, binary: isBin, dataB64: bytesToB64(slice) })
+            }
             var chunkLen = slice.length
-            totalWireBytes += chunkPayload.length
+            var chunkWireBytes = typeof chunkPayload === 'string' ? chunkPayload.length : chunkPayload.byteLength
+            totalWireBytes += chunkWireBytes
             frames.push({
               payload: chunkPayload,
-              bytes: chunkPayload.length,
+              bytes: chunkWireBytes,
               errReason: 'ws-send-err',
               isCancelled: isWsCancelled,
               onSent: (function (len) {
@@ -1729,8 +1801,10 @@
       },
       _messageFromBridge: function (bytes, isBin) {
         var data = isBin
-          ? (wsObj.binaryType === 'blob' && typeof Blob === 'function' ? new Blob([bytes]) : bytes.slice().buffer)
-          : new TextDecoder().decode(bytes)
+          ? (wsObj.binaryType === 'blob' && typeof Blob === 'function'
+            ? new Blob([bytes])
+            : (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer))
+          : getTextDecoder().decode(bytes)
         dispatchWs('message', 'onmessage', { type: 'message', data: data })
       },
       _closeFromBridge: function (code, reason) {
@@ -1905,4 +1979,101 @@
   if (!isAuthLost()) {
     connectDirect()
   }
+  }
+
+  var initialUtils = getIceUrlUtils()
+  if (initialUtils) {
+    bootDirectClient(initialUtils)
+    return
+  }
+
+  if (isPreloadAuthLost()) return
+  if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function' || typeof document.head.appendChild !== 'function') {
+    return
+  }
+
+  var UTILS_RETRY_DELAYS = [1000, 3000, 8000]
+  var preloadStopped = false
+  var utilsInFlight = false
+  var utilsRetryTimer = null
+  var utilsRetries = 0
+
+  function clearUtilsRetryTimer() {
+    if (utilsRetryTimer) {
+      if (typeof clearTimeout === 'function') clearTimeout(utilsRetryTimer)
+      utilsRetryTimer = null
+    }
+  }
+
+  function cleanupPreloadListeners() {
+    clearUtilsRetryTimer()
+    if (typeof window.removeEventListener === 'function') {
+      window.removeEventListener('dsh-pwa:auth-lost', onPreloadAuthLost)
+      window.removeEventListener('online', onPreloadOnline)
+    }
+  }
+
+  function onPreloadAuthLost() {
+    preloadStopped = true
+    cleanupPreloadListeners()
+  }
+
+  function onPreloadOnline() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight) return
+    clearUtilsRetryTimer()
+    utilsRetries = 0
+    loadIceUrlUtilsScript()
+  }
+
+  function scheduleUtilsRetry() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight || utilsRetryTimer) return
+    if (utilsRetries >= UTILS_RETRY_DELAYS.length) return
+    if (typeof setTimeout !== 'function') return
+    var delay = UTILS_RETRY_DELAYS[utilsRetries]
+    utilsRetries += 1
+    utilsRetryTimer = setTimeout(function () {
+      utilsRetryTimer = null
+      loadIceUrlUtilsScript()
+    }, delay)
+  }
+
+  function loadIceUrlUtilsScript() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight) return
+    var existing = getIceUrlUtils()
+    if (existing) {
+      cleanupPreloadListeners()
+      bootDirectClient(existing)
+      return
+    }
+    utilsInFlight = true
+    var u = document.createElement('script')
+    u.src = '/pwa/ice-url-utils.js'
+    u.async = false
+    u.onload = function () {
+      utilsInFlight = false
+      if (preloadStopped || booted || isPreloadAuthLost()) return
+      var loaded = getIceUrlUtils()
+      if (loaded) {
+        cleanupPreloadListeners()
+        bootDirectClient(loaded)
+      } else {
+        scheduleUtilsRetry()
+      }
+    }
+    u.onerror = function () {
+      utilsInFlight = false
+      if (u.parentNode && typeof u.parentNode.removeChild === 'function') {
+        try { u.parentNode.removeChild(u) } catch (e) {}
+      }
+      scheduleUtilsRetry()
+    }
+    document.head.appendChild(u)
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('dsh-pwa:auth-lost', onPreloadAuthLost)
+    window.addEventListener('online', onPreloadOnline)
+  }
+
+  loadIceUrlUtilsScript()
 })()

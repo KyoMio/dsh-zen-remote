@@ -627,7 +627,7 @@ test('.css.ts / *-css.ts 模板字面量内 CSS 注释纳入全部规则且行�
   assert.equal(interpNoise[0].line, 4)
 })
 
-test('MF-06：跨 ${...} 插值保持 CSS 引号状态，真实 compat.css.ts 第 1024 行注入必命中', async () => {
+test('MF-06：跨 ${...} 插值保持 CSS 引号状态，真实 compat.css.ts 跨引号插值后注释注入必命中', async () => {
   const { scanSource } = await loadScanner()
   const quotedInterp = [
     'export const CSS = `',
@@ -657,9 +657,12 @@ test('MF-06：跨 ${...} 插值保持 CSS 引号状态，真实 compat.css.ts �
 
   const compatPath = join(__dirname, '..', 'src', 'client', 'styles', 'compat.css.ts')
   const compatLines = readFileSync(compatPath, 'utf8').split('\n')
-  assert.ok(compatLines[1023].includes('/*'), 'compat.css.ts 第 1024 行应是可注入的 CSS 注释')
+  const interpIdx = compatLines.findIndex((line) => line.includes('"${UPLOAD_DIR}/"'))
+  assert.ok(interpIdx >= 0, 'compat.css.ts 应包含跨引号 ${UPLOAD_DIR} 插值')
+  const commentIdx = compatLines.findIndex((line, i) => i > interpIdx && line.includes('/*'))
+  assert.ok(commentIdx > interpIdx, 'compat.css.ts 插值后应有可注入的 CSS 注释')
   const injected = [...compatLines]
-  injected[1023] = injected[1023].replace('/*', '/* Must-Fix #12 ')
+  injected[commentIdx] = injected[commentIdx].replace('/*', '/* Must-Fix #12 ')
   const compatHits = scanSource(
     'src/client/styles/compat.css.ts',
     injected.join('\n'),
@@ -667,7 +670,7 @@ test('MF-06：跨 ${...} 插值保持 CSS 引号状态，真实 compat.css.ts �
   )
   assert.equal(compatHits.length, 1)
   assert.equal(compatHits[0].rule, 'review-process-noise')
-  assert.equal(compatHits[0].line, 1024)
+  assert.equal(compatHits[0].line, commentIdx + 1)
 
   const urlInterp = [
     'export const CSS = `',

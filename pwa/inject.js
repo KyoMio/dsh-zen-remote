@@ -46,8 +46,9 @@
       paused: '托管接入已暂停，请检查电脑端状态',
       authLost: '配对已失效，请重新配对',
       pair: '重新配对',
-      updateAvailable: '发现新版本',
+      updateAvailable: 'PWA应用可更新',
       refresh: '刷新',
+      later: '稍后',
       retry: '重试',
       retrying: '正在重试…',
       stillUnreachable: '仍无法连接，请检查网络后重试'
@@ -80,8 +81,9 @@
       paused: 'Hosted access is paused. Check your computer.',
       authLost: 'Your pairing has expired. Pair this device again.',
       pair: 'Pair again',
-      updateAvailable: 'Update available',
+      updateAvailable: 'PWA update available',
       refresh: 'Refresh',
+      later: 'Later',
       retry: 'Retry',
       retrying: 'Retrying…',
       stillUnreachable: 'Still unable to connect. Check your network and try again.'
@@ -304,6 +306,8 @@
           cancelShellWarmReady()
           stopBootGuard()
           pendingShellUpdate = false
+          pendingShellVersionKey = null
+          dismissedShellVersionKey = null
           hideUpdateBanner()
           stopPendingShellWatcher()
           showBoot('issue', T.authLost)
@@ -1354,6 +1358,8 @@
   }
 
   var pendingShellUpdate = false
+  var pendingShellVersionKey = null
+  var dismissedShellVersionKey = null
   var updateBanner = null
   var pendingShellWatcher = false
   var pendingShellObserver = null
@@ -1361,12 +1367,16 @@
   var pendingShellVisibilityListener = null
   var pendingShellPopstateListener = null
   var UPDATE_BANNER_CSS =
-    '#dsh-zen-update-banner{position:fixed;top:max(8px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
-    '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
-    '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}}' +
-    'body[data-ds-dark-theme] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}body[data-ds-dark-theme] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
-    'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}' +
-    'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
+    '#dsh-zen-update-banner{position:fixed;top:max(80px,calc(env(safe-area-inset-top) + 80px));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
+    '#dsh-zen-update-banner[data-avoid-conn="1"],body:has([data-mobile-nav="session-conn-banner"]:not([aria-hidden="true"])) #dsh-zen-update-banner{top:max(130px,calc(env(safe-area-inset-top) + 130px))}' +
+    '#dsh-zen-update-banner span{min-width:0;flex:1 1 auto}' +
+    '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;flex-shrink:0;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
+    '#dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318;font-weight:500}' +
+    '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}#dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}}' +
+    'body[data-ds-dark-theme] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}body[data-ds-dark-theme] #dsh-zen-update-banner button{background:#8299ff;color:#151517}body[data-ds-dark-theme] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}' +
+    'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}html[data-ds-theme-source="light"] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318}' +
+    'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}' +
+    '@media (min-width:768px) and (max-width:1023px){#dsh-zen-update-banner{left:max(58px,calc(env(safe-area-inset-left) + 58px));right:max(16px,env(safe-area-inset-right));max-width:520px;margin-left:auto}}' +
     '@media (min-width:1024px){#dsh-zen-update-banner{display:none!important}}'
   var NOTIF_BELL_SVG =
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -1442,6 +1452,27 @@
     return true
   }
 
+  function shellUpdateVersionKey(detail) {
+    if (!detail || typeof detail !== 'object') return '__anonymous__'
+    var assets = typeof detail.assets === 'string' ? detail.assets : ''
+    var bootSig = typeof detail.bootSig === 'string' ? detail.bootSig : ''
+    var entry = typeof detail.entry === 'string' ? normalizeVersionEntry(detail.entry) : ''
+    var etag = typeof detail.etag === 'string' ? detail.etag : ''
+    if (!assets && !bootSig && !entry && !etag) return '__anonymous__'
+    return JSON.stringify([assets, bootSig, entry, etag])
+  }
+
+  function hasVisibleSessionConnBanner() {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false
+    var conn = document.querySelector('[data-mobile-nav="session-conn-banner"]')
+    return Boolean(conn && (typeof conn.getAttribute !== 'function' || conn.getAttribute('aria-hidden') !== 'true'))
+  }
+
+  function syncUpdateBannerLayout() {
+    if (!updateBanner || !updateBanner.parentNode) return
+    setOrRemoveBootAttr(updateBanner, 'data-avoid-conn', hasVisibleSessionConnBanner() ? '1' : '')
+  }
+
   function hideUpdateBanner() {
     if (updateBanner && updateBanner.parentNode) updateBanner.remove()
     updateBanner = null
@@ -1449,10 +1480,14 @@
 
   function showUpdateBanner() {
     if (!isNonDesktop || isDesktopWidth() || authLost) return
-    if (updateBanner && updateBanner.parentNode) return
+    if (updateBanner && updateBanner.parentNode) {
+      syncUpdateBannerLayout()
+      return
+    }
     var existing = typeof document.getElementById === 'function' ? document.getElementById('dsh-zen-update-banner') : null
     if (existing) {
       updateBanner = existing
+      syncUpdateBannerLayout()
       return
     }
     if (!document.body || typeof document.createElement !== 'function') return
@@ -1476,15 +1511,29 @@
       button.addEventListener('click', function () {
         if (reloadOnce()) {
           pendingShellUpdate = false
+          pendingShellVersionKey = null
+          dismissedShellVersionKey = null
           hideUpdateBanner()
           stopPendingShellWatcher()
         }
       })
     }
+    var dismissButton = document.createElement('button')
+    dismissButton.type = 'button'
+    dismissButton.setAttribute('data-act', 'dismiss')
+    dismissButton.textContent = T.later
+    if (typeof dismissButton.addEventListener === 'function') {
+      dismissButton.addEventListener('click', function () {
+        dismissedShellVersionKey = pendingShellVersionKey || '__anonymous__'
+        hideUpdateBanner()
+      })
+    }
     el.appendChild(label)
     el.appendChild(button)
+    el.appendChild(dismissButton)
     document.body.appendChild(el)
     updateBanner = el
+    syncUpdateBannerLayout()
   }
 
   function stopPendingShellWatcher() {
@@ -1513,9 +1562,12 @@
 
   function maybeReloadPendingShell() {
     if (!pendingShellUpdate || authLost || retryStarted || isRetryNavigation()) return
+    syncUpdateBannerLayout()
     if (isDesktopWidth() || !isIdleOnHome()) return
     if (reloadOnce()) {
       pendingShellUpdate = false
+      pendingShellVersionKey = null
+      dismissedShellVersionKey = null
       hideUpdateBanner()
       stopPendingShellWatcher()
     }
@@ -1566,13 +1618,22 @@
     } else if (isIdleOnHome()) {
       if (reloadOnce()) {
         pendingShellUpdate = false
+        pendingShellVersionKey = null
+        dismissedShellVersionKey = null
         hideUpdateBanner()
         stopPendingShellWatcher()
         return
       }
     }
+    var versionKey = shellUpdateVersionKey(detail)
     pendingShellUpdate = true
-    showUpdateBanner()
+    pendingShellVersionKey = versionKey
+    if (dismissedShellVersionKey !== null && dismissedShellVersionKey !== versionKey) {
+      dismissedShellVersionKey = null
+    }
+    if (dismissedShellVersionKey !== versionKey) {
+      showUpdateBanner()
+    }
     startPendingShellWatcher()
   }
 
@@ -1726,10 +1787,99 @@
     document.head.appendChild(g)
   }
   if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted) {
-    var d = document.createElement('script')
-    d.src = '/pwa/direct-client.js'
-    d.async = true
-    document.head.appendChild(d)
+    var DIRECT_SCRIPT_RETRY_DELAYS = [1000, 3000, 8000]
+    var directLoaderStopped = false
+    var directScriptInFlight = false
+    var directScriptRetryTimer = null
+    var directScriptRetries = 0
+    var directClientLoaded = false
+
+    function clearDirectScriptRetryTimer() {
+      if (directScriptRetryTimer) {
+        if (typeof clearTimeout === 'function') clearTimeout(directScriptRetryTimer)
+        directScriptRetryTimer = null
+      }
+    }
+
+    function stopDirectScriptLoader() {
+      directLoaderStopped = true
+      clearDirectScriptRetryTimer()
+    }
+
+    function scheduleDirectScriptRetry() {
+      if (directLoaderStopped || isAuthLost() || directClientLoaded || directScriptInFlight || directScriptRetryTimer) return
+      if (directScriptRetries >= DIRECT_SCRIPT_RETRY_DELAYS.length) return
+      if (typeof setTimeout !== 'function') return
+      var delay = DIRECT_SCRIPT_RETRY_DELAYS[directScriptRetries]
+      directScriptRetries += 1
+      directScriptRetryTimer = setTimeout(function () {
+        directScriptRetryTimer = null
+        loadHostedDirectScripts()
+      }, delay)
+    }
+
+    function loadHostedDirectScripts() {
+      if (directLoaderStopped || isAuthLost() || directClientLoaded || directScriptInFlight) return
+      if (!document.head || typeof document.createElement !== 'function' || typeof document.head.appendChild !== 'function') return
+      if (window.__DSH_ICE_URL_UTILS__) {
+        directScriptInFlight = true
+        var d = document.createElement('script')
+        d.src = '/pwa/direct-client.js'
+        d.async = false
+        d.onload = function () {
+          directScriptInFlight = false
+          directClientLoaded = true
+          directScriptRetries = 0
+          clearDirectScriptRetryTimer()
+        }
+        d.onerror = function () {
+          directScriptInFlight = false
+          if (d.parentNode && typeof d.parentNode.removeChild === 'function') {
+            try { d.parentNode.removeChild(d) } catch (e) {}
+          }
+          scheduleDirectScriptRetry()
+        }
+        document.head.appendChild(d)
+        return
+      }
+      directScriptInFlight = true
+      var u = document.createElement('script')
+      u.src = '/pwa/ice-url-utils.js'
+      u.async = false
+      u.onload = function () {
+        directScriptInFlight = false
+        if (directLoaderStopped || isAuthLost()) return
+        if (window.__DSH_ICE_URL_UTILS__) {
+          directScriptRetries = 0
+          clearDirectScriptRetryTimer()
+          loadHostedDirectScripts()
+        } else {
+          scheduleDirectScriptRetry()
+        }
+      }
+      u.onerror = function () {
+        directScriptInFlight = false
+        if (u.parentNode && typeof u.parentNode.removeChild === 'function') {
+          try { u.parentNode.removeChild(u) } catch (e) {}
+        }
+        scheduleDirectScriptRetry()
+      }
+      document.head.appendChild(u)
+    }
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('dsh-pwa:auth-lost', stopDirectScriptLoader)
+      window.addEventListener('online', function () {
+        if (directLoaderStopped || isAuthLost() || directClientLoaded || directScriptInFlight) return
+        clearDirectScriptRetryTimer()
+        directScriptRetries = 0
+        loadHostedDirectScripts()
+      })
+    }
+
+    if (!isAuthLost()) {
+      loadHostedDirectScripts()
+    }
   }
 
   if (isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {
@@ -2241,6 +2391,9 @@
 
   window.__DSH_PWA__.askPush = function askPush(manual) {
     clearNotifCard()
+    function snoozePrompt() {
+      try { localStorage.setItem(SNOOZE_KEY, String(Date.now())) } catch (e) {}
+    }
     if (manual && window.__DSH_PWA__.vapidSubjectStatus === 'missing') {
       showPushFailureCard('vapid-invalid', true)
       return
@@ -2248,12 +2401,12 @@
     if (!pushSupported || (isIOS && !isStandalone)) {
       if (isIOS && !isStandalone) {
         markPushFailure('unsupported')
-        var iosCard = card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE)
+        var iosCard = card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE, snoozePrompt)
         var iosClose = iosCard.querySelector('[data-act="off"]')
         if (iosClose && typeof iosClose.addEventListener === 'function') {
           iosClose.addEventListener('click', function () {
-            if (typeof iosCard.__dshDismiss === 'function') iosCard.__dshDismiss(false)
-            else clearNotifCard()
+            if (typeof iosCard.__dshDismiss === 'function') iosCard.__dshDismiss(true)
+            else { snoozePrompt(); clearNotifCard() }
           })
         }
       } else if (manual) {
@@ -2270,9 +2423,6 @@
     }
     if (window.Notification.permission === 'granted') { resyncPush(); return }
 
-    function snoozePrompt() {
-      try { localStorage.setItem(SNOOZE_KEY, String(Date.now())) } catch (e) {}
-    }
     var el = card(T.cardTitle, T.cardBody + vapidMissingHintHtml(), BTN_ON + BTN_OFF, snoozePrompt)
     el.querySelector('[data-act="on"]').addEventListener('click', function () {
       if (typeof el.__dshDismiss === 'function') el.__dshDismiss(false)

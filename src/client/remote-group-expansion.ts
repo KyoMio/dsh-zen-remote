@@ -5,6 +5,7 @@ import {
   parseHostGroupExpansion,
   planRemoteGroupExpansion,
 } from '../client-data/remote-group-expansion.ts'
+import { documentVisibility, type VisibilitySource } from '../client-data/remote-status.ts'
 import { probeClientConfigRole } from './remote-share-register.ts'
 
 const CHECK_INTERVAL_MS = 1_000
@@ -44,6 +45,8 @@ export interface RemoteGroupExpansionKeeperOptions {
   queryRows?: () => RowHandle[]
   /** The re-check interval; default 1000ms. */
   intervalMs?: number
+  /** Visibility source used to pause the 1s timer while hidden; default documentVisibility. */
+  visibility?: VisibilitySource
 }
 
 /**
@@ -72,9 +75,31 @@ export function startRemoteGroupExpansionKeeper(options: RemoteGroupExpansionKee
     return out
   })
 
+  const visibility = options.visibility ?? documentVisibility
+  const intervalMs = options.intervalMs ?? CHECK_INTERVAL_MS
   let role: 'host' | 'client' | 'peer' | undefined
   const clickedOnce = new Set<string>()
   let inFlight = false
+  let disposed = false
+  let timer: ReturnType<typeof setInterval> | undefined
+  let offVisibility: (() => void) | undefined
+
+  const stopTimer = (): void => {
+    if (timer !== undefined) {
+      clearInterval(timer)
+      timer = undefined
+    }
+  }
+
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    stopTimer()
+    if (offVisibility !== undefined) {
+      offVisibility()
+      offVisibility = undefined
+    }
+  }
 
   // T66: a storage write/read can throw (a private-mode quota, a poisoned
   const readKey = (storage: StorageLike, key: string): string | null => {
@@ -92,11 +117,18 @@ export function startRemoteGroupExpansionKeeper(options: RemoteGroupExpansionKee
   }
 
   const tick = async (): Promise<void> => {
+    if (disposed) return
     if (role === undefined) {
       const answer = await probeRole()
+      if (disposed) return
       if (answer !== undefined) role = answer
     }
+    if (role === 'host') {
+      dispose()
+      return
+    }
     if (role !== 'client' && role !== 'peer') return
+    if (!visibility.visible()) return
     const storage = readStorage()
     if (storage === undefined) return
     const hostRecord = parseHostGroupExpansion(readKey(storage, HOST_WORKSPACE_VIEW_KEY))
@@ -122,14 +154,32 @@ export function startRemoteGroupExpansionKeeper(options: RemoteGroupExpansionKee
     }
   }
   const tickOnce = (): void => {
-    if (inFlight) return
+    if (disposed || inFlight) return
     inFlight = true
     void tick().finally(() => { inFlight = false })
   }
 
-  const timer = setInterval(() => { tickOnce() }, options.intervalMs ?? CHECK_INTERVAL_MS)
-  tickOnce()
-  return () => { clearInterval(timer) }
+  const startTimer = (): void => {
+    if (disposed || timer !== undefined) return
+    timer = setInterval(() => { tickOnce() }, intervalMs)
+  }
+
+  const onVisibility = (): void => {
+    if (disposed) return
+    if (visibility.visible()) {
+      tickOnce()
+      startTimer()
+    } else {
+      stopTimer()
+    }
+  }
+
+  offVisibility = visibility.subscribe(onVisibility)
+  if (visibility.visible()) {
+    tickOnce()
+    startTimer()
+  }
+  return dispose
 }
 
 /**

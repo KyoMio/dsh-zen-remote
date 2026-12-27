@@ -947,3 +947,313 @@ test('PB-23b server: an illegal prefix tail refuses 400 before the loopback; leg
     await server.stop()
   }
 })
+
+test('resolveAdapterBackendDigest: deterministic hashing, optional ENOENT skip, primary failure, and unsafe path rejection', async () => {
+  const index = await importLib('index.js')
+  const core = await importLib('plugin-adapter-core.js')
+  const workDir = fs.mkdtempSync(path.join(ROOT, 'backend-digest-'))
+  try {
+    const pkgDir = path.join(workDir, 'pkg')
+    fs.mkdirSync(path.join(pkgDir, 'lib'), { recursive: true })
+    fs.writeFileSync(path.join(pkgDir, 'lib', 'index.js'), 'export const v = 1;\n')
+
+    const warnsNoClues = []
+    const digestWithoutClues = index.resolveAdapterBackendDigest(
+      { plugin: 'some-panel', backendFiles: ['lib/index.js', 'lib/clues.js'] },
+      { dir: pkgDir },
+      (w) => warnsNoClues.push(w),
+    )
+    assert.match(digestWithoutClues, /^[0-9a-f]{16}$/)
+    assert.deepEqual(warnsNoClues, [])
+
+    fs.writeFileSync(path.join(pkgDir, 'lib', 'clues.js'), 'export const clues = 1;\n')
+    const warnsWithClues = []
+    const digestWithClues = index.resolveAdapterBackendDigest(
+      { plugin: 'some-panel', backendFiles: ['lib/index.js', 'lib/clues.js'] },
+      { dir: pkgDir },
+      (w) => warnsWithClues.push(w),
+    )
+    assert.match(digestWithClues, /^[0-9a-f]{16}$/)
+    assert.notEqual(digestWithClues, digestWithoutClues)
+    assert.deepEqual(warnsWithClues, [])
+
+    fs.writeFileSync(path.join(pkgDir, 'lib', 'clues.js'), 'export const clues = 2;\n')
+    const digestChangedClues = index.resolveAdapterBackendDigest(
+      { plugin: 'some-panel', backendFiles: ['lib/index.js', 'lib/clues.js'] },
+      { dir: pkgDir },
+      () => {},
+    )
+    assert.notEqual(digestChangedClues, digestWithClues)
+
+    fs.rmSync(path.join(pkgDir, 'lib', 'clues.js'))
+    fs.mkdirSync(path.join(pkgDir, 'lib', 'clues.js'))
+    const warnsDir = []
+    const digestDirErr = index.resolveAdapterBackendDigest(
+      { plugin: 'some-panel', backendFiles: ['lib/index.js', 'lib/clues.js'] },
+      { dir: pkgDir },
+      (w) => warnsDir.push(w),
+    )
+    assert.equal(digestDirErr, undefined)
+    assert.equal(warnsDir.length, 1)
+
+    const missingDir = path.join(workDir, 'missing')
+    fs.mkdirSync(missingDir, { recursive: true })
+    const warnsMissing = []
+    assert.equal(
+      index.resolveAdapterBackendDigest(
+        { plugin: 'some-panel', backendFiles: ['lib/index.js', 'lib/clues.js'] },
+        { dir: missingDir },
+        (w) => warnsMissing.push(w),
+      ),
+      undefined,
+    )
+    assert.equal(warnsMissing.length, 1)
+    assert.match(warnsMissing[0], /primary backend file/)
+
+    for (const badPath of ['../secret.js', '/etc/passwd', 'C:\\index.js']) {
+      const warnsBad = []
+      assert.equal(
+        index.resolveAdapterBackendDigest({ plugin: 'some-panel', backendFiles: [badPath] }, { dir: pkgDir }, (w) => warnsBad.push(w)),
+        undefined,
+        `must reject unsafe path ${badPath}`,
+      )
+      assert.equal(warnsBad.length, 1)
+      assert.throws(
+        () => core.normalizeAdapter(
+          {
+            plugin: 'some-panel',
+            versions: ['1.0.0'],
+            backendFiles: [badPath],
+            routes: [{ path: '/some-panel/api', match: 'exact', locator: { in: 'query', name: 'sid' } }],
+          },
+          '1.0.0',
+        ),
+        /backendFiles/,
+      )
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test('multi-digest HTTP relay end-to-end: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 bridge; 0.30.1<->0.31.0, 0.35.1<->0.36.0, cooperative & older peers fail closed', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const bridgeMod = await importLib('plugin-bridge.js')
+  const relayClientMod = await importLib('relay-client.js')
+  const relayServerMod = await importLib('relay-server.js')
+  const shareStoreMod = await importLib('share-store.js')
+  const interceptMod = await importLib('plugin-route-intercept.js')
+
+  const SURF_34 = '7614a30a431915da'
+  const SURF_36 = '2a00a0507b8e4e25'
+  const SURF_30 = '394de9f588d37092'
+  const BACK_34 = '21af913e2c25be70'
+  const BACK_34_PATCH = 'bbbbbbbbbbbbbbbb'
+  const BACK_30 = '6d11bd8f21cb60c0'
+  const BACK_31 = '356b5012e7c4a4df'
+  const BACK_36 = '4f3a0c489f227138'
+
+  const baseDef = {
+    plugin: 'some-panel',
+    versions: ['0.30.1', '0.31.0', '0.34.0', '0.34.1', '0.35.1', '0.36.0'],
+    surfaces: { [SURF_30]: '0.30', [SURF_34]: '0.34-0.35', [SURF_36]: '0.36' },
+    backendFiles: ['lib/index.js', 'lib/clues.js'],
+    routes: [{ path: '/some-panel/api', match: 'prefix', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId'] } }],
+  }
+
+  const runPair = async ({ clientVersion, clientSurface, clientBackend, serverVersion, serverSurface, serverBackend, cooperativeServer = false, dropCompatHeaders = false }) => {
+    const clientAdapter = core.normalizeAdapter(baseDef, clientVersion, { surfaceDigest: clientSurface, backendDigest: clientBackend })
+    const serverAdapter = core.normalizeAdapter(baseDef, serverVersion, { surfaceDigest: serverSurface, backendDigest: serverBackend })
+    const serverRegistry = bridgeMod.createBridgeRegistry()
+    if (cooperativeServer) {
+      serverRegistry.register({
+        plugin: 'some-panel',
+        version: serverVersion,
+        routes: [{ path: '/some-panel/api', scope: 'server', methods: ['POST'], prefix: true, locator: { in: 'json-body', fields: ['sessionId'] } }],
+      })
+    } else {
+      serverRegistry.registerNormalized(serverAdapter.declaration)
+    }
+
+    const loopbackHits = []
+    const store = shareStoreMod.createShareStore({ file: path.join(ROOT, `md-http-${Math.random().toString(36).slice(2)}.json`), idleHours: 48 })
+    store.share('session-a')
+    const relayHandler = relayServerMod.createRelayHandler({
+      secret: 's'.repeat(64),
+      store,
+      gateway: { invoke: async () => { throw new Error('unused') }, stream: async () => { throw new Error('unused') } },
+      serverInfo: {
+        serverId: SERVER_ID,
+        serverName: () => 'srv',
+        dshVersion: '0.3.0',
+        plugins: () => {
+          const table = {}
+          for (const d of serverRegistry.list()) {
+            table[d.plugin] = {
+              version: d.version,
+              digest: d.digest,
+              serverScopeConsent: true,
+              ...(d.adapterCompat === true ? { adapterCompat: true } : {}),
+              ...(d.routeTableDigest !== undefined ? { routeTableDigest: d.routeTableDigest } : {}),
+              ...(d.surfaceDigest !== undefined ? { surfaceDigest: d.surfaceDigest } : {}),
+              ...(d.backendDigest !== undefined ? { backendDigest: d.backendDigest } : {}),
+            }
+          }
+          return table
+        },
+      },
+      pluginBridge: {
+        registry: serverRegistry,
+        getConsent: () => ({ 'some-panel': true }),
+        loopback: {
+          cookieHeader: async () => '',
+          request: async (method, reqPath, query, headers, body) => {
+            const chunks = []
+            if (body) for await (const c of body) chunks.push(Buffer.from(c))
+            loopbackHits.push({ method, path: reqPath, body: Buffer.concat(chunks).toString('utf8') })
+            return { status: 200, contentType: 'application/json', stream: Readable.from([JSON.stringify({ ok: true })]) }
+          },
+        },
+        adapters: cooperativeServer ? [] : [serverAdapter],
+      },
+    })
+    const relayServer = http.createServer((req, res) => {
+      req.headers['x-zen-remote-secret'] = 's'.repeat(64)
+      req.headers['x-zen-remote-via'] = 'gateway'
+      req.headers['x-zen-remote-role'] = 'desktop-client'
+      req.headers['x-zen-remote-device'] = 'dev-1'
+      relayHandler(req, res).catch(() => { try { res.destroy() } catch {} })
+    })
+    await new Promise((resolve) => relayServer.listen(0, '127.0.0.1', resolve))
+    const relayUrl = `http://127.0.0.1:${relayServer.address().port}`
+    let relayClient
+    try {
+      const clientRegistry = bridgeMod.createBridgeRegistry()
+      clientRegistry.registerNormalized(clientAdapter.declaration)
+      relayClient = relayClientMod.createRelayClient({
+        getServerUrl: () => relayUrl,
+        getToken: () => 'tok',
+        infoRefreshMs: 0,
+        fetchImpl: (url, init) => {
+          if (dropCompatHeaders && init?.headers) {
+            const headers = { ...init.headers }
+            delete headers['x-zr-plugin-adapter-compat']
+            delete headers['x-zr-plugin-route-digest']
+            delete headers['x-zr-plugin-surface-digest']
+            delete headers['x-zr-plugin-backend-digest']
+            return fetch(url, { ...init, headers })
+          }
+          return fetch(url, init)
+        },
+      })
+      await relayClient.connect()
+      const statuses = bridgeMod.compareBridges(clientRegistry.list(), relayClient.handshakeInfo.plugins, true)
+
+      const directRes = await relayClient.pluginRequest({
+        plugin: 'some-panel',
+        version: clientAdapter.declaration.version,
+        digest: clientAdapter.digest,
+        adapterCompat: clientAdapter.declaration.adapterCompat,
+        routeTableDigest: clientAdapter.declaration.routeTableDigest,
+        surfaceDigest: clientAdapter.declaration.surfaceDigest,
+        backendDigest: clientAdapter.declaration.backendDigest,
+        path: '/some-panel/api/test',
+        query: '',
+        method: 'POST',
+        contentType: 'application/json',
+        body: Readable.toWeb(Readable.from([Buffer.from(JSON.stringify({ sessionId: 'session-a' }))])),
+      })
+      const directJson = await directRes.json()
+
+      let surrogateStatus = null
+      if (statuses[0].bridged) {
+        const host = await startFakeHost()
+        let interceptHandle
+        try {
+          interceptHandle = interceptMod.installPluginRouteIntercept({
+            webServer: host.raw,
+            registry: clientRegistry,
+            relay: relayClient,
+            getServerId: () => SERVER_ID,
+            getStatus: () => statuses,
+            adapters: [clientAdapter],
+          })
+          const res = await fetch(`http://127.0.0.1:${host.port}/some-panel/api/test`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId: virtual('session-a') }),
+          })
+          surrogateStatus = res.status
+          await res.text()
+        } finally {
+          interceptHandle?.uninstall()
+          await host.stop()
+        }
+      }
+
+      return { status: statuses[0], directStatus: directRes.status, directJson, surrogateStatus, loopbackCount: loopbackHits.length }
+    } finally {
+      relayClient?.stop()
+      await new Promise((done) => { relayServer.closeAllConnections(); relayServer.close(done) })
+    }
+  }
+
+  const crossMinor = await runPair({
+    clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
+  })
+  assert.equal(crossMinor.status.bridged, true)
+  assert.equal(crossMinor.status.compatibility, 'backend-identical')
+  assert.equal(crossMinor.directStatus, 200)
+  assert.equal(crossMinor.surrogateStatus, 200)
+  assert.equal(crossMinor.loopbackCount, 2)
+
+  const patchDrift = await runPair({
+    clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.34.1', serverSurface: SURF_34, serverBackend: BACK_34_PATCH,
+  })
+  assert.equal(patchDrift.status.bridged, true)
+  assert.equal(patchDrift.status.compatibility, 'patch-drift')
+  assert.equal(patchDrift.directStatus, 200)
+  assert.equal(patchDrift.surrogateStatus, 200)
+  assert.equal(patchDrift.loopbackCount, 2)
+
+  const minorJump = await runPair({
+    clientVersion: '0.30.1', clientSurface: SURF_30, clientBackend: BACK_30,
+    serverVersion: '0.31.0', serverSurface: SURF_30, serverBackend: BACK_31,
+  })
+  assert.equal(minorJump.status.bridged, false)
+  assert.equal(minorJump.status.reason, 'version-mismatch')
+  assert.equal(minorJump.directStatus, 409)
+  assert.equal(minorJump.directJson.error.code, 'plugin-mismatch')
+  assert.equal(minorJump.loopbackCount, 0)
+
+  const surfaceJump = await runPair({
+    clientVersion: '0.35.1', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.36.0', serverSurface: SURF_36, serverBackend: BACK_36,
+  })
+  assert.equal(surfaceJump.status.bridged, false)
+  assert.equal(surfaceJump.status.reason, 'version-mismatch')
+  assert.equal(surfaceJump.directStatus, 409)
+  assert.equal(surfaceJump.directJson.error.code, 'plugin-mismatch')
+  assert.equal(surfaceJump.loopbackCount, 0)
+
+  const olderClient = await runPair({
+    clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
+    dropCompatHeaders: true,
+  })
+  assert.equal(olderClient.directStatus, 409)
+  assert.equal(olderClient.directJson.error.code, 'plugin-mismatch')
+
+  const cooperative = await runPair({
+    clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
+    cooperativeServer: true,
+  })
+  assert.equal(cooperative.status.bridged, false)
+  assert.equal(cooperative.status.reason, 'version-mismatch')
+  assert.equal(cooperative.directStatus, 409)
+  assert.equal(cooperative.directJson.error.code, 'plugin-mismatch')
+  assert.equal(cooperative.loopbackCount, 0)
+})

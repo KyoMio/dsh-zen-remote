@@ -28,9 +28,11 @@
 
 import { useCallback, useLayoutEffect, useSyncExternalStore } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { deriveSessionHardCompatBanner } from '../client-data/compat-warnings.ts'
 import { bannerText, subscribeIfVirtual } from '../client-data/remote-status.ts'
 import type { RemoteStatusStore } from '../client-data/remote-status.ts'
 import { isVirtual } from '../virtual-id.js'
+import { formatCompatWarningCopy } from './compat-warning-copy.ts'
 import { NS } from './locales.ts'
 
 export interface RemoteComposerBannerProps extends PropsRuntime<'conversation.input.dock'>, PropsLocale<typeof NS> {
@@ -52,6 +54,9 @@ export function RemoteComposerBanner({ sessionId, status, t, setComposerBlock }:
   )
   const virtual = isVirtual(sessionId)
   const text = virtual && snap.ready ? bannerText(snap.view, sessionId, t) : undefined
+  const hardCompat = virtual && snap.ready && text === undefined
+    ? deriveSessionHardCompatBanner(snap.view, sessionId)
+    : undefined
   // Raise the block in the same commit that draws the banner (layout effect:
   // before paint). The cleanup is what restores the composer — when the
   // link recovers, the session closes, or the component unmounts, the block
@@ -63,10 +68,28 @@ export function RemoteComposerBanner({ sessionId, status, t, setComposerBlock }:
       setComposerBlock(undefined)
     }
   }, [text, sessionId, setComposerBlock])
-  if (!virtual || !snap.ready || text === undefined) return null
+  if (!virtual || !snap.ready) return null
+  if (text !== undefined) {
+    return (
+      <div className="zr-remote-banner" data-zen-remote="remote-banner" role="status">
+        {text}
+      </div>
+    )
+  }
+  if (hardCompat === undefined) return null
+  const copy = formatCompatWarningCopy(hardCompat, t)
   return (
-    <div className="zr-remote-banner" data-zen-remote="remote-banner" role="status">
-      {text}
+    <div
+      className="zr-remote-banner"
+      data-zen-remote="remote-banner"
+      data-compat-severity="hard"
+      role="status"
+    >
+      <span className="zr-remote-bannerDot" aria-hidden="true" />
+      <span className="zr-remote-bannerBody">
+        <strong className="zr-remote-bannerTitle">{copy.title}</strong>
+        <span className="zr-remote-bannerDetail">{copy.detail}</span>
+      </span>
     </div>
   )
 }

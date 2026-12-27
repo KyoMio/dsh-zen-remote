@@ -646,3 +646,136 @@ test('T6 plugin-tunnel: pumpDownstream drains buffered tail after backpressure w
     await upstream.stop()
   }
 })
+
+test('multi-digest WS tunnel open: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 open; 0.30.1<->0.31.0, 0.35.1<->0.36.0, cooperative & older clients fail 409', async () => {
+  const core = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-adapter-core.js')).href)
+  const bridgeMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-bridge.js')).href)
+  const tunnelMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-tunnel.js')).href)
+  const relayClientMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-client.js')).href)
+
+  const SURF_34 = '7614a30a431915da'
+  const SURF_36 = '2a00a0507b8e4e25'
+  const SURF_30 = '394de9f588d37092'
+  const BACK_34 = '21af913e2c25be70'
+  const BACK_34_PATCH = 'cccccccccccccccc'
+  const BACK_30 = '6d11bd8f21cb60c0'
+  const BACK_31 = '356b5012e7c4a4df'
+  const BACK_36 = '4f3a0c489f227138'
+
+  const baseDef = {
+    plugin: 'ws-adapted',
+    versions: ['0.30.1', '0.31.0', '0.34.0', '0.34.1', '0.35.1', '0.36.0'],
+    surfaces: { [SURF_30]: '0.30', [SURF_34]: '0.34-0.35', [SURF_36]: '0.36' },
+    backendFiles: ['lib/index.js', 'lib/clues.js'],
+    routes: [{ path: '/ws-adapted/live', match: 'exact', methods: ['GET'], upgrade: true, locator: { in: 'query', name: 'sessionId' } }],
+  }
+
+  const runOpen = async ({ clientVersion, clientSurface, clientBackend, serverVersion, serverSurface, serverBackend, cooperativeServer = false, omitCompat = false }) => {
+    const clientAdapter = core.normalizeAdapter(baseDef, clientVersion, { surfaceDigest: clientSurface, backendDigest: clientBackend })
+    const serverAdapter = core.normalizeAdapter(baseDef, serverVersion, { surfaceDigest: serverSurface, backendDigest: serverBackend })
+    const upstream = await startUpstream()
+    upstream.hooks.onConnection = (entry) => {
+      entry.socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+    }
+    const registry = bridgeMod.createBridgeRegistry()
+    if (cooperativeServer) {
+      registry.register({
+        plugin: 'ws-adapted',
+        version: serverVersion,
+        routes: [{ path: '/ws-adapted/live', scope: 'server', upgrade: true }],
+      })
+    } else {
+      registry.registerNormalized(serverAdapter.declaration)
+    }
+    const tunnel = tunnelMod.createPluginTunnel({
+      bridge: { registry, getConsent: () => ({ 'ws-adapted': true }), loopback: { cookieHeader: async () => 'dsh-auth=t' } },
+      getTarget: () => ({ protocol: 'http:', port: upstream.port }),
+      isAccessible: (id) => id === 'session-shared',
+      heartbeatMs: 15_000,
+    })
+    const server = http.createServer((req, res) => {
+      req.headers['x-zen-remote-device'] = 'dev-1'
+      if (req.url === '/_dsh/zen-remote/relay/v1/plugin-tunnel/open') {
+        void tunnel.open(req, res)
+      } else if (req.url === '/_dsh/zen-remote/relay/v1/plugin-tunnel/close') {
+        void tunnel.close(req, res)
+      } else {
+        res.writeHead(404)
+        res.end()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = `http://127.0.0.1:${server.address().port}`
+    let client
+    try {
+      client = relayClientMod.createRelayClient({
+        getServerUrl: () => baseUrl,
+        getToken: () => 'tok',
+        infoRefreshMs: 0,
+      })
+      const opened = await client.pluginTunnelOpen({
+        plugin: 'ws-adapted',
+        version: clientAdapter.declaration.version,
+        digest: clientAdapter.digest,
+        ...(omitCompat
+          ? {}
+          : {
+              adapterCompat: clientAdapter.declaration.adapterCompat,
+              routeTableDigest: clientAdapter.declaration.routeTableDigest,
+              surfaceDigest: clientAdapter.declaration.surfaceDigest,
+              backendDigest: clientAdapter.declaration.backendDigest,
+            }),
+        path: '/ws-adapted/live',
+        query: 'sessionId=session-shared',
+        wsHeaders: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' },
+      })
+      await waitFor(() => upstream.state.connections.length === 1)
+      await client.pluginTunnelClose(opened.tunnel)
+      return { ok: true, upstreamHits: upstream.state.connections.length }
+    } catch (error) {
+      return { ok: false, status: error.status, code: error.code, upstreamHits: upstream.state.connections.length }
+    } finally {
+      client?.stop()
+      await new Promise((done) => { server.closeAllConnections(); server.close(done) })
+      await upstream.stop()
+    }
+  }
+
+  const crossMinor = await runOpen({
+    clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
+  })
+  assert.deepEqual(crossMinor, { ok: true, upstreamHits: 1 })
+
+  const patchDrift = await runOpen({
+    clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.34.1', serverSurface: SURF_34, serverBackend: BACK_34_PATCH,
+  })
+  assert.deepEqual(patchDrift, { ok: true, upstreamHits: 1 })
+
+  const minorJump = await runOpen({
+    clientVersion: '0.30.1', clientSurface: SURF_30, clientBackend: BACK_30,
+    serverVersion: '0.31.0', serverSurface: SURF_30, serverBackend: BACK_31,
+  })
+  assert.deepEqual(minorJump, { ok: false, status: 409, code: 'plugin-mismatch', upstreamHits: 0 })
+
+  const surfaceJump = await runOpen({
+    clientVersion: '0.35.1', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.36.0', serverSurface: SURF_36, serverBackend: BACK_36,
+  })
+  assert.deepEqual(surfaceJump, { ok: false, status: 409, code: 'plugin-mismatch', upstreamHits: 0 })
+
+  const olderClient = await runOpen({
+    clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
+    omitCompat: true,
+  })
+  assert.deepEqual(olderClient, { ok: false, status: 409, code: 'plugin-mismatch', upstreamHits: 0 })
+
+  const coop = await runOpen({
+    clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
+    serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
+    cooperativeServer: true,
+  })
+  assert.deepEqual(coop, { ok: false, status: 409, code: 'plugin-mismatch', upstreamHits: 0 })
+})

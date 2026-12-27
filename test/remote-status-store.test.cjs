@@ -772,3 +772,253 @@ test('R2 P1: slow 503 exceeding 15s poll cadence marks stale via bounded timeout
     } finally { off() }
   }
 })
+
+test('snapshot equality guard: 20 unchanged polls emit 0 redundant notifications, real changes & stale recovery notify', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 10_000 })
+  const { createRemoteStatusStore } = await importStore()
+
+  let payload = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'Host A',
+    closed: { 'zr~aaaa1111~s0': 'manual' },
+    bridgedPlugins: ['dsh-better-sidebar'],
+    capabilities: ['workspace/manage', 'directory-picker/browse'],
+    hostPlatform: 'darwin',
+    hostHome: '/Users/a',
+    workspaceManage: true,
+    peerMode: true,
+    servers: {
+      aaaa1111: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Host A',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        capabilities: ['workspace/manage'],
+        hostPlatform: 'darwin',
+        hostHome: '/Users/a',
+      },
+    },
+  }
+  let failNext = false
+  const store = createRemoteStatusStore(async () => {
+    if (failNext) return { ok: false, status: 503, json: async () => ({}) }
+    return { ok: true, status: 200, json: async () => structuredClone(payload) }
+  }, ALWAYS_VISIBLE, 15_000)
+
+  let notifications = 0
+  const unsubs = Array.from({ length: 6 }, () => store.subscribe(() => { notifications += 1 }))
+  try {
+    await settle()
+    assert.equal(notifications, 6, 'initial ready snapshot notifies all 6 subscribers once')
+    assert.equal(store.getVerifiedSeq(), 1)
+    const initialSnap = store.getSnapshot()
+
+    // 20 consecutive unchanged polls: 0 redundant notifications, same snapshot reference, verifiedSeq advances.
+    notifications = 0
+    for (let i = 0; i < 20; i += 1) {
+      t.mock.timers.tick(15_000)
+      await settle()
+    }
+    assert.equal(notifications, 0, '20 unchanged polls must emit 0 redundant notifications')
+    assert.equal(store.getSnapshot(), initialSnap, 'unchanged polls must preserve snapshot reference')
+    assert.equal(store.getVerifiedSeq(), 21)
+
+    // Real changes across top-level fields, closed, bridgedPlugins, capabilities, workspaceManage, peerMode, servers.
+    const mutations = [
+      () => { payload = { ...payload, state: 'offline' } },
+      () => { payload = { ...payload, closed: { 'zr~aaaa1111~s0': 'idle' } } },
+      () => { payload = { ...payload, bridgedPlugins: [] } },
+      () => { payload = { ...payload, capabilities: ['workspace/manage'] } },
+      () => { payload = { ...payload, workspaceManage: false } },
+      () => { payload = { ...payload, peerMode: false } },
+      () => {
+        payload = {
+          ...payload,
+          servers: {
+            ...payload.servers,
+            aaaa1111: { ...payload.servers.aaaa1111, state: 'offline' },
+          },
+        }
+      },
+      () => {
+        const { servers: _drop, ...legacy } = payload
+        payload = legacy
+      },
+    ]
+    let prevSnap = initialSnap
+    for (const mutate of mutations) {
+      mutate()
+      notifications = 0
+      assert.equal(await store.refresh(), true)
+      assert.equal(notifications, 6, 'structural change must notify all 6 subscribers')
+      assert.notEqual(store.getSnapshot(), prevSnap, 'structural change must produce a new snapshot reference')
+      prevSnap = store.getSnapshot()
+    }
+
+    // Recovery from stale:true with the exact same payload must clear stale and notify subscribers.
+    failNext = true
+    notifications = 0
+    assert.equal(await store.refresh(), false)
+    assert.equal(store.getSnapshot().stale, true)
+    assert.equal(notifications, 6)
+    const staleSnap = store.getSnapshot()
+
+    failNext = false
+    notifications = 0
+    const seqBeforeRecover = store.getVerifiedSeq()
+    assert.equal(await store.refresh(), true)
+    assert.equal('stale' in store.getSnapshot(), false)
+    assert.notEqual(store.getSnapshot(), staleSnap)
+    assert.equal(notifications, 6, 'recovering from stale:true must notify even when payload fields match')
+    assert.equal(store.getVerifiedSeq(), seqBeforeRecover + 1)
+  } finally {
+    for (const off of unsubs) off()
+  }
+})
+
+test('compat metadata in remote-status: parses dshVersion/localDshVersion/localPlugins/pluginBridge and preserves structural dedupe', async () => {
+  const { createRemoteStatusStore } = await importStore()
+  let payload = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'A',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+    dshVersion: '0.3.0',
+    localDshVersion: '0.2.3',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.34.0' }],
+    pluginBridge: [{
+      plugin: 'dsh-better-sidebar',
+      bridged: true,
+      localVersion: '0.34.0',
+      serverVersion: '0.35.1',
+      compatibility: 'backend-identical',
+    }],
+    servers: {
+      aaaa1111: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'A',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        dshVersion: '0.3.0',
+        pluginBridge: [{
+          plugin: 'dsh-better-sidebar',
+          bridged: true,
+          localVersion: '0.34.0',
+          serverVersion: '0.35.1',
+          compatibility: 'backend-identical',
+        }],
+      },
+    },
+  }
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => structuredClone(payload) })
+  const store = createRemoteStatusStore(fetchImpl, ALWAYS_VISIBLE, 60_000)
+  let notifications = 0
+  const off = store.subscribe(() => { notifications += 1 })
+  try {
+    await settle()
+    const first = store.getSnapshot()
+    assert.equal(first.view.dshVersion, '0.3.0')
+    assert.equal(first.view.localDshVersion, '0.2.3')
+    assert.deepEqual(first.view.localPlugins, [{ plugin: 'dsh-better-sidebar', version: '0.34.0' }])
+    assert.equal(first.view.servers.aaaa1111.dshVersion, '0.3.0')
+    assert.equal(first.view.servers.aaaa1111.pluginBridge[0].compatibility, 'backend-identical')
+    assert.equal(first.view.servers.aaaa1111.pluginBridge[0].olderSide, 'local')
+
+    notifications = 0
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 0)
+    assert.equal(store.getSnapshot(), first)
+
+    payload = {
+      ...payload,
+      servers: {
+        aaaa1111: {
+          ...payload.servers.aaaa1111,
+          pluginBridge: [{
+            plugin: 'dsh-better-sidebar',
+            bridged: false,
+            reason: 'version-mismatch',
+            localVersion: '0.34.0',
+            serverVersion: '0.36.0',
+          }],
+        },
+      },
+    }
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 1)
+    assert.equal(store.getSnapshot().view.servers.aaaa1111.pluginBridge[0].stateKey, 'settings.bridge.stateVersionMismatch')
+  } finally {
+    off()
+  }
+})
+
+test('parseRemoteStatusBody parses compatPolicy, evaluates bridge support against it, and remoteStatusViewEquals dedupes policy changes', async () => {
+  const { createRemoteStatusStore, parseRemoteStatusBody } = await importStore()
+  const now = 1_700_000_000_000
+  assert.equal(parseRemoteStatusBody({ state: 'online' }, now).compatPolicy, undefined)
+  assert.equal(parseRemoteStatusBody({ state: 'online', compatPolicy: 'bad' }, now).compatPolicy, undefined)
+
+  const customPolicy = {
+    dsh: { minSupported: '0.3.0', sunsetBefore: '0.4.0', nextMinSupported: '0.4.0', nextMinTrigger: '0.6.0-rc' },
+    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+  }
+  let payload = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'A',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+    compatPolicy: customPolicy,
+    pluginBridge: [{
+      plugin: 'dsh-better-sidebar',
+      bridged: true,
+      localVersion: '0.35.0',
+      serverVersion: '0.35.0',
+    }],
+    servers: {
+      aaaa1111: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'A',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        pluginBridge: [{
+          plugin: 'dsh-better-sidebar',
+          bridged: true,
+          localVersion: '0.35.0',
+          serverVersion: '0.35.0',
+        }],
+      },
+    },
+  }
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => structuredClone(payload) })
+  const store = createRemoteStatusStore(fetchImpl, ALWAYS_VISIBLE, 60_000)
+  let notifications = 0
+  const off = store.subscribe(() => { notifications += 1 })
+  try {
+    await settle()
+    const first = store.getSnapshot()
+    assert.deepEqual(first.view.compatPolicy, customPolicy)
+    assert.equal(first.view.pluginBridge[0].localSupport, 'deprecated')
+    assert.equal(first.view.servers.aaaa1111.pluginBridge[0].serverSupport, 'deprecated')
+
+    notifications = 0
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 0, 'identical compatPolicy must not re-notify subscribers')
+    assert.equal(store.getSnapshot(), first)
+
+    payload = {
+      ...payload,
+      compatPolicy: {
+        ...customPolicy,
+        dsh: { ...customPolicy.dsh, nextMinTrigger: '0.7.0-rc' },
+      },
+    }
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 1, 'changed compatPolicy must notify subscribers')
+    assert.equal(store.getSnapshot().view.compatPolicy.dsh.nextMinTrigger, '0.7.0-rc')
+  } finally {
+    off()
+  }
+})

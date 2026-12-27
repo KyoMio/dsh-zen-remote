@@ -35,11 +35,24 @@ export function installModalBack(ctx: ClientContext): void {
   ctx.effect(() => {
     const phone = window.matchMedia(PHONE)
     const tracked = new Map<Element, string>()
+    const silentUntrack = new Set<string>()
+    let disposed = false
+
+    const untrackAllSilently = (): void => {
+      const ids = [...tracked.values()]
+      tracked.clear()
+      for (const id of ids) {
+        if (hasLayer(id)) silentUntrack.add(id)
+      }
+      for (const id of ids) {
+        if (hasLayer(id)) popLayer(id)
+      }
+    }
 
     const sync = (): void => {
+      if (disposed) return
       if (!phone.matches) {
-        for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
-        tracked.clear()
+        untrackAllSilently()
         return
       }
       const open = new Set(document.querySelectorAll(MODAL))
@@ -53,8 +66,12 @@ export function installModalBack(ctx: ClientContext): void {
           id,
           ephemeral: true,
           close: () => {
-            tracked.delete(el)
+            if (tracked.get(el) === id) tracked.delete(el)
+            if (silentUntrack.delete(id)) return
             if (el.isConnected) escapeTo(el)
+            if (!disposed && el.isConnected && el.getAttribute('aria-busy') === 'true') {
+              queueMicrotask(sync)
+            }
           },
           isBusy: () => el.getAttribute('aria-busy') === 'true',
         })
@@ -68,15 +85,15 @@ export function installModalBack(ctx: ClientContext): void {
     }
 
     const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal'] })
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal', 'aria-busy'] })
     phone.addEventListener('change', sync)
     sync()
 
     return () => {
+      disposed = true
       observer.disconnect()
       phone.removeEventListener('change', sync)
-      for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
-      tracked.clear()
+      untrackAllSilently()
     }
   }, 'dsh-zen-remote: modal back gesture')
 }

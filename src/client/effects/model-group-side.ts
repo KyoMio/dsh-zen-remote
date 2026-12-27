@@ -33,15 +33,6 @@ const GROUP_SELECTOR = 'section[role="group"]'
  * remote session and both remote stamps everywhere else. */
 const STAMP = 'data-zr-group'
 
-/**
- * The heading text a group section renders, across the two DSH layouts:
- * 0.1.7 points `aria-labelledby` at a heading div (id `<useId>-<group.id>`);
- * 0.2.0's MenuGroup points it at its own useId heading — which is also the
- * first `[data-menu-group-heading]` child — and its first child is an
- * id-less position sentinel span. Falls through in that order, then to the
- * first id-bearing child (0.1.7's heading, should `aria-labelledby` ever be
- * dropped), and gives up with `null`.
- */
 export function headingTextOf(section: Element, getElementById: (id: string) => Element | null): string | null {
   const labelledby = section.getAttribute('aria-labelledby')
   if (labelledby !== null) {
@@ -49,11 +40,7 @@ export function headingTextOf(section: Element, getElementById: (id: string) => 
     if (heading !== null) return heading.textContent
   }
   const own = section.querySelector(':scope > [data-menu-group-heading]')
-  if (own !== null) return own.textContent
-  for (const child of section.children) {
-    if (child.id !== '') return child.textContent
-  }
-  return null
+  return own === null ? null : own.textContent
 }
 
 function touchesGroup(mutation: MutationRecord): boolean {

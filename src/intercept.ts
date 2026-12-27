@@ -84,6 +84,7 @@ import { RelayError, defaultClock } from './relay-client.js'
 import type { RelayClient, RelayClock, RelayState } from './relay-client.js'
 import type { RelayPool } from './relay-pool.js'
 import { checkGatewayShape } from './intercept-shape.js'
+import { initialWorkspaceFilesWireStyle } from './fetch-route-intercept.js'
 import { CATALOG_V2_CAPABILITY, invokeCatalogCompat, isEndpointMissingError } from './catalog-compat.js'
 import {
   isEventId,
@@ -110,6 +111,7 @@ import {
 } from './session-prewarm.js'
 import {
   composeMergedWorkspaceFrames,
+  controlProjectionChanges,
   createControlMerger,
   createForgeStatesMerger,
   createSessionStatusMerger,
@@ -117,18 +119,22 @@ import {
   localWorkspaceLists,
   mergeAgentPresetRosters,
   mergeModelCatalogs,
+  mergeSearchStreamDone,
   mergeSessionList,
   mergeSessionSearch,
+  normalizeLegacySearchItem,
   parseWorkspaceEpoch,
   resolveRemotePresetName,
   sessionSummaryAddedFrames,
+  splitSearchStreamRequest,
   virtualSessionIdsInWorkspaceFrames,
   virtualizeModelSelectionValue,
   virtualizeProjectionValues,
+  virtualizeSearchStreamFrame,
   virtualizeWorkspace,
 } from './merge-streams.js'
 export { virtualizeProjectionValues }
-import type { ControlMerger, MergerAnnotation, MergerIdentity, MergerLang, RemoteWorkspaceContribution, WorkspaceMerger } from './merge-streams.js'
+import type { ControlMerger, MergerAnnotation, MergerIdentity, MergerLang, RemoteWorkspaceContribution, SearchStreamDoneState, WorkspaceMerger } from './merge-streams.js'
 
 /** The session-locating argument fields, as registered per method. Identical
  * in name and meaning to relay-access.ts's `SessionField`; a field named
@@ -267,6 +273,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'workspace/unarchiveSession': ['request.sessionId'],
   'workspace/insertSessionBefore': ['request.workspaceId', 'request.sessionId'],
   'session/search': [],
+  'session/searchStream': [],
   'agentPresets/list': [],
   'agentPresets/read': [],
   'workspace/follow': [],
@@ -468,6 +475,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'worktreeUi/worktreeCleanup',
   'sessionStatus/follow',
   'session/search',
+  'session/searchStream',
   'agentPresets/list',
   'agentPresets/read',
   'agentPresets/composed',
@@ -846,7 +854,7 @@ export interface InterceptHandle {
    * mount only exists while the wiring hands THIS handle's method over), so
    * a Markdown image of a remote session's reply loads from the server's
    * disk instead of 404ing on the sub-client's own. */
-  resolveRemoteFileScope(path: string): { serverId: string; sessionId: string } | undefined
+  resolveRemoteFileScope(path: string): { serverId: string; sessionId: string; hostId?: string } | undefined
   virtualizeWorkspaceId(serverId: string, rawWorkspaceId: string): string
   historyCacheStats?(): SessionHistoryCacheStats
 }
@@ -1520,6 +1528,11 @@ function removedWorkspaceEpochsFor(
   return map
 }
 
+interface RemoteFollowLeg {
+  noteFrame(frame: unknown): void
+  release(): void
+}
+
 interface MergedGlobalStreamDeps {
   endpoint: 'workspace/follow' | 'session/control'
   namespace: string
@@ -1539,6 +1552,7 @@ interface MergedGlobalStreamDeps {
   summarySync: SessionSummarySync
   createSessionInventorySlot?: () => SessionInventorySlot
   workspaceEpochState?: GatewayWorkspaceEpochState
+  acquireRemoteLeg?: (serverId: string) => RemoteFollowLeg
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => readonly string[]
   lang?: InterceptLang | (() => InterceptLang) | undefined
@@ -1595,6 +1609,13 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
   const channel = createFrameChannel()
   let alive = true
   let currentController: AbortController | undefined
+  let currentRemoteLeg: RemoteFollowLeg | undefined
+  const releaseCurrentRemoteLeg = (): void => {
+    const leg = currentRemoteLeg
+    if (leg === undefined) return
+    currentRemoteLeg = undefined
+    leg.release()
+  }
   let lastLang: InterceptLang = resolveInterceptLang(deps.lang)
   const informCurrentSession = (): void => {
     const nextLang = resolveInterceptLang(deps.lang)
@@ -1613,6 +1634,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
       merger.setCurrentSession(read.kind === 'open' ? read.sessionId : undefined)
       applyAnnotation('unpaired')
       merger.onRemoteDown()
+      releaseCurrentRemoteLeg()
       currentController?.abort()
     } catch {
     } finally {
@@ -1650,6 +1672,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         applyAnnotation(annotationOf(state))
         merger.onRemoteDown()
         ensureSessionPoll()
+        releaseCurrentRemoteLeg()
         currentController?.abort()
         return
       }
@@ -1663,6 +1686,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         currentAnnotation = 'none'
         if (currentController !== undefined) {
           reopenNow = true
+          releaseCurrentRemoteLeg()
           currentController.abort()
         }
         return
@@ -1690,6 +1714,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
 
   const onExternalAbort = (): void => {
     alive = false
+    releaseCurrentRemoteLeg()
     currentController?.abort()
     flushWaiters()
     channel.end()
@@ -1728,6 +1753,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     }
     if (!alive) return
     alive = false
+    releaseCurrentRemoteLeg()
     currentController?.abort()
     flushWaiters()
     channel.end()
@@ -1760,6 +1786,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         }
         const controller = new AbortController()
         currentController = controller
+        let attemptLeg: RemoteFollowLeg | undefined
         try {
           const stream = relay.openStream(namespace, method, {}, controller.signal)
           let served = false
@@ -1768,8 +1795,13 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
             if (!served) {
               served = true
               reopenDelayMs = REMOTE_REOPEN_FIRST_MS
+              if (deps.acquireRemoteLeg !== undefined) {
+                attemptLeg = deps.acquireRemoteLeg(identity.serverId)
+                currentRemoteLeg = attemptLeg
+              }
             }
             informCurrentSession()
+            attemptLeg?.noteFrame(frame)
             deps.onRemoteFrame?.(identity.serverId, endpoint, frame)
             const out = merger.onRemote(frame)
             for (const outFrame of out) channel.push(outFrame)
@@ -1782,6 +1814,10 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
           }
         } finally {
           if (currentController === controller) currentController = undefined
+          if (attemptLeg !== undefined) {
+            if (currentRemoteLeg === attemptLeg) currentRemoteLeg = undefined
+            attemptLeg.release()
+          }
         }
         if (!alive) return
         merger.onRemoteDown()
@@ -1816,6 +1852,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     offUninstall()
     offState()
     if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
+    releaseCurrentRemoteLeg()
     currentController?.abort()
     flushWaiters()
     sessionSlot?.dispose()
@@ -2440,6 +2477,7 @@ interface PoolGlobalSlot {
   merger: WorkspaceMerger | ControlMerger
   viewName: string
   controller: AbortController | undefined
+  remoteLeg: RemoteFollowLeg | undefined
   offState: () => void
   annotation: MergerAnnotation
   reopenDelayMs: number
@@ -2468,6 +2506,7 @@ interface MergedGlobalStreamMultiDeps {
   workspaceEpochs?: Map<string, number>
   removedWorkspaceEpochsByServer?: Map<string, Map<string, number>>
   removedEnvironmentEpochsByServer?: Map<string, Map<string, number>>
+  acquireRemoteLeg?: (serverId: string) => RemoteFollowLeg
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => readonly string[]
   lang?: InterceptLang | (() => InterceptLang) | undefined
@@ -2604,10 +2643,18 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     }
   }
 
+  const releaseSlotLeg = (slot: PoolGlobalSlot): void => {
+    const leg = slot.remoteLeg
+    if (leg === undefined) return
+    slot.remoteLeg = undefined
+    leg.release()
+  }
+
   const removeSlot = (serverId: string, slot: PoolGlobalSlot): void => {
     slots.delete(serverId)
     slot.removed = true
     slot.offState()
+    releaseSlotLeg(slot)
     slot.controller?.abort()
     if (slot.inventory !== undefined) {
       slot.inventory.dispose()
@@ -2666,6 +2713,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     slot.pausedOffline = true
     slot.offState()
     slot.offState = () => {}
+    releaseSlotLeg(slot)
     slot.controller?.abort()
     applySlotAnnotation(slot, 'offline')
     slot.merger.onRemoteDown()
@@ -2678,6 +2726,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         if (state === 'unpaired' || state === 'revoked') {
           applySlotAnnotation(slot, annotationOf(slot.client))
           slot.merger.onRemoteDown()
+          releaseSlotLeg(slot)
           slot.controller?.abort()
           return
         }
@@ -2700,6 +2749,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         }
         const controller = new AbortController()
         slot.controller = controller
+        let attemptLeg: RemoteFollowLeg | undefined
         try {
           const stream = slot.client.openStream(namespace, method, {}, controller.signal)
           let served = false
@@ -2708,8 +2758,13 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             if (!served) {
               served = true
               slot.reopenDelayMs = REMOTE_REOPEN_FIRST_MS
+              if (deps.acquireRemoteLeg !== undefined) {
+                attemptLeg = deps.acquireRemoteLeg(slot.serverId)
+                slot.remoteLeg = attemptLeg
+              }
             }
             informCurrentSession()
+            attemptLeg?.noteFrame(frame)
             deps.onRemoteFrame?.(slot.serverId, endpoint, frame)
             const out = slot.merger.onRemote(frame)
             if (out.length > 0) {
@@ -2742,6 +2797,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
           }
         } finally {
           if (slot.controller === controller) slot.controller = undefined
+          if (attemptLeg !== undefined) {
+            if (slot.remoteLeg === attemptLeg) slot.remoteLeg = undefined
+            attemptLeg.release()
+          }
         }
         if (!alive || slot.removed) return
         slot.merger.onRemoteDown()
@@ -2767,6 +2826,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       if (existing !== undefined) {
         if (existing.pausedOffline || existing.client !== entry.client) {
           existing.offState()
+          releaseSlotLeg(existing)
           existing.controller?.abort()
           existing.client = entry.client
           existing.entryId = entry.entryId
@@ -2812,6 +2872,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         merger,
         viewName: entry.displayName,
         controller: undefined,
+        remoteLeg: undefined,
         offState: () => {},
         annotation: annotationOf(entry.client),
         reopenDelayMs: REMOTE_REOPEN_FIRST_MS,
@@ -2938,6 +2999,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         slot.merger.setCurrentSession(read.kind === 'open' ? read.sessionId : undefined)
         applySlotAnnotation(slot, 'unpaired')
         slot.merger.onRemoteDown()
+        releaseSlotLeg(slot)
         slot.controller?.abort()
       }
     } catch {
@@ -2958,7 +3020,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
 
   const onExternalAbort = (): void => {
     alive = false
-    for (const slot of [...slots.values()]) slot.controller?.abort()
+    for (const slot of [...slots.values()]) {
+      releaseSlotLeg(slot)
+      slot.controller?.abort()
+    }
     flushWaiters()
     channel.end()
   }
@@ -2984,7 +3049,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     }
     if (!alive) return
     alive = false
-    for (const slot of [...slots.values()]) slot.controller?.abort()
+    for (const slot of [...slots.values()]) {
+      releaseSlotLeg(slot)
+      slot.controller?.abort()
+    }
     flushWaiters()
     channel.end()
   }
@@ -3006,6 +3074,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     for (const slot of [...slots.values()]) {
       slot.removed = true
       slot.offState()
+      releaseSlotLeg(slot)
       slot.controller?.abort()
       slot.inventory?.dispose()
     }
@@ -4368,22 +4437,59 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     for (const waiter of toWake) waiter()
   }
-  // P55-2: the /api/file attribution state. `remoteSessionCwds` maps each
-  // remote session's VIRTUAL id to its cwd as last seen (snapshot header,
-  // session/list rows); `activeRemoteFollows` holds every live remote
-  // `session/follow` this process opened (symbol-keyed so concurrent pages
-  // each hold their own); `lastFollowedSession` is the follow the wrapper
-  // answered MOST RECENTLY, local or remote — together they resolve a
-  // path-only image request to its owning session without waiting for the
-  // browser's 1s current-session report. All in-memory, session-scale
-  // (the cwd map is capped like the closed-session registry). The
-  // `session/control` merge is deliberately NOT a source: its frame
-  // vocabulary (RT dsh-api-session-controller lib/typert.remote-client.js —
-  // `baseline` with value.projections, `projection` with sessionId/seq/
-  // changes) carries no session summary and no cwd, so a scan there could
-  // never record anything.
-  type RemoteSessionCwd = { serverId: string; sessionId: string; cwd: string; attachedParentIds?: readonly string[] }
+  type RemoteSessionCwd = {
+    serverId: string
+    sessionId: string
+    cwd?: string
+    hostId?: string
+    execCwd?: string
+    attachedParentIds?: readonly string[]
+  }
+  type RemoteFileScope = { serverId: string; sessionId: string; hostId?: string }
   const remoteSessionCwds = new Map<string, RemoteSessionCwd>()
+  const remoteArchivedByServer = new Map<string, Set<string>>()
+  const activeWorkspaceLegsByServer = new Map<string, number>()
+  const noteRemoteWorkspaceArchived = (serverId: string, frame: unknown): void => {
+    if (serverId === '' || !isPlainObject(frame)) return
+    let rawIds: unknown
+    if (
+      (frame.type === 'baseline' || frame.type === 'replace' || frame.type === 'snapshot') &&
+      isPlainObject(frame.value) &&
+      Array.isArray(frame.value.archivedSessionIds)
+    ) {
+      rawIds = frame.value.archivedSessionIds
+    } else if (frame.type === 'archived' && Array.isArray(frame.archivedSessionIds)) {
+      rawIds = frame.archivedSessionIds
+    } else {
+      return
+    }
+    const set = new Set<string>()
+    for (const id of rawIds as unknown[]) {
+      if (typeof id === 'string' && id !== '') set.add(id)
+    }
+    remoteArchivedByServer.set(serverId, set)
+  }
+  const acquireWorkspaceFollowLeg = (serverId: string): RemoteFollowLeg => {
+    let active = true
+    activeWorkspaceLegsByServer.set(serverId, (activeWorkspaceLegsByServer.get(serverId) ?? 0) + 1)
+    return {
+      noteFrame(frame: unknown) {
+        if (!active || !installed) return
+        noteRemoteWorkspaceArchived(serverId, frame)
+      },
+      release() {
+        if (!active) return
+        active = false
+        const next = (activeWorkspaceLegsByServer.get(serverId) ?? 0) - 1
+        if (next <= 0) {
+          activeWorkspaceLegsByServer.delete(serverId)
+          remoteArchivedByServer.delete(serverId)
+        } else {
+          activeWorkspaceLegsByServer.set(serverId, next)
+        }
+      },
+    }
+  }
   const knownVirtualSessionsByServer = new Map<string, Set<string>>()
   const MAX_KNOWN_VIRTUAL_SESSIONS_PER_SERVER = 2000
   const rememberVirtualSessionId = (virtualId: unknown): void => {
@@ -4456,6 +4562,105 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
     }
   }
+  const parseWorkingDirectoryHost = (value: unknown): { hostId: string; execCwd?: string } | null => {
+    if (!isPlainObject(value) || typeof value.id !== 'string' || value.id === '') return null
+    const rawHostId = fromVirtual(value.id)?.id ?? value.id
+    if (rawHostId === '') return null
+    const execCwd = typeof value.cwd === 'string' && value.cwd !== '' ? value.cwd : undefined
+    return { hostId: rawHostId, ...(execCwd !== undefined ? { execCwd } : {}) }
+  }
+  const touchRemoteSessionCwdEntry = (key: string, entry: RemoteSessionCwd): void => {
+    remoteSessionCwds.delete(key)
+    if (remoteSessionCwds.size >= MAX_REMOTE_SESSION_CWDS) {
+      const oldest = remoteSessionCwds.keys().next()
+      if (oldest.done !== true) remoteSessionCwds.delete(oldest.value)
+    }
+    remoteSessionCwds.set(key, entry)
+  }
+  const recordRemoteSessionHost = (
+    serverId: string,
+    rawSessionId: unknown,
+    hostValue: unknown,
+  ): void => {
+    if (serverId === '' || typeof rawSessionId !== 'string' || rawSessionId === '') return
+    const parsed = parseWorkingDirectoryHost(hostValue)
+    const key = toVirtual(serverId, rawSessionId)
+    const prev = remoteSessionCwds.get(key)
+    if (parsed === null) {
+      if (prev === undefined || (prev.hostId === undefined && prev.execCwd === undefined)) return
+      if (prev.cwd === undefined && prev.attachedParentIds === undefined) {
+        remoteSessionCwds.delete(key)
+        return
+      }
+      const next: RemoteSessionCwd = {
+        serverId: prev.serverId,
+        sessionId: prev.sessionId,
+        ...(prev.cwd !== undefined ? { cwd: prev.cwd } : {}),
+        ...(prev.attachedParentIds !== undefined ? { attachedParentIds: prev.attachedParentIds } : {}),
+      }
+      touchRemoteSessionCwdEntry(key, next)
+      return
+    }
+    const next: RemoteSessionCwd = {
+      serverId,
+      sessionId: rawSessionId,
+      ...(prev?.cwd !== undefined ? { cwd: prev.cwd } : {}),
+      hostId: parsed.hostId,
+      ...(parsed.execCwd !== undefined ? { execCwd: parsed.execCwd } : {}),
+      ...(prev?.attachedParentIds !== undefined ? { attachedParentIds: prev.attachedParentIds } : {}),
+    }
+    touchRemoteSessionCwdEntry(key, next)
+  }
+  const noteRemoteControlWorkingDirectoryHosts = (serverId: string, frame: unknown): void => {
+    if (serverId === '' || !isPlainObject(frame)) return
+    if (frame.type === 'baseline') {
+      const projections =
+        isPlainObject(frame.value) && isPlainObject(frame.value.projections)
+          ? frame.value.projections
+          : undefined
+      if (projections === undefined) return
+      for (const [sessionId, record] of Object.entries(projections)) {
+        if (!isPlainObject(record) || !isPlainObject(record.values)) continue
+        if (Object.prototype.hasOwnProperty.call(record.values, 'workingDirectoryHost')) {
+          recordRemoteSessionHost(serverId, sessionId, record.values.workingDirectoryHost)
+        } else if (remoteSessionCwds.has(toVirtual(serverId, sessionId))) {
+          recordRemoteSessionHost(serverId, sessionId, null)
+        }
+      }
+      return
+    }
+    if (frame.type === 'projection' && typeof frame.sessionId === 'string' && frame.sessionId !== '') {
+      const changes = controlProjectionChanges(frame)
+      if (changes === undefined) return
+      for (const change of changes) {
+        if (change.key === 'workingDirectoryHost') {
+          recordRemoteSessionHost(serverId, frame.sessionId, change.value)
+        }
+      }
+    }
+  }
+  const noteRemoteFollowSnapshotHost = (
+    serverId: string,
+    frame: unknown,
+    fallbackSessionId?: string,
+  ): void => {
+    if (serverId === '' || !isPlainObject(frame)) return
+    const values =
+      isPlainObject(frame.projections) && isPlainObject(frame.projections.values)
+        ? frame.projections.values
+        : undefined
+    if (values === undefined) return
+    const sessionId =
+      isPlainObject(frame.header) && typeof frame.header.id === 'string' && frame.header.id !== ''
+        ? frame.header.id
+        : fallbackSessionId
+    if (sessionId === undefined || sessionId === '') return
+    if (Object.prototype.hasOwnProperty.call(values, 'workingDirectoryHost')) {
+      recordRemoteSessionHost(serverId, sessionId, values.workingDirectoryHost)
+    } else if (frame.type === 'snapshot' && remoteSessionCwds.has(toVirtual(serverId, sessionId))) {
+      recordRemoteSessionHost(serverId, sessionId, null)
+    }
+  }
   const recordRemoteSessionCwd = (
     serverId: string,
     rawSessionId: unknown,
@@ -4473,15 +4678,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       prev?.attachedParentIds,
       attachedParentIds?.filter((id) => id !== rawSessionId),
     )
-    remoteSessionCwds.delete(key)
-    if (remoteSessionCwds.size >= MAX_REMOTE_SESSION_CWDS) {
-      const oldest = remoteSessionCwds.keys().next()
-      if (oldest.done !== true) remoteSessionCwds.delete(oldest.value)
-    }
-    remoteSessionCwds.set(key, {
+    touchRemoteSessionCwdEntry(key, {
       serverId,
       sessionId: rawSessionId,
       cwd,
+      ...(prev?.hostId !== undefined ? { hostId: prev.hostId } : {}),
+      ...(prev?.execCwd !== undefined ? { execCwd: prev.execCwd } : {}),
       ...(mergedParents !== undefined ? { attachedParentIds: mergedParents } : {}),
     })
   }
@@ -4493,9 +4695,30 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (id === undefined) continue
       rememberVirtualSessionId(toVirtual(serverId, id))
       recordRemoteSessionCwd(serverId, id, item.cwd, attachedParentIdsOfSessionItem(item))
+      const projValues =
+        isPlainObject(item.projections) && isPlainObject(item.projections.values)
+          ? item.projections.values
+          : isPlainObject(item.projectionValues)
+            ? item.projectionValues
+            : undefined
+      if (projValues !== undefined && Object.prototype.hasOwnProperty.call(projValues, 'workingDirectoryHost')) {
+        recordRemoteSessionHost(serverId, id, projValues.workingDirectoryHost)
+      }
     }
   }
-  const resolveRemoteFileScope = (rawPath: string): { serverId: string; sessionId: string } | undefined => {
+  const serverDshVersion = (serverId: string): string | undefined => {
+    if (pool !== undefined) return pool.getByServerId(serverId)?.client.handshakeInfo?.dshVersion
+    if (relayIdentityOf(singleRelay)?.serverId === serverId) return singleRelay.handshakeInfo?.dshVersion
+    return undefined
+  }
+  const entryMatchesPath = (rawPath: string, entry: RemoteSessionCwd): boolean =>
+    (entry.execCwd !== undefined && pathMatchesCwd(rawPath, entry.execCwd)) ||
+    (entry.cwd !== undefined && pathMatchesCwd(rawPath, entry.cwd))
+  const scopeOfEntry = (entry: { serverId: string; sessionId: string; hostId?: string }): RemoteFileScope =>
+    entry.hostId !== undefined && initialWorkspaceFilesWireStyle(serverDshVersion(entry.serverId)) !== 'path'
+      ? { serverId: entry.serverId, sessionId: entry.sessionId, hostId: entry.hostId }
+      : { serverId: entry.serverId, sessionId: entry.sessionId }
+  const resolveRemoteFileScope = (rawPath: string): RemoteFileScope | undefined => {
     if (typeof rawPath !== 'string' || rawPath === '') return undefined
     let activeRemote: { serverId: string; sessionId: string } | undefined
     const current = getCurrentSession()
@@ -4515,21 +4738,28 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     if (activeRemote !== undefined) {
       const own = remoteSessionCwds.get(toVirtual(activeRemote.serverId, activeRemote.sessionId))
-      if (own !== undefined && pathMatchesCwd(rawPath, own.cwd)) {
-        return { serverId: own.serverId, sessionId: own.sessionId }
+      if (own !== undefined && entryMatchesPath(rawPath, own)) {
+        return scopeOfEntry(own)
       }
     }
     const followedVirtuals = new Set([...activeRemoteFollows.values()].map((entry) => toVirtual(entry.serverId, entry.sessionId)))
     let latestMatch: RemoteSessionCwd | undefined
     let followedMatch: RemoteSessionCwd | undefined
     for (const entry of remoteSessionCwds.values()) {
-      if (!pathMatchesCwd(rawPath, entry.cwd)) continue
+      if (!entryMatchesPath(rawPath, entry)) continue
       latestMatch = entry
       if (followedVirtuals.has(toVirtual(entry.serverId, entry.sessionId))) followedMatch = entry
     }
-    if (followedMatch !== undefined) return { serverId: followedMatch.serverId, sessionId: followedMatch.sessionId }
-    if (latestMatch !== undefined) return { serverId: latestMatch.serverId, sessionId: latestMatch.sessionId }
-    return activeRemote
+    if (followedMatch !== undefined) return scopeOfEntry(followedMatch)
+    if (latestMatch !== undefined) return scopeOfEntry(latestMatch)
+    if (activeRemote !== undefined) {
+      const own = remoteSessionCwds.get(toVirtual(activeRemote.serverId, activeRemote.sessionId))
+      return scopeOfEntry({
+        ...activeRemote,
+        ...(own?.hostId !== undefined ? { hostId: own.hostId } : {}),
+      })
+    }
+    return undefined
   }
   let serverCatalogCache: { identity: MergerIdentity; value: unknown } | undefined
   let catalogGeneration = 0
@@ -4640,6 +4870,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     for (const [vid, rec] of [...remoteSessionCwds]) {
       if (rec.serverId === serverId) remoteSessionCwds.delete(vid)
     }
+    remoteArchivedByServer.delete(serverId)
     if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === serverId) {
       lastFollowedSession = undefined
     }
@@ -4830,6 +5061,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
         if (state === 'offline') {
           if (sid !== undefined) {
+            remoteArchivedByServer.delete(sid)
             historyCache?.markServerOffline(sid)
             prewarmScheduler?.onServerOffline(sid)
           }
@@ -4897,6 +5129,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             return
           }
           if (state === 'offline') {
+            remoteArchivedByServer.delete(serverId)
             historyCache?.markServerOffline(serverId)
             prewarmScheduler?.onServerOffline(serverId)
             return
@@ -4924,6 +5157,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           entryServerIds.delete(entryId)
           if (oldServerId !== undefined && !entries.some((candidate) => candidate.serverId === oldServerId)) {
             if (transientOfflineServers.has(oldServerId)) {
+              remoteArchivedByServer.delete(oldServerId)
               historyCache?.markServerOffline(oldServerId)
               prewarmScheduler?.onServerOffline(oldServerId)
             } else {
@@ -5738,15 +5972,17 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             if (
               endpoint === 'session/follow' &&
               isPlainObject(frame) &&
-              frame.type === 'snapshot' &&
-              isPlainObject(frame.header)
+              (frame.type === 'snapshot' || frame.type === 'snapshot-sync')
             ) {
-              recordRemoteSessionCwd(
-                serverId,
-                frame.header.id,
-                frame.header.cwd,
-                mergeParentIds(attachedParentIdsOfHeader(frame.header), addressParents),
-              )
+              if (frame.type === 'snapshot' && isPlainObject(frame.header)) {
+                recordRemoteSessionCwd(
+                  serverId,
+                  frame.header.id,
+                  frame.header.cwd,
+                  mergeParentIds(attachedParentIdsOfHeader(frame.header), addressParents),
+                )
+              }
+              noteRemoteFollowSnapshotHost(serverId, frame, primarySessionId)
             }
             yield rewriteFrame(endpoint, frame, serverId, remoteDefaultOf(serverId))
           }
@@ -5937,6 +6173,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           mergeParentIds(attachedParentIdsOfHeader(snapToYield.header), addressParents),
         )
       }
+      noteRemoteFollowSnapshotHost(serverId, snapToYield, primarySessionId)
       if (isFrameHeaderPurged(snapToYield, serverId, purgeSeqAtStart)) {
         releaseFg()
         abortParked()
@@ -5989,6 +6226,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         mergeParentIds(attachedParentIdsOfHeader(cachedSnapYield.header), addressParents),
       )
     }
+    noteRemoteFollowSnapshotHost(serverId, cachedSnapYield, primarySessionId)
 
     let client = initialClient
     let reopenDelayMs = REMOTE_REOPEN_FIRST_MS
@@ -6052,14 +6290,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           if (isFrameHeaderPurged(firstFrame, serverId, purgeSeqAtStart)) return
           if (
             isPlainObject(firstFrame) &&
-            (firstFrame.type === 'snapshot' || firstFrame.type === 'snapshot-sync') &&
-            isPlainObject(firstFrame.header)
+            (firstFrame.type === 'snapshot' || firstFrame.type === 'snapshot-sync')
           ) {
-            observeHeader(firstFrame.header)
-            if (isStoppedOrPurged()) {
-              throwIfPairingLoss()
-              return
+            if (isPlainObject(firstFrame.header)) {
+              observeHeader(firstFrame.header)
+              if (isStoppedOrPurged()) {
+                throwIfPairingLoss()
+                return
+              }
             }
+            noteRemoteFollowSnapshotHost(serverId, firstFrame, primarySessionId)
           }
           if (!isPlainObject(firstFrame) || (firstFrame.type !== 'snapshot' && firstFrame.type !== 'snapshot-sync')) {
             yield rewriteFrame('session/follow', firstFrame, serverId, remoteDefaultOf(serverId))
@@ -6666,6 +6906,238 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
   }
 
+  const WORKSPACE_FILES_METHODS: ReadonlySet<string> = new Set([
+    'workspaceFiles/list',
+    'workspaceFiles/changes',
+    'workspaceFiles/read',
+    'workspaceFiles/readBytes',
+    'workspaceFiles/stat',
+    'workspaceFiles/search',
+  ])
+
+  const SEARCH_STREAM_UNSUPPORTED_CODES: ReadonlySet<string> = new Set([
+    'forbidden-method',
+    'gateway/invocation-unavailable',
+    'invocation-unavailable',
+    'gateway/method-unavailable',
+    'method-unavailable',
+    'gateway/method-not-found',
+    'method-not-found',
+  ])
+
+  function routeWorkspaceFilesLocation(args: unknown): { args: unknown } | { code: string; message: string } | undefined {
+    if (!isPlainObject(args) || !isPlainObject(args.location)) return undefined
+    const hostId = args.location.hostId
+    if (typeof hostId !== 'string' || hostId === '') return undefined
+    const hostParts = fromVirtual(hostId)
+    if (hostParts === undefined) return undefined
+    const scopeParts = typeof args.workspaceFileScopeId === 'string' ? fromVirtual(args.workspaceFileScopeId) : undefined
+    const c = copy()
+    if (scopeParts === undefined) {
+      return { code: 'remote-unsupported', message: c.unsupported }
+    }
+    if (hostParts.serverId !== scopeParts.serverId) {
+      return { code: 'remote-mismatch', message: c.mismatch }
+    }
+    return { args: { ...args, location: { ...args.location, hostId: hostParts.id } } }
+  }
+
+  const resolveRemoteArchivedIds = async (
+    serverId: string,
+    client: RelayClient,
+    parentSignal: AbortSignal,
+  ): Promise<ReadonlySet<string>> => {
+    const cached = remoteArchivedByServer.get(serverId)
+    if (cached !== undefined) return cached
+    const snapshotAbort = createLinkedAbort(parentSignal)
+    let iterator: AsyncIterator<unknown> | undefined
+    try {
+      const stream = client.openStream('workspace', 'follow', {}, snapshotAbort.signal)
+      iterator = stream[Symbol.asyncIterator]()
+      while (!snapshotAbort.signal.aborted) {
+        const step = await iterator.next()
+        if (step.done) break
+        const frame = step.value
+        if (!isPlainObject(frame)) continue
+        if (frame.type === 'baseline' || frame.type === 'replace' || frame.type === 'snapshot') {
+          const set = new Set<string>()
+          if (isPlainObject(frame.value) && Array.isArray(frame.value.archivedSessionIds)) {
+            for (const id of frame.value.archivedSessionIds) {
+              if (typeof id === 'string' && id !== '') set.add(id)
+            }
+          }
+          return set
+        }
+      }
+      return new Set<string>()
+    } catch {
+      return new Set<string>()
+    } finally {
+      snapshotAbort.abort()
+      snapshotAbort.dispose()
+      if (iterator !== undefined) {
+        void Promise.resolve(iterator.return?.()).catch(() => {})
+      }
+    }
+  }
+
+  async function* mergedSessionSearchStream(
+    local: AsyncIterable<unknown>,
+    targets: ReadonlyArray<{ serverId: string; client: RelayClient }>,
+    remoteArgsByServer: Map<string, unknown>,
+    childAbort: { signal: AbortSignal; abort: () => void; dispose: () => void },
+  ): AsyncGenerator<unknown, void, undefined> {
+    if (childAbort.signal.aborted) {
+      childAbort.abort()
+      childAbort.dispose()
+      return
+    }
+    const endpoint = 'session/searchStream'
+    const channel = createFrameChannel()
+    const emittedSessionIds = new Set<string>()
+    let localDone: SearchStreamDoneState | undefined
+    const remoteDones: SearchStreamDoneState[] = []
+    let closed = false
+    let localFailed = false
+    let localIterator: AsyncIterator<unknown> | undefined
+
+    const onChildAbort = (): void => {
+      if (!localFailed) channel.end()
+    }
+    childAbort.signal.addEventListener('abort', onChildAbort, { once: true })
+
+    const dedupeMatchesFrame = (frame: Record<string, unknown>): Record<string, unknown> | null => {
+      if (!Array.isArray(frame.items)) return null
+      const items: unknown[] = []
+      for (const item of frame.items) {
+        if (!isPlainObject(item) || typeof item.sessionId !== 'string' || item.sessionId === '') continue
+        if (emittedSessionIds.has(item.sessionId)) continue
+        emittedSessionIds.add(item.sessionId)
+        items.push(item)
+      }
+      return items.length > 0 ? { ...frame, type: 'matches', items } : null
+    }
+
+    const localPump = (async (): Promise<void> => {
+      localIterator = local[Symbol.asyncIterator]()
+      try {
+        while (true) {
+          if (closed || childAbort.signal.aborted) return
+          const step = await localIterator.next()
+          if (step.done || closed || childAbort.signal.aborted) return
+          const frame = step.value
+          if (!isPlainObject(frame)) continue
+          if (frame.type === 'matches') {
+            const deduped = dedupeMatchesFrame(frame)
+            if (deduped !== null) channel.push(deduped)
+          } else if (frame.type === 'done') {
+            const progress = isPlainObject(frame.progress) ? frame.progress : undefined
+            localDone = {
+              hasMore: Boolean(frame.hasMore),
+              available: Boolean(frame.available),
+              complete: Boolean(frame.complete),
+              ...(progress !== undefined ? { progress } : {}),
+            }
+          }
+        }
+      } catch (error) {
+        if (closed || childAbort.signal.aborted) return
+        localFailed = true
+        childAbort.abort()
+        channel.fail(error)
+      }
+    })()
+
+    const remotePumps = targets.map(async ({ serverId, client }): Promise<void> => {
+      const remoteArgs = remoteArgsByServer.get(serverId) ?? {}
+      let receivedAnyFrame = false
+      let serverDone: SearchStreamDoneState | undefined
+      try {
+        const stream = client.openStream('session', 'searchStream', remoteArgs, childAbort.signal)
+        for await (const frame of stream) {
+          if (closed || childAbort.signal.aborted) return
+          receivedAnyFrame = true
+          const mapped = virtualizeSearchStreamFrame(frame, serverId)
+          if (mapped === null) continue
+          if (mapped.kind === 'matches') {
+            const deduped = dedupeMatchesFrame(mapped.frame)
+            if (deduped !== null) channel.push(deduped)
+          } else {
+            serverDone = mapped.done
+          }
+        }
+        if (serverDone !== undefined) remoteDones.push(serverDone)
+      } catch (error) {
+        if (closed || childAbort.signal.aborted) return
+        if (!receivedAnyFrame && error instanceof RelayError && SEARCH_STREAM_UNSUPPORTED_CODES.has(error.code)) {
+          const request = isPlainObject(remoteArgs) && isPlainObject(remoteArgs.request) ? remoteArgs.request : {}
+          const archivedMode: 'exclude' | 'include' | 'only' =
+            request.archived === 'include' || request.archived === 'only' ? request.archived : 'exclude'
+          const query = typeof request.query === 'string' ? request.query : ''
+          const seenSet = new Set(
+            Array.isArray(request.seen)
+              ? request.seen.filter((id): id is string => typeof id === 'string')
+              : [],
+          )
+          try {
+            const archivedSet =
+              archivedMode === 'include' ? undefined : await resolveRemoteArchivedIds(serverId, client, childAbort.signal)
+            if (closed || childAbort.signal.aborted) return
+            const value = await client.invoke('session', 'search', { request: { query } }, childAbort.signal)
+            if (closed || childAbort.signal.aborted) return
+            const rawItems = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
+            const items: Record<string, unknown>[] = []
+            for (const item of rawItems) {
+              if (!isPlainObject(item) || typeof item.sessionId !== 'string' || item.sessionId === '') continue
+              if (seenSet.has(item.sessionId)) continue
+              if (archivedMode === 'exclude' && archivedSet!.has(item.sessionId)) continue
+              if (archivedMode === 'only' && !archivedSet!.has(item.sessionId)) continue
+              items.push({ ...normalizeLegacySearchItem(item), sessionId: toVirtual(serverId, item.sessionId) })
+            }
+            if (items.length > 0) {
+              const deduped = dedupeMatchesFrame({ type: 'matches', items })
+              if (deduped !== null) channel.push(deduped)
+            }
+            const hasMore = isPlainObject(value) ? Boolean(value.hasMore) : false
+            remoteDones.push({ hasMore, available: true, complete: true })
+          } catch (fallbackError) {
+            if (!closed && !childAbort.signal.aborted) {
+              recordFailure(endpoint, fallbackError instanceof RelayError ? fallbackError.code : 'internal')
+            }
+          }
+          return
+        }
+        recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
+      }
+    })
+
+    void Promise.all([localPump, ...remotePumps]).then(() => {
+      if (localFailed) return
+      if (!closed && !childAbort.signal.aborted) {
+        channel.push(mergeSearchStreamDone(localDone, remoteDones))
+      }
+      channel.end()
+    })
+
+    try {
+      while (true) {
+        if (closed || (!localFailed && childAbort.signal.aborted)) return
+        const step = await channel.next()
+        if (step.done || closed || (!localFailed && childAbort.signal.aborted)) return
+        yield step.value
+      }
+    } finally {
+      closed = true
+      childAbort.signal.removeEventListener('abort', onChildAbort)
+      childAbort.abort()
+      childAbort.dispose()
+      channel.end()
+      if (localIterator !== undefined) {
+        void Promise.resolve(localIterator.return?.()).catch(() => {})
+      }
+    }
+  }
+
   function routeEnvironmentSetSelection(args: unknown): { args: unknown } | { code: string; message: string } | undefined {
     if (!isPlainObject(args)) return undefined
     const sessionParts = typeof args.sessionId === 'string' ? fromVirtual(args.sessionId) : undefined
@@ -6806,6 +7278,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         args = routed.args
       }
     }
+    if (WORKSPACE_FILES_METHODS.has(endpoint)) {
+      const routed = routeWorkspaceFilesLocation(args)
+      if (routed !== undefined) {
+        if ('code' in routed) return failEnvelope(endpoint, routed.code, routed.message)
+        args = routed.args
+      }
+    }
     const fields = allClientFields(endpoint)
     const virtuals = collectVirtuals(fields, args)
     if (virtuals.length === 0) {
@@ -6914,10 +7393,57 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         })
       })()
     }
-    const args = argsOf(payload)
+    let args = argsOf(payload)
+    if (WORKSPACE_FILES_METHODS.has(endpoint)) {
+      const routed = routeWorkspaceFilesLocation(args)
+      if (routed !== undefined) {
+        if ('code' in routed) {
+          releaseUplink(uplink)
+          throwRecorded(endpoint, routed.code, routed.message)
+        }
+        args = routed.args
+      }
+    }
     const fields = allClientFields(endpoint)
     const virtuals = collectVirtuals(fields, args)
     if (virtuals.length === 0) {
+      if (endpoint === 'session/searchStream' && probe === undefined) {
+        const targets: Array<{ serverId: string; client: RelayClient }> =
+          pool !== undefined
+            ? pool
+                .entries()
+                .filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
+                .map((entry) => ({ serverId: entry.serverId as string, client: entry.client }))
+            : (() => {
+                const identity = relayIdentityOf(singleRelay)
+                return identity !== undefined && singleRelay.state === 'online'
+                  ? [{ serverId: identity.serverId, client: singleRelay }]
+                  : []
+              })()
+        const { localArgs, remoteArgsByServer } = splitSearchStreamRequest(
+          args,
+          targets.map((t) => t.serverId),
+        )
+        const localPayload = isPlainObject(payload) ? { ...payload, args: localArgs } : payload
+        const open = chainTarget.openWireStream as (this: unknown, ...callArgs: unknown[]) => unknown
+        const childAbort = createLinkedAbort(signal)
+        return (async (): Promise<unknown> => {
+          let local: unknown
+          try {
+            local = await open.call(raw, endpoint, localPayload, uplink, peer, childAbort.signal, control, uplinkWindow)
+          } catch (error) {
+            childAbort.abort()
+            childAbort.dispose()
+            throw error
+          }
+          if (!isAsyncIterable(local)) {
+            childAbort.abort()
+            childAbort.dispose()
+            return local
+          }
+          return mergedSessionSearchStream(local, targets, remoteArgsByServer, childAbort)
+        })()
+      }
       if (endpoint === 'session/follow') {
         const address = isPlainObject(args) && isPlainObject(args.request) ? args.request.address : undefined
         if (
@@ -7008,9 +7534,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               removedWorkspaceEpochsByServer,
               removedEnvironmentEpochsByServer,
               lang: options.lang,
+              ...(endpoint === 'workspace/follow' ? { acquireRemoteLeg: acquireWorkspaceFollowLeg } : {}),
               onRemoteFrame: (sid, ep, frame) => {
-                if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
-                else prewarmScheduler?.noteControlFrame(sid, frame)
+                if (ep === 'workspace/follow') {
+                  prewarmScheduler?.noteWorkspaceFrame(sid, frame)
+                } else {
+                  noteRemoteControlWorkingDirectoryHosts(sid, frame)
+                  prewarmScheduler?.noteControlFrame(sid, frame)
+                }
               },
               onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
             })
@@ -7031,9 +7562,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             summarySync,
             workspaceEpochState: epochState,
             lang: options.lang,
+            ...(endpoint === 'workspace/follow' ? { acquireRemoteLeg: acquireWorkspaceFollowLeg } : {}),
             onRemoteFrame: (sid, ep, frame) => {
-              if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
-              else prewarmScheduler?.noteControlFrame(sid, frame)
+              if (ep === 'workspace/follow') {
+                prewarmScheduler?.noteWorkspaceFrame(sid, frame)
+              } else {
+                noteRemoteControlWorkingDirectoryHosts(sid, frame)
+                prewarmScheduler?.noteControlFrame(sid, frame)
+              }
             },
             onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
             ...(createSessionInventorySlot !== undefined
@@ -7129,6 +7665,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 mergeParentIds(attachedParentIdsOfHeader(cachedSnapYield.header), attachedParentIdsOfAddress(offlineAddress)),
               )
             }
+            noteRemoteFollowSnapshotHost(offlineFollowServerId, cachedSnapYield, offlinePrimarySessionId)
           }
           let offlineStopReason: FollowStopReason | undefined
           const linkedAbort = createLinkedAbort(signal)
@@ -7390,6 +7927,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       installed = false
       offRememberSummary()
       remoteSessionCwds.clear()
+      remoteArchivedByServer.clear()
+      activeWorkspaceLegsByServer.clear()
       attachedChildrenByParent.clear()
       knownVirtualSessionsByServer.clear()
       eventRemovalSinks.clear()

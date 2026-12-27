@@ -9,8 +9,8 @@ import {
   StateDot,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
-import { agentPresetOf, mainSessionIdOf } from './compat/types.ts'
-import type { ConnectionStateLike, MobileSessionRow, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
+import { mainSessionIdOf } from './compat/types.ts'
+import type { ConnectionStateLike, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
 import {
   SETTINGS_AREA_SELECTOR,
   SETTINGS_MODAL_SELECTOR,
@@ -24,12 +24,24 @@ import { SESSION_LAYER, enterBaseLayer, hasLayer, popLayer, pushLayer } from './
 import { isVirtual } from '../virtual-id.ts'
 
 const PWA_INSTALL_LAYER = 'pwa-install-sheet'
+const HOME_SHEET_LAYER = 'home-sheet'
 import type { createNavStore } from './nav-store.ts'
 import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
 import { decideNewSessionAction } from '../client-data/new-session.ts'
+import {
+  deriveCompatWarnings,
+  deriveCompatWarningsFromRemoteStatus,
+  filterVisibleCompatWarnings,
+  snoozeCompatWarnings7Days,
+  snoozeCompatWarningsSession,
+  type CompatWarningItem,
+} from '../client-data/compat-warnings.ts'
+import type { LocalPluginInfo } from '../client-data/plugin-bridge.ts'
+import { compatPolicyEquals, type CompatPolicyBundle } from '../compat-policy.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
+import { formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
 import {
   canManageRemoteServer,
   dispatchOpenWorkspaceManage,
@@ -48,7 +60,7 @@ import {
   shouldSubscribeRemoteWorkspaceStatus,
 } from './mobile-workspace-list.ts'
 import type { MobileWorkspaceGroups, MobileWorkspaceRow } from './mobile-workspace-list.ts'
-import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
+import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig, refreshClientConfig, type ClientConfig } from './client-config.ts'
 import { useFocusTrap } from './a11y/useFocusTrap.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
@@ -87,6 +99,22 @@ interface DshPwaRuntime extends StandaloneCheckWindow {
   }
 }
 
+function localPluginsEqual(
+  a: readonly LocalPluginInfo[] | undefined,
+  b: readonly LocalPluginInfo[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i]
+    const bi = b[i]
+    if (ai === undefined || bi === undefined || ai.plugin !== bi.plugin || ai.version !== bi.version || ai.adapted !== bi.adapted) {
+      return false
+    }
+  }
+  return true
+}
+
 export type MobileConnectionBannerState = 'offline' | 'disconnected' | 'connecting'
 
 export interface ReconnectHostOptions {
@@ -120,13 +148,11 @@ export type MobileHomeProps =
     startSession: (workspaceId?: WorkspaceId) => void
     downloadSessionLog: (id: SessionId) => void
     archiveSession: (id: SessionId) => Promise<void>
-    /**
-     * 0.1.2 的待处理交互选择器标准 prop；0.1.1 没有这个 prop，运行时读到
-     * undefined（见组件里 EMPTY_PENDING_HOOK 兜底）。
-     */
     useSessionPendingInteraction?: UsePendingInteractions
     useConnectionState?: UseConnectionState
     reconnectHost?: (opts?: ReconnectHostOptions) => void
+    openSettingsDirect?: () => boolean
+    openPluginsPanel?: () => void
   }
 
 export const PHONE_QUERY = '(max-width: 767px)'
@@ -196,6 +222,12 @@ const EMPTY_CONNECTION_HOOK: UseConnectionState =
 const NOOP_REMOTE_STATUS_SUBSCRIBE = (): (() => void) => () => {}
 const EMPTY_REMOTE_STATUS_SNAPSHOT: RemoteStatusSnapshot = Object.freeze({ ready: false, view: undefined })
 const NOOP_REMOTE_STATUS_SNAPSHOT = (): RemoteStatusSnapshot => EMPTY_REMOTE_STATUS_SNAPSHOT
+
+function readLocalStorage(): Storage | undefined {
+  return typeof window !== 'undefined' && window.localStorage !== undefined
+    ? window.localStorage
+    : (typeof localStorage !== 'undefined' ? localStorage : undefined)
+}
 
 /**
  * Subscribe to the shared remote-status store only while the catalog
@@ -560,22 +592,11 @@ function relativeTime(at: number): string {
   return shortDate.format(at)
 }
 
-/**
- * Card status subline (real-device round 2 follow-up, 2026-08-17): reuses
- * `dotState`'s own state read (the same ongoing/warning/done semantics the
- * dot already encodes) plus `agentPreset` from the same session row — no
- * new data source. Returns undefined when there is neither a
- * state nor a preset to show, so the caller can skip the subline entirely
- * rather than render an empty row.
- */
-function statusLine(row: MobileSessionRow, dot: StateDotState | undefined, t: (key: MobileNavKey) => string): string | undefined {
-  const preset = agentPresetOf(row)
-  const state = dot === 'ongoing' ? t('homeStatusOngoing')
+function statusLine(dot: StateDotState | undefined, t: (key: MobileNavKey) => string): string | undefined {
+  return dot === 'ongoing' ? t('homeStatusOngoing')
     : dot === 'warning' ? t('homeStatusWarning')
     : dot === 'done' ? t('homeStatusDone')
     : undefined
-  if (state !== undefined && preset !== undefined) return `${state} · ${preset}`
-  return state ?? preset
 }
 
 /**
@@ -593,6 +614,8 @@ export function MobileHome({
   useSessionPendingInteraction,
   useConnectionState,
   reconnectHost,
+  openSettingsDirect,
+  openPluginsPanel,
   useStore,
   actions,
   openSession,
@@ -622,6 +645,11 @@ export function MobileHome({
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
   const [linkCopied, setLinkCopied] = useState(false)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
+  const [localCompatConfig, setLocalCompatConfig] = useState<{
+    readonly localDshVersion?: string
+    readonly localPlugins?: readonly LocalPluginInfo[]
+    readonly compatPolicy?: CompatPolicyBundle
+  }>({})
   const [pinnedWsVersion, setPinnedWsVersion] = useState(0)
   const [standalonePwa, setStandalonePwa] = useState(() =>
     isStandaloneDisplayMode(
@@ -637,6 +665,8 @@ export function MobileHome({
   const [installSnoozedUntil, setInstallSnoozedUntil] = useState(() =>
     readPwaInstallSnooze(typeof localStorage !== 'undefined' ? localStorage : null),
   )
+  const [compatExpanded, setCompatExpanded] = useState(false)
+  const [compatSnoozeTick, setCompatSnoozeTick] = useState(0)
   const [remoteGraceExpiredFor, setRemoteGraceExpiredFor] = useState<WorkspaceId | null>(null)
   const runningIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
@@ -734,25 +764,84 @@ export function MobileHome({
     runningIdsRef.current = next
   }, [sessions.ids, sessions.byId])
 
+  const configMountedRef = useRef(true)
+  const configSeqRef = useRef(0)
+  const appliedConfigSeqRef = useRef(0)
+  const applyClientConfigRef = useRef((cfg: ClientConfig): void => {
+    setHideInactiveRemote(cfg.hideInactiveRemoteWorkspaces)
+    setLocalCompatConfig((prev) => {
+      const next = {
+        ...(cfg.localDshVersion !== undefined ? { localDshVersion: cfg.localDshVersion } : {}),
+        ...(cfg.localPlugins !== undefined ? { localPlugins: cfg.localPlugins } : {}),
+        ...(cfg.compatPolicy !== undefined ? { compatPolicy: cfg.compatPolicy } : {}),
+      }
+      if (
+        prev.localDshVersion === next.localDshVersion
+        && compatPolicyEquals(prev.compatPolicy, next.compatPolicy)
+        && localPluginsEqual(prev.localPlugins, next.localPlugins)
+      ) {
+        return prev
+      }
+      return next
+    })
+  })
+
   useEffect(() => {
-    let cancelled = false
+    configMountedRef.current = true
+    const applyOrdered = (token: number, cfg: ClientConfig | undefined): void => {
+      if (!configMountedRef.current || cfg === undefined || token < appliedConfigSeqRef.current) return
+      appliedConfigSeqRef.current = token
+      applyClientConfigRef.current(cfg)
+    }
     const load = (): void => {
-      void clientConfig().then((cfg) => {
-        if (!cancelled) setHideInactiveRemote(cfg.hideInactiveRemoteWorkspaces)
-      })
+      const token = ++configSeqRef.current
+      appliedConfigSeqRef.current = token
+      void clientConfig().then((cfg) => applyOrdered(token, cfg))
+    }
+    const refresh = (): void => {
+      const token = ++configSeqRef.current
+      void refreshClientConfig().then((cfg) => applyOrdered(token, cfg))
+    }
+    const onVisibility = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refresh()
+      }
     }
     load()
     window.addEventListener(CLIENT_CONFIG_CHANGED_EVENT, load)
+    window.addEventListener('focus', refresh)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility)
+    }
     return () => {
-      cancelled = true
+      configMountedRef.current = false
       window.removeEventListener(CLIENT_CONFIG_CHANGED_EVENT, load)
+      window.removeEventListener('focus', refresh)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility)
+      }
     }
   }, [])
+  const hasConnectedRef = useRef(connectionState === 'connected')
+  const prevConnectionStateRef = useRef(connectionState)
+  useEffect(() => {
+    const prev = prevConnectionStateRef.current
+    prevConnectionStateRef.current = connectionState
+    if (connectionState !== 'connected') return
+    if (!hasConnectedRef.current) {
+      hasConnectedRef.current = true
+      return
+    }
+    if (prev === 'connected') return
+    const token = ++configSeqRef.current
+    void refreshClientConfig().then((cfg) => {
+      if (!configMountedRef.current || cfg === undefined || token < appliedConfigSeqRef.current) return
+      appliedConfigSeqRef.current = token
+      applyClientConfigRef.current(cfg)
+    })
+  }, [connectionState])
   /** The one row whose archive action is swiped open (null = none). */
   const [swipeOpen, setSwipeOpen] = useState<SessionId | null>(null)
-  // 0.1.2 的待处理交互来源；0.1.1 没有这个标准 prop，读到 undefined 时用一个
-  // 恒返回空 Map 的替身，保证 hook 调用次数与顺序在两版之间一致（hooks 规则：
-  // 真实 hook 只在 0.1.2 被调用，且每次渲染同一位置无条件调用一次）。
   const pendingHook = useSessionPendingInteraction ?? EMPTY_PENDING_HOOK
   const pending = pendingHook((m) => m)
 
@@ -770,11 +859,9 @@ export function MobileHome({
   // pick). One read shared by the filter default, the highlight row, and the
   // two page-stack props below.
   const current = mainSessionIdOf(sessions.byId)
-  const sessionsPhase = (sessions as { phase?: CatalogPhase }).phase
-  const workspacesPhase = (workspaces as { phase?: CatalogPhase }).phase
-  const workspacesLoaded = workspacesPhase !== undefined
-    ? workspacesPhase === 'ready'
-    : workspaces.items.length > 0
+  const sessionsPhase: CatalogPhase = sessions.phase
+  const workspacesPhase: CatalogPhase = workspaces.phase
+  const workspacesLoaded = workspacesPhase === 'ready'
   const selectedWorkspace = pinned === null || pinned === 'all'
     ? undefined
     : workspaces.items.find((item) => item.workspaceId === pinned)
@@ -789,8 +876,49 @@ export function MobileHome({
     typeof document !== 'undefined' ? document : undefined,
   )
   const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
-  const remoteStatusSnap = useRemoteWorkspaceStatusSnapshot(phone && (needsRemoteWorkspaceStatus || sheet === 'filter'))
+  const remoteStatusSnap = useRemoteWorkspaceStatusSnapshot(
+    (phone || tablet) && (needsRemoteWorkspaceStatus || viaGatewayContext || sheet === 'filter'),
+  )
   const remoteStatusView = remoteStatusSnap.view
+  const compatState = useMemo(() => {
+    void compatSnoozeTick
+    let items: readonly CompatWarningItem[] = []
+    if (remoteStatusSnap.ready && remoteStatusSnap.view !== undefined) {
+      const mergedView: RemoteStatusView = {
+        ...remoteStatusSnap.view,
+        ...(remoteStatusSnap.view.localDshVersion === undefined && localCompatConfig.localDshVersion !== undefined
+          ? { localDshVersion: localCompatConfig.localDshVersion }
+          : {}),
+        ...(remoteStatusSnap.view.localPlugins === undefined && localCompatConfig.localPlugins !== undefined
+          ? { localPlugins: localCompatConfig.localPlugins }
+          : {}),
+        ...(remoteStatusSnap.view.compatPolicy === undefined && localCompatConfig.compatPolicy !== undefined
+          ? { compatPolicy: localCompatConfig.compatPolicy }
+          : {}),
+      }
+      items = deriveCompatWarningsFromRemoteStatus(mergedView)
+    } else if (
+      localCompatConfig.localDshVersion !== undefined
+      || localCompatConfig.localPlugins !== undefined
+    ) {
+      items = deriveCompatWarnings({
+        localDshVersion: localCompatConfig.localDshVersion,
+        localPlugins: localCompatConfig.localPlugins,
+        compatPolicy: localCompatConfig.compatPolicy,
+        servers: [],
+      })
+    }
+    if (items.length === 0) {
+      return {
+        all: [] as readonly CompatWarningItem[],
+        visible: [] as readonly CompatWarningItem[],
+        visibleHard: [] as readonly CompatWarningItem[],
+        visibleSoft: [] as readonly CompatWarningItem[],
+      }
+    }
+    const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
+    return filterVisibleCompatWarnings(items, Date.now(), sessionStore, readLocalStorage())
+  }, [remoteStatusSnap.ready, remoteStatusSnap.view, localCompatConfig, compatSnoozeTick])
   const [filterStatusFresh, setFilterStatusFresh] = useState(false)
   const filterRefreshSeqRef = useRef(0)
   const filterBaselineRef = useRef<{ active: boolean; view: RemoteStatusView | undefined } | null>(null)
@@ -906,22 +1034,11 @@ export function MobileHome({
   }, [allVisibleRows, selected, selectedWorkspace])
 
   const cachedAll = useMemo(() => readCachedSessionRows(), [])
-  const [cacheExpired, setCacheExpired] = useState(false)
-  const hasAuthoritativePhase = sessionsPhase !== undefined && workspacesPhase !== undefined
   const liveCatalogReady = isLiveCatalogReady({
     sessionsPhase,
     workspacesPhase,
-    sessionCount: sessions.ids.length,
-    workspaceCount: workspaces.items.length,
   })
-  const useCached = (!cacheExpired || hasAuthoritativePhase) && !liveCatalogReady && cachedAll.length > 0
-
-  useEffect(() => {
-    if (hasAuthoritativePhase || liveCatalogReady || cacheExpired) return
-    const timer = setTimeout(() => setCacheExpired(true), 10000)
-    ;(timer as { unref?: () => void }).unref?.()
-    return () => clearTimeout(timer)
-  }, [hasAuthoritativePhase, liveCatalogReady, cacheExpired])
+  const useCached = !liveCatalogReady && cachedAll.length > 0
 
   const lastCacheDigestRef = useRef<string>('')
   useEffect(() => {
@@ -937,7 +1054,7 @@ export function MobileHome({
     const snapshot: CachedSessionRow[] = []
     for (const row of allVisibleRows.slice(0, MAX_CACHED_SESSION_ROWS)) {
       const dot = dotState(row, pending.has(row.id))
-      const status = statusLine(row, dot, t)
+      const status = statusLine(dot, t)
       const entry: CachedSessionRow = {
         id: row.id,
         displayTitle: row.displayTitle,
@@ -978,7 +1095,7 @@ export function MobileHome({
     }
     return rows.map((row) => {
       const dot = dotState(row, pending.has(row.id))
-      const status = statusLine(row, dot, t)
+      const status = statusLine(dot, t)
       const out: {
         id: SessionId
         displayTitle: string
@@ -1012,6 +1129,7 @@ export function MobileHome({
     if (!phone) return
     const showSessionView = (): void => {
       if (!phone || !isPhoneViewport() || isPwaAuthLost()) return
+      pendingAfterSheetCloseRef.current = null
       setSheet(null)
       actions.show('session')
       enterBaseLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
@@ -1097,9 +1215,10 @@ export function MobileHome({
 
   const enter = (start: () => void): void => {
     start()
+    pendingAfterSheetCloseRef.current = null
     setSheet(null)
     actions.show('session')
-    pushLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
+    enterBaseLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
   }
 
   // Opens the OFFICIAL settings modal (dsh-client-ui-settings-general's
@@ -1135,6 +1254,11 @@ export function MobileHome({
       })
       observer.observe(document.body, { childList: true, subtree: true })
       setTimeout(() => done(document.querySelector(SETTINGS_MODAL_SELECTOR) !== null), 1000)
+    }
+
+    if (openSettingsDirect?.() === true) {
+      verifyModalOpened('settings-modal-did-not-open')
+      return
     }
 
     const area = document.querySelector<HTMLElement>(SETTINGS_AREA_SELECTOR)
@@ -1192,7 +1316,7 @@ export function MobileHome({
     connectionState,
     browserOffline,
     revalidationUnreachable,
-    liveCatalogReady: liveCatalogReady || cacheExpired,
+    liveCatalogReady,
   })
   const waitingForConnection = (phone || tablet) && connectionBanner !== null
   const [showConnection, setShowConnection] = useState(false)
@@ -1208,6 +1332,11 @@ export function MobileHome({
 
   const homeSheetRef = useRef<HTMLDivElement>(null)
   const pwaInstallSheetRef = useRef<HTMLDivElement>(null)
+  const pendingAfterSheetCloseRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => {
+    pendingAfterSheetCloseRef.current = null
+    if (hasLayer(HOME_SHEET_LAYER)) popLayer(HOME_SHEET_LAYER)
+  }, [])
 
   const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
   const pwaContext = isPwaGatewayContext(
@@ -1258,14 +1387,207 @@ export function MobileHome({
     }
   }, [showPwaInstallGuide, view, closePwaInstallState])
 
+  const showHomeSheet = phone && view === 'home' && sheet !== null
+  const closeHomeSheetState = useCallback((): void => {
+    setSheet(null)
+    const afterClose = pendingAfterSheetCloseRef.current
+    pendingAfterSheetCloseRef.current = null
+    afterClose?.()
+  }, [])
+  const dismissHomeSheet = useCallback((afterClose?: () => void): void => {
+    pendingAfterSheetCloseRef.current = afterClose ?? null
+    if (hasLayer(HOME_SHEET_LAYER)) {
+      popLayer(HOME_SHEET_LAYER)
+      return
+    }
+    closeHomeSheetState()
+  }, [closeHomeSheetState])
+  useEffect(() => {
+    if (showHomeSheet && !hasLayer(SESSION_LAYER) && !isPwaAuthLost()) {
+      pushLayer({
+        id: HOME_SHEET_LAYER,
+        ephemeral: true,
+        close: closeHomeSheetState,
+        isBusy: () => document.querySelector('[data-mobile-nav="home-sheet"]')?.getAttribute('aria-busy') === 'true',
+      })
+      return
+    }
+    if (view === 'home' && hasLayer(HOME_SHEET_LAYER) && !hasLayer(SESSION_LAYER)) {
+      popLayer(HOME_SHEET_LAYER)
+    }
+  }, [showHomeSheet, view, closeHomeSheetState])
+
   useFocusTrap(homeSheetRef, {
     active: phone && sheet !== null,
-    onEscape: () => setSheet(null),
+    onEscape: () => dismissHomeSheet(),
   })
   useFocusTrap(pwaInstallSheetRef, {
     active: showPwaInstallGuide,
     onEscape: dismissPwaInstall,
   })
+
+  const handleOpenPlugins = (): void => {
+    if (typeof openPluginsPanel === 'function') {
+      if (phone) enter(() => openPluginsPanel())
+      else openPluginsPanel()
+      return
+    }
+    openSettings()
+  }
+
+  const renderCompatList = (items: readonly CompatWarningItem[]): ReactNode => (
+    <div data-mobile-nav="compat-list">
+      {items.map((item) => {
+        const copy = formatCompatWarningCopy(item, t)
+        return (
+          <div key={item.id} data-mobile-nav="compat-item" data-severity={item.severity}>
+            <span data-mobile-nav="compat-item-title">{copy.title}</span>
+            <span data-mobile-nav="compat-item-detail">{copy.detail}</span>
+          </div>
+        )
+      })}
+    </div>
+  )
+
+  const renderCompatNotice = (): ReactNode => {
+    if (compatState.visible.length === 0) return null
+    const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
+    if (compatState.visibleHard.length > 0) {
+      const items = compatState.visible
+      const softItems = compatState.visibleSoft
+      const canOpen = items.some((item) => item.canOpenPlugins)
+      const actionsNode = canOpen || softItems.length > 0 ? (
+        <div data-mobile-nav="compat-actions">
+          {canOpen ? (
+            <button type="button" data-mobile-nav="compat-action-primary" onClick={handleOpenPlugins}>
+              {t('compat.action.openPlugins')}
+            </button>
+          ) : null}
+          {softItems.length > 0 ? (
+            <>
+              <button
+                type="button"
+                data-mobile-nav="compat-action-btn"
+                onClick={() => {
+                  snoozeCompatWarningsSession(softItems, sessionStore)
+                  setCompatSnoozeTick((n) => n + 1)
+                }}
+              >
+                {t('compat.action.snoozeSession')}
+              </button>
+              <button
+                type="button"
+                data-mobile-nav="compat-action-subtle"
+                onClick={() => {
+                  snoozeCompatWarnings7Days(softItems, Date.now(), readLocalStorage())
+                  setCompatSnoozeTick((n) => n + 1)
+                }}
+              >
+                {t('compat.action.snooze7d')}
+              </button>
+            </>
+          ) : null}
+        </div>
+      ) : null
+      if (phone) {
+        return (
+          <div data-mobile-nav="compat-banner" data-severity="hard" role="status">
+            <div data-mobile-nav="compat-head">
+              <span data-mobile-nav="compat-dot" aria-hidden="true" />
+              <span data-mobile-nav="compat-title">{t('compat.popover.hardTitle')}</span>
+            </div>
+            {renderCompatList(items)}
+            {actionsNode}
+          </div>
+        )
+      }
+      const hardPillLabel = formatCompatPillLabel('hard', items.length, t)
+      return (
+        <div data-mobile-nav="compat-hard-wrap">
+          <button
+            type="button"
+            data-mobile-nav="compat-pill"
+            data-severity="hard"
+            data-expanded={compatExpanded ? '1' : undefined}
+            aria-expanded={compatExpanded}
+            onClick={() => setCompatExpanded((open) => !open)}
+          >
+            <span data-mobile-nav="compat-dot" aria-hidden="true" />
+            <span data-mobile-nav="compat-pill-text">{hardPillLabel}</span>
+            <span data-mobile-nav="compat-pill-chevron" aria-hidden="true">
+              <IconChevronDownOutlineRegular size={14} />
+            </span>
+          </button>
+          {compatExpanded ? (
+            <div data-mobile-nav="compat-card" data-severity="hard" role="status">
+              <div data-mobile-nav="compat-head">
+                <span data-mobile-nav="compat-dot" aria-hidden="true" />
+                <span data-mobile-nav="compat-title">{t('compat.popover.hardTitle')}</span>
+              </div>
+              {renderCompatList(items)}
+              {actionsNode}
+            </div>
+          ) : null}
+        </div>
+      )
+    }
+    if (compatState.visibleSoft.length === 0) return null
+    const softItems = compatState.visibleSoft
+    const canOpen = softItems.some((item) => item.canOpenPlugins)
+    const pillLabel = formatCompatPillLabel('soft', softItems.length, t)
+    return (
+      <div data-mobile-nav="compat-soft-wrap">
+        <button
+          type="button"
+          data-mobile-nav="compat-pill"
+          data-severity="soft"
+          data-expanded={compatExpanded ? '1' : undefined}
+          aria-expanded={compatExpanded}
+          onClick={() => setCompatExpanded((open) => !open)}
+        >
+          <span data-mobile-nav="compat-dot" aria-hidden="true" />
+          <span data-mobile-nav="compat-pill-text">{pillLabel}</span>
+          <span data-mobile-nav="compat-pill-chevron" aria-hidden="true">
+            <IconChevronDownOutlineRegular size={14} />
+          </span>
+        </button>
+        {compatExpanded ? (
+          <div data-mobile-nav="compat-card" data-severity="soft" role="status">
+            {renderCompatList(softItems)}
+            <div data-mobile-nav="compat-actions">
+              {canOpen ? (
+                <button type="button" data-mobile-nav="compat-action-primary" onClick={handleOpenPlugins}>
+                  {t('compat.action.openPlugins')}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                data-mobile-nav="compat-action-btn"
+                onClick={() => {
+                  snoozeCompatWarningsSession(softItems, sessionStore)
+                  setCompatExpanded(false)
+                  setCompatSnoozeTick((n) => n + 1)
+                }}
+              >
+                {t('compat.action.snoozeSession')}
+              </button>
+              <button
+                type="button"
+                data-mobile-nav="compat-action-subtle"
+                onClick={() => {
+                  snoozeCompatWarnings7Days(softItems, Date.now(), readLocalStorage())
+                  setCompatExpanded(false)
+                  setCompatSnoozeTick((n) => n + 1)
+                }}
+              >
+                {t('compat.action.snooze7d')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    )
+  }
 
   const bannerState = showConnection ? connectionBanner : null
   const bannerText = bannerState === 'offline'
@@ -1277,8 +1599,8 @@ export function MobileHome({
         : null
 
   if (!phone) {
-    if (tablet && bannerState !== null && bannerText !== null) {
-      return (
+    if (tablet) {
+      const tabletConn = bannerState !== null && bannerText !== null ? (
         <div data-mobile-nav="session-conn-banner" data-state={bannerState} role="status" aria-live="polite">
           <span data-mobile-nav="conn-banner-dot" aria-hidden="true" />
           <span data-mobile-nav="conn-banner-text">{bannerText}</span>
@@ -1288,6 +1610,15 @@ export function MobileHome({
             </button>
           )}
         </div>
+      ) : null
+      const tabletCompat = renderCompatNotice()
+      if (tabletConn === null && tabletCompat === null) return null
+      if (tabletCompat === null) return tabletConn
+      return (
+        <>
+          {tabletConn}
+          <div data-mobile-nav="tablet-compat-wrap">{tabletCompat}</div>
+        </>
       )
     }
     return null
@@ -1295,7 +1626,7 @@ export function MobileHome({
 
   // Only the initial launch observes this flag. A cached catalog uses the
   // same interactive rows as a live one, including the workspace filter.
-  const waitingForRows = (!liveCatalogReady && !cacheExpired && !(useCached && displayRows.length > 0))
+  const waitingForRows = (!liveCatalogReady && !(useCached && displayRows.length > 0))
     || (awaitingRemoteWorkspace && displayRows.length === 0)
   const lang: SidebarLang = normalizeSidebarLang(t('allWorkspaces') === 'All' ? 'en' : 'zh')
   const topBarWorkspace = resolveMobileTopBarWorkspace({
@@ -1495,6 +1826,8 @@ export function MobileHome({
         </div>
       )}
 
+      {view === 'home' && !waitingForRows && renderCompatNotice()}
+
       <MobileHomeChips
         t={t}
         active={view === 'home'}
@@ -1573,7 +1906,7 @@ export function MobileHome({
             role="button"
             tabIndex={-1}
             aria-label={t('close')}
-            onClick={() => setSheet(null)}
+            onClick={() => dismissHomeSheet()}
           />
           <div
             ref={homeSheetRef}
@@ -1592,19 +1925,19 @@ export function MobileHome({
                       type="button"
                       data-mobile-nav="ws-create-btn"
                       onClick={() => {
-                        setSheet(null)
-                        if (canManageLocal && manageableRemoteServers.length > 0) {
-                          dispatchOpenWorkspaceManage({ mode: 'create', allowLocal: true })
-                        } else if (canManageLocal) {
-                          dispatchOpenWorkspaceManage({ mode: 'create', target: 'local' })
-                        } else {
-                          const first = manageableRemoteServers[0]
-                          dispatchOpenWorkspaceManage({
-                            mode: 'create',
-                            target: 'remote',
-                            ...(first !== undefined ? { serverId: first.serverId } : {}),
-                          })
-                        }
+                        const createReq = canManageLocal && manageableRemoteServers.length > 0
+                          ? { mode: 'create' as const, allowLocal: true }
+                          : canManageLocal
+                            ? { mode: 'create' as const, target: 'local' as const }
+                            : (() => {
+                                const first = manageableRemoteServers[0]
+                                return {
+                                  mode: 'create' as const,
+                                  target: 'remote' as const,
+                                  ...(first !== undefined ? { serverId: first.serverId } : {}),
+                                }
+                              })()
+                        dismissHomeSheet(() => dispatchOpenWorkspaceManage(createReq))
                       }}
                     >
                       <IconPlusOutlineRegular size={14} />
@@ -1619,7 +1952,7 @@ export function MobileHome({
                   aria-current={selected === 'all' ? 'true' : undefined}
                   onClick={() => {
                     actions.filter('all')
-                    setSheet(null)
+                    dismissHomeSheet()
                   }}
                 >
                   {t('allWorkspaces')}
@@ -1631,22 +1964,21 @@ export function MobileHome({
                     onSelect={(row) => {
                       writeSavedWorkspaceTitle(row.title)
                       actions.filter(row.workspaceId)
-                      setSheet(null)
+                      dismissHomeSheet()
                     }}
                     canManageRow={canManageRow}
                     manageLabelFor={(name) => t('wsManage.manageWorkspaceAria', { name })}
                     manageTitleFor={(row) => t(row.kind === 'local' ? 'wsManage.localEditTitle' : 'wsManage.editTitle')}
                     onManage={(row) => {
                       if (!canManageRow(row)) return
-                      setSheet(null)
-                      dispatchOpenWorkspaceManage({
+                      dismissHomeSheet(() => dispatchOpenWorkspaceManage({
                         mode: 'edit',
                         target: row.kind,
                         workspaceId: row.workspaceId,
                         ...(row.kind === 'remote' && row.display.serverId !== undefined
                           ? { serverId: row.display.serverId }
                           : {}),
-                      })
+                      }))
                     }}
                   />
                 )}

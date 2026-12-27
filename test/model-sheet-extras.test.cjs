@@ -149,6 +149,9 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
     if (sel === '[data-mobile-nav="composer-chips"]') return el.attrs['data-mobile-nav'] === 'composer-chips'
     if (sel === '[data-zen-composer-extra]') return 'data-zen-composer-extra' in el.attrs
     if (sel === '[data-slot="conversation.input.right"]') return el.attrs['data-slot'] === 'conversation.input.right'
+    if (sel === '[data-slot="conversation.input.model"], [data-slot="conversation.input.right"]') {
+      return el.attrs['data-slot'] === 'conversation.input.model' || el.attrs['data-slot'] === 'conversation.input.right'
+    }
     if (sel === '[data-slot="conversation.input.dock"]:not([data-zen-synthetic-dock])') {
       return el.attrs['data-slot'] === 'conversation.input.dock' && !('data-zen-synthetic-dock' in el.attrs)
     }
@@ -163,6 +166,17 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
       const isRightWrapped = inItem && grandSlot === 'conversation.input.right' && !('data-mobile-nav' in el.attrs)
       const isLeftDirect = parentSlot === 'conversation.input.left' && !('data-mobile-nav' in el.attrs) && !('data-slot-item' in el.attrs)
       const isLeftWrapped = inItem && grandSlot === 'conversation.input.left' && !('data-mobile-nav' in el.attrs)
+      const excludesModelSuffix = sel.includes(':not([class$="_model"])')
+      const excludesModelPrefix = sel.includes(':not([class*="_model "])')
+      const isModelWrapper =
+        (excludesModelSuffix && elClass.endsWith('_model')) ||
+        (excludesModelPrefix && elClass.includes('_model '))
+      const isStandardControlsExtra =
+        parentClass.endsWith('_standardControls') &&
+        el.attrs['data-slot'] !== 'conversation.input.model' &&
+        el.attrs['data-slot'] !== 'conversation.input.right' &&
+        !isModelWrapper &&
+        !('data-mobile-nav' in el.attrs)
       const isTrailingContainer = elClass.endsWith('_trailing') || elClass.includes('_trailing ')
       const isTrailingParent = parentClass.endsWith('_trailing') || parentClass.includes('_trailing ')
       const isRowExtra =
@@ -177,7 +191,7 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
         !elClass.endsWith('_activityExpanded') &&
         !elClass.endsWith('_primary') &&
         !('data-mobile-nav' in el.attrs)
-      return isRightDirect || isRightWrapped || isLeftDirect || isLeftWrapped || isRowExtra || isTrailingExtra
+      return isRightDirect || isRightWrapped || isLeftDirect || isLeftWrapped || isStandardControlsExtra || isRowExtra || isTrailingExtra
     }
     return false
   }
@@ -311,6 +325,7 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   const extrasSrc = read('src', 'client', 'effects', 'model-sheet-extras.ts')
   assert.ok(extrasSrc.includes('[class*="_trailing "] > *'), 'EXTRAS_SELECTOR must match _trailing _trailingActive children')
   assert.ok(extrasSrc.includes(':not([class*="_trailing "])'), 'EXTRAS_SELECTOR must spare _trailing _trailingActive from _row > *')
+  assert.ok(extrasSrc.includes(':not([class$="_model"]):not([class*="_model "])'), 'EXTRAS_SELECTOR must exclude _model wrapper inside _standardControls')
 
   const row = new FakeNode('DIV', { class: 'abc_row' })
   const trailing = new FakeNode('DIV', { class: 'abc_trailing' })
@@ -385,4 +400,77 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   stopDual()
   assert.equal(speed.parentElement, speedItem)
   assert.equal(sideSpeed.parentElement, sideRight)
+
+  // DSH 0.4.0-rc.1: _standardControls wraps conversation.input.model in <div class="..._model">
+  // (and future hosts may rename that wrapper). Neither wrapper may be relocated into composer-chips,
+  // while genuine third-party controls inside input.right or directly inside _standardControls still relocate.
+  const rc1Seat = new FakeNode('DIV')
+  const rc1Bar = new FakeNode('DIV', { 'data-slot': 'conversation.composer.bar' })
+  const rc1Row = new FakeNode('DIV', { class: 'abc_row' })
+  const rc1Trailing = new FakeNode('DIV', { class: 'abc_trailing' })
+  const rc1Std = new FakeNode('DIV', { class: 'abc_standardControls' })
+  const rc1Right = new FakeNode('DIV', { 'data-slot': 'conversation.input.right' })
+  const rc1Speed = new FakeNode('BUTTON', { 'data-speed-chip': 'rc1' })
+  const rc1ModelWrap = new FakeNode('DIV', { class: 'abc_model' })
+  const rc1ModelSlot = new FakeNode('DIV', { 'data-slot': 'conversation.input.model' })
+  const rc1ModelRoot = new FakeNode('DIV', { class: 'm_root' })
+  const rc1ModelBtn = new FakeNode('BUTTON', { class: 'm_trigger' })
+  const rc1EmptyModelWrap = new FakeNode('DIV', { class: 'abc_model abc_compact' })
+
+  rc1ModelRoot.appendChild(rc1ModelBtn)
+  rc1ModelSlot.appendChild(rc1ModelRoot)
+  rc1ModelWrap.appendChild(rc1ModelSlot)
+  rc1Right.appendChild(rc1Speed)
+  rc1Std.appendChild(rc1Right)
+  rc1Std.appendChild(rc1ModelWrap)
+  rc1Std.appendChild(rc1EmptyModelWrap)
+  rc1Trailing.appendChild(rc1Std)
+  rc1Row.appendChild(rc1Trailing)
+  rc1Bar.appendChild(rc1Row)
+  rc1Seat.appendChild(rc1Bar)
+  root.appendChild(rc1Seat)
+
+  let stopRc1
+  installModelSheetExtras({ effect: (fn) => { stopRc1 = fn() } })
+
+  const rc1Strip = rc1Seat.querySelector('[data-mobile-nav="composer-chips"]')
+  assert.ok(rc1Strip !== null, 'rc1 speed chip creates composer-chips strip')
+  assert.equal(rc1Speed.parentElement, rc1Strip, 'third-party speed chip relocates into strip')
+  assert.equal(rc1ModelWrap.parentElement, rc1Std, 'DSH 0.4.0-rc.1 _model wrapper stays in _standardControls')
+  assert.equal(rc1ModelSlot.parentElement, rc1ModelWrap, 'official conversation.input.model slot stays inside _model')
+  assert.equal(rc1ModelWrap.hasAttribute('data-zen-composer-extra'), false)
+  assert.equal(rc1EmptyModelWrap.parentElement, rc1Std, 'multi-class _model wrapper spared by selector even when empty')
+  assert.equal(rc1EmptyModelWrap.hasAttribute('data-zen-composer-extra'), false)
+
+  // Hypothetical renamed wrapper containing conversation.input.model is spared by the JS structural guard,
+  // while a genuine third-party button directly inside _standardControls still relocates.
+  const futureWrap = new FakeNode('DIV', { class: 'abc_futureWrap' })
+  const futureModelSlot = new FakeNode('DIV', { 'data-slot': 'conversation.input.model' })
+  futureWrap.appendChild(futureModelSlot)
+  const thirdPartyDirectBtn = new FakeNode('BUTTON', { 'data-third-party-std': '1' })
+  rc1Std.appendChild(futureWrap)
+  rc1Std.appendChild(thirdPartyDirectBtn)
+  moCallback()
+
+  assert.equal(futureWrap.parentElement, rc1Std, 'renamed wrapper containing official model slot stays in _standardControls')
+  assert.equal(futureWrap.hasAttribute('data-zen-composer-extra'), false)
+  assert.equal(thirdPartyDirectBtn.parentElement, rc1Strip, 'genuine third-party button directly inside _standardControls relocates')
+  assert.equal(thirdPartyDirectBtn.getAttribute('data-zen-composer-extra'), 'open')
+
+  // If an initially empty renamed wrapper is parked and later mounts an official slot, sync unparks it back.
+  const lateSlotWrap = new FakeNode('DIV', { class: 'abc_lateWrap' })
+  rc1Std.appendChild(lateSlotWrap)
+  moCallback()
+  assert.equal(lateSlotWrap.parentElement, rc1Strip)
+  lateSlotWrap.appendChild(new FakeNode('DIV', { 'data-slot': 'conversation.input.model' }))
+  moCallback()
+  assert.equal(lateSlotWrap.parentElement, rc1Std, 'parked wrapper that later gains an official slot is restored immediately')
+  assert.equal(lateSlotWrap.hasAttribute('data-zen-composer-extra'), false)
+
+  stopRc1()
+  assert.equal(rc1Speed.parentElement, rc1Right)
+  assert.equal(thirdPartyDirectBtn.parentElement, rc1Std)
+  assert.equal(rc1ModelWrap.parentElement, rc1Std)
+  assert.equal(futureWrap.parentElement, rc1Std)
+  rc1Seat.remove()
 })

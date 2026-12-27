@@ -47,6 +47,7 @@ import {
 } from '../dist/pwa-tunnel/routes.js';
 import {
   isCrossOriginTunnelRequest,
+  renderTunnelErrorHtml,
   sanitizeTunnelRequestHeaders,
 } from '../dist/pwa-tunnel/tunnel-proxy.js';
 import { PROBE_HEADER, PROBE_PATH, WildcardProbeRegistry, verifyWildcardDomain } from '../dist/pwa-tunnel/probe.js';
@@ -3370,6 +3371,50 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     );
     assert.equal(sameSanitized.origin, `https://${host}`);
     assert.equal(sameSanitized.referer, `https://${host}/chat/1`);
+  });
+
+  test('renderTunnelErrorHtml places light-mode override after base .card rule, includes theme-color metas, and escapes HTML', () => {
+    const html = renderTunnelErrorHtml({
+      status: 503,
+      titleZh: '设备离线 <script>',
+      titleEn: 'Device "Offline" & Away',
+      bodyZh: '请检查 <桌面端>',
+      bodyEn: "Check 'host' & retry",
+      detail: 'route=<test>&msg="err"',
+    });
+
+    const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+    assert.ok(styleMatch, 'expected inline <style> block');
+    const styleCss = styleMatch[1];
+
+    const baseCardIdx = styleCss.indexOf('.card { max-width:');
+    const lightMediaIdx = styleCss.indexOf('@media (prefers-color-scheme: light)');
+    assert.ok(baseCardIdx >= 0, 'expected base .card rule');
+    assert.ok(lightMediaIdx >= 0, 'expected light-mode media query');
+    assert.ok(baseCardIdx < lightMediaIdx, 'base .card rule must appear before @media (prefers-color-scheme: light)');
+
+    const lightMediaCss = styleCss.slice(lightMediaIdx);
+    assert.match(lightMediaCss, /body\s*\{[^}]*background:\s*#f8fafc;[^}]*color:\s*#0f172a;/);
+    assert.match(lightMediaCss, /\.card\s*\{[^}]*background:\s*#ffffff;[^}]*border-color:\s*#e2e8f0;/);
+
+    assert.match(html, /<meta name="theme-color" media="\(prefers-color-scheme: light\)" content="#f8fafc">/);
+    assert.match(html, /<meta name="theme-color" media="\(prefers-color-scheme: dark\)" content="#0f172a">/);
+
+    assert.ok(html.includes('<title>503 · 设备离线 &lt;script&gt; / Device &quot;Offline&quot; &amp; Away</title>'));
+    assert.ok(html.includes('<h1>设备离线 &lt;script&gt; · Device &quot;Offline&quot; &amp; Away</h1>'));
+    assert.ok(html.includes('<p>请检查 &lt;桌面端&gt;</p>'));
+    assert.ok(html.includes('<p>Check &#39;host&#39; &amp; retry</p>'));
+    assert.ok(html.includes('<p class="detail"><code>route=&lt;test&gt;&amp;msg=&quot;err&quot;</code></p>'));
+    assert.ok(!html.includes('<script>'));
+
+    const withoutDetail = renderTunnelErrorHtml({
+      status: 404,
+      titleZh: '未找到',
+      titleEn: 'Not Found',
+      bodyZh: '地址无效',
+      bodyEn: 'Invalid address',
+    });
+    assert.ok(!withoutDetail.includes('class="detail"'));
   });
 
   test('createCachedGatewayStore: idempotency, bounded LRU positive/negative cache, single-flight, and frozen store safety', async () => {

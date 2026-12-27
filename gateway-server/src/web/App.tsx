@@ -16,11 +16,18 @@
 // joinUri）。
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
+declare module 'react' {
+  interface HTMLAttributes<T> {
+    popover?: '' | 'auto' | 'manual';
+  }
+}
+
 import { AccountSettingsModal } from './components/AccountSettingsModal';
 import { AdminView } from './components/AdminView';
 import { copyTextToClipboard } from './clipboard';
 import { LoginView } from './components/LoginView';
 import type { LoginMode } from './components/LoginView';
+import { MODAL_OPENED_EVENT } from './components/Modal';
 import { NetworkView, NewNetworkModal } from './components/NetworkView';
 import type { NetworkPatchInput, NewNetworkInput } from './components/NetworkView';
 import { TopBar } from './components/TopBar';
@@ -38,6 +45,34 @@ type Theme = 'light' | 'dark';
 
 /** 管理页在线数/速率的 REST 刷新周期（PC-20） */
 const ADMIN_REFRESH_INTERVAL_MS = 3000;
+
+export interface PopoverElement {
+  showPopover?: () => void;
+  hidePopover?: () => void;
+}
+
+export function syncToastPopover(el: PopoverElement | null, visible: boolean): void {
+  if (el === null || typeof el.showPopover !== 'function' || typeof el.hidePopover !== 'function') return;
+  if (!visible) {
+    try {
+      el.hidePopover();
+    } catch {
+      // Already hidden or disconnected
+    }
+    return;
+  }
+  // 先重置再 showPopover，确保吐司永远位于当前已打开的 <dialog> 之上
+  try {
+    el.hidePopover();
+  } catch {
+    // Not currently open
+  }
+  try {
+    el.showPopover();
+  } catch {
+    // Fallback to fixed positioning if Popover API rejects
+  }
+}
 
 /** markAdminError 的消息入参：只要可读的失败原因，无 Error 形态时给占位 */
 function adminErrorMessage(err: unknown): string {
@@ -154,6 +189,9 @@ export function App() {
   const [bootFailed, setBootFailed] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState<{ key: LocaleKey; at: number } | null>(null);
+  const toastRef = useRef<HTMLDivElement | null>(null);
+  const toastActiveRef = useRef(false);
+  toastActiveRef.current = toast !== null;
 
   const t = useCallback((key: LocaleKey, vars?: TranslateVars) => translate(locale, key, vars), [locale]);
 
@@ -186,12 +224,27 @@ export function App() {
   }, [confirmTarget]);
 
   useEffect(() => {
+    syncToastPopover(toastRef.current, toast !== null);
     if (toast === null) return;
     const timer = setTimeout(() => {
-      setToast((current) => (current !== null && current.at === toast.at ? null : current));
+      setToast((current) => (current === toast ? null : current));
     }, TOAST_TTL_MS);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  // 已有未过期 Toast 时后打开 <dialog>：按 CSS Top Layer 后进先绘规则，需将
+  // 正在显示的 Toast 同步重提至新弹窗之上，且不重置原剩余计时。
+  useEffect(() => {
+    const onModalOpened = (): void => {
+      if (toastActiveRef.current) {
+        syncToastPopover(toastRef.current, true);
+      }
+    };
+    document.addEventListener(MODAL_OPENED_EVENT, onModalOpened);
+    return () => {
+      document.removeEventListener(MODAL_OPENED_EVENT, onModalOpened);
+    };
+  }, []);
 
   const showToast = useCallback((key: LocaleKey): void => {
     setToast({ key, at: Date.now() });
@@ -696,17 +749,18 @@ export function App() {
   );
 
   const handlePatchNetwork = useCallback(
-    async (networkId: string, patch: NetworkPatchInput): Promise<boolean> => {
+    async (networkId: string, patch: NetworkPatchInput): Promise<LocaleKey | null> => {
       setActionBusy(true);
       try {
         store.updateNetwork(await client.patchNetwork(networkId, patch));
         showToast('toast.saved');
         void refreshTopology(networkId);
         void refreshNetworks();
-        return true;
+        return null;
       } catch (err) {
-        showToast(authErrorToKey(err));
-        return false;
+        const errorKey = authErrorToKey(err);
+        showToast(errorKey);
+        return errorKey;
       } finally {
         setActionBusy(false);
       }
@@ -715,14 +769,17 @@ export function App() {
   );
 
   const handleRotateInviteKey = useCallback(
-    async (networkId: string, toastKey: LocaleKey = 'toast.inviteReset'): Promise<void> => {
+    async (networkId: string, toastKey: LocaleKey = 'toast.inviteReset'): Promise<LocaleKey | null> => {
       setActionBusy(true);
       try {
         store.updateNetwork(await client.rotateInviteKey(networkId));
         void refreshNetworks();
         showToast(toastKey);
+        return null;
       } catch (err) {
-        showToast(authErrorToKey(err));
+        const errorKey = authErrorToKey(err);
+        showToast(errorKey);
+        return errorKey;
       } finally {
         setActionBusy(false);
       }
@@ -731,7 +788,7 @@ export function App() {
   );
 
   const handleDeleteNetwork = useCallback(
-    async (networkId: string): Promise<void> => {
+    async (networkId: string): Promise<LocaleKey | null> => {
       setActionBusy(true);
       try {
         await client.deleteNetwork(networkId);
@@ -746,8 +803,11 @@ export function App() {
         } catch {
         }
         showToast('toast.networkDeleted');
+        return null;
       } catch (err) {
-        showToast(authErrorToKey(err));
+        const errorKey = authErrorToKey(err);
+        showToast(errorKey);
+        return errorKey;
       } finally {
         setActionBusy(false);
       }
@@ -758,7 +818,7 @@ export function App() {
   /** 创建网络（GC-9 弹窗扩展形态）：第二参透传设备上限与入网方式，未传按
    * 后端默认落库；成功后拉 /auth/me 让建网额度（quota.usedNetworks）即时刷新 */
   const handleCreateNetwork = useCallback(
-    async (name: string, details?: NewNetworkInput): Promise<void> => {
+    async (name: string, details?: NewNetworkInput): Promise<LocaleKey | null> => {
       setActionBusy(true);
       try {
         const created = await client.createNetwork({
@@ -772,8 +832,11 @@ export function App() {
         } catch {
         }
         setSelectedNetworkId(created.id);
+        return null;
       } catch (err) {
-        showToast(authErrorToKey(err));
+        const errorKey = authErrorToKey(err);
+        showToast(errorKey);
+        return errorKey;
       } finally {
         setActionBusy(false);
       }
@@ -974,7 +1037,7 @@ export function App() {
           onUi={handleUi}
           busy={actionBusy}
           quota={state.quota}
-          onCreate={(name, details) => void handleCreateNetwork(name, details)}
+          onCreate={(name, details) => handleCreateNetwork(name, details)}
         />
       )}
 
@@ -990,7 +1053,7 @@ export function App() {
         />
       )}
 
-      <div className="toast" role="status" aria-live="polite">
+      <div ref={toastRef} className="toast" popover="manual" role="status" aria-live="polite">
         {toast !== null ? t(toast.key) : ''}
       </div>
     </div>

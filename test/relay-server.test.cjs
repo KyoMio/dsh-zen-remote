@@ -82,6 +82,8 @@ function makeParts(name, overrides = {}) {
     ...(overrides.drainDeadlineMs !== undefined ? { drainDeadlineMs: overrides.drainDeadlineMs } : {}),
     ...(overrides.drainSlackBytes !== undefined ? { drainSlackBytes: overrides.drainSlackBytes } : {}),
     ...(overrides.compressFrame !== undefined ? { compressFrame: overrides.compressFrame } : {}),
+    ...(overrides.resolveWorkspaceLocalRoot !== undefined ? { resolveWorkspaceLocalRoot: overrides.resolveWorkspaceLocalRoot } : {}),
+    ...(overrides.getArchivedSessionIds !== undefined ? { getArchivedSessionIds: overrides.getArchivedSessionIds } : {}),
   })
   return { handler, calls, streamCalls, gateway, store, deferredRewinds, home }
 }
@@ -2741,14 +2743,17 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
     })
     const p1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
     const p2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
-    await new Promise((r) => {
-      const check = () => (gates.length >= 2 ? r() : setTimeout(check, 5))
-      check()
-    })
-    const third = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
-    assert.equal(third.status, 429)
-    assert.deepEqual(await third.json(), { ok: false, error: { code: 'too-many-snapshots' } })
-    gates.forEach((fn) => fn())
+    try {
+      await waitFor(() => gates.length >= 2, { label: '2 in-flight snapshot requests' })
+      const third = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
+        ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH),
+        signal: AbortSignal.timeout(2000),
+      })
+      assert.equal(third.status, 429)
+      assert.deepEqual(await third.json(), { ok: false, error: { code: 'too-many-snapshots' } })
+    } finally {
+      gates.forEach((fn) => fn())
+    }
     const [r1, r2] = await Promise.all([p1, p2])
     assert.equal(r1.status, 200)
     assert.equal(r2.status, 200)
@@ -2801,23 +2806,22 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   t.after(() => server.stop())
 
   const pA1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
+  await waitFor(() => gates.length >= 1, { label: '1st in-flight snapshot request (pA1)' })
   const pA2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
+  await waitFor(() => gates.length >= 2, { label: '2nd in-flight snapshot request (pA2)' })
   const pB1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB))
-  await new Promise((r) => {
-    const check = () => (gates.length >= 3 ? r() : setTimeout(check, 5))
-    check()
-  })
+  await waitFor(() => gates.length >= 3, { label: '3rd in-flight snapshot request (pB1)' })
 
   const rejectedB = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
     ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB),
-    signal: AbortSignal.timeout(150),
+    signal: AbortSignal.timeout(2000),
   })
   assert.equal(rejectedB.status, 429)
   assert.deepEqual(await rejectedB.json(), { ok: false, error: { code: 'too-many-snapshots' } })
 
   const rejectedC = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
     ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devC),
-    signal: AbortSignal.timeout(150),
+    signal: AbortSignal.timeout(2000),
   })
   assert.equal(rejectedC.status, 429)
   assert.deepEqual(await rejectedC.json(), { ok: false, error: { code: 'too-many-snapshots' } })
@@ -2827,14 +2831,11 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   assert.equal((await pA1).status, 200)
 
   const pC2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devC))
-  await new Promise((r) => {
-    const check = () => (gates.length >= 4 ? r() : setTimeout(check, 5))
-    check()
-  })
+  await waitFor(() => gates.length >= 4, { label: '4th in-flight snapshot request after slot release' })
 
   const rejectedB2 = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
     ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB),
-    signal: AbortSignal.timeout(150),
+    signal: AbortSignal.timeout(2000),
   })
   assert.equal(rejectedB2.status, 429)
   assert.deepEqual(await rejectedB2.json(), { ok: false, error: { code: 'too-many-snapshots' } })
@@ -2851,10 +2852,7 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   const f1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
   const f2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB))
   const f3 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devC))
-  await new Promise((r) => {
-    const check = () => (gates.length >= 7 ? r() : setTimeout(check, 5))
-    check()
-  })
+  await waitFor(() => gates.length >= 7, { label: '3 fresh in-flight snapshot requests after cleanup' })
   gates[4].resolve({ done: false, value: snapshotPayload('S-a', 3) })
   gates[5].resolve({ done: false, value: snapshotPayload('S-a', 3) })
   gates[6].resolve({ done: false, value: snapshotPayload('S-a', 3) })
@@ -3934,5 +3932,893 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment and workspace/chec
     assert.equal(parts.calls.length, 0, 'workspace/updateEnvironment and workspace/checkResources never reach gateway.invoke')
   } finally {
     await server.stop()
+  }
+})
+
+test('0.4.0-alpha.2 relay-server: session/searchStream filtering and bidirectional search <-> searchStream fallback', async () => {
+  {
+    const parts = makeParts('alpha2-search-stream-filter', {
+      stream: async function* (call) {
+        if (call.namespace === 'session' && call.method === 'searchStream') {
+          yield {
+            type: 'matches',
+            items: [
+              { sessionId: 'S-secret', field: 'title', snippet: 'secret', highlights: [] },
+            ],
+          }
+          yield {
+            type: 'matches',
+            items: [
+              { sessionId: 'S-shared', field: 'prompt', snippet: 'shared hit', highlights: [{ start: 0, end: 6 }] },
+              { sessionId: 'S-secret', field: 'response', snippet: 'hidden', highlights: [] },
+            ],
+          }
+          yield { type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'indexing' } }
+        }
+      },
+    })
+    parts.store.share('S-shared')
+    const server = await startServer(parts.handler)
+    try {
+      const s = await openStream(server, { namespace: 'session', method: 'searchStream', args: { request: { query: 'hit' } } })
+      assert.equal(s.status, 200)
+      await s.done
+      const frames = s.lines.filter((l) => l.type === 'frame').map((l) => l.frame)
+      assert.deepEqual(frames, [
+        {
+          type: 'matches',
+          items: [{ sessionId: 'S-shared', field: 'prompt', snippet: 'shared hit', highlights: [{ start: 0, end: 6 }] }],
+        },
+        { type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'indexing' } },
+      ])
+      assert.equal(s.lines[s.lines.length - 1].type, 'end')
+      assert.equal(parts.handler.viewerCount('S-shared'), 0)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  {
+    const archivedSource = ['S-arch-shared', 'S-arch-secret']
+    const parts = makeParts('alpha2-search-stream-to-unary', {
+      getArchivedSessionIds: () => archivedSource,
+      stream: async () => {
+        throw Object.assign(new Error('missing'), { code: 'gateway/invocation-unavailable' })
+      },
+      invokeImpl: async (call) => {
+        if (call.namespace === 'session' && call.method === 'search') {
+          return {
+            items: [
+              { sessionId: 'S-seen', title: 'Seen', snippet: 'already seen' },
+              { sessionId: 'S-shared-1', title: 'Hit 1', snippet: 'match one' },
+              { sessionId: 'S-shared-2', title: 'Hit 2', field: 'title', snippet: 'match two', highlights: [{ start: 0, end: 5 }] },
+              { sessionId: 'S-shared-3', title: 'Bad field', field: 'bogus', snippet: 'norm' },
+              { sessionId: 'S-arch-shared', title: 'Archived Hit', snippet: 'old match' },
+              { sessionId: 'S-arch-secret', title: 'Archived Secret', snippet: 'never leaked' },
+              { sessionId: 'S-secret', title: 'Secret', snippet: 'never leaked' },
+            ],
+            hasMore: true,
+          }
+        }
+        return {}
+      },
+    })
+    parts.store.share('S-seen')
+    parts.store.share('S-shared-1')
+    parts.store.share('S-shared-2')
+    parts.store.share('S-shared-3')
+    parts.store.share('S-arch-shared')
+    const server = await startServer(parts.handler)
+    try {
+      const sDefault = await openStream(server, {
+        namespace: 'session',
+        method: 'searchStream',
+        args: { request: { query: 'match', seen: ['S-seen'] } },
+      })
+      await sDefault.done
+      assert.deepEqual(
+        sDefault.lines.filter((l) => l.type === 'frame').map((l) => l.frame),
+        [
+          {
+            type: 'matches',
+            items: [
+              { sessionId: 'S-shared-1', title: 'Hit 1', snippet: 'match one', field: 'response', highlights: [] },
+              { sessionId: 'S-shared-2', title: 'Hit 2', field: 'title', snippet: 'match two', highlights: [{ start: 0, end: 5 }] },
+              { sessionId: 'S-shared-3', title: 'Bad field', field: 'response', snippet: 'norm', highlights: [] },
+            ],
+          },
+          { type: 'done', hasMore: true, available: true, complete: true },
+        ],
+        'default archived mode excludes archived sessions',
+      )
+      assert.deepEqual(parts.calls[0].args, { request: { query: 'match' } })
+
+      const sInclude = await openStream(server, {
+        namespace: 'session',
+        method: 'searchStream',
+        args: { request: { query: 'match', archived: 'include', seen: ['S-seen'] } },
+      })
+      await sInclude.done
+      const includeIds = sInclude.lines
+        .filter((l) => l.type === 'frame' && l.frame.type === 'matches')
+        .flatMap((l) => l.frame.items.map((item) => item.sessionId))
+      assert.deepEqual(includeIds, ['S-shared-1', 'S-shared-2', 'S-shared-3', 'S-arch-shared'])
+
+      const sOnly = await openStream(server, {
+        namespace: 'session',
+        method: 'searchStream',
+        args: { request: { query: 'match', archived: 'only' } },
+      })
+      await sOnly.done
+      assert.deepEqual(
+        sOnly.lines.filter((l) => l.type === 'frame').map((l) => l.frame),
+        [
+          {
+            type: 'matches',
+            items: [
+              { sessionId: 'S-arch-shared', title: 'Archived Hit', snippet: 'old match', field: 'response', highlights: [] },
+            ],
+          },
+          { type: 'done', hasMore: true, available: true, complete: true },
+        ],
+        'archived:only returns shared archived sessions and hides unshared/active ones',
+      )
+    } finally {
+      await server.stop()
+    }
+  }
+
+  {
+    let wsFollowAborted = false
+    let wsFollowReturned = false
+    const parts = makeParts('alpha2-search-stream-to-unary-ws-fallback', {
+      stream: async (call) => {
+        if (call.namespace === 'workspace' && call.method === 'follow') {
+          call.signal?.addEventListener('abort', () => { wsFollowAborted = true }, { once: true })
+          return {
+            [Symbol.asyncIterator]() {
+              let sent = false
+              return {
+                async next() {
+                  if (!sent) {
+                    sent = true
+                    return {
+                      done: false,
+                      value: {
+                        type: 'baseline',
+                        value: { items: [], archivedSessionIds: ['S-arch', 'S-arch-unshared'], pinnedSessionIds: [] },
+                      },
+                    }
+                  }
+                  return new Promise(() => {})
+                },
+                async return() {
+                  wsFollowReturned = true
+                  return { done: true, value: undefined }
+                },
+              }
+            },
+          }
+        }
+        throw Object.assign(new Error('missing'), { code: 'gateway/invocation-unavailable' })
+      },
+      invokeImpl: async (call) => {
+        if (call.namespace === 'session' && call.method === 'search') {
+          return {
+            items: [
+              { sessionId: 'S-active', title: 'Active', snippet: 'active hit' },
+              { sessionId: 'S-arch', title: 'Archived', snippet: 'archived hit' },
+              { sessionId: 'S-arch-unshared', title: 'Secret Archived', snippet: 'secret' },
+            ],
+            hasMore: false,
+          }
+        }
+        return {}
+      },
+    })
+    parts.store.share('S-active')
+    parts.store.share('S-arch')
+    const server = await startServer(parts.handler)
+    try {
+      const sOnly = await openStream(server, {
+        namespace: 'session',
+        method: 'searchStream',
+        args: { request: { query: 'hit', archived: 'only' } },
+      })
+      await sOnly.done
+      const onlyIds = sOnly.lines
+        .filter((l) => l.type === 'frame' && l.frame.type === 'matches')
+        .flatMap((l) => l.frame.items.map((item) => item.sessionId))
+      assert.deepEqual(onlyIds, ['S-arch'])
+      assert.equal(wsFollowAborted, true, 'workspace/follow snapshot stream aborts right after baseline')
+      assert.equal(wsFollowReturned, true, 'workspace/follow iterator closes cleanly')
+
+      const wsCallsBeforeInclude = parts.streamCalls.filter((c) => c.namespace === 'workspace' && c.method === 'follow').length
+      const sInclude = await openStream(server, {
+        namespace: 'session',
+        method: 'searchStream',
+        args: { request: { query: 'hit', archived: 'include' } },
+      })
+      await sInclude.done
+      const includeIds = sInclude.lines
+        .filter((l) => l.type === 'frame' && l.frame.type === 'matches')
+        .flatMap((l) => l.frame.items.map((item) => item.sessionId))
+      assert.deepEqual(includeIds, ['S-active', 'S-arch'])
+      assert.equal(
+        parts.streamCalls.filter((c) => c.namespace === 'workspace' && c.method === 'follow').length,
+        wsCallsBeforeInclude,
+        'archived:include skips workspace/follow archived lookup',
+      )
+    } finally {
+      await server.stop()
+    }
+  }
+
+  {
+    const parts = makeParts('alpha2-unary-to-search-stream', {
+      invokeImpl: async () => {
+        throw Object.assign(new Error('missing'), { code: 'gateway/invocation-unavailable' })
+      },
+      stream: async function* (call) {
+        if (call.namespace === 'session' && call.method === 'searchStream') {
+          yield {
+            type: 'matches',
+            items: [
+              { sessionId: 'S-shared', title: 'One', field: 'response', snippet: 'first', highlights: [] },
+              { sessionId: 'S-secret', title: 'Hidden', field: 'response', snippet: 'nope', highlights: [] },
+            ],
+          }
+          yield {
+            type: 'matches',
+            items: [{ sessionId: 'S-shared-2', title: 'Two', field: 'title', snippet: 'second', highlights: [{ start: 0, end: 3 }] }],
+          }
+          yield { type: 'done', hasMore: true, available: true, complete: true }
+        }
+      },
+    })
+    parts.store.share('S-shared')
+    parts.store.share('S-shared-2')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'session', method: 'search', args: { request: { query: 'hello' } } }, AUTH),
+      )
+      assert.equal(res.status, 200)
+      assert.deepEqual(await res.json(), {
+        ok: true,
+        value: {
+          items: [
+            { sessionId: 'S-shared', title: 'One', field: 'response', snippet: 'first', highlights: [] },
+            { sessionId: 'S-shared-2', title: 'Two', field: 'title', snippet: 'second', highlights: [{ start: 0, end: 3 }] },
+          ],
+          hasMore: true,
+        },
+      })
+      assert.equal(parts.streamCalls.length, 1)
+      assert.deepEqual(parts.streamCalls[0].args, { request: { query: 'hello', archived: 'include' } })
+    } finally {
+      await server.stop()
+    }
+  }
+})
+
+test('0.4.0-alpha.2 relay-server: gzip-negotiated session/searchStream rechecks accessibility on both compression success and failure', async (t) => {
+  const mkMatches = (ids) => ({
+    type: 'matches',
+    items: ids.map((sessionId, idx) => ({
+      sessionId,
+      field: 'response',
+      snippet: `match-${idx}-${'x'.repeat(240)}`,
+      highlights: [{ start: 0, end: 5 }],
+    })),
+  })
+  const keptIds = ['S-keep-1', 'S-keep-2', 'S-keep-3', 'S-keep-4', 'S-keep-5', 'S-keep-6']
+  const revokeId = 'S-revoke-mid-gzip'
+  const onlyId = 'S-only-mid-gzip'
+
+  let phase = 0
+  let pushFrame
+  let finishStream
+  let parts
+
+  parts = makeParts('alpha2-search-stream-gzip-recheck', {
+    compressFrame: async (input) => {
+      phase += 1
+      if (phase === 1) {
+        return zlib.gzipSync(input, { level: 1 })
+      }
+      if (phase === 2) {
+        parts.store.unshare(revokeId)
+        return zlib.gzipSync(input, { level: 1 })
+      }
+      if (phase === 3) {
+        parts.store.unshare(revokeId)
+        throw new Error('simulated zlib failure')
+      }
+      if (phase === 4) {
+        parts.store.unshare(onlyId)
+        return zlib.gzipSync(input, { level: 1 })
+      }
+      parts.store.unshare(onlyId)
+      throw new Error('simulated zlib failure on full revoke')
+    },
+    stream: async () => ({
+      [Symbol.asyncIterator]() {
+        const queue = []
+        let waiter = null
+        let done = false
+        pushFrame = (item) => {
+          if (waiter) {
+            const w = waiter
+            waiter = null
+            w({ value: item, done: false })
+          } else {
+            queue.push(item)
+          }
+        }
+        finishStream = () => {
+          done = true
+          if (waiter) {
+            const w = waiter
+            waiter = null
+            w({ value: undefined, done: true })
+          }
+        }
+        return {
+          next() {
+            if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false })
+            if (done) return Promise.resolve({ value: undefined, done: true })
+            return new Promise((resolve) => { waiter = resolve })
+          },
+          return() {
+            done = true
+            return Promise.resolve({ value: undefined, done: true })
+          },
+        }
+      },
+    }),
+  })
+
+  for (const id of [...keptIds, revokeId, onlyId]) assert.equal(parts.store.share(id), true)
+
+  const server = await startServer(parts.handler)
+  t.after(() => server.stop())
+
+  const resPromise = server.fetch(
+    '/_dsh/zen-remote/relay/v1/stream',
+    post(
+      '/s',
+      { namespace: 'session', method: 'searchStream', args: { request: { query: 'match' } } },
+      { ...AUTH, 'content-type': 'application/json', 'x-zr-accept-encoding': 'gzip' },
+    ),
+  )
+
+  await waitFor(() => Boolean(pushFrame), { timeoutMs: 2000, intervalMs: 5, label: 'searchStream pushFrame registered' })
+
+  const rawLines = []
+  const decodedLines = []
+  pushFrame(mkMatches([revokeId, ...keptIds]))
+  const res = await resPromise
+  assert.equal(res.status, 200)
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  const readUntil = async (predicate) => {
+    while (!predicate()) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const split = buf.split('\n')
+      buf = split.pop() ?? ''
+      for (const raw of split) {
+        if (!raw) continue
+        const obj = JSON.parse(raw)
+        rawLines.push(obj)
+        decodedLines.push(
+          obj.type === 'gz' ? JSON.parse(zlib.gunzipSync(Buffer.from(obj.b64, 'base64')).toString('utf8')) : obj,
+        )
+      }
+    }
+  }
+
+  await readUntil(() => decodedLines.some((l) => l.type === 'frame'))
+  assert.equal(rawLines[0].type, 'gz', 'unrevoked large matches frame stays gzip-compressed')
+  assert.equal(decodedLines[0].frame.items.length, 7)
+
+  pushFrame(mkMatches([revokeId, ...keptIds]))
+  await readUntil(() => decodedLines.filter((l) => l.type === 'frame').length >= 2)
+  const frame2 = decodedLines.filter((l) => l.type === 'frame')[1].frame
+  assert.deepEqual(frame2.items.map((i) => i.sessionId), keptIds, 'compression success drops newly unshared item')
+
+  parts.store.share(revokeId)
+  pushFrame(mkMatches([revokeId, ...keptIds]))
+  await readUntil(() => decodedLines.filter((l) => l.type === 'frame').length >= 3)
+  const frame3 = decodedLines.filter((l) => l.type === 'frame')[2].frame
+  assert.deepEqual(frame3.items.map((i) => i.sessionId), keptIds, 'compression failure drops newly unshared item')
+
+  pushFrame(mkMatches([onlyId, onlyId, onlyId, onlyId, onlyId, onlyId, onlyId]))
+  await waitFor(() => phase >= 4, { timeoutMs: 2000, intervalMs: 5, label: 'phase 4 reached' })
+  await new Promise((r) => setTimeout(r, 20))
+
+  parts.store.share(onlyId)
+  pushFrame(mkMatches([onlyId, onlyId, onlyId, onlyId, onlyId, onlyId, onlyId]))
+  await waitFor(() => phase >= 5, { timeoutMs: 2000, intervalMs: 5, label: 'phase 5 reached' })
+  pushFrame({ type: 'done', hasMore: false, available: true, complete: true })
+  finishStream()
+  await readUntil(() => decodedLines.some((l) => l.type === 'end'))
+
+  const emittedFrames = decodedLines.filter((l) => l.type === 'frame').map((l) => l.frame)
+  assert.equal(emittedFrames.filter((f) => f.type === 'matches').length, 3, 'fully revoked frames are dropped completely on both gzip success and failure')
+  assert.equal(emittedFrames.some((f) => f.type === 'matches' && f.items.some((i) => i.sessionId === onlyId)), false)
+  assert.deepEqual(emittedFrames[emittedFrames.length - 1], { type: 'done', hasMore: false, available: true, complete: true })
+})
+
+test('0.4.0-alpha.2 relay-server: workspaceFiles/* method-aware cross-version bridge, relative path resolution, caching & fail-closed guards', async () => {
+  const isAbs = (p) => typeof p === 'string' && (p.startsWith('/') || p.startsWith('\\\\') || /^[A-Za-z]:[/\\]/u.test(p))
+  const validateAlpha2 = (call) => {
+    if (call.namespace !== 'workspaceFiles') return
+    if (!call.args || typeof call.args.location !== 'object' || call.args.location === null || typeof call.args.location.path !== 'string') {
+      throw Object.assign(new Error('expected location'), { code: 'gateway/arguments-invalid' })
+    }
+    const baseFile = call.method === 'readBytes' ? call.args.options?.baseFile : undefined
+    if (baseFile !== undefined) {
+      if (!isAbs(baseFile)) {
+        throw Object.assign(new Error('options.baseFile must be absolute'), { code: 'gateway/arguments-invalid' })
+      }
+      if (isAbs(call.args.location.path)) {
+        throw Object.assign(new Error('location.path must remain relative with options.baseFile'), { code: 'gateway/arguments-invalid' })
+      }
+    } else if (!isAbs(call.args.location.path)) {
+      throw Object.assign(new Error('location.path must be absolute'), { code: 'gateway/arguments-invalid' })
+    }
+  }
+
+  {
+    const parts = makeParts('alpha2-wf-legacy-to-new', {
+      resolveWorkspaceLocalRoot: async (sessionId) => (sessionId === 'S-a' ? '/repo' : undefined),
+      invokeImpl: async (call) => {
+        validateAlpha2(call)
+        return { ok: true, echoed: call.args }
+      },
+      stream: async (call) => {
+        validateAlpha2(call)
+        return (async function* () {
+          yield { type: 'changed', echoed: call.args }
+        })()
+      },
+    })
+    parts.store.share('S-a')
+    parts.store.share('S-exec-only')
+    const server = await startServer(parts.handler)
+    try {
+      const readRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: 'src/a.ts', range: { offset: 1, limit: 50 } } }, AUTH),
+      )
+      assert.deepEqual(await readRes.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', range: { offset: 1, limit: 50 }, location: { path: '/repo/src/a.ts' } } },
+      })
+      assert.equal(parts.calls.length, 2, 'first mismatch learns location style on gateway')
+
+      const listRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'list', args: { workspaceFileScopeId: 'S-a', path: '.' } }, AUTH),
+      )
+      assert.deepEqual(await listRes.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: '/repo' } } },
+      })
+      assert.equal(parts.calls.length, 3, 'cached gateway style translates upfront with zero retries')
+
+      const searchRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'search', args: { workspaceFileScopeId: 'S-a', request: { query: 'needle' } } }, AUTH),
+      )
+      assert.deepEqual(await searchRes.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', request: { query: 'needle' }, location: { path: '/repo' } } },
+      })
+      assert.equal(parts.calls.length, 4, 'workspaceFiles/search 0.3 -> 0.4 injects location root upfront')
+
+      const baseFileRelRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', {
+          namespace: 'workspaceFiles',
+          method: 'readBytes',
+          args: { workspaceFileScopeId: 'S-a', path: '../img.png', options: { baseFile: 'notes/guide.md' } },
+        }, AUTH),
+      )
+      assert.deepEqual(await baseFileRelRes.json(), {
+        ok: true,
+        value: {
+          ok: true,
+          echoed: {
+            workspaceFileScopeId: 'S-a',
+            location: { path: '../img.png' },
+            options: { baseFile: '/repo/notes/guide.md' },
+          },
+        },
+      })
+      assert.equal(parts.calls.length, 5, 'readBytes with relative baseFile resolves baseFile and keeps location.path relative')
+
+      const baseFileAbsRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', {
+          namespace: 'workspaceFiles',
+          method: 'readBytes',
+          args: { workspaceFileScopeId: 'S-a', path: './icon.png', options: { baseFile: '/repo/notes/guide.md' } },
+        }, AUTH),
+      )
+      assert.deepEqual(await baseFileAbsRes.json(), {
+        ok: true,
+        value: {
+          ok: true,
+          echoed: {
+            workspaceFileScopeId: 'S-a',
+            location: { path: './icon.png' },
+            options: { baseFile: '/repo/notes/guide.md' },
+          },
+        },
+      })
+      assert.equal(parts.calls.length, 6)
+
+      const s = await openStream(server, {
+        namespace: 'workspaceFiles',
+        method: 'changes',
+        args: { workspaceFileScopeId: 'S-a', path: 'src' },
+      })
+      await s.done
+      const frames = s.lines.filter((l) => l.type === 'frame').map((l) => l.frame)
+      assert.deepEqual(frames, [{ type: 'changed', echoed: { workspaceFileScopeId: 'S-a', location: { path: '/repo/src' } } }])
+      assert.equal(parts.streamCalls.length, 1, 'cached gateway style translates stream upfront with zero retries')
+
+      const unresolvableRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-exec-only', path: 'src/a.ts' } }, AUTH),
+      )
+      const unresolvableBody = await unresolvableRes.json()
+      assert.equal(unresolvableBody.ok, false)
+      assert.equal(unresolvableBody.error.code, 'gateway/arguments-invalid')
+      assert.equal(parts.calls.length, 7, 'exec-host-only relative path fails closed without sending relative location')
+      assert.equal('location' in parts.calls[6].args, false)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  {
+    const parts = makeParts('alpha2-wf-no-root-resolver', {
+      invokeImpl: async (call) => {
+        validateAlpha2(call)
+        return { ok: true, echoed: call.args }
+      },
+    })
+    parts.store.share('S-a')
+    const server = await startServer(parts.handler)
+    try {
+      const failRel = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: 'src/a.ts' } }, AUTH),
+      )
+      const failBody = await failRel.json()
+      assert.equal(failBody.ok, false)
+      assert.equal(failBody.error.code, 'gateway/arguments-invalid')
+      assert.equal(parts.calls.length, 1, 'unresolvable relative path without root resolver fails closed in 1 call')
+
+      const okAbs = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: '/repo/src/a.ts' } }, AUTH),
+      )
+      assert.deepEqual(await okAbs.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: '/repo/src/a.ts' } } },
+      })
+    } finally {
+      await server.stop()
+    }
+  }
+
+  {
+    const parts = makeParts('alpha2-wf-new-to-legacy', {
+      resolveWorkspaceLocalRoot: async () => '/repo',
+      invokeImpl: async (call) => {
+        if (call.namespace === 'workspaceFiles' && 'location' in call.args) {
+          throw Object.assign(new Error('unexpected location'), { code: 'gateway/arguments-invalid' })
+        }
+        return { ok: true, echoed: call.args }
+      },
+      stream: async (call) => {
+        if (call.namespace === 'workspaceFiles' && call.method === 'changes' && 'location' in call.args) {
+          throw Object.assign(new Error('unexpected location'), { code: 'gateway/arguments-invalid' })
+        }
+        return (async function* () {
+          yield { type: 'changed', echoed: call.args }
+        })()
+      },
+    })
+    parts.store.share('S-a')
+    const server = await startServer(parts.handler)
+    try {
+      const okRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: 'S-a', location: { path: '/repo/README.md' } } }, AUTH),
+      )
+      assert.deepEqual(await okRes.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', path: '/repo/README.md' } },
+      })
+      assert.equal(parts.calls.length, 2, 'first mismatch learns path style on 0.3 gateway')
+
+      const searchRootRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', {
+          namespace: 'workspaceFiles',
+          method: 'search',
+          args: { workspaceFileScopeId: 'S-a', location: { path: '/repo/' }, request: { query: 'hello' } },
+        }, AUTH),
+      )
+      assert.deepEqual(await searchRootRes.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', request: { query: 'hello' } } },
+      })
+      assert.equal(parts.calls.length, 3, 'workspaceFiles/search root downgrade translates upfront with 0 retries')
+
+      const searchSubRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', {
+          namespace: 'workspaceFiles',
+          method: 'search',
+          args: { workspaceFileScopeId: 'S-a', location: { path: '/repo/sub' }, request: { query: 'hello' } },
+        }, AUTH),
+      )
+      const searchSubBody = await searchSubRes.json()
+      assert.equal(searchSubBody.ok, false)
+      assert.equal(searchSubBody.error.code, 'gateway/arguments-invalid')
+      assert.equal(parts.calls.length, 4, 'subdirectory workspaceFiles/search fails closed instead of broadening search')
+
+      const searchHostRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', {
+          namespace: 'workspaceFiles',
+          method: 'search',
+          args: { workspaceFileScopeId: 'S-a', location: { path: '/repo', hostId: 'ssh-prod' }, request: { query: 'hello' } },
+        }, AUTH),
+      )
+      const searchHostBody = await searchHostRes.json()
+      assert.equal(searchHostBody.ok, false)
+      assert.equal(searchHostBody.error.code, 'gateway/arguments-invalid')
+      assert.equal(parts.calls.length, 5, 'workspaceFiles/search with explicit hostId fails closed')
+
+      const sOk = await openStream(server, {
+        namespace: 'workspaceFiles',
+        method: 'changes',
+        args: { workspaceFileScopeId: 'S-a', location: { path: '/repo' } },
+      })
+      await sOk.done
+      assert.deepEqual(
+        sOk.lines.filter((l) => l.type === 'frame').map((l) => l.frame),
+        [{ type: 'changed', echoed: { workspaceFileScopeId: 'S-a', path: '/repo' } }],
+      )
+      assert.equal(parts.streamCalls.length, 1, 'cached path style translates stream upfront with zero retries')
+
+      for (const hostId of ['ssh-prod', '']) {
+        const beforeInvoke = parts.calls.length
+        const failInvoke = await server.fetch(
+          '/_dsh/zen-remote/relay/v1/invoke',
+          post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', location: { path: '/etc/hostname', hostId } } }, AUTH),
+        )
+        const failBody = await failInvoke.json()
+        assert.equal(failBody.ok, false)
+        assert.equal(failBody.error.code, 'gateway/arguments-invalid')
+        assert.equal(parts.calls.length, beforeInvoke + 1, `invoke with hostId=${JSON.stringify(hostId)} must not retry stripped`)
+
+        const beforeStream = parts.streamCalls.length
+        const sFail = await openStream(server, {
+          namespace: 'workspaceFiles',
+          method: 'changes',
+          args: { workspaceFileScopeId: 'S-a', location: { path: '/etc', hostId } },
+        })
+        await sFail.done
+        assert.equal(sFail.lines.some((l) => l.type === 'error' && l.error.code === 'gateway/arguments-invalid'), true)
+        assert.equal(parts.streamCalls.length, beforeStream + 1, `stream with hostId=${JSON.stringify(hostId)} must not retry stripped`)
+      }
+
+      parts.gateway.invoke = async (call) => {
+        parts.calls.push(call)
+        throw Object.assign(new Error('not found'), { code: 'workspace-file/not-found' })
+      }
+      const beforeNotFound = parts.calls.length
+      const notFoundRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: 'S-a', location: { path: '/repo/missing.txt' } } }, AUTH),
+      )
+      assert.deepEqual(await notFoundRes.json(), {
+        ok: false,
+        error: { code: 'workspace-file/not-found', message: 'not found' },
+      })
+      assert.equal(parts.calls.length, beforeNotFound + 1)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  {
+    const { alternateWorkspaceFilesArgs } = require('../lib/relay-server.js')
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-w', path: 'src/a.ts' }, 'C:\\Repo'),
+      { workspaceFileScopeId: 'S-w', location: { path: 'C:\\Repo\\src\\a.ts' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs(
+        'search',
+        { workspaceFileScopeId: 'S-w', location: { path: 'c:/repo/' }, request: { query: 'q' } },
+        'C:\\Repo',
+      ),
+      { workspaceFileScopeId: 'S-w', request: { query: 'q' } },
+    )
+    assert.equal(
+      alternateWorkspaceFilesArgs(
+        'search',
+        { workspaceFileScopeId: 'S-w', location: { path: 'C:\\Repo\\sub' }, request: { query: 'q' } },
+        'C:\\Repo',
+      ),
+      undefined,
+    )
+
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, undefined, '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/home/demo/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('stat', { workspaceFileScopeId: 'S-h', path: '~' }, undefined, '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/home/demo' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, undefined, '/home/demo/'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/home/demo/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, undefined, '/'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs(
+        'readBytes',
+        { workspaceFileScopeId: 'S-h', path: 'img.png', options: { baseFile: '~/docs/guide.md' } },
+        undefined,
+        '/home/demo',
+      ),
+      {
+        workspaceFileScopeId: 'S-h',
+        location: { path: 'img.png' },
+        options: { baseFile: '/home/demo/docs/guide.md' },
+      },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: './~/note.txt' }, '/repo', '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/repo/~/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~other/note.txt' }, '/repo', '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/repo/~other/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~\\note.txt' }, '/repo', '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/repo/~\\note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~\\note.txt' }, undefined, 'C:\\Users\\demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: 'C:\\Users\\demo\\note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, undefined, 'C:\\Users\\demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: 'C:\\Users\\demo/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('stat', { workspaceFileScopeId: 'S-h', path: '~' }, undefined, 'C:\\Users\\demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: 'C:\\Users\\demo' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, '/repo', ''),
+      { workspaceFileScopeId: 'S-h', location: { path: '/repo/~/note.txt' } },
+    )
+  }
+
+  {
+    const home = os.homedir()
+    const homeBase = home.replace(/[/\\]+$/u, '')
+    let rootResolveCalls = 0
+    const parts = makeParts('alpha2-wf-home-prefix', {
+      resolveWorkspaceLocalRoot: (sessionId) => {
+        rootResolveCalls += 1
+        return sessionId === 'S-a' ? '/repo' : undefined
+      },
+      invokeImpl: async (call) => {
+        validateAlpha2(call)
+        return { ok: true, echoed: call.args }
+      },
+      stream: async (call) => {
+        validateAlpha2(call)
+        return (async function* () {
+          yield { type: 'changed', echoed: call.args }
+        })()
+      },
+    })
+    parts.store.share('S-a')
+    const server = await startServer(parts.handler)
+    try {
+      const tildeFile = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: '~/note.txt' } }, AUTH),
+      )
+      assert.deepEqual(await tildeFile.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: `${homeBase}/note.txt` } } },
+      })
+
+      const tildeRoot = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: 'S-a', path: '~' } }, AUTH),
+      )
+      assert.deepEqual(await tildeRoot.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: home } } },
+      })
+
+      const tildeBaseFile = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', {
+          namespace: 'workspaceFiles',
+          method: 'readBytes',
+          args: { workspaceFileScopeId: 'S-a', path: 'img.png', options: { baseFile: '~/docs/guide.md' } },
+        }, AUTH),
+      )
+      assert.deepEqual(await tildeBaseFile.json(), {
+        ok: true,
+        value: {
+          ok: true,
+          echoed: {
+            workspaceFileScopeId: 'S-a',
+            location: { path: 'img.png' },
+            options: { baseFile: `${homeBase}/docs/guide.md` },
+          },
+        },
+      })
+
+      const tildeStream = await openStream(server, {
+        namespace: 'workspaceFiles',
+        method: 'changes',
+        args: { workspaceFileScopeId: 'S-a', path: '~/notes' },
+      })
+      await tildeStream.done
+      assert.deepEqual(
+        tildeStream.lines.filter((l) => l.type === 'frame').map((l) => l.frame),
+        [{ type: 'changed', echoed: { workspaceFileScopeId: 'S-a', location: { path: `${homeBase}/notes` } } }],
+      )
+      assert.equal(rootResolveCalls, 0, 'home-prefixed paths do not trigger resolveWorkspaceLocalRoot')
+
+      const dotTilde = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: './~/note.txt' } }, AUTH),
+      )
+      assert.deepEqual(await dotTilde.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: '/repo/~/note.txt' } } },
+      })
+
+      const otherUser = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: '~other/note.txt' } }, AUTH),
+      )
+      assert.deepEqual(await otherUser.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: '/repo/~other/note.txt' } } },
+      })
+      assert.equal(rootResolveCalls, 2)
+    } finally {
+      await server.stop()
+    }
   }
 })

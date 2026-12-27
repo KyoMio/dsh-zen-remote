@@ -14,6 +14,7 @@ import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
 import { MOBILE_CSS } from '../src/client/styles/index.ts'
 import { WORKSPACE_DIALOGS_CSS } from '../src/client/styles/workspace-dialogs.css.ts'
+import { WORKSPACE_MANAGE_CSS } from '../src/client/styles/workspace-manage.css.ts'
 import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 import { en, zh } from '../src/client/locales.ts'
@@ -915,7 +916,12 @@ test('KMN-59 turn-tail and phase _actions/_root rules exclude presented file car
     'CONTENT_CSS turn-tail actions rules leaked outside @media (max-width: 767px)')
 
   const layoutTabletBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
-  assert.ok(layoutTabletBlocks.length === 1, 'MOBILE_CSS must carry exactly one complete @media (max-width: 1023px) block')
+  assert.ok(layoutTabletBlocks.length >= 1, 'MOBILE_CSS must carry at least one complete @media (max-width: 1023px) block')
+  assert.equal(
+    mediaBlocks(`${LAYOUT_CSS}\n${COMPAT_CSS}\n${MISC_CSS}`, 'max-width:\\s*1023px').length,
+    1,
+    'LAYOUT_CSS..MISC_CSS must carry one unbroken @media (max-width: 1023px) envelope',
+  )
   const phaseActionsSelector = '[data-phase] [class$="_actions"]:not([data-presented-file] *)'
   assert.ok(layoutTabletBlocks[0].body.includes(phaseActionsSelector),
     'LAYOUT_CSS phase actions rules must live inside @media (max-width: 1023px)')
@@ -932,7 +938,12 @@ test('KMN-59 turn-tail and phase _actions/_root rules exclude presented file car
 
 test('mobile conversation root clips overflow and hides desktop width handles inside <=1023px', () => {
   const layoutTabletBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
-  assert.equal(layoutTabletBlocks.length, 1, 'MOBILE_CSS must carry exactly one complete @media (max-width: 1023px) block')
+  assert.ok(layoutTabletBlocks.length >= 1, 'MOBILE_CSS must carry at least one complete @media (max-width: 1023px) block')
+  assert.equal(
+    mediaBlocks(`${LAYOUT_CSS}\n${COMPAT_CSS}\n${MISC_CSS}`, 'max-width:\\s*1023px').length,
+    1,
+    'LAYOUT_CSS..MISC_CSS must carry one unbroken @media (max-width: 1023px) envelope',
+  )
   const body = layoutTabletBlocks[0].body
   const outside = outsideMediaBlocks(MOBILE_CSS, layoutTabletBlocks)
   const desktopBlocks = mediaBlocks(MOBILE_CSS, 'min-width:\\s*1024px')
@@ -980,16 +991,176 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
 
   // 2. UPDATE_BANNER_CSS and NOTIF_HINT_CSS in pwa/inject.js
   const injectSrc = fs.readFileSync(path.join(repoRoot, 'pwa', 'inject.js'), 'utf8')
-  const updateMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-zen-update-banner{')
-  const updateLegacyIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-zen-update-banner{')
-  const updateLegacyBtnIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-zen-update-banner button{')
-  const updateLightIdx = injectSrc.indexOf('html[data-ds-theme-source="light"] #dsh-zen-update-banner{')
-  const updateDarkIdx = injectSrc.indexOf('html[data-ds-theme-source="dark"] #dsh-zen-update-banner{')
-  assert.ok(updateMediaIdx >= 0, 'UPDATE_BANNER_CSS missing prefers-color-scheme:dark rule')
-  assert.ok(updateLegacyIdx > updateMediaIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] rule after prefers-color-scheme')
-  assert.ok(updateLegacyBtnIdx > updateLegacyIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] button rule')
-  assert.ok(updateLightIdx > updateLegacyBtnIdx, 'UPDATE_BANNER_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme]')
-  assert.ok(updateDarkIdx > updateLightIdx, 'UPDATE_BANNER_CSS missing html[data-ds-theme-source="dark"] rule')
+  const updateCssMatch = /var UPDATE_BANNER_CSS\s*=\s*([\s\S]*?)\n\s*var NOTIF_BELL_SVG\s*=/.exec(injectSrc)
+  assert.ok(updateCssMatch, 'UPDATE_BANNER_CSS definition is missing in pwa/inject.js')
+  const updateBannerCss = Array.from(updateCssMatch[1].matchAll(/'([^']*)'/g), (m) => m[1]).join('')
+  assert.ok(updateBannerCss.length > 0, 'UPDATE_BANNER_CSS must not be empty')
+
+  const parseBannerCssRules = (css, media = null, out = []) => {
+    let i = 0
+    while (i < css.length) {
+      while (i < css.length && /\s/.test(css[i])) i++
+      if (i >= css.length) break
+      if (css.startsWith('@media', i)) {
+        const openIdx = css.indexOf('{', i)
+        if (openIdx === -1) break
+        const cond = css.slice(i + 6, openIdx).trim().replace(/\s+/g, ' ')
+        let depth = 1
+        let j = openIdx + 1
+        while (j < css.length && depth > 0) {
+          if (css[j] === '{') depth++
+          else if (css[j] === '}') depth--
+          j++
+        }
+        parseBannerCssRules(css.slice(openIdx + 1, j - 1), cond, out)
+        i = j
+        continue
+      }
+      const openIdx = css.indexOf('{', i)
+      if (openIdx === -1) break
+      const closeIdx = css.indexOf('}', openIdx + 1)
+      if (closeIdx === -1) break
+      const rawSelector = css.slice(i, openIdx).trim()
+      const body = css.slice(openIdx + 1, closeIdx)
+      const decls = []
+      for (const part of body.split(';')) {
+        const trimmed = part.trim()
+        if (!trimmed) continue
+        const colon = trimmed.indexOf(':')
+        if (colon === -1) continue
+        decls.push({ prop: trimmed.slice(0, colon).trim().toLowerCase(), value: trimmed.slice(colon + 1).trim() })
+      }
+      const selectors = rawSelector.split(',').map((s) => s.trim().replace(/\s+/g, ' '))
+      out.push({ media, rawSelector, selectors, decls, order: out.length })
+      i = closeIdx + 1
+    }
+    return out
+  }
+  const effectiveBannerDecl = (rules, media, selector, prop) => {
+    let value = null
+    let lastOrder = -1
+    for (const r of rules) {
+      if (r.media !== media || !r.selectors.includes(selector)) continue
+      for (const d of r.decls) {
+        if (d.prop === prop) {
+          value = d.value
+          lastOrder = r.order
+        }
+      }
+    }
+    return { value, lastOrder }
+  }
+
+  const bannerRules = parseBannerCssRules(updateBannerCss)
+  // Base positioning: exact effective `position` and `top` (catches margin-top or trailing top:0 overrides).
+  const basePos = effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner', 'position')
+  const baseTop = effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner', 'top')
+  assert.equal(basePos.value, 'fixed', 'UPDATE_BANNER_CSS base rule must set position:fixed')
+  assert.equal(
+    baseTop.value,
+    'max(80px,calc(env(safe-area-inset-top) + 80px))',
+    'UPDATE_BANNER_CSS effective top must clear the 76px mobile conversation header and respect safe-area-inset-top',
+  )
+  // Coexistence with session-conn-banner (84-122px) via both JS attribute and CSS :has().
+  const avoidAttrTop = effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner[data-avoid-conn="1"]', 'top')
+  const avoidHasTop = effectiveBannerDecl(
+    bannerRules,
+    null,
+    'body:has([data-mobile-nav="session-conn-banner"]:not([aria-hidden="true"])) #dsh-zen-update-banner',
+    'top',
+  )
+  assert.equal(avoidAttrTop.value, 'max(130px,calc(env(safe-area-inset-top) + 130px))', 'UPDATE_BANNER_CSS data-avoid-conn must shift below session-conn-banner')
+  assert.equal(avoidHasTop.value, 'max(130px,calc(env(safe-area-inset-top) + 130px))', 'UPDATE_BANNER_CSS :has(session-conn-banner) must shift below session-conn-banner')
+  assert.ok(avoidAttrTop.lastOrder > baseTop.lastOrder, 'UPDATE_BANNER_CSS session-conn-banner avoidance rule must follow base rule')
+  // 768-1023px tablet/landscape clearance for [data-mobile-nav="fab"] (x=10-48px) and >=1024px desktop hide.
+  const tabletLeft = effectiveBannerDecl(bannerRules, '(min-width:768px) and (max-width:1023px)', '#dsh-zen-update-banner', 'left')
+  const desktopDisplay = effectiveBannerDecl(bannerRules, '(min-width:1024px)', '#dsh-zen-update-banner', 'display')
+  assert.equal(tabletLeft.value, 'max(58px,calc(env(safe-area-inset-left) + 58px))', 'UPDATE_BANNER_CSS 768-1023px rule must clear the 10-48px sidebar FAB')
+  assert.equal(desktopDisplay.value, 'none!important', 'UPDATE_BANNER_CSS >=1024px desktop rule must keep display:none!important')
+  assert.ok(desktopDisplay.lastOrder > tabletLeft.lastOrder, 'UPDATE_BANNER_CSS >=1024px hide rule must follow 768-1023px rule')
+
+  // All 5 theme blocks: verify exact cascade order and non-empty effective background/color declarations
+  // on banner, primary button, and secondary button[data-act="dismiss"].
+  const themeExpectations = [
+    {
+      label: 'default light',
+      media: null,
+      prefix: '',
+      bannerBg: 'rgba(255,255,255,.96)',
+      bannerColor: '#111318',
+      primaryBg: '#3D5CFF',
+      primaryColor: '#fff',
+      dismissBg: 'rgba(15,17,21,.08)',
+      dismissColor: '#111318',
+    },
+    {
+      label: '@media (prefers-color-scheme:dark)',
+      media: '(prefers-color-scheme:dark)',
+      prefix: '',
+      bannerBg: 'rgba(28,31,38,.96)',
+      bannerColor: '#f4f5f7',
+      primaryBg: '#8299ff',
+      primaryColor: '#151517',
+      dismissBg: 'rgba(255,255,255,.12)',
+      dismissColor: '#f4f5f7',
+    },
+    {
+      label: 'legacy body[data-ds-dark-theme]',
+      media: null,
+      prefix: 'body[data-ds-dark-theme] ',
+      bannerBg: 'rgba(28,31,38,.96)',
+      bannerColor: '#f4f5f7',
+      primaryBg: '#8299ff',
+      primaryColor: '#151517',
+      dismissBg: 'rgba(255,255,255,.12)',
+      dismissColor: '#f4f5f7',
+    },
+    {
+      label: 'explicit html[data-ds-theme-source="light"]',
+      media: null,
+      prefix: 'html[data-ds-theme-source="light"] ',
+      bannerBg: 'rgba(255,255,255,.96)',
+      bannerColor: '#111318',
+      primaryBg: '#3D5CFF',
+      primaryColor: '#fff',
+      dismissBg: 'rgba(15,17,21,.08)',
+      dismissColor: '#111318',
+    },
+    {
+      label: 'explicit html[data-ds-theme-source="dark"]',
+      media: null,
+      prefix: 'html[data-ds-theme-source="dark"] ',
+      bannerBg: 'rgba(28,31,38,.96)',
+      bannerColor: '#f4f5f7',
+      primaryBg: '#8299ff',
+      primaryColor: '#151517',
+      dismissBg: 'rgba(255,255,255,.12)',
+      dismissColor: '#f4f5f7',
+    },
+  ]
+  let prevThemeLastOrder = -1
+  for (const spec of themeExpectations) {
+    const selBanner = `${spec.prefix}#dsh-zen-update-banner`
+    const selBtn = `${spec.prefix}#dsh-zen-update-banner button`
+    const selDismiss = `${spec.prefix}#dsh-zen-update-banner button[data-act="dismiss"]`
+    const bBg = effectiveBannerDecl(bannerRules, spec.media, selBanner, 'background')
+    const bColor = effectiveBannerDecl(bannerRules, spec.media, selBanner, 'color')
+    const pBg = effectiveBannerDecl(bannerRules, spec.media, selBtn, 'background')
+    const pColor = effectiveBannerDecl(bannerRules, spec.media, selBtn, 'color')
+    const dBg = effectiveBannerDecl(bannerRules, spec.media, selDismiss, 'background')
+    const dColor = effectiveBannerDecl(bannerRules, spec.media, selDismiss, 'color')
+    assert.equal(bBg.value, spec.bannerBg, `UPDATE_BANNER_CSS ${spec.label} banner background`)
+    assert.equal(bColor.value, spec.bannerColor, `UPDATE_BANNER_CSS ${spec.label} banner color`)
+    assert.equal(pBg.value, spec.primaryBg, `UPDATE_BANNER_CSS ${spec.label} primary button background`)
+    assert.equal(pColor.value, spec.primaryColor, `UPDATE_BANNER_CSS ${spec.label} primary button color`)
+    assert.equal(dBg.value, spec.dismissBg, `UPDATE_BANNER_CSS ${spec.label} dismiss button background`)
+    assert.equal(dColor.value, spec.dismissColor, `UPDATE_BANNER_CSS ${spec.label} dismiss button color`)
+    assert.ok(bBg.lastOrder > prevThemeLastOrder, `UPDATE_BANNER_CSS ${spec.label} must follow previous theme block`)
+    assert.ok(pBg.lastOrder > bBg.lastOrder, `UPDATE_BANNER_CSS ${spec.label} primary button must follow banner rule`)
+    assert.ok(dBg.lastOrder > pBg.lastOrder, `UPDATE_BANNER_CSS ${spec.label} dismiss button must follow primary button rule`)
+    assert.ok(dColor.lastOrder > pColor.lastOrder, `UPDATE_BANNER_CSS ${spec.label} dismiss button color must follow primary button`)
+    prevThemeLastOrder = dBg.lastOrder
+  }
 
   const notifMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{')
   const notifLegacyIdx = injectSrc.indexOf('@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{')
@@ -1169,7 +1340,7 @@ test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and 
   const layoutMobileBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
   assert.ok(layoutMobileBlocks.length >= 1, 'MOBILE_CSS must have a @media (max-width: 1023px) block')
   const layoutMobileBody = layoutMobileBlocks.map((b) => b.body).join('\n')
-  const hostSettingsSelector = '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])):has([class$="_navList"])'
+  const hostSettingsSelector = '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):has([class$="_navList"])'
   assert.ok(
     LAYOUT_CSS.indexOf('@media (max-width: 1023px)') >= 0
       && LAYOUT_CSS.indexOf(hostSettingsSelector) > LAYOUT_CSS.indexOf('@media (max-width: 1023px)'),
@@ -1541,4 +1712,125 @@ test('MF-07 & MF-08: workspace-dialogs touch targets and ws-create-btn WCAG 2.2 
   }
   assert.ok(contrast(A11Y_LIGHT_COLORS.accent, '#ffffff') >= 4.5, 'light accent contrast on #ffffff must be >= 4.5:1')
   assert.ok(contrast(A11Y_DARK_COLORS.accent, '#181b20') >= 4.5, 'dark accent contrast on #181b20 must be >= 4.5:1')
+})
+
+test('workspace-manage mobile CSS binds visual viewport/safe-area, 16px inputs, and stacked folder rows without altering desktop base rules', () => {
+  const clean = stripCssComments(WORKSPACE_MANAGE_CSS)
+  const phoneStart = clean.indexOf('@media (max-width: 767px)')
+  const landscapeStart = clean.indexOf('@media (max-width: 1023px) and (max-height: 480px) and (orientation: landscape)')
+  const forcedStart = clean.indexOf('@media (forced-colors: active)')
+  assert.ok(phoneStart > 0 && landscapeStart > phoneStart && forcedStart > landscapeStart)
+
+  const desktopBase = clean.slice(0, phoneStart)
+  const phoneBlock = clean.slice(phoneStart, landscapeStart)
+  const landscapeBlock = clean.slice(landscapeStart, forcedStart)
+
+  // Desktop base rules stay untouched (no mobile visual-viewport vars or vertical folder stacking).
+  assert.doesNotMatch(desktopBase, /--mnav-vvh|--mnav-vvt|--mnav-sat|--mnav-sab/)
+  const baseBody = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-body', 'desktop body')
+  assert.match(baseBody, /flex:\s*1 1 auto;/)
+  assert.match(baseBody, /overscroll-behavior:\s*contain;/)
+  const baseField = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-field', 'desktop field')
+  assert.match(baseField, /flex-shrink:\s*0;/)
+  const baseHostBadge = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-hostBadge', 'desktop hostBadge')
+  assert.match(baseHostBadge, /flex-shrink:\s*0;/)
+  const baseFolderRow = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderRow', 'desktop folderRow')
+  assert.doesNotMatch(baseFolderRow, /flex-direction:\s*column/)
+  assert.doesNotMatch(baseFolderRow, /flex-wrap:\s*wrap/)
+  assert.match(baseFolderRow, /flex-shrink:\s*0;/)
+  const baseNotice = ruleBody(
+    desktopBase,
+    '[data-zen-remote="ws-manage-modal"] .zr-ws-notice,\n[data-zen-remote="compact-dir-browser"] .zr-dir-notice',
+    'desktop notice',
+  )
+  assert.match(baseNotice, /flex-shrink:\s*0;/)
+
+  // Phone (<768px): visual viewport + safe-area insets on backdrops and modals.
+  const phoneBackdrop = ruleBody(
+    phoneBlock,
+    '[data-zen-remote="ws-manage-backdrop"],\n  [data-zen-remote="compact-dir-browser-backdrop"]',
+    'phone ws-manage backdrop',
+  )
+  assert.match(phoneBackdrop, /padding-top:\s*calc\(12px \+ var\(--mnav-sat, 0px\) \+ var\(--mnav-vvt, 0px\)\);/)
+  assert.match(phoneBackdrop, /padding-bottom:\s*calc\(12px \+ var\(--mnav-sab, 0px\) \+ max\(0px, calc\(100dvh - var\(--mnav-vvt, 0px\) - var\(--mnav-vvh, 100dvh\)\)\)\);/)
+
+  const phoneModal = ruleBody(
+    phoneBlock,
+    '[data-zen-remote="ws-manage-modal"],\n  [data-zen-remote="compact-dir-browser"]',
+    'phone ws-manage modal',
+  )
+  assert.match(phoneModal, /max-height:\s*min\(680px,\s*calc\(var\(--mnav-vvh, 100dvh\) - 24px - var\(--mnav-sat, 0px\) - var\(--mnav-sab, 0px\)\)\);/)
+  assert.match(phoneModal, /overflow-y:\s*auto;/)
+  const phoneDir = /\}\s*\[data-zen-remote="compact-dir-browser"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(phoneDir, 'phone compact-dir-browser height rule missing')
+  assert.match(phoneDir[1], /height:\s*min\(560px,\s*calc\(var\(--mnav-vvh, 100dvh\) - 24px - var\(--mnav-sat, 0px\) - var\(--mnav-sab, 0px\)\)\);/)
+  const phoneDirBody = ruleBody(phoneBlock, '[data-zen-remote="compact-dir-browser"] .zr-dir-body', 'phone dir body')
+  assert.match(phoneDirBody, /min-height:\s*72px;/)
+
+  // Phone (<768px): 16px font-size on inputs/selects to prevent iOS auto-zoom.
+  const phoneInputs = ruleBody(
+    phoneBlock,
+    '[data-zen-remote="ws-manage-modal"] .zr-ws-input,\n  [data-zen-remote="ws-manage-modal"] .zr-ws-select,\n  [data-zen-remote="compact-dir-browser"] .zr-dir-input',
+    'phone 16px inputs',
+  )
+  assert.match(phoneInputs, /min-height:\s*44px;/)
+  assert.match(phoneInputs, /font-size:\s*16px;/)
+
+  // Phone (<768px): compact header/footer optical alignment, lightweight add-folder action, and shared badge/action folder card row.
+  const phoneHead = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-head', 'phone head')
+  assert.match(phoneHead, /padding:\s*6px 6px 6px 16px;/)
+  const phoneAddFolder = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-btn[data-action="add-folder"]', 'phone addFolder')
+  assert.match(phoneAddFolder, /min-height:\s*44px;/)
+  assert.match(phoneAddFolder, /background:\s*transparent;/)
+  assert.match(phoneAddFolder, /color:\s*var\(--zr-accent,\s*#2f55c6\);/)
+  const phoneFolderRow = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderRow', 'phone folderRow')
+  assert.match(phoneFolderRow, /flex-direction:\s*row;/)
+  assert.match(phoneFolderRow, /flex-wrap:\s*wrap;/)
+  assert.match(phoneFolderRow, /align-items:\s*center;/)
+  const phoneFolderMeta = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderMeta', 'phone folderMeta')
+  assert.match(phoneFolderMeta, /display:\s*contents;/)
+  const phoneFolderPath = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderPath', 'phone folderPath')
+  assert.match(phoneFolderPath, /flex:\s*1 0 100%;/)
+  assert.match(phoneFolderPath, /width:\s*100%;/)
+  const phoneBadges = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-badges', 'phone badges')
+  assert.match(phoneBadges, /margin-right:\s*auto;/)
+  const phoneFolderActions = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderActions', 'phone folderActions')
+  assert.match(phoneFolderActions, /margin-left:\s*auto;/)
+  assert.match(phoneFolderActions, /justify-content:\s*flex-end;/)
+  assert.match(phoneFolderActions, /flex-wrap:\s*wrap;/)
+  const phoneFolderBtn = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderActions .zr-ws-btn', 'phone folderActionBtn')
+  assert.match(phoneFolderBtn, /position:\s*relative;/)
+  assert.match(phoneFolderBtn, /min-height:\s*32px;/)
+  const phoneFolderBtnHit = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderActions .zr-ws-btn::after', 'phone folderActionBtnHit')
+  assert.match(phoneFolderBtnHit, /inset:\s*-6px 0;/)
+  const phoneDangerText = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-foot .zr-ws-btn[data-variant="danger-text"]', 'phone dangerText')
+  assert.match(phoneDangerText, /margin-left:\s*-8px;/)
+
+  // Tablet (768-1023px): generic modal stretch in MISC_CSS excludes ws-manage modals so they retain their own max-width.
+  const tabletMisc = stripCssComments(MISC_CSS)
+  assert.match(
+    tabletMisc,
+    /\[aria-modal="true"\]:not\(:has\(> :first-child > :last-child > button\)\):not\(\[data-zen-remote="ws-manage-modal"\]\):not\(\[data-zen-remote="compact-dir-browser"\]\)/,
+  )
+
+  // Short landscape (<=1023px): visual viewport + safe-area compact sizing, overflow fallback, and 16px/44px inputs.
+  assert.match(landscapeBlock, /var\(--mnav-sat, 0px\)/)
+  assert.match(landscapeBlock, /var\(--mnav-sab, 0px\)/)
+  assert.match(landscapeBlock, /var\(--mnav-vvt, 0px\)/)
+  assert.match(landscapeBlock, /var\(--mnav-vvh, 100dvh\)/)
+  const landscapeModal = ruleBody(
+    landscapeBlock,
+    '[data-zen-remote="ws-manage-modal"],\n  [data-zen-remote="compact-dir-browser"]',
+    'landscape ws-manage modal',
+  )
+  assert.match(landscapeModal, /overflow-y:\s*auto;/)
+  const landscapeDirBody = ruleBody(landscapeBlock, '[data-zen-remote="compact-dir-browser"] .zr-dir-body', 'landscape dir body')
+  assert.match(landscapeDirBody, /min-height:\s*72px;/)
+  const landscapeInputs = ruleBody(
+    landscapeBlock,
+    '[data-zen-remote="ws-manage-modal"] .zr-ws-input,\n  [data-zen-remote="ws-manage-modal"] .zr-ws-select,\n  [data-zen-remote="compact-dir-browser"] .zr-dir-input',
+    'landscape 16px inputs',
+  )
+  assert.match(landscapeInputs, /min-height:\s*44px;/)
+  assert.match(landscapeInputs, /font-size:\s*16px;/)
 })

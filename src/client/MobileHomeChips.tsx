@@ -6,13 +6,11 @@ import {
   IconDataOutlineRegular,
   IconDownloadOutlineRegular,
   IconEllipsisOutlineRegular,
-  IconPanelLeftOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MobileNavKey } from './locales.ts'
 import { isChipEnabled, toggleChip, useChipsPrefs } from './chips-store.ts'
 import { isPwaAuthLost } from './pwa-auth-lost.ts'
-import { BETTER_TOGGLE } from './sidebar-panels.ts'
 import { subscribeBodyMutations } from './effects/dom-observer-bus.ts'
 
 type IconFC = (props: { size?: number }) => React.JSX.Element
@@ -39,16 +37,11 @@ export interface ChipDef {
 
 const TASKBOARD_SELECTOR = 'button[data-dsh-taskboard-entry]'
 const SSH_SELECTOR = 'button[data-dsh-ssh-entry]'
-
-const FILES_SELECTOR = BETTER_TOGGLE
-
 const USAGE_SELECTOR = 'button[data-usage-stats-badge]'
 
-/** Static chip registry (S5). Order here is the default row order. */
 export const CHIP_DEFS: readonly ChipDef[] = [
   { id: 'taskboard', label: 'chipTaskboard', Icon: IconChecklistOutlineRegular, selector: TASKBOARD_SELECTOR },
   { id: 'ssh', label: 'chipSsh', Icon: IconCodeOutlineRegular, selector: SSH_SELECTOR },
-  { id: 'files', label: 'files', Icon: IconPanelLeftOutlineRegular, selector: FILES_SELECTOR },
   { id: 'usage', label: 'chipUsage', Icon: IconDataOutlineRegular, selector: USAGE_SELECTOR },
   { id: 'sessionLog', label: 'sessionLog', Icon: IconDownloadOutlineRegular, selector: null },
 ]

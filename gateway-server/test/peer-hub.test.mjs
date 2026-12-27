@@ -11,6 +11,7 @@ import dgram from 'node:dgram';
 import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createCleanupStack } from '../../test/helpers/cleanup.cjs';
 
 import { createGatewayApiServer } from '../dist/server.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
@@ -3525,10 +3526,10 @@ describe('GC-3 用户组限速与月度中转配额', () => {
       await gw.store.updateUserByAdmin(tenant.id, { groupId: vip.id, groupExpiresAt: new Date(clock.now + 1500).toISOString() });
 
       let quotaReads = 0;
-      const origQuota = gw.store.resolveEffectiveUserQuota.bind(gw.store);
-      gw.store.resolveEffectiveUserQuota = async (userId, nowMs) => {
+      const origQuota = gw.store.resolveNetworkOwnerQuotas.bind(gw.store);
+      gw.store.resolveNetworkOwnerQuotas = async (networkIds, nowMs) => {
         quotaReads += 1;
-        return origQuota(userId, nowMs);
+        return origQuota(networkIds, nowMs);
       };
 
       const net = await createNetwork(gw, { mode: 'key', maxPeers: 4 });
@@ -3540,9 +3541,11 @@ describe('GC-3 用户组限速与月度中转配额', () => {
       await gw.hub.flushTelemetry(); // db=64
 
       // 时钟跨过到期时刻：下一帧的快照检查发现 expiresAtMs 已过 → 作废重拉默认组
+      const readsBeforeExpiry = quotaReads;
       clock.now += 2000; // T0+2000 > T0+1500
       wsA.send(dataFrame(2n));
       assert.equal((await wsBinary(wsB)).length, 64, '到期当帧按无快照放行（作废重拉的窗口）');
+      assert.ok(quotaReads > readsBeforeExpiry, '到期后必须触发 resolveNetworkOwnerQuotas 重载');
       await gw.hub.refreshQuota(tenant.id); // 与在途加载去重并同步等待：快照=默认组（月度 2000）
 
       // 回落后默认组月度门禁生效：逐帧 flush 到耗尽（每帧 64B）
@@ -5185,8 +5188,9 @@ describe('Slice 2 PeerWsHub live advancedTuning & peerTuning broadcast', () => {
 });
 
 test('STUN portDelta propagates through welcome, peer-joined, punch-coordinate, and applyNatObservation updates', async (t) => {
+  const cleanup = createCleanupStack(t);
   const gw = await startGateway();
-  t.after(() => gw.close());
+  cleanup.add(() => gw.close());
   const { net, a, b, wsA, wsB } = await setupPair(gw);
 
   // Initial observation with reflexiveEndpoint + unknown natType
@@ -5266,7 +5270,7 @@ test('STUN portDelta propagates through welcome, peer-joined, punch-coordinate, 
   // Third peer C joins -> welcome.peers and initial punch-coordinate carry A's natType and portDelta
   const c = identity();
   const wsC = await wsOpen(gw.base);
-  t.after(() => wsC.close());
+  cleanup.add(() => wsC.close());
   await authNode(wsC, c, { networkId: net.id, joinKey: net.joinKey, name: 'charlie' });
   const welcomeC = await wsJson(wsC);
   assert.equal(welcomeC.status, 'authorized');
@@ -5293,8 +5297,9 @@ test('STUN portDelta propagates through welcome, peer-joined, punch-coordinate, 
 });
 
 test('applyNatObservation enforces ±65534 portDelta bounds and sends symmetric punch-coordinate portDelta to both peers', async (t) => {
+  const cleanup = createCleanupStack(t);
   const gw = await startGateway();
-  t.after(() => gw.close());
+  cleanup.add(() => gw.close());
   const { net, a, b, wsA, wsB } = await setupPair(gw);
 
   gw.hub.applyNatObservation({
@@ -5411,7 +5416,7 @@ test('applyNatObservation enforces ±65534 portDelta bounds and sends symmetric 
   // The same explicit null is visible in welcome.peers for the next joiner.
   const c = identity();
   const wsC = await wsOpen(gw.base);
-  t.after(() => wsC.close());
+  cleanup.add(() => wsC.close());
   await authNode(wsC, c, { networkId: net.id, joinKey: net.joinKey, name: 'charlie' });
   const welcomeC = await wsJson(wsC);
   assert.equal(welcomeC.status, 'authorized');
@@ -5425,12 +5430,13 @@ test('applyNatObservation enforces ±65534 portDelta bounds and sends symmetric 
 });
 
 test('peer-joined carries natType and portDelta for a promoted pending peer with a hanging STUN observation', async (t) => {
+  const cleanup = createCleanupStack(t);
   const gw = await startGateway();
-  t.after(() => gw.close());
+  cleanup.add(() => gw.close());
   const net = await createNetwork(gw, { mode: 'manual', maxPeers: 4 });
   const a = identity();
   const wsA = await wsOpen(gw.base);
-  t.after(() => wsA.close());
+  cleanup.add(() => wsA.close());
   await authNode(wsA, a, { networkId: net.id, omitProof: true, name: 'alpha' });
   assert.equal((await wsJson(wsA)).status, 'pending');
   const approveA = await api(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${a.nodeId}/approve`, { cookie: gw.tenantCookie });
@@ -5439,7 +5445,7 @@ test('peer-joined carries natType and portDelta for a promoted pending peer with
 
   const b = identity();
   const wsB = await wsOpen(gw.base);
-  t.after(() => wsB.close());
+  cleanup.add(() => wsB.close());
   await authNode(wsB, b, { networkId: net.id, omitProof: true, name: 'bravo' });
   assert.equal((await wsJson(wsB)).status, 'pending');
 
@@ -5571,14 +5577,15 @@ test('forceRelay=false restoration re-emits symmetric portDelta as number or exp
 });
 
 test('stripped announcements (reconnect-grace welcome and forceRelay welcome/peer-joined) emit explicit portDelta: null for symmetric peers', async (t) => {
+  const cleanup = createCleanupStack(t);
   const gw = await startGateway();
-  t.after(() => gw.close());
+  cleanup.add(() => gw.close());
   const net = await createNetwork(gw, { mode: 'key', maxPeers: 6 });
 
   const a = identity();
   const b = identity();
   const wsA = await wsOpen(gw.base);
-  t.after(() => wsA.close());
+  cleanup.add(() => wsA.close());
   await authNode(wsA, a, { networkId: net.id, joinKey: net.joinKey, name: 'alpha', runtimeId: 'aa'.repeat(16) });
   const welcomeA = await wsJson(wsA);
   assert.equal(welcomeA.status, 'authorized');
@@ -5600,7 +5607,7 @@ test('stripped announcements (reconnect-grace welcome and forceRelay welcome/pee
 
   // Peer B joins with runtimeId while A is in reconnect grace -> A is stripped in welcome.peers
   const wsB = await wsOpen(gw.base);
-  t.after(() => wsB.close());
+  cleanup.add(() => wsB.close());
   await authNode(wsB, b, { networkId: net.id, joinKey: net.joinKey, name: 'bravo', runtimeId: 'bb'.repeat(16) });
   const welcomeB = await wsJson(wsB);
   assert.equal(welcomeB.status, 'authorized');
@@ -5614,7 +5621,7 @@ test('stripped announcements (reconnect-grace welcome and forceRelay welcome/pee
 
   // Reconnect A, classify B as symmetric with stride -4, then enable forceRelay and verify welcome + peer-joined
   const wsA2 = await wsOpen(gw.base);
-  t.after(() => wsA2.close());
+  cleanup.add(() => wsA2.close());
   await authNode(wsA2, a, { networkId: net.id, joinKey: net.joinKey, name: 'alpha', reconnect: true, runtimeId: 'aa'.repeat(16) });
   assert.equal((await wsJson(wsA2)).status, 'authorized');
   assert.equal((await wsJson(wsA2)).type, 'punch-coordinate');
@@ -5646,7 +5653,7 @@ test('stripped announcements (reconnect-grace welcome and forceRelay welcome/pee
   // and peer-joined for a symmetric peer under forceRelay carries explicit portDelta: null
   const c = identity();
   const wsC = await wsOpen(gw.base);
-  t.after(() => wsC.close());
+  cleanup.add(() => wsC.close());
   await authNode(wsC, c, { networkId: net.id, joinKey: net.joinKey, name: 'charlie' });
   const welcomeC = await wsJson(wsC);
   assert.equal(welcomeC.status, 'authorized');
@@ -5668,14 +5675,14 @@ test('stripped announcements (reconnect-grace welcome and forceRelay welcome/pee
   const d = identity();
   const e = identity();
   const wsD = await wsOpen(gw.base);
-  t.after(() => wsD.close());
+  cleanup.add(() => wsD.close());
   await authNode(wsD, d, { networkId: netManual.id, omitProof: true, name: 'delta' });
   assert.equal((await wsJson(wsD)).status, 'pending');
   assert.equal((await api(gw.base, 'POST', `/api/v1/networks/${netManual.id}/members/${d.nodeId}/approve`, { cookie: gw.tenantCookie })).status, 200);
   assert.equal((await wsJson(wsD)).status, 'authorized');
 
   const wsE = await wsOpen(gw.base);
-  t.after(() => wsE.close());
+  cleanup.add(() => wsE.close());
   await authNode(wsE, e, { networkId: netManual.id, omitProof: true, name: 'echo' });
   assert.equal((await wsJson(wsE)).status, 'pending');
   gw.hub.applyNatObservation({
@@ -5708,8 +5715,9 @@ test('stripped announcements (reconnect-grace welcome and forceRelay welcome/pee
 });
 
 test('same-endpoint unpaired unknown STUN refresh or out-of-order report preserves classification and avoids punch-coordinate rebroadcast', async (t) => {
+  const cleanup = createCleanupStack(t);
   const gw = await startGateway();
-  t.after(() => gw.close());
+  cleanup.add(() => gw.close());
   const { net, a, b, wsA, wsB } = await setupPair(gw);
 
   // Initial paired classification: symmetric +3
@@ -5754,7 +5762,7 @@ test('same-endpoint unpaired unknown STUN refresh or out-of-order report preserv
   // Verify stored classification was NOT downgraded by the unpaired unknown report
   const c = identity();
   const wsC = await wsOpen(gw.base);
-  t.after(() => wsC.close());
+  cleanup.add(() => wsC.close());
   await authNode(wsC, c, { networkId: net.id, joinKey: net.joinKey, name: 'charlie' });
   const welcomeC = await wsJson(wsC);
   const peerA = welcomeC.peers.find((p) => p.nodeId === a.nodeId);
@@ -5793,14 +5801,15 @@ test('same-endpoint unpaired unknown STUN refresh or out-of-order report preserv
 
 describe('lan-endpoints-update 控制消息', () => {
   test('原地更新 conn.lanEndpoints 并向同网在线同伴推送 punch-coordinate（connSeq 不变，无 peer-left/peer-joined）', async (t) => {
+    const cleanup = createCleanupStack(t);
     const gw = await startGateway({ lanEndpointsUpdateThrottleMs: 0 });
-    t.after(() => gw.close());
+    cleanup.add(() => gw.close());
     const net = await createNetwork(gw, { mode: 'key' });
     const a = identity();
     const b = identity();
     const wsA = await wsOpen(gw.base);
     const wsB = await wsOpen(gw.base);
-    t.after(() => { wsA.close(); wsB.close(); });
+    cleanup.add(() => { wsA.close(); wsB.close(); });
 
     await authNode(wsA, a, { networkId: net.id, joinKey: net.joinKey, lanEndpoints: ['192.168.1.10:40000'] });
     const welcomeA = await wsJson(wsA);
@@ -5925,20 +5934,21 @@ describe('lan-endpoints-update 控制消息', () => {
   });
 
   test('公网主机 UDP 套接字更换端口后上报 lan-endpoints-update，STUN 重探仍准确判定为 public 而非 cone', async (t) => {
+    const cleanup = createCleanupStack(t);
     const gw = await startGateway({ lanEndpointsUpdateThrottleMs: 0 });
-    t.after(() => gw.close());
+    cleanup.add(() => gw.close());
     const net = await createNetwork(gw, { mode: 'key' });
     const a = identity();
     const s0 = await udpSocket();
     const s1 = await udpSocket();
-    t.after(() => { s0.close(); s1.close(); });
+    cleanup.add(() => { s0.close(); s1.close(); });
 
     const port0 = s0.address().port;
     const port1 = s1.address().port;
     assert.notEqual(port0, port1);
 
     const wsA = await wsOpen(gw.base);
-    t.after(() => wsA.close());
+    cleanup.add(() => wsA.close());
     await authNode(wsA, a, { networkId: net.id, joinKey: net.joinKey, lanEndpoints: [`127.0.0.1:${port0}`] });
     assert.equal((await wsJson(wsA)).status, 'authorized');
 

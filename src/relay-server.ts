@@ -1,11 +1,11 @@
 import { withPeer } from './owner-peer.js'
-import { controlProjectionFrame } from './merge-streams.js'
+import { controlProjectionFrame, normalizeLegacySearchItem } from './merge-streams.js'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, posix, resolve, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
@@ -29,6 +29,7 @@ import {
   filterModelCatalogResult,
   filterSessionListResult,
   filterSessionSearchResult,
+  filterSessionSearchStreamFrame,
   filterSessionStatusFrame,
   filterWorkspaceFrame,
   filterWorkspaceValueResult,
@@ -36,8 +37,8 @@ import {
   type SessionReadState,
 } from './relay-filter.js'
 import { SESSION_REFERENCE_URI, collectReferenceTexts, decodeSessionReferenceUri } from './session-reference.js'
-import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js'
-import { routeMethodsOf, routeMaxBodyOf } from './plugin-bridge.js'
+import type { ServerPluginEntry, BridgeRegistry, PluginIdentityDescriptor } from './plugin-bridge.js'
+import { matchPluginIdentity, pluginCompatFields, routeMethodsOf, routeMaxBodyOf } from './plugin-bridge.js'
 import { createPluginTunnel, validatePluginCall, type PluginTunnelRoutes } from './plugin-tunnel.js'
 import type { PluginLoopback } from './plugin-loopback.js'
 import { isLoopbackAuthError } from './plugin-loopback.js'
@@ -232,6 +233,16 @@ export interface RelayHandlerOptions {
   /** Authoritative Host session activity probe (e.g. Cordis `workspace/session-activity`
    * waterfall) consulted before deleting a workspace. */
   checkSessionActivity?: (sessionId: string, signal: AbortSignal) => Promise<readonly unknown[]>
+  /** Resolve the local workspace root directory for a session when bridging
+   * cross-version `workspaceFiles/*` payloads. */
+  resolveWorkspaceLocalRoot?: (
+    sessionId: string,
+    signal: AbortSignal,
+  ) => Promise<string | undefined> | string | undefined
+  /** Read archived session IDs for `session/searchStream` unary fallback filtering. */
+  getArchivedSessionIds?: (
+    signal: AbortSignal,
+  ) => Promise<ReadonlySet<string> | readonly string[] | undefined> | ReadonlySet<string> | readonly string[] | undefined
   /** The host's `/api` shared-fetch dispatcher (T41b), probed lazily per
    * request: `undefined` — no connection service, or no shared handler —
    * answers 501 `unsupported` instead of touching the network. The wiring
@@ -928,6 +939,175 @@ function isArgumentsInvalidError(error: unknown): boolean {
   return code === 'gateway/arguments-invalid' || code === 'arguments-invalid'
 }
 
+type WorkspaceFilesWireStyle = 'path' | 'location'
+
+const gatewayWorkspaceFilesStyle = new WeakMap<object, WorkspaceFilesWireStyle>()
+
+function isWindowsWorkspacePath(p: string): boolean {
+  return p.startsWith('\\\\') || /^[A-Za-z]:[/\\]/u.test(p)
+}
+
+function isAbsoluteWorkspacePath(p: unknown): p is string {
+  if (typeof p !== 'string' || p === '' || p.includes('\0')) return false
+  return p.startsWith('/') || isWindowsWorkspacePath(p)
+}
+
+function resolveWorkspacePath(rootDir: string, relPath: string): string {
+  return isWindowsWorkspacePath(rootDir) ? win32.resolve(rootDir, relPath) : posix.resolve(rootDir, relPath)
+}
+
+function expandWorkspaceHomePrefix(requested: string, homeDir: string): string {
+  if (!isAbsoluteWorkspacePath(homeDir)) return requested
+  const isWinHome = isWindowsWorkspacePath(homeDir)
+  if (requested !== '~' && !requested.startsWith('~/') && !(isWinHome && requested.startsWith('~\\'))) {
+    return requested
+  }
+  if (requested === '~') return homeDir
+  const suffix = requested.slice(1)
+  const trimmed = isWinHome ? homeDir.replace(/[/\\]+$/u, '') : homeDir.replace(/\/+$/u, '')
+  return `${trimmed}${suffix}`
+}
+
+function normalizeWorkspaceRoot(p: string): string {
+  if (isWindowsWorkspacePath(p)) {
+    let norm = win32.normalize(p)
+    while (norm.length > 3 && norm.endsWith('\\')) {
+      const candidate = norm.slice(0, -1)
+      if (candidate === '\\\\') break
+      norm = candidate
+    }
+    return norm.toLowerCase()
+  }
+  let norm = posix.normalize(p)
+  while (norm.length > 1 && norm.endsWith('/')) norm = norm.slice(0, -1)
+  return norm
+}
+
+function sameWorkspaceRoot(a: string, b: string): boolean {
+  if (!isAbsoluteWorkspacePath(a) || !isAbsoluteWorkspacePath(b)) return false
+  if (isWindowsWorkspacePath(a) !== isWindowsWorkspacePath(b)) return false
+  return normalizeWorkspaceRoot(a) === normalizeWorkspaceRoot(b)
+}
+
+function wireStyleOfWorkspaceFilesArgs(method: string, args: unknown): WorkspaceFilesWireStyle | undefined {
+  if (!isPlainObject(args)) return undefined
+  if ('location' in args) return 'location'
+  if ('path' in args || (method === 'search' && 'request' in args && !('location' in args))) return 'path'
+  return undefined
+}
+
+function workspaceFilesAltNeedsLocalRoot(method: string, args: unknown, homeDir: string = homedir()): boolean {
+  if (!isPlainObject(args)) return false
+  if (method === 'search') {
+    if ('request' in args && !('location' in args) && !('path' in args)) return true
+    return (
+      isPlainObject(args.location) &&
+      typeof args.location.path === 'string' &&
+      args.location.hostId === undefined &&
+      !('path' in args)
+    )
+  }
+  if (typeof args.path === 'string' && !('location' in args)) {
+    if (method === 'readBytes' && isPlainObject(args.options) && typeof args.options.baseFile === 'string') {
+      return (
+        args.options.baseFile !== '' &&
+        !args.options.baseFile.includes('\0') &&
+        !isAbsoluteWorkspacePath(expandWorkspaceHomePrefix(args.options.baseFile, homeDir))
+      )
+    }
+    return !args.path.includes('\0') && !isAbsoluteWorkspacePath(expandWorkspaceHomePrefix(args.path, homeDir))
+  }
+  return false
+}
+
+export function alternateWorkspaceFilesArgs(
+  method: string,
+  args: unknown,
+  localRoot?: string,
+  homeDir: string = homedir(),
+): unknown | undefined {
+  if (!isPlainObject(args)) return undefined
+  const validLocalRoot = isAbsoluteWorkspacePath(localRoot) ? localRoot : undefined
+
+  if (method === 'search') {
+    if ('request' in args && !('location' in args) && !('path' in args)) {
+      if (validLocalRoot === undefined) return undefined
+      return { ...args, location: { path: validLocalRoot } }
+    }
+    if (isPlainObject(args.location) && typeof args.location.path === 'string' && !('path' in args)) {
+      if (args.location.hostId !== undefined) return undefined
+      if (validLocalRoot === undefined || !sameWorkspaceRoot(args.location.path, validLocalRoot)) return undefined
+      const { location: _location, ...rest } = args
+      return { ...rest }
+    }
+    return undefined
+  }
+
+  if (typeof args.path === 'string' && !('location' in args)) {
+    if (args.path.includes('\0')) return undefined
+    const { path: filePath, ...rest } = args
+    if (method === 'readBytes' && isPlainObject(args.options) && typeof args.options.baseFile === 'string') {
+      const rawBaseFile = args.options.baseFile
+      if (rawBaseFile === '' || rawBaseFile.includes('\0')) return undefined
+      const expandedBaseFile = expandWorkspaceHomePrefix(rawBaseFile, homeDir)
+      if (isAbsoluteWorkspacePath(expandedBaseFile)) {
+        return {
+          ...rest,
+          location: { path: filePath },
+          ...(expandedBaseFile !== rawBaseFile ? { options: { ...args.options, baseFile: expandedBaseFile } } : {}),
+        }
+      }
+      if (validLocalRoot === undefined) return undefined
+      return {
+        ...rest,
+        location: { path: filePath },
+        options: { ...args.options, baseFile: resolveWorkspacePath(validLocalRoot, expandedBaseFile) },
+      }
+    }
+    const expandedPath = expandWorkspaceHomePrefix(filePath, homeDir)
+    if (isAbsoluteWorkspacePath(expandedPath)) {
+      return { ...rest, location: { path: expandedPath } }
+    }
+    if (validLocalRoot === undefined) return undefined
+    return { ...rest, location: { path: resolveWorkspacePath(validLocalRoot, expandedPath) } }
+  }
+
+  if (
+    isPlainObject(args.location) &&
+    typeof args.location.path === 'string' &&
+    !('path' in args)
+  ) {
+    if (args.location.hostId !== undefined) return undefined
+    const { location, ...rest } = args
+    return { ...rest, path: location.path }
+  }
+  return undefined
+}
+
+async function* streamWithZeroFrameFallback(
+  openPrimary: () => Promise<AsyncIterable<unknown>>,
+  shouldFallback: (error: unknown) => boolean,
+  openFallback: (error: unknown) => Promise<AsyncIterable<unknown>>,
+): AsyncGenerator<unknown> {
+  let yielded = false
+  let primaryError: unknown
+  try {
+    const primary = await openPrimary()
+    for await (const frame of primary) {
+      yielded = true
+      yield frame
+    }
+    return
+  } catch (error) {
+    if (yielded || !shouldFallback(error)) throw error
+    primaryError = error
+  }
+  const fallback = await openFallback(primaryError)
+  for await (const frame of fallback) {
+    yield frame
+  }
+}
+
 function remapWorktreeErrorToForge(error: unknown): unknown {
   if (error === null || typeof error !== 'object') return error
   const code = (error as { code?: unknown }).code
@@ -1172,6 +1352,81 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       return false
     } catch {
       return false
+    }
+  }
+
+  const resolveAltWorkspaceFilesArgs = async (
+    method: string,
+    args: unknown,
+    signal: AbortSignal,
+  ): Promise<unknown | undefined> => {
+    const homeDir = homedir()
+    let localRoot: string | undefined
+    if (workspaceFilesAltNeedsLocalRoot(method, args, homeDir)) {
+      const sessionId =
+        isPlainObject(args) && typeof args.workspaceFileScopeId === 'string' ? args.workspaceFileScopeId : ''
+      if (sessionId !== '' && options.resolveWorkspaceLocalRoot !== undefined) {
+        try {
+          localRoot = await options.resolveWorkspaceLocalRoot(sessionId, signal)
+        } catch {
+          localRoot = undefined
+        }
+      }
+    }
+    return alternateWorkspaceFilesArgs(method, args, localRoot, homeDir)
+  }
+
+  const resolveArchivedSessionIds = async (signal: AbortSignal): Promise<Set<string>> => {
+    if (options.getArchivedSessionIds !== undefined) {
+      try {
+        const direct = await options.getArchivedSessionIds(signal)
+        if (direct !== undefined) {
+          const set = new Set<string>()
+          for (const id of direct) {
+            if (typeof id === 'string' && id !== '') set.add(id)
+          }
+          return set
+        }
+      } catch {
+      }
+    }
+    const snapshotAbort = new AbortController()
+    const onParentAbort = (): void => snapshotAbort.abort()
+    if (signal.aborted) snapshotAbort.abort()
+    else signal.addEventListener('abort', onParentAbort, { once: true })
+    let iterator: AsyncIterator<unknown> | undefined
+    try {
+      const iterable = await gateway.stream(
+        withPeer(
+          { namespace: 'workspace', method: 'follow', args: {}, signal: snapshotAbort.signal },
+          options.getPeer,
+        ),
+      )
+      iterator = iterable[Symbol.asyncIterator]()
+      while (!snapshotAbort.signal.aborted) {
+        const step = await iterator.next()
+        if (step.done) break
+        const frame = step.value
+        if (!isPlainObject(frame)) continue
+        if (frame.type === 'baseline' || frame.type === 'replace' || frame.type === 'snapshot') {
+          const set = new Set<string>()
+          if (isPlainObject(frame.value) && Array.isArray(frame.value.archivedSessionIds)) {
+            for (const id of frame.value.archivedSessionIds) {
+              if (typeof id === 'string' && id !== '') set.add(id)
+            }
+          }
+          return set
+        }
+      }
+      return new Set<string>()
+    } catch {
+      return new Set<string>()
+    } finally {
+      snapshotAbort.abort()
+      signal.removeEventListener('abort', onParentAbort)
+      if (iterator !== undefined) {
+        await Promise.resolve(iterator.return?.()).catch(() => {})
+      }
     }
   }
 
@@ -1594,6 +1849,71 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               throw isEndpointMissingError(fallbackError) ? error : remapWorktreeErrorToForge(fallbackError)
             }
           }
+        } else if (namespace === 'workspaceFiles') {
+          const incomingStyle = wireStyleOfWorkspaceFilesArgs(method, args)
+          const knownStyle = gatewayWorkspaceFilesStyle.get(gateway)
+          if (knownStyle !== undefined && incomingStyle !== undefined && knownStyle !== incomingStyle) {
+            const preTranslated = await resolveAltWorkspaceFilesArgs(method, args, hangUp.signal)
+            if (preTranslated === undefined) {
+              value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+            } else {
+              try {
+                value = await gateway.invoke(
+                  withPeer({ namespace, method, args: preTranslated, signal: hangUp.signal }, options.getPeer),
+                )
+              } catch (error) {
+                if (!isArgumentsInvalidError(error)) throw error
+                value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+                gatewayWorkspaceFilesStyle.set(gateway, incomingStyle)
+              }
+            }
+          } else {
+            try {
+              value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+              if (knownStyle === undefined && incomingStyle !== undefined) {
+                gatewayWorkspaceFilesStyle.set(gateway, incomingStyle)
+              }
+            } catch (error) {
+              if (!isArgumentsInvalidError(error)) throw error
+              const altArgs = await resolveAltWorkspaceFilesArgs(method, args, hangUp.signal)
+              if (altArgs === undefined) throw error
+              value = await gateway.invoke(withPeer({ namespace, method, args: altArgs, signal: hangUp.signal }, options.getPeer))
+              const altStyle = wireStyleOfWorkspaceFilesArgs(method, altArgs)
+              if (altStyle !== undefined) gatewayWorkspaceFilesStyle.set(gateway, altStyle)
+            }
+          }
+        } else if (namespace === 'session' && method === 'search') {
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } catch (error) {
+            if (!isEndpointMissingError(error)) throw error
+            const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : {}
+            const query = typeof request.query === 'string' ? request.query : ''
+            const stream = await gateway.stream(
+              withPeer(
+                {
+                  namespace: 'session',
+                  method: 'searchStream',
+                  args: { request: { query, archived: 'include' } },
+                  signal: hangUp.signal,
+                },
+                options.getPeer,
+              ),
+            )
+            const items: Record<string, unknown>[] = []
+            let hasMore = false
+            for await (const frame of stream) {
+              if (!isPlainObject(frame)) continue
+              if (frame.type === 'matches' && Array.isArray(frame.items)) {
+                for (const item of frame.items) {
+                  if (isPlainObject(item) && typeof item.sessionId === 'string') items.push(item)
+                }
+              } else if (frame.type === 'done') {
+                hasMore = Boolean(frame.hasMore)
+              }
+            }
+            value = { items, hasMore }
+          }
         } else if (namespace === 'rewind' && method === 'rewind') {
           if (options.hasRewind?.() === false) {
             responseJson(res, 200, { ok: false, error: { code: 'gateway/invocation-unavailable' } })
@@ -1808,6 +2128,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       const pluginName = headerValue(req, 'x-zr-plugin')
       const pluginVersion = headerValue(req, 'x-zr-plugin-version')
       const pluginDigest = headerValue(req, 'x-zr-plugin-digest')
+      const compat = pluginCompatFields({
+        adapterCompat: headerValue(req, 'x-zr-plugin-adapter-compat') === '1',
+        routeTableDigest: headerValue(req, 'x-zr-plugin-route-digest'),
+        surfaceDigest: headerValue(req, 'x-zr-plugin-surface-digest'),
+        backendDigest: headerValue(req, 'x-zr-plugin-backend-digest'),
+      })
       const routePath = headerValue(req, 'x-zr-path')
       const rawQuery = headerValue(req, 'x-zr-query') ?? ''
       if (
@@ -1819,11 +2145,16 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         relayPluginError(res, 400, 'bad-request')
         return
       }
+      const clientIdentity: PluginIdentityDescriptor = {
+        version: pluginVersion,
+        digest: pluginDigest,
+        ...compat,
+      }
       const adapterHit = matchAdapterRoute(options.pluginBridge?.adapters, routePath)
       if (adapterHit !== undefined) {
         const { adapter, route: adapterRoute } = adapterHit
         if (adapterOwnsRegistryEntry(adapter, bridge.registry.get(adapter.plugin))) {
-          if (pluginVersion !== adapter.declaration.version || pluginDigest !== adapter.digest) {
+          if (pluginName !== adapter.plugin || !matchPluginIdentity(adapter.declaration, clientIdentity).ok) {
             relayPluginError(res, 409, 'plugin-mismatch')
             return
           }
@@ -2017,7 +2348,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       const validation = await validatePluginCall(
         bridge,
-        { pluginName, pluginVersion, pluginDigest, routePath, rawQuery },
+        {
+          pluginName,
+          pluginVersion,
+          pluginDigest,
+          ...compat,
+          routePath,
+          rawQuery,
+        },
         isAccessible,
         async (maxBody) => {
           const chunks: Buffer[] = []
@@ -2693,6 +3031,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         let forgeState: ForgeStatesState | undefined
         let sessionStatusFilter: ((frame: unknown) => Record<string, unknown> | null) | undefined
         let sessionStatusPrepare: ((current: unknown) => unknown | null) | undefined
+        let sessionSearchPrepare: ((current: unknown) => unknown | null) | undefined
         let companionAbort: AbortController | undefined
 
         if (decision.filter === 'workspace') {
@@ -2817,6 +3156,23 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               void writeLine({ type: 'frame', frame: { type: 'changed', state } }, false, sessionStatusPrepare)
             }
           })
+        } else if (decision.filter === 'session-search') {
+          sessionSearchPrepare = (current) => {
+            if (!isPlainObject(current) || current.type !== 'frame' || !isPlainObject(current.frame)) return current
+            const frame = current.frame
+            if (frame.type !== 'matches' || !Array.isArray(frame.items)) return current
+            const allAccessible = frame.items.every(
+              (item) =>
+                isPlainObject(item) &&
+                typeof item.sessionId === 'string' &&
+                item.sessionId !== '' &&
+                isAccessible(item.sessionId),
+            )
+            if (allAccessible) return current
+            const filtered = filterSessionSearchStreamFrame(frame, isAccessible)
+            if (filtered === null) return null
+            return { ...current, frame: filtered }
+          }
         } else if (eventsSub !== undefined) {
           unsubscribe = store.subscribe((event) => {
             if (event.type !== 'unshared' || finished || clientGone) return
@@ -2829,7 +3185,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               })
             }
           })
-        } else {
+        } else if (decision.filter === undefined) {
           for (const id of decision.sessionIds) viewers.set(id, (viewers.get(id) ?? 0) + 1)
           unsubscribe = store.subscribe((event) => {
             if (event.type !== 'unshared' || finished || clientGone) return
@@ -2857,7 +3213,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                   ? (frame) => forgeState!.filterUpstreamFrame(frame, isAccessible)
                   : decision.filter === 'session-status'
                     ? (frame) => sessionStatusFilter!(frame)
-                    : namespace === 'job' && method === 'list'
+                    : decision.filter === 'session-search'
+                      ? (frame) => filterSessionSearchStreamFrame(frame, isAccessible)
+                      : namespace === 'job' && method === 'list'
                     ? (frame) => filterJobListFrame(frame, ownerSessionIdOf(args))
                     : (frame) => frame
 
@@ -2918,22 +3276,113 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                 }
               })()
             }
-            const iterable =
-              eventsSub !== undefined
-                ? await openEventsStream(hangUp.signal)
-                : await gateway.stream(
-                    withPeer(
-                      {
-                        namespace,
-                        method,
-                        args,
-                        signal: hangUp.signal,
-                        ...(uplinkQueue !== undefined ? { uplink: uplinkQueue } : {}),
-                        ...(uplinkWindow !== undefined ? { uplinkWindow } : {}),
-                      },
-                      options.getPeer,
-                    ),
+            const openGatewayStream = async (): Promise<AsyncIterable<unknown>> => {
+              if (eventsSub !== undefined) return openEventsStream(hangUp.signal)
+              if (namespace === 'workspaceFiles' && method === 'changes') {
+                const incomingStyle = wireStyleOfWorkspaceFilesArgs(method, args)
+                const knownStyle = gatewayWorkspaceFilesStyle.get(gateway)
+                const openChanges = (streamArgs: unknown): Promise<AsyncIterable<unknown>> =>
+                  gateway.stream(withPeer({ namespace, method, args: streamArgs, signal: hangUp.signal }, options.getPeer))
+                const trackStyleOnSuccess = (
+                  openStream: () => Promise<AsyncIterable<unknown>>,
+                  style: WorkspaceFilesWireStyle | undefined,
+                ): (() => Promise<AsyncIterable<unknown>>) => async () => {
+                  const iterable = await openStream()
+                  if (style === undefined) return iterable
+                  const prevStyle = gatewayWorkspaceFilesStyle.get(gateway)
+                  gatewayWorkspaceFilesStyle.set(gateway, style)
+                  return (async function* () {
+                    let yielded = false
+                    try {
+                      for await (const frame of iterable) {
+                        yielded = true
+                        yield frame
+                      }
+                    } catch (error) {
+                      if (!yielded && isArgumentsInvalidError(error)) {
+                        if (prevStyle === undefined) gatewayWorkspaceFilesStyle.delete(gateway)
+                        else gatewayWorkspaceFilesStyle.set(gateway, prevStyle)
+                      }
+                      throw error
+                    }
+                  })()
+                }
+                if (knownStyle !== undefined && incomingStyle !== undefined && knownStyle !== incomingStyle) {
+                  const preTranslated = await resolveAltWorkspaceFilesArgs(method, args, hangUp.signal)
+                  if (preTranslated === undefined) return openChanges(args)
+                  return streamWithZeroFrameFallback(
+                    () => openChanges(preTranslated),
+                    isArgumentsInvalidError,
+                    trackStyleOnSuccess(() => openChanges(args), incomingStyle),
                   )
+                }
+                return streamWithZeroFrameFallback(
+                  () => openChanges(args),
+                  isArgumentsInvalidError,
+                  async (primaryError) => {
+                    const altArgs = await resolveAltWorkspaceFilesArgs(method, args, hangUp.signal)
+                    if (altArgs === undefined) throw primaryError
+                    const altStyle = wireStyleOfWorkspaceFilesArgs(method, altArgs)
+                    return trackStyleOnSuccess(() => openChanges(altArgs), altStyle)()
+                  },
+                )
+              }
+              if (namespace === 'session' && method === 'searchStream') {
+                return streamWithZeroFrameFallback(
+                  () => gateway.stream(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer)),
+                  isEndpointMissingError,
+                  async () => {
+                    async function* fallbackFromUnary(): AsyncGenerator<unknown> {
+                      const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : {}
+                      const archivedMode: 'exclude' | 'include' | 'only' =
+                        request.archived === 'include' || request.archived === 'only' ? request.archived : 'exclude'
+                      const query = typeof request.query === 'string' ? request.query : ''
+                      const seenSet = new Set(
+                        Array.isArray(request.seen)
+                          ? request.seen.filter((id): id is string => typeof id === 'string')
+                          : [],
+                      )
+                      const archivedSet =
+                        archivedMode === 'include' ? undefined : await resolveArchivedSessionIds(hangUp.signal)
+                      const value = await gateway.invoke(
+                        withPeer(
+                          { namespace: 'session', method: 'search', args: { request: { query } }, signal: hangUp.signal },
+                          options.getPeer,
+                        ),
+                      )
+                      const rawItems = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
+                      const items: Record<string, unknown>[] = []
+                      for (const item of rawItems) {
+                        if (!isPlainObject(item) || typeof item.sessionId !== 'string' || item.sessionId === '') continue
+                        if (seenSet.has(item.sessionId)) continue
+                        if (archivedMode === 'exclude' && archivedSet!.has(item.sessionId)) continue
+                        if (archivedMode === 'only' && !archivedSet!.has(item.sessionId)) continue
+                        items.push(normalizeLegacySearchItem(item))
+                      }
+                      if (items.length > 0) yield { type: 'matches', items }
+                      const hasMore = isPlainObject(value) ? Boolean(value.hasMore) : false
+                      yield { type: 'done', hasMore, available: true, complete: true }
+                    }
+                    return fallbackFromUnary()
+                  },
+                )
+              }
+              return gateway.stream(
+                withPeer(
+                  {
+                    namespace,
+                    method,
+                    args,
+                    signal: hangUp.signal,
+                    ...(uplinkQueue !== undefined ? { uplink: uplinkQueue } : {}),
+                    ...(uplinkWindow !== undefined ? { uplinkWindow } : {}),
+                  },
+                  options.getPeer,
+                ),
+              )
+            }
+            const iterable = await openGatewayStream()
+            const framePrepare = sessionStatusPrepare ?? sessionSearchPrepare
             let isFirstFrame = true
             for await (const frame of iterable) {
               if (finished || clientGone) break
@@ -2951,7 +3400,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                   }
                 }
               }
-              await writeLine({ type: 'frame', frame: outFrame }, false, sessionStatusPrepare)
+              await writeLine({ type: 'frame', frame: outFrame }, false, framePrepare)
             }
             closeWith({ type: 'end' })
           }

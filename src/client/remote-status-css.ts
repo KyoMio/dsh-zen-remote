@@ -61,4 +61,33 @@ button.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] 
   font-size: 12px;
   line-height: 18px;
 }
+.zr-remote-banner[data-zen-remote="remote-banner"][data-compat-severity="hard"] {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 38%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 9%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+}
+.zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerDot {
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+}
+.zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerBody {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerTitle {
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+}
+.zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerDetail {
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+}
 `

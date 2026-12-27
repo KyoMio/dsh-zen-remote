@@ -284,6 +284,102 @@ export interface FetchRouteInterceptDiagnostics {
   fileRefused?: number
 }
 
+export interface RemoteFileScope {
+  serverId: string
+  sessionId: string
+  hostId?: string
+}
+
+type WorkspaceFilesWireStyle = 'location' | 'path'
+
+const workspaceFilesWireStyle = new WeakMap<object, WorkspaceFilesWireStyle>()
+
+export function initialWorkspaceFilesWireStyle(dshVersion: string | undefined): WorkspaceFilesWireStyle {
+  if (typeof dshVersion !== 'string' || dshVersion === '') return 'location'
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/u.exec(dshVersion.trim())
+  if (match === null) return 'location'
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  const prerelease = match[4]
+  if (major === 0 && minor === 0 && patch === 0 && prerelease === undefined) return 'location'
+  if (major === 0 && (minor === 2 || minor === 3)) return 'path'
+  if (major === 0 && minor === 4 && patch === 0 && prerelease === 'alpha.1') return 'path'
+  return 'location'
+}
+
+function isWorkspaceFilesArgsInvalid(error: unknown): boolean {
+  return (
+    error instanceof RelayError &&
+    (error.code === 'gateway/arguments-invalid' || error.code === 'arguments-invalid')
+  )
+}
+
+function buildWorkspaceFileArgs(
+  style: WorkspaceFilesWireStyle,
+  scope: RemoteFileScope,
+  filePath: string,
+  extraArgs?: Record<string, unknown>,
+): Record<string, unknown> {
+  if (scope.hostId !== undefined) {
+    return {
+      workspaceFileScopeId: scope.sessionId,
+      location: { path: filePath, hostId: scope.hostId },
+      ...(extraArgs ?? {}),
+    }
+  }
+  if (style === 'path') {
+    return {
+      workspaceFileScopeId: scope.sessionId,
+      path: filePath,
+      ...(extraArgs ?? {}),
+    }
+  }
+  return {
+    workspaceFileScopeId: scope.sessionId,
+    location: { path: filePath },
+    ...(extraArgs ?? {}),
+  }
+}
+
+async function invokeWorkspaceFile(
+  target: RelayClient,
+  method: 'stat' | 'readBytes',
+  scope: RemoteFileScope,
+  filePath: string,
+  extraArgs: Record<string, unknown> | undefined,
+  signal: AbortSignal,
+): Promise<unknown> {
+  if (scope.hostId !== undefined) {
+    return target.invoke(
+      'workspaceFiles',
+      method,
+      buildWorkspaceFileArgs('location', scope, filePath, extraArgs),
+      signal,
+    )
+  }
+  const style: WorkspaceFilesWireStyle =
+    workspaceFilesWireStyle.get(target) ?? initialWorkspaceFilesWireStyle(target.handshakeInfo?.dshVersion)
+  try {
+    return await target.invoke(
+      'workspaceFiles',
+      method,
+      buildWorkspaceFileArgs(style, scope, filePath, extraArgs),
+      signal,
+    )
+  } catch (error) {
+    if (!isWorkspaceFilesArgsInvalid(error)) throw error
+    const nextStyle: WorkspaceFilesWireStyle = style === 'location' ? 'path' : 'location'
+    workspaceFilesWireStyle.set(target, nextStyle)
+    return target.invoke(
+      'workspaceFiles',
+      method,
+      buildWorkspaceFileArgs(nextStyle, scope, filePath, extraArgs),
+      signal,
+    )
+  }
+}
+
 export interface InstallFetchRouteInterceptOptions {
   /** The RAW connection service instance
    * (`ctx.connection[symbols.original]`) — the one whose `fetchRoutes` Map
@@ -309,7 +405,7 @@ export interface InstallFetchRouteInterceptOptions {
    * is the media mount's switch: without it, `/api/file` is never probed,
    * wrapped, or counted — the pre-P55-2 behavior, byte for byte (the
    * legacy probe-count pins depend on this). */
-  resolveRemoteFileScope?: (path: string) => { serverId: string; sessionId: string } | undefined
+  resolveRemoteFileScope?: (path: string) => RemoteFileScope | undefined
   log?: (format: string, ...args: unknown[]) => void
   /** The lazy-attach retry cadence (T51-fix): how often the table is
    * re-probed for entries that were absent at install, and how many probes
@@ -580,7 +676,7 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
    * 200-with-envelope here would render a BROKEN image while pretending
    * success. */
   const fetchRemoteFile = async (
-    scope: { serverId: string; sessionId: string },
+    scope: RemoteFileScope,
     filePath: string,
     request: Request,
     passthrough: () => Promise<Response>,
@@ -607,7 +703,7 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
         // Size only: stat answers `bytes` (RT dsh-api-workspace-files
         // lib/typert.remote-client.js — the result carries
         // absolutePath/version and an OPTIONAL `bytes`).
-        const stat = await target.invoke('workspaceFiles', 'stat', { workspaceFileScopeId: scope.sessionId, path: filePath }, request.signal)
+        const stat = await invokeWorkspaceFile(target, 'stat', scope, filePath, undefined, request.signal)
         const size = (isRecord(stat) || Array.isArray(stat)) && typeof (stat as { bytes?: unknown }).bytes === 'number' ? (stat as { bytes: number }).bytes : undefined
         if (size !== undefined && size > MAX_FILE_MEDIA_BYTES) {
           counters.fileRefused += 1
@@ -624,12 +720,7 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
       }
       // Whole file: readBytes answers a marker-encoded result
       // (`data: {$zr-u8: base64}` on the JSON channel), restored here.
-      const raw = await target.invoke(
-        'workspaceFiles',
-        'readBytes',
-        { workspaceFileScopeId: scope.sessionId, path: filePath, options: {} },
-        request.signal,
-      )
+      const raw = await invokeWorkspaceFile(target, 'readBytes', scope, filePath, { options: {} }, request.signal)
       const restored = restoreInvokeBinary(raw)
       const data = (isRecord(restored) || Array.isArray(restored)) && (restored as Record<string, unknown>).data instanceof Uint8Array ? ((restored as Record<string, unknown>).data as Uint8Array) : undefined
       if (data === undefined) {
@@ -654,8 +745,10 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
       // stale): a not-found answer falls back to the LOCAL route once —
       // its 200 is adopted, anything else becomes our 404.
       if (code === 'workspace-file/not-found' || code === 'FS_NOT_FOUND') {
-        const local = await passthrough()
-        if (local.status === 200) return local
+        if (scope.hostId === undefined) {
+          const local = await passthrough()
+          if (local.status === 200) return local
+        }
         counters.fileRefused += 1
         return statusFailure(404, 'file-not-found', copy().fileNotFound)
       }
@@ -665,6 +758,7 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
       }
       if (
         code === 'workspace-file/not-regular-file' ||
+        code === 'workspace-file/host-not-authorized' ||
         code === 'FS_NOT_REGULAR_FILE' ||
         code === 'FS_PERMISSION_DENIED' ||
         code === 'FS_SANDBOX_DENIED' ||
@@ -672,7 +766,9 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
       ) {
         return statusFailure(403, code, copy().fileForbidden)
       }
-      if (LINK_DOWN_CODES.has(code)) return statusFailure(503, code, copy().offlineFile)
+      if (LINK_DOWN_CODES.has(code) || code === 'workspace-file/host-unavailable') {
+        return statusFailure(503, code, copy().offlineFile)
+      }
       return statusFailure(502, code, copy().fileFailed)
     }
   }

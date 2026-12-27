@@ -66,12 +66,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     'sidebar.right.tab.document.actions': {
       kind: 'list'
       scope: 'session'
-      owner: { absolutePath: string }
+      owner: { absolutePath: string; hostId?: string }
     }
     'sidebar.right.tab.document.unpreviewable': {
       kind: 'list'
       scope: 'session'
-      owner: { absolutePath: string }
+      owner: { absolutePath: string; hostId?: string }
     }
   }
 }
@@ -108,8 +108,8 @@ function currentShareNavigator(): ShareNavigatorLike | undefined {
 function resolveActions(fileActions: RemoteFileActions | undefined, saveFile: SaveRemoteFile | undefined): RemoteFileActions | undefined {
   if (fileActions !== undefined) return fileActions
   if (saveFile === undefined) return undefined
-  const download = async (sessionId: SessionId, path: string) => {
-    await saveFile(sessionId, path)
+  const download = async (sessionId: SessionId, path: string, hostId?: string) => {
+    await saveFile(sessionId, path, hostId)
     return 'downloaded' as const
   }
   return {
@@ -135,6 +135,7 @@ interface FileActionButtonProps {
   mode: ActionMode
   source: PathSource
   absolutePath?: string | undefined
+  hostId?: string | undefined
   actionUrl?: string | undefined
   ownerKey?: string | undefined
   idleLabelOverride?: string | undefined
@@ -142,7 +143,7 @@ interface FileActionButtonProps {
 }
 
 function FileActionButton({
-  sessionId, t, actions, mode, source, absolutePath, actionUrl, ownerKey, idleLabelOverride, compact,
+  sessionId, t, actions, mode, source, absolutePath, hostId, actionUrl, ownerKey, idleLabelOverride, compact,
 }: FileActionButtonProps) {
   const [phase, setPhase] = useState<ActionPhase>('idle')
   const [failure, setFailure] = useState<string | undefined>(undefined)
@@ -185,7 +186,7 @@ function FileActionButton({
       return
     }
     setResolvedPath(resolvePathSync())
-  }, [source, absolutePath, ownerKey])
+  }, [source, absolutePath, hostId, ownerKey])
 
   useEffect(() => {
     if (phase !== 'ready') return
@@ -231,10 +232,10 @@ function FileActionButton({
     setPhase('busy')
     try {
       const outcome = mode === 'download'
-        ? await actions.download(sessionId, path)
+        ? await actions.download(sessionId, path, hostId)
         : mode === 'share'
-          ? await actions.share(sessionId, path)
-          : await actions.smart(sessionId, path)
+          ? await actions.share(sessionId, path, hostId)
+          : await actions.smart(sessionId, path, hostId)
       setPhase(outcome === 'ready' ? 'ready' : 'idle')
     } catch (error) {
       const reason = (error instanceof Error ? error.message : String(error)).trim()
@@ -290,14 +291,15 @@ interface DocumentActionsProps {
   t: Translate
   actions: RemoteFileActions
   absolutePath: string
+  hostId?: string | undefined
 }
 
-function DocumentFileActions({ sessionId, t, actions, absolutePath }: DocumentActionsProps) {
+function DocumentFileActions({ sessionId, t, actions, absolutePath, hostId }: DocumentActionsProps) {
   const [canShare, setCanShare] = useState(() => absolutePath !== ''
     && canWebShareFileName(downloadFileNameOf(absolutePath), currentShareNavigator()))
   useEffect(() => {
     let active = true
-    void documentHeaderShareAvailable(actions, sessionId, absolutePath, currentShareNavigator())
+    void documentHeaderShareAvailable(actions, sessionId, absolutePath, currentShareNavigator(), hostId)
       .then((available) => {
         if (active) setCanShare(available)
       })
@@ -305,10 +307,10 @@ function DocumentFileActions({ sessionId, t, actions, absolutePath }: DocumentAc
     return () => {
       active = false
     }
-  }, [sessionId, absolutePath, actions])
+  }, [sessionId, absolutePath, hostId, actions])
   const layout = documentActionLayoutFor(canShare, currentWindow(), currentDocument(), currentShareNavigator())
   if (layout === 'download') {
-    return <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="download" source="absolute" absolutePath={absolutePath} />
+    return <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="download" source="absolute" absolutePath={absolutePath} hostId={hostId} />
   }
   if (layout === 'share-save') {
     return (
@@ -320,13 +322,14 @@ function DocumentFileActions({ sessionId, t, actions, absolutePath }: DocumentAc
         idleLabelOverride={t('fileActionShareOrSave')}
         source="absolute"
         absolutePath={absolutePath}
+        hostId={hostId}
       />
     )
   }
   return (
     <span className="zr-file-actions" data-zr-file-actions="">
-      <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="share" source="absolute" absolutePath={absolutePath} />
-      <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="download" source="absolute" absolutePath={absolutePath} />
+      <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="share" source="absolute" absolutePath={absolutePath} hostId={hostId} />
+      <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="download" source="absolute" absolutePath={absolutePath} hostId={hostId} />
     </span>
   )
 }
@@ -355,18 +358,18 @@ export interface DocumentDownloadProps
   extends PropsRuntime<'sidebar.right.tab.document.actions'>, PropsLocale<typeof NS>, FileActionInjected {}
 
 /** Share + Download (or Download alone) on the document preview header. */
-export function DocumentDownload({ sessionId, t, fileActions, saveFile, absolutePath }: DocumentDownloadProps) {
+export function DocumentDownload({ sessionId, t, fileActions, saveFile, absolutePath, hostId }: DocumentDownloadProps) {
   const actions = resolveActions(fileActions, saveFile)
   if (!fileSlotOpen(sessionId) || actions === undefined) return null
-  return <DocumentFileActions sessionId={sessionId} t={t} actions={actions} absolutePath={absolutePath} />
+  return <DocumentFileActions sessionId={sessionId} t={t} actions={actions} absolutePath={absolutePath} hostId={hostId} />
 }
 
 export interface DocumentUnpreviewableDownloadProps
   extends PropsRuntime<'sidebar.right.tab.document.unpreviewable'>, PropsLocale<typeof NS>, FileActionInjected {}
 
 /** Share + Download (or Download alone) in the unpreviewable document empty state. */
-export function DocumentUnpreviewableDownload({ sessionId, t, fileActions, saveFile, absolutePath }: DocumentUnpreviewableDownloadProps) {
+export function DocumentUnpreviewableDownload({ sessionId, t, fileActions, saveFile, absolutePath, hostId }: DocumentUnpreviewableDownloadProps) {
   const actions = resolveActions(fileActions, saveFile)
   if (!fileSlotOpen(sessionId) || actions === undefined) return null
-  return <DocumentFileActions sessionId={sessionId} t={t} actions={actions} absolutePath={absolutePath} />
+  return <DocumentFileActions sessionId={sessionId} t={t} actions={actions} absolutePath={absolutePath} hostId={hostId} />
 }

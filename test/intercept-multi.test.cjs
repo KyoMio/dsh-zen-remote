@@ -2936,3 +2936,217 @@ test('0.4.0-alpha.1 mergedGlobalStreamMulti: recreated default environment upser
   assert.equal(updatedB[0].type, 'environment')
   assert.equal(updatedB[0].environment.environmentId, VB('env'))
 })
+
+test('0.4.0-alpha.2 session/searchStream pool fan-out: splits seen per server, streams incrementally, mixes native + legacy fallback + degraded failure', async (t) => {
+  const SID_C = 'ccc33333'
+  const relayA = createMultiRelay(SID_A)
+  const relayB = createMultiRelay(SID_B)
+  const relayC = createMultiRelay(SID_C)
+
+  relayB.openStream = (namespace, method, args, signal) => {
+    relayB.streams.push({ namespace, method, args, signal })
+    return (async function* () {
+      throw new RelayError('forbidden-method', 'old server', 403)
+    })()
+  }
+  relayB.invokeValues['session/search'] = {
+    items: [
+      { sessionId: 'b-seen', title: 'Skip', snippet: 'skip' },
+      { sessionId: 'b-hit', title: 'Legacy B', snippet: 'hit from B' },
+    ],
+    hasMore: false,
+  }
+
+  relayC.openStream = (namespace, method, args, signal) => {
+    relayC.streams.push({ namespace, method, args, signal })
+    return (async function* () {
+      throw new RelayError('offline', 'server C down', 503)
+    })()
+  }
+
+  const pool = createFakePool([
+    makeEntry(SID_A, 'A', relayA),
+    makeEntry(SID_B, 'B', relayB),
+    makeEntry(SID_C, 'C', relayC),
+  ])
+  const localGate = createGate(undefined)
+  const gateway = new FakeTypertGateway()
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return localGate.iterable
+  }
+  const { handle } = installPool(gateway, pool)
+  t.after(() => handle.uninstall())
+
+  const stream = await gateway.wireStream.open(
+    'session/searchStream',
+    {
+      args: {
+        request: {
+          query: 'token',
+          seen: ['l-seen', VA('a-seen'), VB('b-seen'), toVirtual('dddd4444', 'unknown')],
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+  )
+  const iter = stream[Symbol.asyncIterator]()
+  const firstPromise = iter.next()
+  await waitFor(() => relayA.streams.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'server A searchStream opened' })
+
+  assert.deepEqual(gateway.streamCalls[0].payload.args, {
+    request: { query: 'token', seen: ['l-seen'] },
+  })
+  assert.deepEqual(relayA.streams[0].args, {
+    request: { query: 'token', seen: ['a-seen'] },
+  })
+  assert.deepEqual(relayB.streams[0].args, {
+    request: { query: 'token', seen: ['b-seen'] },
+  })
+
+  relayA.streams[0].gate.push({
+    type: 'matches',
+    items: [{ sessionId: 'a-hit', field: 'prompt', snippet: 'hit from A', highlights: [{ start: 0, end: 3 }] }],
+  })
+  relayA.streams[0].gate.push({
+    type: 'done',
+    hasMore: true,
+    available: true,
+    complete: false,
+    progress: { state: 'indexing' },
+  })
+  relayA.streams[0].gate.finish()
+
+  localGate.push({
+    type: 'matches',
+    items: [{ sessionId: 'l-hit', field: 'title', snippet: 'hit from local', highlights: [] }],
+  })
+  localGate.push({ type: 'done', hasMore: false, available: true, complete: true })
+  localGate.finish()
+
+  const frames = []
+  const firstStep = await firstPromise
+  if (!firstStep.done) frames.push(firstStep.value)
+  for await (const f of { [Symbol.asyncIterator]: () => iter }) frames.push(f)
+
+  const matchItems = frames.filter((f) => f.type === 'matches').flatMap((f) => f.items)
+  assert.deepEqual(
+    matchItems.map((i) => i.sessionId).sort(),
+    ['l-hit', VA('a-hit'), VB('b-hit')].sort(),
+  )
+  assert.deepEqual(
+    matchItems.find((i) => i.sessionId === VB('b-hit')),
+    { sessionId: VB('b-hit'), title: 'Legacy B', snippet: 'hit from B', field: 'response', highlights: [] },
+  )
+  assert.deepEqual(frames[frames.length - 1], {
+    type: 'done',
+    hasMore: true,
+    available: true,
+    complete: false,
+    progress: { state: 'indexing' },
+  })
+  assert.equal(handle.diagnostics().recentFailures.some((f) => f.endpoint === 'session/searchStream' && f.code === 'offline'), true)
+})
+
+test('0.4.0-alpha.2 session/searchStream pool: invalidates archived cache when workspace/follow ends while online', async (t) => {
+  let serverBArchived = []
+  let wsBOpenCount = 0
+  let onDemandB = false
+  const wsBStreams = []
+  const relayB = createMultiRelay(SID_B)
+  const origOpenB = relayB.openStream.bind(relayB)
+  relayB.openStream = (namespace, method, args, signal) => {
+    if (namespace === 'session' && method === 'searchStream') {
+      relayB.streams.push({ namespace, method, args, signal })
+      return (async function* () {
+        throw new RelayError('forbidden-method', 'old server', 403)
+      })()
+    }
+    if (namespace === 'workspace' && method === 'follow') {
+      wsBOpenCount += 1
+      if (onDemandB) {
+        const snapshotIds = [...serverBArchived]
+        return (async function* () {
+          yield { type: 'baseline', value: { items: [], archivedSessionIds: snapshotIds, pinnedSessionIds: [] } }
+          await new Promise((resolve) => {
+            if (signal?.aborted) resolve()
+            else signal?.addEventListener('abort', resolve, { once: true })
+          })
+        })()
+      }
+      const stream = origOpenB(namespace, method, args, signal)
+      wsBStreams.push(relayB.streams[relayB.streams.length - 1])
+      return stream
+    }
+    return origOpenB(namespace, method, args, signal)
+  }
+  relayB.invokeValues['session/search'] = {
+    items: [
+      { sessionId: 'b-active', title: 'B Active', snippet: 'hit' },
+      { sessionId: 'b-arch', title: 'B Archived', snippet: 'hit' },
+    ],
+    hasMore: false,
+  }
+
+  const pool = createFakePool([makeEntry(SID_B, 'B', relayB)])
+  const localWsGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    stream: {
+      'session/searchStream': [
+        { type: 'done', hasMore: false, available: true, complete: true },
+      ],
+    },
+  })
+  const origGwOpen = gateway.openWireStream.bind(gateway)
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    if (endpoint === 'workspace/follow') return localWsGate.iterable
+    return origGwOpen(endpoint, payload, uplink, peer, legSignal, control)
+  }
+  const { handle } = installPool(gateway, pool)
+  t.after(() => handle.uninstall())
+
+  const searchB = async (archived) => {
+    const frames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      frames.push(f)
+    }
+    return frames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items.map((item) => item.sessionId))
+      .filter((id) => id.startsWith(`zr~${SID_B}~`))
+  }
+
+  const wsStream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, undefined)
+  const wsIter = wsStream[Symbol.asyncIterator]()
+  const wsFirst = wsIter.next()
+  await waitFor(() => wsBStreams.length >= 1, { timeoutMs: 2000, intervalMs: 5 })
+  localWsGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await wsFirst
+  wsBStreams[0].gate.push({
+    type: 'baseline',
+    value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  await readSome(wsIter, 1)
+  assert.equal(wsBOpenCount, 1)
+
+  assert.deepEqual(await searchB('only'), [])
+  assert.equal(wsBOpenCount, 1)
+
+  await wsIter.return()
+  assert.equal(relayB.state, 'online')
+
+  serverBArchived = ['b-arch']
+  onDemandB = true
+  assert.deepEqual(await searchB('only'), [VB('b-arch')])
+  assert.equal(wsBOpenCount, 2, 'closing pool workspace/follow invalidates server archived cache immediately')
+  assert.deepEqual(await searchB('exclude'), [VB('b-active')])
+  assert.equal(wsBOpenCount, 3)
+})

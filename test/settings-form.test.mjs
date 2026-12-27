@@ -1552,3 +1552,113 @@ test('Unit 5: allowRemoteWorkspaceManage defaults to true when unset', () => {
   assert.equal(form.getSnapshot().dirty, false)
   form.dispose()
 })
+
+test('compat metadata: derivePluginBridgeStatuses, deriveClientStatusView, and deriveSettingsView parse compatibility/olderSide/support and version fields', () => {
+  const rows = derivePluginBridgeStatuses([
+    {
+      plugin: 'dsh-better-sidebar',
+      bridged: true,
+      localVersion: '0.34.0',
+      serverVersion: '0.35.1',
+      compatibility: 'backend-identical',
+    },
+    {
+      plugin: 'dsh-better-sidebar',
+      bridged: false,
+      reason: 'version-mismatch',
+      localVersion: '0.36.0',
+      serverVersion: '0.33.0',
+    },
+    {
+      plugin: 'dsh-better-sidebar',
+      bridged: true,
+      localVersion: '0.34.0-alpha.4',
+      serverVersion: '0.34.0-alpha.4',
+    },
+  ])
+  assert.deepEqual(rows[0], {
+    plugin: 'dsh-better-sidebar',
+    localVersion: '0.34.0',
+    stateKey: 'settings.bridge.stateBridged',
+    serverVersion: '0.35.1',
+    compatibility: 'backend-identical',
+    olderSide: 'local',
+    localSupport: 'supported',
+    serverSupport: 'supported',
+  })
+  assert.deepEqual(rows[1], {
+    plugin: 'dsh-better-sidebar',
+    localVersion: '0.36.0',
+    stateKey: 'settings.bridge.stateVersionMismatch',
+    serverVersion: '0.33.0',
+    olderSide: 'server',
+    localSupport: 'supported',
+    serverSupport: 'deprecated',
+  })
+  assert.deepEqual(rows[2], {
+    plugin: 'dsh-better-sidebar',
+    localVersion: '0.34.0-alpha.4',
+    stateKey: 'settings.bridge.stateBridged',
+    serverVersion: '0.34.0-alpha.4',
+    localSupport: 'deprecated',
+    serverSupport: 'deprecated',
+  })
+
+  const clientView = deriveClientStatusView({
+    state: 'online',
+    serverUrl: 'http://a.local:3088',
+    serverName: 'A-main',
+    dshVersion: '0.3.0',
+    localDshVersion: '0.2.3',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.34.0', adapted: true }, null, { plugin: '' }],
+    servers: [serverRow({ dshVersion: '0.3.0' })],
+  })
+  assert.equal(clientView.dshVersion, '0.3.0')
+  assert.equal(clientView.localDshVersion, '0.2.3')
+  assert.deepEqual(clientView.localPlugins, [{ plugin: 'dsh-better-sidebar', version: '0.34.0', adapted: true }])
+  assert.equal(clientView.servers[0].dshVersion, '0.3.0')
+
+  const settingsView = deriveSettingsView({
+    ...STATUS,
+    dshVersion: '0.2.3',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0', adapted: true }],
+  }, { now: NOW })
+  assert.equal(settingsView.dshVersion, '0.2.3')
+  assert.deepEqual(settingsView.localPlugins, [{ plugin: 'dsh-better-sidebar', version: '0.33.0', adapted: true }])
+  assert.equal(settingsView.compatPolicy, undefined)
+
+  const customCompatPolicy = {
+    dsh: { minSupported: '0.3.0', sunsetBefore: '0.4.0', nextMinSupported: '0.4.0', nextMinTrigger: '0.6.0-rc' },
+    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+  }
+  const customBridgeRows = derivePluginBridgeStatuses([
+    {
+      plugin: 'dsh-better-sidebar',
+      bridged: true,
+      localVersion: '0.35.0',
+      serverVersion: '0.33.0',
+    },
+  ], customCompatPolicy.betterSidebar)
+  assert.equal(customBridgeRows[0].localSupport, 'deprecated')
+  assert.equal(customBridgeRows[0].serverSupport, 'unsupported')
+
+  const customClientView = deriveClientStatusView({
+    state: 'online',
+    serverUrl: 'http://a.local:3088',
+    serverName: 'A-main',
+    compatPolicy: customCompatPolicy,
+    pluginBridge: [{ plugin: 'dsh-better-sidebar', bridged: true, localVersion: '0.35.0', serverVersion: '0.35.0' }],
+    servers: [serverRow({
+      pluginBridge: [{ plugin: 'dsh-better-sidebar', bridged: true, localVersion: '0.35.0', serverVersion: '0.35.0' }],
+    })],
+  })
+  assert.deepEqual(customClientView.compatPolicy, customCompatPolicy)
+  assert.equal(customClientView.pluginBridge[0].localSupport, 'deprecated')
+  assert.equal(customClientView.servers[0].pluginBridge[0].serverSupport, 'deprecated')
+
+  const customSettingsView = deriveSettingsView({
+    ...STATUS,
+    compatPolicy: customCompatPolicy,
+  }, { now: NOW })
+  assert.deepEqual(customSettingsView.compatPolicy, customCompatPolicy)
+})

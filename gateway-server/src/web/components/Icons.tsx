@@ -173,31 +173,12 @@ export function RefreshIcon(props: IconProps) {
   );
 }
 
-export function TerminalIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="m4 17 6-6-6-6" />
-      <path d="M12 19h8" />
-    </Icon>
-  );
-}
-
 export function LogoutIcon(props: IconProps) {
   return (
     <Icon {...props}>
       <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
       <path d="m16 17 5-5-5-5" />
       <path d="M21 12H9" />
-    </Icon>
-  );
-}
-
-export function MenuIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M3 6h18" />
-      <path d="M3 12h18" />
-      <path d="M3 18h18" />
     </Icon>
   );
 }
@@ -220,36 +201,6 @@ export function UsersIcon(props: IconProps) {
       <circle cx="9" cy="7" r="4" />
       <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
       <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-    </Icon>
-  );
-}
-
-export function GroupIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <circle cx="9" cy="8" r="3.5" />
-      <path d="M2.5 20a6.5 6.5 0 0 1 13 0" />
-      <path d="M16 5.4a3.5 3.5 0 0 1 0 5.2" />
-      <path d="M17.8 15.1a6.5 6.5 0 0 1 3.7 4.9" />
-    </Icon>
-  );
-}
-
-export function ServerIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <rect x="2" y="3" width="20" height="7" rx="2" />
-      <rect x="2" y="14" width="20" height="7" rx="2" />
-      <path d="M6 6.5h.01" />
-      <path d="M6 17.5h.01" />
-    </Icon>
-  );
-}
-
-export function ShieldIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M12 22s8-3.5 8-10V5l-8-3-8 3v7c0 6.5 8 10 8 10Z" />
     </Icon>
   );
 }

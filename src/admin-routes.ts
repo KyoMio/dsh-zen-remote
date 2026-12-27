@@ -3,6 +3,7 @@ import { request as httpRequest } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { classifyVapidSubject } from './config.js'
 import type { ConfigSource, VapidSubjectStatus, ZenRemoteConfig } from './config.js'
+import { resolveCompatPolicy } from './compat-policy.js'
 import { responseJson, sameOriginPost } from './http.js'
 import type { BridgeRegistry } from './plugin-bridge.js'
 import type { RelayGateway } from './relay-server.js'
@@ -365,6 +366,16 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     }
   }
   const dshVersion = options.getDshVersion?.()
+  const localPlugins = options.pluginBridge !== undefined
+    ? (() => {
+        const adapted = options.pluginBridge.adaptedPlugins?.() ?? new Set<string>()
+        return options.pluginBridge.registry.list().map((declaration) => ({
+          plugin: declaration.plugin,
+          version: declaration.version,
+          adapted: adapted.has(declaration.plugin),
+        }))
+      })()
+    : undefined
   const remoteEnvironmentsSupported = options.getRemoteEnvironmentsSupported?.()
   const hostedGuidance = options.getHostedGuidance?.() ?? null
   const peer = viaGateway && config.values.role === 'peer' ? options.getPeerStatus?.() : undefined
@@ -391,6 +402,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ? (gatewayVapidSubject ?? fallbackVapid.vapidSubject)
     : (vapid?.vapidSubject ?? gatewayVapidSubject ?? fallbackVapid.vapidSubject)
   const responseConfig = viaGateway ? redactVapidConfig(config) : config
+  const compatPolicy = resolveCompatPolicy(process.env)
   responseJson(res, 200, {
     ok: true,
     gateway,
@@ -403,6 +415,8 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ...(!viaGateway ? { ingressMode: rawConfig.values.ingressMode } : {}),
     ...(peer !== undefined ? { peerOverview: peerOverview(peer) } : {}),
     ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),
+    ...(localPlugins !== undefined ? { localPlugins } : {}),
+    compatPolicy,
     ...(typeof remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported } : {}),
     ...(hostedGuidance !== null ? { hostedGuidance } : {}),
   })

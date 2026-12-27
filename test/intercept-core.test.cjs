@@ -3840,3 +3840,860 @@ test('workspace/checkResources without virtual IDs always passes through locally
   assert.equal(gateway.rpcCalls.length, 2)
   assert.equal(relay.invokes.length, 0)
 })
+
+test('0.4.0-alpha.2 workspaceFiles location.hostId routing on invoke and stream (unwrap, mismatch, local-unsupported, plain passthrough)', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+
+  relay.invokeValue = { content: 'ok' }
+  const okInvoke = await gateway.rpcBridge(
+    'workspaceFiles/read',
+    { args: { workspaceFileScopeId: VIRTUAL_ID, location: { path: '/exec/a.ts', hostId: toVirtual(SERVER_ID, 'ssh-box') } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(okInvoke, { ok: true, value: { content: 'ok' } })
+  assert.deepEqual(relay.invokes[0].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/exec/a.ts', hostId: 'ssh-box' } })
+
+  const mismatchInvoke = await gateway.rpcBridge(
+    'workspaceFiles/stat',
+    { args: { workspaceFileScopeId: VIRTUAL_ID, location: { path: '/exec/a.ts', hostId: toVirtual('ffffffff', 'ssh-box') } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(mismatchInvoke.ok, false)
+  assert.equal(mismatchInvoke.error.code, 'remote-mismatch')
+  assert.equal(relay.invokes.length, 1)
+
+  const localVirtualInvoke = await gateway.rpcBridge(
+    'workspaceFiles/list',
+    { args: { workspaceFileScopeId: 'local-session', location: { path: '.', hostId: toVirtual(SERVER_ID, 'ssh-box') } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localVirtualInvoke.ok, false)
+  assert.equal(localVirtualInvoke.error.code, 'remote-unsupported')
+  assert.equal(gateway.rpcCalls.length, 0)
+
+  const plainRemote = await gateway.rpcBridge(
+    'workspaceFiles/readBytes',
+    { args: { workspaceFileScopeId: VIRTUAL_ID, location: { path: '/exec/b.png', hostId: 'plain-host' }, options: {} } },
+    undefined,
+    undefined,
+  )
+  assert.equal(plainRemote.ok, true)
+  assert.deepEqual(relay.invokes[1].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/exec/b.png', hostId: 'plain-host' }, options: {} })
+
+  const plainLocal = await gateway.rpcBridge(
+    'workspaceFiles/stat',
+    { args: { workspaceFileScopeId: 'local-session', location: { path: '/local/a.txt', hostId: 'local-host' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(plainLocal.ok, true)
+  assert.equal(gateway.rpcCalls.length, 1)
+
+  relay.streamFrames = [{ type: 'changed', path: '/exec/a.ts' }]
+  const streamOut = []
+  for await (const f of await gateway.wireTap(
+    'workspaceFiles/changes',
+    { args: { workspaceFileScopeId: VIRTUAL_ID, location: { path: '/exec', hostId: toVirtual(SERVER_ID, 'ssh-box') } } },
+    createFakeUplink(),
+    undefined,
+    undefined,
+    { signal: undefined },
+  )) {
+    streamOut.push(f)
+  }
+  assert.deepEqual(streamOut, [{ type: 'changed', path: '/exec/a.ts' }])
+  assert.deepEqual(relay.streams[0].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/exec', hostId: 'ssh-box' } })
+
+  const mismatchUplink = createFakeUplink()
+  assert.throws(
+    () => gateway.wireTap(
+      'workspaceFiles/changes',
+      { args: { workspaceFileScopeId: VIRTUAL_ID, location: { path: '/exec', hostId: toVirtual('ffffffff', 'ssh-box') } } },
+      mismatchUplink,
+      undefined,
+      undefined,
+      { signal: undefined },
+    ),
+    (err) => err.code === 'remote-mismatch' && err.isDSHRemoteError === true,
+  )
+  assert.equal(mismatchUplink.returnCalled, true)
+
+  const localVirtUplink = createFakeUplink()
+  assert.throws(
+    () => gateway.wireTap(
+      'workspaceFiles/changes',
+      { args: { workspaceFileScopeId: 'local-session', location: { path: '/exec', hostId: toVirtual(SERVER_ID, 'ssh-box') } } },
+      localVirtUplink,
+      undefined,
+      undefined,
+      { signal: undefined },
+    ),
+    (err) => err.code === 'remote-unsupported' && err.isDSHRemoteError === true,
+  )
+  assert.equal(localVirtUplink.returnCalled, true)
+})
+
+test('0.4.0-alpha.2 resolveRemoteFileScope: tracks workingDirectoryHost (raw hostId + execCwd) from session/control and session/follow', async (t) => {
+  const ac = new AbortController()
+  t.after(() => ac.abort())
+  const { gateway, localGate } = createMergeGateway(ac.signal)
+  const relay = createControllableRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+
+  const ctrlStream = await gateway.wireStream.open('session/control', { args: {} }, undefined, undefined, ac.signal)
+  const ctrlIter = ctrlStream[Symbol.asyncIterator]()
+  t.after(() => ctrlIter.return?.())
+  const firstCtrl = ctrlIter.next()
+  await waitForStream(relay, 1)
+  const remoteCtrl = relay.streams[0]
+  localGate.push({ type: 'baseline', value: { projections: {} } })
+  await firstCtrl
+
+  remoteCtrl.gate.push({
+    type: 'baseline',
+    value: {
+      projections: {
+        's-exec-1': {
+          asOfSeq: 2,
+          values: { workingDirectoryHost: { id: toVirtual(SERVER_ID, 'ssh-alpha'), cwd: '/remote/alpha' } },
+        },
+      },
+    },
+  })
+  await ctrlIter.next()
+  assert.deepEqual(handle.resolveRemoteFileScope('/remote/alpha/chart.png'), {
+    serverId: SERVER_ID,
+    sessionId: 's-exec-1',
+    hostId: 'ssh-alpha',
+  })
+
+  remoteCtrl.gate.push({
+    type: 'projection',
+    sessionId: 's-exec-2',
+    seq: 3,
+    changes: [{ key: 'workingDirectoryHost', val: { id: 'ssh-beta', cwd: '/remote/beta' } }],
+  })
+  await ctrlIter.next()
+  assert.deepEqual(handle.resolveRemoteFileScope('/remote/beta/out.png'), {
+    serverId: SERVER_ID,
+    sessionId: 's-exec-2',
+    hostId: 'ssh-beta',
+  })
+
+  remoteCtrl.gate.push({
+    type: 'projection',
+    sessionId: 's-exec-1',
+    seq: 4,
+    changes: [{ key: 'workingDirectoryHost', val: null }],
+  })
+  await ctrlIter.next()
+  assert.equal(handle.resolveRemoteFileScope('/remote/alpha/chart.png'), undefined, 'cleared host removes execCwd match')
+
+  const followAc = new AbortController()
+  t.after(() => followAc.abort())
+  const followStream = await gateway.wireTap(
+    'session/follow',
+    { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-follow-host') } } } },
+    undefined,
+    undefined,
+    followAc.signal,
+    { signal: followAc.signal },
+  )
+  const followIter = followStream[Symbol.asyncIterator]()
+  t.after(() => followIter.return?.())
+  const firstFollow = followIter.next()
+  await waitForStream(relay, 2)
+  relay.streams[1].gate.push({
+    type: 'snapshot',
+    cursor: 1,
+    records: [],
+    hasMore: false,
+    header: { id: 's-follow-host', cwd: '/host/ws' },
+    projections: { asOfSeq: 1, values: { workingDirectoryHost: { id: 'ssh-gamma', cwd: '/remote/gamma' } } },
+  })
+  await firstFollow
+
+  assert.deepEqual(handle.resolveRemoteFileScope('/remote/gamma/pic.png'), {
+    serverId: SERVER_ID,
+    sessionId: 's-follow-host',
+    hostId: 'ssh-gamma',
+  })
+  assert.deepEqual(handle.resolveRemoteFileScope('/tmp/unrelated.png'), {
+    serverId: SERVER_ID,
+    sessionId: 's-follow-host',
+    hostId: 'ssh-gamma',
+  }, 'active remote fallback carries hostId too')
+})
+
+test('0.4.0-alpha.2 resolveRemoteFileScope: omits projected hostId for legacy path-only dshVersion (0.3.0 / 0.4.0-alpha.1) and keeps it for 0.4.0-alpha.2 / 0.0.0', async (t) => {
+  for (const [dshVersion, expectHostId] of [
+    ['0.3.0', false],
+    ['0.4.0-alpha.1', false],
+    ['0.4.0-alpha.2', true],
+    ['0.0.0', true],
+  ]) {
+    const ac = new AbortController()
+    t.after(() => ac.abort())
+    const { gateway, localGate } = createMergeGateway(ac.signal)
+    const relay = createControllableRelay({
+      handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: 'Server', dshVersion, fingerprints: {} },
+    })
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    const ctrlStream = await gateway.wireStream.open('session/control', { args: {} }, undefined, undefined, ac.signal)
+    const ctrlIter = ctrlStream[Symbol.asyncIterator]()
+    t.after(() => ctrlIter.return?.())
+    const firstCtrl = ctrlIter.next()
+    await waitForStream(relay, 1)
+    localGate.push({ type: 'baseline', value: { projections: {} } })
+    await firstCtrl
+
+    relay.streams[0].gate.push({
+      type: 'baseline',
+      value: {
+        projections: {
+          's-ctrl': {
+            asOfSeq: 1,
+            values: { workingDirectoryHost: { id: 'host-local', cwd: '/srv/ctrl' } },
+          },
+        },
+      },
+    })
+    await ctrlIter.next()
+    assert.deepEqual(
+      handle.resolveRemoteFileScope('/srv/ctrl/chart.png'),
+      expectHostId
+        ? { serverId: SERVER_ID, sessionId: 's-ctrl', hostId: 'host-local' }
+        : { serverId: SERVER_ID, sessionId: 's-ctrl' },
+      `${dshVersion}: session/control projection`,
+    )
+
+    const followAc = new AbortController()
+    t.after(() => followAc.abort())
+    const followStream = await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-follow') } } } },
+      undefined,
+      undefined,
+      followAc.signal,
+      { signal: followAc.signal },
+    )
+    const followIter = followStream[Symbol.asyncIterator]()
+    t.after(() => followIter.return?.())
+    const firstFollow = followIter.next()
+    await waitForStream(relay, 2)
+    relay.streams[1].gate.push({
+      type: 'snapshot',
+      cursor: 1,
+      records: [],
+      hasMore: false,
+      header: { id: 's-follow', cwd: '/srv/work' },
+      projections: { asOfSeq: 1, values: { workingDirectoryHost: { id: 'ssh-exec', cwd: '/remote/work' } } },
+    })
+    await firstFollow
+
+    assert.deepEqual(
+      handle.resolveRemoteFileScope('/remote/work/pic.png'),
+      expectHostId
+        ? { serverId: SERVER_ID, sessionId: 's-follow', hostId: 'ssh-exec' }
+        : { serverId: SERVER_ID, sessionId: 's-follow' },
+      `${dshVersion}: session/follow execCwd match`,
+    )
+    assert.deepEqual(
+      handle.resolveRemoteFileScope('/tmp/fallback.png'),
+      expectHostId
+        ? { serverId: SERVER_ID, sessionId: 's-follow', hostId: 'ssh-exec' }
+        : { serverId: SERVER_ID, sessionId: 's-follow' },
+      `${dshVersion}: active remote fallback`,
+    )
+  }
+})
+
+test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, streams incrementally, dedupes, falls back to unary search, degrades & aborts cleanly', async (t) => {
+  assert.deepEqual(CLIENT_METHOD_FIELDS['session/searchStream'], [])
+  assert.equal(REMOTE_READ_METHODS.has('session/searchStream'), true)
+  assert.equal(isRemoteWrite('session/searchStream'), false)
+
+  {
+    const localGate = createGate()
+    const gateway = new FakeTypertGateway()
+    const origOpen = gateway.openWireStream.bind(gateway)
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, sig, ctrl) {
+      if (endpoint === 'session/searchStream') {
+        gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: sig, control: ctrl })
+        return localGate.iterable
+      }
+      return origOpen(endpoint, payload, uplink, peer, sig, ctrl)
+    }
+    const relay = createControllableRelay()
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    const stream = await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'auth', archived: 'include', seen: ['local-seen', toVirtual(SERVER_ID, 'rem-seen')] } } },
+      undefined,
+      undefined,
+      undefined,
+    )
+    const iter = stream[Symbol.asyncIterator]()
+    const firstPromise = iter.next()
+    await waitForStream(relay, 1)
+
+    assert.deepEqual(gateway.streamCalls[0].payload.args, {
+      request: { query: 'auth', archived: 'include', seen: ['local-seen'] },
+    })
+    assert.deepEqual(relay.streams[0].args, {
+      request: { query: 'auth', archived: 'include', seen: ['rem-seen'] },
+    })
+
+    relay.streams[0].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'r1', field: 'prompt', snippet: 'remote hit', highlights: [] }],
+    })
+    const first = await firstPromise
+    assert.deepEqual(first.value, {
+      type: 'matches',
+      items: [{ sessionId: toVirtual(SERVER_ID, 'r1'), field: 'prompt', snippet: 'remote hit', highlights: [] }],
+    })
+
+    relay.streams[0].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'r1', field: 'response', snippet: 'dup', highlights: [] }],
+    })
+    relay.streams[0].gate.push({ type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'indexing' } })
+    relay.streams[0].gate.finish()
+
+    localGate.push({
+      type: 'matches',
+      items: [{ sessionId: 'l1', field: 'title', snippet: 'local hit', highlights: [{ start: 0, end: 5 }] }],
+    })
+    localGate.push({ type: 'done', hasMore: false, available: true, complete: true })
+    localGate.finish()
+
+    const rest = []
+    for await (const f of { [Symbol.asyncIterator]: () => iter }) rest.push(f)
+    assert.deepEqual(rest, [
+      { type: 'matches', items: [{ sessionId: 'l1', field: 'title', snippet: 'local hit', highlights: [{ start: 0, end: 5 }] }] },
+      { type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'indexing' } },
+    ])
+  }
+
+  {
+    const localWsGate = createGate()
+    const gateway = new FakeTypertGateway({
+      stream: {
+        'session/searchStream': [
+          { type: 'matches', items: [{ sessionId: 'l1', field: 'title', snippet: 'loc', highlights: [] }] },
+          { type: 'done', hasMore: false, available: true, complete: true },
+        ],
+      },
+    })
+    const origOpen = gateway.openWireStream.bind(gateway)
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, sig, ctrl) {
+      if (endpoint === 'workspace/follow') return localWsGate.iterable
+      return origOpen(endpoint, payload, uplink, peer, sig, ctrl)
+    }
+    const relay = createControllableRelay()
+    const origRelayOpen = relay.openStream.bind(relay)
+    const wsSnapshots = []
+    relay.openStream = function (ns, method, args, sig) {
+      if (ns === 'session' && method === 'searchStream') {
+        return (async function* () {
+          throw new RelayError('forbidden-method', 'old relay', 403)
+        })()
+      }
+      const stream = origRelayOpen(ns, method, args, sig)
+      if (ns === 'workspace' && method === 'follow') wsSnapshots.push(relay.streams[relay.streams.length - 1])
+      return stream
+    }
+    relay.invoke = async (ns, method, args, sig) => {
+      relay.invokes.push({ namespace: ns, method, args, signal: sig })
+      return {
+        items: [
+          { sessionId: 'r-seen', title: 'Seen', snippet: 'skip' },
+          { sessionId: 'r-active', title: 'Legacy Active', snippet: 'found' },
+          { sessionId: 'r-arch-1', title: 'Archived One', snippet: 'found old 1' },
+          { sessionId: 'r-arch-2', title: 'Archived Two', snippet: 'found old 2' },
+        ],
+        hasMore: true,
+      }
+    }
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    const wsStream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, undefined)
+    const wsIter = wsStream[Symbol.asyncIterator]()
+    const wsFirst = wsIter.next()
+    await waitForStream(relay, 1)
+    localWsGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+    await wsFirst
+    wsSnapshots[0].gate.push({
+      type: 'baseline',
+      value: { items: [], archivedSessionIds: ['r-arch-1'], pinnedSessionIds: [] },
+    })
+    wsSnapshots[0].gate.push({ type: 'archived', archivedSessionIds: ['r-arch-1', 'r-arch-2'] })
+    await wsIter.next()
+    await wsIter.next()
+
+    const defaultFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'found', seen: [toVirtual(SERVER_ID, 'r-seen')] } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      defaultFrames.push(f)
+    }
+    assert.equal(relay.invokes.length, 1)
+    assert.deepEqual(relay.invokes[0].args, { request: { query: 'found' } })
+    const defaultRemoteIds = defaultFrames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items)
+      .filter((item) => item.sessionId.startsWith(`zr~${SERVER_ID}~`))
+    assert.deepEqual(defaultRemoteIds, [
+      { sessionId: toVirtual(SERVER_ID, 'r-active'), title: 'Legacy Active', snippet: 'found', field: 'response', highlights: [] },
+    ])
+    assert.deepEqual(defaultFrames[defaultFrames.length - 1], { type: 'done', hasMore: true, available: true, complete: true })
+    assert.equal(wsSnapshots.length, 1, 'live workspace/follow archived cache avoids opening extra workspace/follow streams')
+
+    const includeFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'found', archived: 'include', seen: [toVirtual(SERVER_ID, 'r-seen')] } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      includeFrames.push(f)
+    }
+    const includeRemoteIds = includeFrames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items.map((item) => item.sessionId))
+      .filter((id) => id.startsWith(`zr~${SERVER_ID}~`))
+    assert.deepEqual(includeRemoteIds, [
+      toVirtual(SERVER_ID, 'r-active'),
+      toVirtual(SERVER_ID, 'r-arch-1'),
+      toVirtual(SERVER_ID, 'r-arch-2'),
+    ])
+
+    const onlyFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'found', archived: 'only' } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      onlyFrames.push(f)
+    }
+    const onlyRemoteIds = onlyFrames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items.map((item) => item.sessionId))
+      .filter((id) => id.startsWith(`zr~${SERVER_ID}~`))
+    assert.deepEqual(onlyRemoteIds, [toVirtual(SERVER_ID, 'r-arch-1'), toVirtual(SERVER_ID, 'r-arch-2')])
+    await wsIter.return()
+  }
+
+  {
+    const gateway = new FakeTypertGateway({
+      stream: {
+        'session/searchStream': [
+          { type: 'done', hasMore: false, available: true, complete: true },
+        ],
+      },
+    })
+    const relay = createFakeRelay()
+    let snapshotStreamsOpened = 0
+    let snapshotAborted = false
+    relay.openStream = (ns, method, _args, sig) => {
+      if (ns === 'session' && method === 'searchStream') {
+        return (async function* () {
+          throw new RelayError('forbidden-method', 'old relay', 403)
+        })()
+      }
+      if (ns === 'workspace' && method === 'follow') {
+        snapshotStreamsOpened += 1
+        sig?.addEventListener('abort', () => { snapshotAborted = true }, { once: true })
+        return (async function* () {
+          yield { type: 'baseline', value: { items: [], archivedSessionIds: ['r-arch'], pinnedSessionIds: [] } }
+          await new Promise(() => {})
+        })()
+      }
+      return (async function* () {})()
+    }
+    relay.invokeValue = {
+      items: [
+        { sessionId: 'r-active', title: 'Active', snippet: 'hit' },
+        { sessionId: 'r-arch', title: 'Archived', snippet: 'hit' },
+      ],
+      hasMore: false,
+    }
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    const onlyFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived: 'only' } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      onlyFrames.push(f)
+    }
+    assert.deepEqual(
+      onlyFrames.filter((f) => f.type === 'matches').flatMap((f) => f.items.map((i) => i.sessionId)),
+      [toVirtual(SERVER_ID, 'r-arch')],
+    )
+    assert.equal(snapshotStreamsOpened, 1)
+    assert.equal(snapshotAborted, true, 'on-demand workspace/follow snapshot stream aborts right after baseline')
+
+    const excludeFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived: 'exclude' } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      excludeFrames.push(f)
+    }
+    assert.deepEqual(
+      excludeFrames.filter((f) => f.type === 'matches').flatMap((f) => f.items.map((i) => i.sessionId)),
+      [toVirtual(SERVER_ID, 'r-active')],
+    )
+    assert.equal(snapshotStreamsOpened, 2)
+
+    const includeFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived: 'include' } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      includeFrames.push(f)
+    }
+    assert.deepEqual(
+      includeFrames.filter((f) => f.type === 'matches').flatMap((f) => f.items.map((i) => i.sessionId)),
+      [toVirtual(SERVER_ID, 'r-active'), toVirtual(SERVER_ID, 'r-arch')],
+    )
+    assert.equal(snapshotStreamsOpened, 2, 'archived:include does not open workspace/follow snapshot')
+  }
+
+  {
+    const gateway = new FakeTypertGateway({
+      stream: {
+        'session/searchStream': [
+          { type: 'matches', items: [{ sessionId: 'l1', field: 'title', snippet: 'loc', highlights: [] }] },
+          { type: 'done', hasMore: false, available: true, complete: true },
+        ],
+      },
+    })
+    const relay = createFakeRelay()
+    relay.streamThrow = new RelayError('offline', 'down', 503)
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    const frames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'q' } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      frames.push(f)
+    }
+    assert.deepEqual(frames, [
+      { type: 'matches', items: [{ sessionId: 'l1', field: 'title', snippet: 'loc', highlights: [] }] },
+      { type: 'done', hasMore: false, available: true, complete: true },
+    ])
+    assert.equal(handle.diagnostics().recentFailures.some((f) => f.endpoint === 'session/searchStream' && f.code === 'offline'), true)
+  }
+
+  {
+    const localGate = createGate()
+    const gateway = new FakeTypertGateway()
+    const origOpen = gateway.openWireStream.bind(gateway)
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, sig, ctrl) {
+      if (endpoint === 'session/searchStream') return localGate.iterable
+      return origOpen(endpoint, payload, uplink, peer, sig, ctrl)
+    }
+    const relay = createControllableRelay()
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    const stream = await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'boom' } } },
+      undefined,
+      undefined,
+      undefined,
+    )
+    const iter = stream[Symbol.asyncIterator]()
+    const pendingErr = iter.next()
+    await waitForStream(relay, 1)
+    localGate.throwNow(new Error('local-search-boom'))
+    await assert.rejects(() => pendingErr, /local-search-boom/)
+    assert.equal(relay.streams[0].aborted, true, 'local failure aborts in-flight remote stream')
+  }
+
+  {
+    let localAborted = false
+    let localCleaned = false
+    let currentLocalGate = createGate()
+    const makeTrackedLocal = (gate, sig) => {
+      localAborted = false
+      localCleaned = false
+      sig?.addEventListener('abort', () => { localAborted = true }, { once: true })
+      return {
+        [Symbol.asyncIterator]() {
+          const inner = gate.iterable[Symbol.asyncIterator]()
+          return {
+            next: () => inner.next(),
+            return: () => {
+              localCleaned = true
+              return inner.return()
+            },
+          }
+        },
+      }
+    }
+    const gateway = new FakeTypertGateway()
+    const origOpen = gateway.openWireStream.bind(gateway)
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, sig, ctrl) {
+      if (endpoint === 'session/searchStream') return makeTrackedLocal(currentLocalGate, sig)
+      return origOpen(endpoint, payload, uplink, peer, sig, ctrl)
+    }
+    const relay = createControllableRelay()
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    const ac = new AbortController()
+    const stream = await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'abort-me' } } },
+      undefined,
+      undefined,
+      ac.signal,
+    )
+    const iter = stream[Symbol.asyncIterator]()
+    const nextPromise = iter.next()
+    await waitForStream(relay, 1)
+    ac.abort()
+    const res = await nextPromise
+    assert.equal(res.done, true)
+    assert.equal(relay.streams[0].aborted, true)
+    assert.equal(localAborted, true)
+
+    currentLocalGate = createGate()
+    const stream2 = await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'break-early' } } },
+      undefined,
+      undefined,
+      undefined,
+    )
+    const iter2 = stream2[Symbol.asyncIterator]()
+    const pending2 = iter2.next()
+    await waitForStream(relay, 2)
+    relay.streams[1].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'early-1', field: 'title', snippet: 'hi', highlights: [] }],
+    })
+    assert.equal((await pending2).done, false)
+    await iter2.return()
+    assert.equal(relay.streams[1].aborted, true, 'early return aborts remote stream')
+    assert.equal(localAborted, true, 'early return aborts local stream signal')
+    assert.equal(localCleaned, true, 'early return closes local stream iterator')
+
+    currentLocalGate = createGate()
+    const acBuffered = new AbortController()
+    const stream3 = await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'buffered-abort' } } },
+      undefined,
+      undefined,
+      acBuffered.signal,
+    )
+    const iter3 = stream3[Symbol.asyncIterator]()
+    const firstBuffered = iter3.next()
+    await waitForStream(relay, 3)
+    relay.streams[2].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'b1', field: 'title', snippet: 'first', highlights: [] }],
+    })
+    assert.equal((await firstBuffered).done, false)
+    relay.streams[2].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'b2', field: 'title', snippet: 'queued-1', highlights: [] }],
+    })
+    relay.streams[2].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'b3', field: 'title', snippet: 'queued-2', highlights: [] }],
+    })
+    currentLocalGate.push({
+      type: 'matches',
+      items: [{ sessionId: 'l-queued', field: 'title', snippet: 'local-queued', highlights: [] }],
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    acBuffered.abort()
+    const afterAbort = await iter3.next()
+    assert.deepEqual(afterAbort, { done: true, value: undefined }, 'abort yields zero stale buffered frames')
+    assert.equal(relay.streams[2].aborted, true)
+    assert.equal(localAborted, true)
+  }
+})
+
+test('0.4.0-alpha.2 session/searchStream: invalidates archived cache when workspace/follow ends while online, and keeps cache across concurrent streams until the last closes', async (t) => {
+  let serverArchived = []
+  let wsOpenCount = 0
+  const localWsGates = [createGate(), createGate(), createGate()]
+  let localWsIdx = 0
+  const gateway = new FakeTypertGateway({
+    stream: {
+      'session/searchStream': [
+        { type: 'done', hasMore: false, available: true, complete: true },
+      ],
+    },
+  })
+  const origOpen = gateway.openWireStream.bind(gateway)
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, sig, ctrl) {
+    if (endpoint === 'workspace/follow') return localWsGates[localWsIdx++].iterable
+    return origOpen(endpoint, payload, uplink, peer, sig, ctrl)
+  }
+
+  const relay = createControllableRelay()
+  const origRelayOpen = relay.openStream.bind(relay)
+  const openedWsStreams = []
+  let onDemandSnapshots = false
+  relay.openStream = function (ns, method, args, sig) {
+    if (ns === 'session' && method === 'searchStream') {
+      return (async function* () {
+        throw new RelayError('forbidden-method', 'old relay', 403)
+      })()
+    }
+    if (ns === 'workspace' && method === 'follow') {
+      wsOpenCount += 1
+      if (onDemandSnapshots) {
+        const snapshotIds = [...serverArchived]
+        return (async function* () {
+          yield { type: 'baseline', value: { items: [], archivedSessionIds: snapshotIds, pinnedSessionIds: [] } }
+          await new Promise((resolve) => {
+            if (sig?.aborted) resolve()
+            else sig?.addEventListener('abort', resolve, { once: true })
+          })
+        })()
+      }
+      const stream = origRelayOpen(ns, method, args, sig)
+      openedWsStreams.push(relay.streams[relay.streams.length - 1])
+      return stream
+    }
+    return origRelayOpen(ns, method, args, sig)
+  }
+  relay.invoke = async (ns, method, args, sig) => {
+    relay.invokes.push({ namespace: ns, method, args, signal: sig })
+    return {
+      items: [
+        { sessionId: 'A', title: 'Session A', snippet: 'hit' },
+        { sessionId: 'B', title: 'Session B', snippet: 'hit' },
+      ],
+      hasMore: false,
+    }
+  }
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+
+  const searchRemoteIds = async (archived) => {
+    const frames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      frames.push(f)
+    }
+    return frames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items.map((item) => item.sessionId))
+      .filter((id) => id.startsWith(`zr~${SERVER_ID}~`))
+  }
+
+  const wsStream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, undefined)
+  const wsIter = wsStream[Symbol.asyncIterator]()
+  const wsFirst = wsIter.next()
+  await waitForStream(relay, 1)
+  localWsGates[0].push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await wsFirst
+  openedWsStreams[0].gate.push({
+    type: 'baseline',
+    value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  await wsIter.next()
+  assert.equal(wsOpenCount, 1)
+
+  assert.deepEqual(await searchRemoteIds('only'), [])
+  assert.equal(wsOpenCount, 1, 'live workspace/follow keeps cache warm')
+
+  await wsIter.return()
+  assert.equal(relay.state, 'online')
+
+  serverArchived = ['B']
+  onDemandSnapshots = true
+  assert.deepEqual(await searchRemoteIds('only'), [toVirtual(SERVER_ID, 'B')])
+  assert.equal(wsOpenCount, 2, 'closing sole workspace/follow invalidates archived cache immediately')
+  assert.deepEqual(await searchRemoteIds('exclude'), [toVirtual(SERVER_ID, 'A')])
+  assert.equal(wsOpenCount, 3)
+
+  onDemandSnapshots = false
+  const wsAc1 = new AbortController()
+  const ws1 = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, wsAc1.signal)
+  const wsIter1 = ws1[Symbol.asyncIterator]()
+  const p1 = wsIter1.next()
+  await waitFor(() => openedWsStreams.length >= 2, { timeoutMs: 2000, intervalMs: 5 })
+  localWsGates[1].push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await p1
+  openedWsStreams[1].gate.push({
+    type: 'baseline',
+    value: { items: [], archivedSessionIds: ['B'], pinnedSessionIds: [] },
+  })
+  await wsIter1.next()
+
+  const wsAc2 = new AbortController()
+  const ws2 = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, wsAc2.signal)
+  const wsIter2 = ws2[Symbol.asyncIterator]()
+  const p2 = wsIter2.next()
+  await waitFor(() => openedWsStreams.length >= 3, { timeoutMs: 2000, intervalMs: 5 })
+  localWsGates[2].push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await p2
+  openedWsStreams[2].gate.push({
+    type: 'baseline',
+    value: { items: [], archivedSessionIds: ['B'], pinnedSessionIds: [] },
+  })
+  await wsIter2.next()
+
+  const openBeforeFirstClose = wsOpenCount
+  await wsIter1.return()
+  assert.deepEqual(await searchRemoteIds('only'), [toVirtual(SERVER_ID, 'B')])
+  assert.equal(wsOpenCount, openBeforeFirstClose, 'second concurrent workspace/follow keeps cache alive')
+
+  wsAc2.abort()
+  serverArchived = ['A']
+  onDemandSnapshots = true
+  assert.deepEqual(await searchRemoteIds('only'), [toVirtual(SERVER_ID, 'A')])
+  assert.equal(wsOpenCount, openBeforeFirstClose + 1, 'aborting last workspace/follow invalidates cache synchronously')
+  await wsIter2.return()
+})

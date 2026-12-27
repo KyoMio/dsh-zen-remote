@@ -399,3 +399,45 @@ test('enterBaseLayer preserves non-ephemeral layers and handles synchronous fall
     assert.equal(h.depth(), 2)
   }
 })
+
+test('ephemeral home-sheet layer unwinds via popstate before workspace modal pushes without racing', async (t) => {
+  const h = delayedHarness(t)
+  const { pushLayer, popLayer, hasLayer, layerDepth, topLayerId } = await load()
+  const events = []
+  let openModal = null
+
+  pushLayer({
+    id: 'home-sheet',
+    ephemeral: true,
+    close: () => {
+      events.push('close:home-sheet')
+      const next = openModal
+      openModal = null
+      next?.()
+    },
+  })
+  assert.equal(topLayerId(), 'home-sheet')
+  assert.equal(layerDepth(), 1)
+
+  // Defer modal open until popstate unwinds home-sheet so delayed popstate never pops modal-1.
+  openModal = () => {
+    events.push('open:ws-manage-modal')
+    pushLayer({ id: 'modal-1', ephemeral: true, close: () => events.push('close:ws-manage-modal') })
+  }
+  popLayer('home-sheet')
+  assert.deepEqual(events, [], 'modal must not open before popstate settles')
+  assert.equal(h.backCalls(), 1)
+
+  h.flush()
+  assert.deepEqual(events, ['close:home-sheet', 'open:ws-manage-modal'])
+  assert.equal(hasLayer('home-sheet'), false)
+  assert.equal(topLayerId(), 'modal-1')
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.depth(), 1)
+
+  global.history.back()
+  h.flush()
+  assert.deepEqual(events, ['close:home-sheet', 'open:ws-manage-modal', 'close:ws-manage-modal'])
+  assert.equal(layerDepth(), 0)
+  assert.equal(h.depth(), 0)
+})

@@ -58,6 +58,7 @@ import type {
   MemberStatus,
   NatType,
   NetworkMemberStats,
+  NetworkOwnerQuotaRecord,
   NetworkPatch,
   NetworkRecord,
   PwaMemberLookup,
@@ -1030,6 +1031,123 @@ export class PgStore implements GatewayStore {
       throw new StoreError('network-not-found', `network ${networkId} does not exist`);
     }
     return this.resolveEffectiveUserQuota(str((found.rows[0] as Row).owner_id), nowMs);
+  }
+
+  async resolveNetworkRelayRates(networkIds: ReadonlyArray<string>, nowMs?: number): Promise<Map<string, number>> {
+    const uniqueIds = [...new Set(networkIds)];
+    const rates = new Map<string, number>();
+    if (uniqueIds.length === 0) return rates;
+    const at = nowMs ?? Date.now();
+    const { rows } = await this.query(
+      `SELECT
+         n.id AS network_id,
+         u.group_expires_at AS group_expires_at,
+         ug.relay_rate_kbps AS assigned_rate_kbps,
+         dg.relay_rate_kbps AS default_rate_kbps
+       FROM networks n
+       JOIN users u ON u.id = n.owner_id
+       LEFT JOIN user_groups ug ON ug.id = u.group_id
+       LEFT JOIN (
+         SELECT relay_rate_kbps
+         FROM user_groups
+         WHERE is_default = TRUE OR id = $2
+         ORDER BY is_default DESC
+         LIMIT 1
+       ) dg ON TRUE
+       WHERE n.id = ANY($1::text[])`,
+      [uniqueIds, DEFAULT_GROUP_ID],
+    );
+    let syntheticDefault: UserGroupRecord | undefined;
+    for (const raw of rows) {
+      const row = raw as Row;
+      const groupExpiresAt = optIso(row.group_expires_at);
+      const isExpiredFallback = isUserGroupExpired(groupExpiresAt, at);
+      const assignedExists = row.assigned_rate_kbps !== null && row.assigned_rate_kbps !== undefined;
+      let rateKbps: number;
+      if (!isExpiredFallback && assignedExists) {
+        rateKbps = toNum(row.assigned_rate_kbps);
+      } else if (row.default_rate_kbps !== null && row.default_rate_kbps !== undefined) {
+        rateKbps = toNum(row.default_rate_kbps);
+      } else {
+        syntheticDefault ??= buildSyntheticDefaultGroup(await this.querySettingsOn(this.query));
+        rateKbps = syntheticDefault.relayRateKbps;
+      }
+      rates.set(str(row.network_id), rateKbps);
+    }
+    return rates;
+  }
+
+  async resolveNetworkOwnerQuotas(
+    networkIds: ReadonlyArray<string>,
+    nowMs?: number,
+  ): Promise<Map<string, NetworkOwnerQuotaRecord>> {
+    const uniqueIds = [...new Set(networkIds)];
+    const quotas = new Map<string, NetworkOwnerQuotaRecord>();
+    if (uniqueIds.length === 0) return quotas;
+    const at = nowMs ?? Date.now();
+    const yearMonth = currentUtcYearMonth(at);
+    const { rows } = await this.query(
+      `SELECT
+         n.id AS network_id,
+         n.owner_id AS owner_id,
+         u.role AS owner_role,
+         u.group_expires_at AS group_expires_at,
+         ug.relay_rate_kbps AS assigned_rate_kbps,
+         ug.monthly_relay_quota_bytes AS assigned_quota_bytes,
+         dg.relay_rate_kbps AS default_rate_kbps,
+         dg.monthly_relay_quota_bytes AS default_quota_bytes,
+         m.relay_bytes AS relay_bytes
+       FROM networks n
+       JOIN users u ON u.id = n.owner_id
+       LEFT JOIN user_groups ug ON ug.id = u.group_id
+       LEFT JOIN (
+         SELECT relay_rate_kbps, monthly_relay_quota_bytes
+         FROM user_groups
+         WHERE is_default = TRUE OR id = $3
+         ORDER BY is_default DESC
+         LIMIT 1
+       ) dg ON TRUE
+       LEFT JOIN monthly_relay_usage m ON m.user_id = n.owner_id AND m.year_month = $2
+       WHERE n.id = ANY($1::text[])`,
+      [uniqueIds, yearMonth, DEFAULT_GROUP_ID],
+    );
+    let syntheticDefault: UserGroupRecord | undefined;
+    for (const raw of rows) {
+      const row = raw as Row;
+      const groupExpiresAt = optIso(row.group_expires_at);
+      const isExpiredFallback = isUserGroupExpired(groupExpiresAt, at);
+      const assignedExists = row.assigned_rate_kbps !== null && row.assigned_rate_kbps !== undefined;
+      let relayRateKbps: number;
+      let monthlyRelayQuotaBytes: number | null;
+      if (!isExpiredFallback && assignedExists) {
+        relayRateKbps = toNum(row.assigned_rate_kbps);
+        monthlyRelayQuotaBytes =
+          row.assigned_quota_bytes === null || row.assigned_quota_bytes === undefined
+            ? null
+            : toNum(row.assigned_quota_bytes);
+      } else if (row.default_rate_kbps !== null && row.default_rate_kbps !== undefined) {
+        relayRateKbps = toNum(row.default_rate_kbps);
+        monthlyRelayQuotaBytes =
+          row.default_quota_bytes === null || row.default_quota_bytes === undefined
+            ? null
+            : toNum(row.default_quota_bytes);
+      } else {
+        syntheticDefault ??= buildSyntheticDefaultGroup(await this.querySettingsOn(this.query));
+        relayRateKbps = syntheticDefault.relayRateKbps;
+        monthlyRelayQuotaBytes = syntheticDefault.monthlyRelayQuotaBytes;
+      }
+      quotas.set(str(row.network_id), {
+        ownerId: str(row.owner_id),
+        isAdmin: str(row.owner_role) === 'admin',
+        relayRateKbps,
+        monthlyRelayQuotaBytes,
+        dbUsedBytes: row.relay_bytes === null || row.relay_bytes === undefined ? 0 : toNum(row.relay_bytes),
+        yearMonth,
+        groupExpiresAt,
+        isExpiredFallback,
+      });
+    }
+    return quotas;
   }
 
   async getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number> {

@@ -8,6 +8,7 @@ import type { Socket } from 'node:net'
 import { Duplex } from 'node:stream'
 import { fromVirtual, isVirtual, toVirtual } from '../virtual-id.js'
 import type { RelayClient } from '../relay-client.js'
+import { pluginCompatFields } from '../plugin-bridge.js'
 import { encodeRfc6455Frame, parseRfc6455FramesFromQueue, type Rfc6455Frame } from '../plugin-tunnel.js'
 import { ChunkedByteQueue } from '../chunked-byte-queue.js'
 import type { AdapterIdHit, AdapterRemoteVerdict } from '../plugin-adapter-core.js'
@@ -328,6 +329,7 @@ export function runJsonBodyUpgrade(
                 plugin,
                 version: declared.version,
                 digest: declared.digest,
+                ...pluginCompatFields(declared),
                 path: declared.path,
                 query: '',
                 wsHeaders: { 'sec-websocket-key': wsKey, 'sec-websocket-version': wsVersion },

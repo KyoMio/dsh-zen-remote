@@ -87,6 +87,7 @@ const apiMethodOf = (pathname: string): string => sidebarMethodNameOf(pathname) 
 export const dshBetterSidebarAdapter: BridgeAdapter = {
   plugin: 'dsh-better-sidebar',
   defaultConsent: true,
+  backendFiles: ['lib/index.js', 'lib/clues.js'],
   viaGatewayRefusals: [
     { path: '/sidebar/api/open.external', methods: ['POST'] },
   ],

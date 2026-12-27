@@ -341,6 +341,49 @@ test('keyboard-avoid geometry, safetyPad, composerLift, CSS _root transform targ
   assert.equal(parseClientConfig({}).hideInactiveRemoteWorkspaces, true)
   assert.equal(parseClientConfig({ hideInactiveRemoteWorkspaces: false }).hideInactiveRemoteWorkspaces, false)
   assert.equal(parseClientConfig({ hideInactiveRemoteWorkspaces: 'false' }).hideInactiveRemoteWorkspaces, true)
+  assert.equal(parseClientConfig({}).localDshVersion, undefined)
+  assert.equal(parseClientConfig({ localDshVersion: '  ' }).localDshVersion, undefined)
+  assert.equal(parseClientConfig({ localDshVersion: ' 0.2.3 ' }).localDshVersion, '0.2.3')
+  assert.equal(parseClientConfig({}).localPlugins, undefined)
+  assert.deepEqual(
+    parseClientConfig({
+      localPlugins: [
+        { plugin: 'dsh-better-sidebar', version: '0.33.0', adapted: true },
+        { plugin: '', version: '1.0.0' },
+        null,
+        { plugin: 'custom-plugin', version: '1.2.0' },
+      ],
+    }).localPlugins,
+    [
+      { plugin: 'dsh-better-sidebar', version: '0.33.0', adapted: true },
+      { plugin: 'custom-plugin', version: '1.2.0' },
+    ],
+  )
+  assert.equal(parseClientConfig({}).compatPolicy, undefined)
+  assert.equal(parseClientConfig({ compatPolicy: 'invalid' }).compatPolicy, undefined)
+  assert.deepEqual(
+    parseClientConfig({
+      compatPolicy: {
+        dsh: { minSupported: '0.3.0', sunsetBefore: 'bad', nextMinTrigger: '0.6.0-rc' },
+        betterSidebar: { minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+      },
+    }).compatPolicy,
+    {
+      dsh: {
+        minSupported: '0.3.0',
+        sunsetBefore: '0.3.0',
+        nextMinSupported: '0.3.0',
+        nextMinTrigger: '0.6.0-rc',
+      },
+      betterSidebar: {
+        plugin: 'dsh-better-sidebar',
+        minSupported: '0.34.0',
+        sunsetBefore: '0.36.0',
+        nextMinSupported: '0.36.0',
+        nextMinTrigger: '0.6.0-rc',
+      },
+    },
+  )
 
   assert.deepEqual(clamped('keyboardLiftRatio', 5, 0, 1), { keyboardLiftRatio: 1 })
   assert.deepEqual(clamped('keyboardLiftRatio', -2, 0, 1), { keyboardLiftRatio: 0 })

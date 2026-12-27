@@ -38,7 +38,7 @@ import {
 import type { PeerIdentityKeyPair } from './crypto.js'
 import { egressTagForEndpoint, MAX_PUNCH_START_AFTER_MS, probeStunNatType } from './punch.js'
 import type { PeerNatType, PunchFallbackReason, PunchFrameSender, StunProbeStatus } from './punch.js'
-import { PeerPunchManager } from './punch.js'
+import { capDualStackEndpoints, MAX_LAN_ENDPOINTS, PeerPunchManager } from './punch.js'
 import type { DirectReadyInfo, PunchPeerInfo } from './punch.js'
 import { PeerMux } from './mux.js'
 import type { PeerPath } from './mux.js'
@@ -513,20 +513,17 @@ const sameWelcomeStun = (a: unknown, b: unknown): boolean => {
   return left.primaryPort === right.primaryPort && left.altPort === right.altPort
 }
 
-const MAX_LAN_ENDPOINTS = 16
-
 const normalizeLanEndpoints = (endpoints: readonly string[]): string[] => {
-  const out: string[] = []
+  const deduped: string[] = []
   const seen = new Set<string>()
   for (const item of endpoints) {
     if (typeof item !== 'string') continue
     const trimmed = item.trim()
     if (trimmed.length < 1 || trimmed.length > 64 || seen.has(trimmed)) continue
     seen.add(trimmed)
-    out.push(trimmed)
-    if (out.length >= MAX_LAN_ENDPOINTS) break
+    deduped.push(trimmed)
   }
-  return out
+  return capDualStackEndpoints(deduped, MAX_LAN_ENDPOINTS)
 }
 
 const lanEndpointsSnapshotKey = (endpoints: readonly string[]): string =>

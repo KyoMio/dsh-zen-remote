@@ -50,8 +50,15 @@ import {
   type PeerStatusDeviceView,
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
+import {
+  DEFAULT_COMPAT_POLICY,
+  evaluateBetterSidebarSupport,
+  type AdapterCompatWindowPolicy,
+} from '../../compat-policy.ts'
+import { deriveCompatWarnings } from '../../client-data/compat-warnings.ts'
 import { bridgeSectionState, pluginBridgeHintKey, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
 import type { PluginBridgeStatusView } from '../../client-data/plugin-bridge.ts'
+import { formatCompatWarningCopy } from '../compat-warning-copy.ts'
 import { derivePeerOverviewSummary } from '../../client-data/wizard.ts'
 import { CURRENT_SESSION_STORAGE_KEY, parseCurrentSessionStorage } from '../../client-data/current-session.ts'
 import { isRemoteSessionId } from '../../client-data/remote-drop.ts'
@@ -82,23 +89,87 @@ import type { ShareEntryView, SharesStore } from '../../client-data/shares.ts'
 function BridgeDiagnosticRow({
   row,
   withPrefix,
+  policy = DEFAULT_COMPAT_POLICY.betterSidebar,
   t,
 }: {
   row: PluginBridgeStatusView
   withPrefix: boolean
+  policy?: AdapterCompatWindowPolicy
   t: PropsLocale<typeof NS>['t']
 }) {
+  const isDriftedBridge = row.stateKey === 'settings.bridge.stateBridged' && row.compatibility !== undefined
   const statusText = row.stateKey === 'settings.bridge.stateVersionMismatch'
     ? t(row.stateKey, { version: row.serverVersion ?? '?' })
-    : t(row.stateKey)
+    : isDriftedBridge
+      ? t('settings.bridge.stateBridgedDrift', { version: row.serverVersion ?? '?' })
+      : t(row.stateKey)
   const hintKey = pluginBridgeHintKey(row.stateKey)
+  const hintText = row.stateKey === 'settings.bridge.stateVersionMismatch'
+    ? row.olderSide === 'local'
+      ? t('settings.bridge.hintVersionMismatchOlderLocal')
+      : row.olderSide === 'server'
+        ? t('settings.bridge.hintVersionMismatchOlderServer')
+        : t('settings.bridge.hintVersionMismatch')
+    : isDriftedBridge
+      ? row.olderSide === 'local'
+        ? t('settings.bridge.hintDriftOlderLocal')
+        : row.olderSide === 'server'
+          ? t('settings.bridge.hintDriftOlderServer')
+          : t('settings.bridge.hintDriftUnknown')
+      : hintKey !== undefined
+        ? t(hintKey)
+        : undefined
+  const isTargetPlugin = row.plugin === policy.plugin
+  const localSupport = isTargetPlugin && row.localVersion !== ''
+    ? evaluateBetterSidebarSupport(row.localVersion, policy)
+    : row.localSupport
+  const serverSupport = isTargetPlugin && row.serverVersion !== undefined && row.serverVersion !== ''
+    ? evaluateBetterSidebarSupport(row.serverVersion, policy)
+    : row.serverSupport
+  const localUnsupported = localSupport === 'unsupported'
+  const serverUnsupported = serverSupport === 'unsupported'
+  const unsupportedText = localUnsupported && serverUnsupported
+    ? t('settings.bridge.unsupportedBoth', { min: policy.minSupported })
+    : localUnsupported
+      ? t('settings.bridge.unsupportedLocal', {
+        version: row.localVersion !== '' ? row.localVersion : '?',
+        min: policy.minSupported,
+      })
+      : serverUnsupported
+        ? t('settings.bridge.unsupportedServer', {
+          version: row.serverVersion ?? '?',
+          min: policy.minSupported,
+        })
+        : undefined
+  const localDeprecated = localSupport === 'deprecated'
+  const serverDeprecated = serverSupport === 'deprecated'
+  const sunsetText = localDeprecated && serverDeprecated
+    ? t('settings.bridge.sunsetBoth', {
+      nextMin: policy.nextMinSupported,
+      trigger: policy.nextMinTrigger,
+    })
+    : localDeprecated
+      ? t('settings.bridge.sunsetLocal', {
+        version: row.localVersion !== '' ? row.localVersion : '?',
+        nextMin: policy.nextMinSupported,
+        trigger: policy.nextMinTrigger,
+      })
+      : serverDeprecated
+        ? t('settings.bridge.sunsetServer', {
+          version: row.serverVersion ?? '?',
+          nextMin: policy.nextMinSupported,
+          trigger: policy.nextMinTrigger,
+        })
+        : undefined
   return (
     <div>
       <p className="zr-settings-hint" data-invalid={hintKey !== undefined ? 'true' : undefined}>
         {withPrefix ? `${t('settings.bridge.title')} · ` : ''}
         {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} · {statusText}
       </p>
-      {hintKey !== undefined && <p className="zr-settings-hint">{t(hintKey)}</p>}
+      {hintText !== undefined && <p className="zr-settings-hint">{hintText}</p>}
+      {unsupportedText !== undefined && <p className="zr-settings-hint" data-invalid="true">{unsupportedText}</p>}
+      {sunsetText !== undefined && <p className="zr-settings-hint">{sunsetText}</p>}
     </div>
   )
 }
@@ -440,6 +511,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   })
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
+  const [hostedTicketFailed, setHostedTicketFailed] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
   const [hostedTicketBox, setHostedTicketBox] = useState<HostedSuccessTicket | null>(null)
   const hostedTicketSeqRef = useRef(0)
@@ -451,7 +523,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [claimFail, setClaimFail] = useState<PairFail | null>(null)
   const [unpairBusy, setUnpairBusy] = useState(false)
   const [unpairDone, setUnpairDone] = useState(false)
+  const [unpairFailed, setUnpairFailed] = useState(false)
+  const unpairSeqRef = useRef(0)
   const [reconnectBusy, setReconnectBusy] = useState(false)
+  const [reconnectFailed, setReconnectFailed] = useState(false)
+  const reconnectSeqRef = useRef(0)
+  const deviceTokenConfiguredRef = useRef(form.deviceToken.configured)
+  deviceTokenConfiguredRef.current = form.deviceToken.configured
   const [entryBusy, setEntryBusy] = useState<string | null>(null)
   const [entryActionFailed, setEntryActionFailed] = useState(false)
   const pairCodeRef = useRef<HTMLInputElement | null>(null)
@@ -564,25 +642,44 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }, [clientCountingDown, clientRetryAt, runClientStatus])
 
   const runReconnect = async (): Promise<void> => {
+    const seq = ++reconnectSeqRef.current
     setReconnectBusy(true)
+    setReconnectFailed(false)
     try {
       const res = await fetch(CLIENT_RECONNECT_ROUTE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}',
       })
+      if (seq !== reconnectSeqRef.current) return
       if (res.ok) {
         loadClientStatus()
         refreshTimers.current.push(window.setTimeout(() => { loadClientStatus() }, 1500))
+      } else {
+        setReconnectFailed(true)
       }
     } catch {
+      if (seq !== reconnectSeqRef.current) return
+      setReconnectFailed(true)
+    } finally {
+      if (seq === reconnectSeqRef.current) {
+        setReconnectBusy(false)
+      }
     }
-    setReconnectBusy(false)
   }
 
   const data = load.state === 'ready' || load.state === 'stale'
     ? deriveSettingsView(load.body, { now, rowUser: config.rowUser() })
     : undefined
+  const compatPolicy = data?.compatPolicy ?? clientView?.compatPolicy ?? DEFAULT_COMPAT_POLICY
+  const localCompatWarnings = deriveCompatWarnings({
+    localDshVersion: data?.dshVersion ?? clientView?.localDshVersion,
+    localPlugins: data?.localPlugins ?? clientView?.localPlugins,
+    compatPolicy,
+  })
+  const localCompatSeverity: 'hard' | 'soft' = localCompatWarnings.some((item) => item.severity === 'hard')
+    ? 'hard'
+    : 'soft'
   const clientRole = config.savedRoleIsClient()
   const peerRole = config.savedRoleIsPeer()
   const hostedPresentation = resolveHostedPwaPresentation({
@@ -657,8 +754,38 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     : null
   useEffect(() => {
     hostedTicketSeqRef.current += 1
+    setHostedTicketBusy(false)
     setHostedTicketBox(null)
-  }, [peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
+    setHostedTicketFailed(false)
+  }, [clientRole, peerRole, peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
+
+  useEffect(() => () => {
+    hostedTicketSeqRef.current += 1
+    reconnectSeqRef.current += 1
+    unpairSeqRef.current += 1
+  }, [])
+
+  useEffect(() => {
+    reconnectSeqRef.current += 1
+    unpairSeqRef.current += 1
+    setReconnectBusy(false)
+    setReconnectFailed(false)
+    setUnpairBusy(false)
+    setUnpairFailed(false)
+  }, [clientRole])
+
+  useEffect(() => {
+    reconnectSeqRef.current += 1
+    setReconnectBusy(false)
+    setReconnectFailed(false)
+    if (form.deviceToken.configured) {
+      unpairSeqRef.current += 1
+      setUnpairBusy(false)
+      setUnpairFailed(false)
+    } else {
+      setUnpairFailed(false)
+    }
+  }, [form.deviceToken.configured])
 
   const peerSummary = peerView !== undefined
     ? derivePeerOverviewSummary(peerView.peers, {
@@ -1132,7 +1259,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         }
         setPairCode('')
         if (typeof body.serverUrl === 'string' && body.serverUrl !== '') setPairUrl(body.serverUrl)
+        reconnectSeqRef.current += 1
+        unpairSeqRef.current += 1
+        setReconnectBusy(false)
+        setUnpairBusy(false)
         setUnpairDone(false)
+        setUnpairFailed(false)
+        setReconnectFailed(false)
         loadClientStatus()
       } else {
         const fail: PairFail = { code: typeof body.code === 'string' && body.code !== '' ? body.code : 'unexpected' }
@@ -1146,13 +1279,35 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }
 
   const runUnpair = async (): Promise<void> => {
+    const snap = config.getSnapshot()
+    if (!form.available || !form.writable || form.saving || unpairBusy || !snap.available || !snap.writable || snap.saving) return
     if (!window.confirm(t('settings.client.unpairConfirm'))) return
+    const latest = config.getSnapshot()
+    if (!latest.available || !latest.writable || latest.saving) return
+    const seq = ++unpairSeqRef.current
     setUnpairBusy(true)
-    const landed = await config.clearDeviceToken()
-    setUnpairBusy(false)
-    if (landed) {
-      setUnpairDone(true)
-      loadClientStatus()
+    setUnpairFailed(false)
+    try {
+      const landed = await config.clearDeviceToken()
+      if (seq !== unpairSeqRef.current) return
+      if (landed) {
+        reconnectSeqRef.current += 1
+        setReconnectBusy(false)
+        setReconnectFailed(false)
+        setUnpairDone(true)
+        loadClientStatus()
+      } else if (deviceTokenConfiguredRef.current) {
+        setUnpairFailed(true)
+      }
+    } catch {
+      if (seq !== unpairSeqRef.current) return
+      if (deviceTokenConfiguredRef.current) {
+        setUnpairFailed(true)
+      }
+    } finally {
+      if (seq === unpairSeqRef.current) {
+        setUnpairBusy(false)
+      }
     }
   }
 
@@ -1510,6 +1665,30 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         <p className="zr-settings-hint" data-invalid="true">{t('settings.refreshFailed')}</p>
       )}
       {data?.viaGateway === true && <p className="zr-settings-notice">{t('settings.remoteNotice')}</p>}
+      {localCompatWarnings.length > 0 && (
+        <div
+          className="zr-settings-compat"
+          data-zen-remote="settings-compat"
+          data-severity={localCompatSeverity}
+          role="status"
+        >
+          <div className="zr-settings-compat-head">
+            <span className="zr-settings-compat-dot" aria-hidden="true" />
+            <span className="zr-settings-compat-title">
+              {t(localCompatSeverity === 'hard' ? 'settings.compat.hardTitle' : 'settings.compat.softTitle')}
+            </span>
+          </div>
+          {localCompatWarnings.map((item) => {
+            const copy = formatCompatWarningCopy(item, t)
+            return (
+              <div key={item.id} className="zr-settings-compat-item">
+                <p className="zr-settings-compat-item-title">{copy.title}</p>
+                <p className="zr-settings-compat-item-detail">{copy.detail}</p>
+              </div>
+            )
+          })}
+        </div>
+      )}
 
       <div className="zr-settings-card">
         <SettingsForm
@@ -2122,6 +2301,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     const seq = ++hostedTicketSeqRef.current
                     setHostedTicketBusy(true)
                     setHostedTicketCopied(false)
+                    setHostedTicketFailed(false)
                     void fetch(ADMIN_HOSTED_TICKET_ROUTE, {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
@@ -2131,7 +2311,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       }),
                     })
                       .then(async (res) => {
-                        if (!res.ok) return
+                        if (seq !== hostedTicketSeqRef.current) return
+                        if (!res.ok) {
+                          setHostedTicketFailed(true)
+                          return
+                        }
                         const body = (await res.json()) as {
                           ok?: unknown
                           loginUrl?: unknown
@@ -2152,11 +2336,19 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                             ...(responseNetId !== null ? { networkId: responseNetId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
                             ...(responseRouteId !== null ? { routeId: responseRouteId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
                           })
+                          setHostedTicketFailed(false)
                           setNow(Date.now())
+                        } else {
+                          setHostedTicketFailed(true)
                         }
                       })
-                      .catch((err) => { console.warn('[dsh-zen-remote] hosted ticket mint failed:', err) })
-                      .finally(() => { setHostedTicketBusy(false) })
+                      .catch((err) => {
+                        console.warn('[dsh-zen-remote] hosted ticket mint failed:', err)
+                        if (seq === hostedTicketSeqRef.current) setHostedTicketFailed(true)
+                      })
+                      .finally(() => {
+                        if (seq === hostedTicketSeqRef.current) setHostedTicketBusy(false)
+                      })
                   }}
                 >
                   {hostedTicketBusy ? t('settings.pairingGenerating') : t('wizard.peer.pwaDirectQr')}
@@ -2177,6 +2369,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                 </Button>
               </div>
+              <FormError className="zr-settings-hint" data-invalid="true">
+                {hostedTicketFailed ? t('wizard.peer.actionFailed') : null}
+              </FormError>
               {activeHostedTicketBox !== null && (
                 <div className="zr-settings-ticket" data-zen-remote="settings-hosted-ticket">
                   <span className="zr-settings-head-title">{t('wizard.peer.pwaTicketTitle')}</span>
@@ -2470,18 +2665,37 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             >
               {reconnectBusy ? t('settings.client.reconnectBusy') : t('settings.client.reconnect')}
             </Button>
-            <Button variant="outline" size="sm" disabled={clientLoad.state === 'loading'} onClick={runClientStatus}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={clientLoad.state === 'loading'}
+              onClick={() => {
+                reconnectSeqRef.current += 1
+                unpairSeqRef.current += 1
+                setReconnectBusy(false)
+                setReconnectFailed(false)
+                setUnpairBusy(false)
+                setUnpairFailed(false)
+                runClientStatus()
+              }}
+            >
               {clientLoad.state === 'loading' ? t('settings.client.statusRefreshing') : t('settings.client.statusRefresh')}
             </Button>
           </div>
+          <FormError className="zr-settings-hint" data-invalid="true">
+            {reconnectFailed ? t('settings.actionFail') : null}
+          </FormError>
           {form.deviceToken.configured && (
             <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
               <span className="zr-settings-badge">{t('settings.client.tokenSet')}</span>
-              <Button variant="ghost" size="sm" disabled={!form.available || !form.writable || unpairBusy} onClick={() => { void runUnpair() }}>
+              <Button variant="ghost" size="sm" disabled={!form.available || !form.writable || form.saving || unpairBusy} onClick={() => { void runUnpair() }}>
                 {unpairBusy ? t('settings.client.unpairBusy') : t('settings.client.unpair')}
               </Button>
             </div>
           )}
+          <FormError className="zr-settings-hint" data-invalid="true">
+            {unpairFailed ? t('settings.actionFail') : null}
+          </FormError>
           {unpairDone && <p className="zr-settings-hint" style={{ paddingBottom: 12 }}>{t('settings.client.unpairDone')}</p>}
 
           {diagVisible && clientView !== undefined && (
@@ -2605,7 +2819,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     <label>{t('settings.bridge.title')}</label>
                   </div>
                   {clientView.pluginBridge.map((row: PluginBridgeStatusView) => (
-                    <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix={false} t={t} />
+                    <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix={false} policy={compatPolicy.betterSidebar} t={t} />
                   ))}
                 </div>
               )}
@@ -2638,7 +2852,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         </p>
                       ))}
                       {server.pluginBridge.map((row: PluginBridgeStatusView) => (
-                        <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix t={t} />
+                        <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix policy={compatPolicy.betterSidebar} t={t} />
                       ))}
                     </div>
                   ))}

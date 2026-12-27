@@ -5,6 +5,7 @@ import os from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { createCleanupStack } from './helpers/cleanup.cjs'
 import {
   buildWindowsTaskkillArgs,
   buildNodeTestArgs,
@@ -23,11 +24,15 @@ import {
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const runnerPath = join(repoRoot, 'scripts', 'run-tests.mjs')
 
-function makeTempDir(t) {
+function makeTempDir(tOrCleanup) {
   const dir = mkdtempSync(join(os.tmpdir(), 'zr-run-tests-'))
-  t.after(() => {
-    rmSync(dir, { recursive: true, force: true })
-  })
+  if (typeof tOrCleanup?.rmTempDir === 'function') {
+    tOrCleanup.rmTempDir(dir)
+  } else {
+    tOrCleanup.after(() => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+  }
   return dir
 }
 
@@ -322,7 +327,8 @@ setInterval(() => {}, 1000)
 })
 
 test('runTestFiles kills surviving grandchildren when a file times out', async (t) => {
-  const dir = makeTempDir(t)
+  const cleanup = createCleanupStack(t)
+  const dir = makeTempDir(cleanup)
   writeFixture(dir, 'grandchild.cjs', `
 process.on('SIGTERM', () => {})
 setInterval(() => {}, 1000)
@@ -347,7 +353,7 @@ test('leaves grandchild running', () => {})
   })
 
   const pid = Number(readFileSync(join(dir, 'grandchild.pid'), 'utf8'))
-  t.after(() => {
+  cleanup.add(() => {
     try {
       process.kill(pid, 'SIGKILL')
     } catch {}
@@ -591,7 +597,8 @@ test('writes to stderr', () => {
 test('CLI SIGTERM cancels in-flight child process tree and exits with conventional code', {
   skip: process.platform === 'win32' ? 'Windows does not deliver SIGTERM to JS signal handlers' : false,
 }, async (t) => {
-  const dir = makeTempDir(t)
+  const cleanup = createCleanupStack(t)
+  const dir = makeTempDir(cleanup)
   writeFixture(dir, 'cancel.test.cjs', `
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
@@ -618,7 +625,7 @@ test('hangs until cancelled', () => {})
   const closed = new Promise((resolveClose) => {
     child.on('close', (code, signal) => resolveClose({ code, signal }))
   })
-  t.after(() => {
+  cleanup.add(() => {
     try {
       child.kill('SIGKILL')
     } catch {}
@@ -626,7 +633,7 @@ test('hangs until cancelled', () => {})
 
   assert.equal(await waitForFile(join(dir, 'ready.txt')), true, 'cancellation fixture should start')
   const pid = Number(readFileSync(join(dir, 'grandchild.pid'), 'utf8'))
-  t.after(() => {
+  cleanup.add(() => {
     try {
       process.kill(pid, 'SIGKILL')
     } catch {}

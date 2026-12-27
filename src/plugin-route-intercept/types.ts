@@ -91,6 +91,10 @@ export interface DeclaredUpgrade {
   plugin: string
   version: string
   digest: string
+  adapterCompat?: boolean
+  routeTableDigest?: string
+  surfaceDigest?: string
+  backendDigest?: string
   path: string
   sessionParam: string
   deny: boolean

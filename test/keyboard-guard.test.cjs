@@ -24,13 +24,13 @@ const ROOT = join(__dirname, '..')
 const cssFile = readFileSync(join(ROOT, 'src', 'client', 'styles', 'composer.css.ts'), 'utf8')
 const css = cssFile.slice(cssFile.indexOf('export const COMPOSER_CSS'))
 
-test('T72 css: the MODEL_MENU body form accepts role=menu AND role=group, narrowed to _menu classes', () => {
-  // MODEL_MENU is a module constant interpolated into the stylesheet — the
-  // definition line lives outside the template literal.
+test('T72 css: the MODEL_MENU body form accepts role=menu AND role=group, narrowed to _menu classes', async () => {
+  const { COMPOSER_CSS } = await import('../src/client/styles/composer.css.ts')
   assert.ok(
-    cssFile.includes('body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])'),
+    COMPOSER_CSS.includes('body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])'),
     'both roles, narrowed by the build-suffix class (rc.1 xevZdG_menu, rc.2 cl2Rlq_menu)',
   )
+  assert.ok(cssFile.includes('MODEL_MENU_BODY_SELECTOR'), 'the body model-menu branch is wired in')
   assert.ok(cssFile.includes('MODEL_MENU_PORTAL_SELECTOR'), 'the 0.3.0 document-portal branch is wired in')
   assert.ok(
     css.includes('[data-document-portal]') && css.includes('[data-model-menu]'),
@@ -57,7 +57,7 @@ test('T72 css: 0.3.0 document-portal model menu gets the full-width bottom sheet
   const phoneBlock = COMPOSER_CSS.slice(phoneStart, desktopStart)
   const outsidePhone = COMPOSER_CSS.slice(0, phoneStart) + COMPOSER_CSS.slice(desktopStart)
 
-  const sharedSheet = /body > div\[role="menu"\]\[data-zen-sheet="workspace"\],\s*:is\([^\n]+\)\s*\{([\s\S]*?)\n  \}/.exec(phoneBlock)
+  const sharedSheet = /body > div\[role="menu"\]\[data-zen-sheet="workspace"\],\s*body > \[id\$="-menu"\]\[class\$="_menu"\]:is\(\[role="menu"\], \[role="group"\]\)\s*\{([\s\S]*?)\n  \}/.exec(phoneBlock)
   assert.ok(sharedSheet, 'the shared mobile bottom sheet rule is missing')
   const portalSheet = /body > \[data-document-portal\] \[data-model-menu\]\[id\$="-menu"\]\s*\{([\s\S]*?)\n  \}/.exec(phoneBlock)
   assert.ok(portalSheet, 'the 0.3.0 portal model menu sheet rule is missing')
@@ -236,7 +236,7 @@ async function bootGuard({
       }
     },
     makeComposerField() {
-      const field = makeElement({ kind: 'composer-field', tagName: 'TEXTAREA' })
+      const field = makeElement({ kind: 'composer-field', tagName: 'DIV' })
       state.activeElement = field
       return field
     },

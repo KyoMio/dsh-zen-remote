@@ -1494,10 +1494,12 @@ function parseNoticeLabels(text) {
 }
 
 function ruleZIndex(css, selectorPattern) {
-  const rule = new RegExp(`${selectorPattern}\\s*\\{([^}]*)\\}`).exec(css);
-  if (rule === null) return null;
-  const value = /z-index\s*:\s*(-?\d+(?:\.\d+)?)/.exec(rule[1]);
-  return value === null ? null : Number(value[1]);
+  const re = new RegExp(`${selectorPattern}\\s*\\{([^}]*)\\}`, 'g');
+  for (const rule of css.matchAll(re)) {
+    const value = /z-index\s*:\s*(-?\d+(?:\.\d+)?)/.exec(rule[1]);
+    if (value !== null) return Number(value[1]);
+  }
+  return null;
 }
 
 function hasAutoResumePluginCoverage(css) {

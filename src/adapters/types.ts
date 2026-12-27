@@ -63,6 +63,12 @@ export interface BridgeAdapter {
    * `entryFile` relative to the target plugin's package directory and passes
    * its source text to `extract`; never part of the route-table digest. */
   surfaceExtractor?: AdapterSurfaceExtractor
+  /** Relative paths inside the target plugin package directory whose contents
+   * define its host-side backend implementation. `backendFiles[0]` is required
+   * and additional paths are hashed when present. Never part of the
+   * route-table digest; feeds `backendDigest` for cross-minor identical-backend
+   * bridging. */
+  backendFiles?: readonly string[]
   /** When true, server-scope whole-machine data consent defaults ON unless
    * `pluginBridgeConsent[plugin]` is explicitly set in config. Other plugins
    * default OFF. Never part of the route-table wire digest. */

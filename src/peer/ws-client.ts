@@ -16,10 +16,10 @@
 
 import http from 'node:http'
 import https from 'node:https'
-import { createHash, randomBytes, randomFillSync } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { ChunkedByteQueue } from '../chunked-byte-queue.js'
-import { readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
+import { encodeRfc6455Frame, readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024
@@ -27,63 +27,6 @@ const MAX_PENDING_BYTES = 4 * 1024 * 1024
 const CONTROL_RESERVE_BYTES = 64 * 1024
 const DEFAULT_PING_INTERVAL_MS = 10_000
 const DEFAULT_PONG_TIMEOUT_MS = 15_000
-
-const MASK_POOL_SIZE = 4096
-const maskPool = Buffer.allocUnsafe(MASK_POOL_SIZE)
-let maskOffset = MASK_POOL_SIZE
-
-function nextMaskBytes(): [number, number, number, number] {
-  if (maskOffset + 4 > MASK_POOL_SIZE) {
-    randomFillSync(maskPool)
-    maskOffset = 0
-  }
-  const m0 = maskPool[maskOffset]
-  const m1 = maskPool[maskOffset + 1]
-  const m2 = maskPool[maskOffset + 2]
-  const m3 = maskPool[maskOffset + 3]
-  maskOffset += 4
-  return [m0, m1, m2, m3]
-}
-
-function encodeClientFrame(opcode: number, payload: Uint8Array): Buffer {
-  const len = payload.byteLength
-  const hdrLen = len < 126 ? 2 : len < 65536 ? 4 : 10
-  const out = Buffer.allocUnsafe(hdrLen + 4 + len)
-  out[0] = 0x80 | opcode
-  if (len < 126) {
-    out[1] = 0x80 | len
-  } else if (len < 65536) {
-    out[1] = 0x80 | 126
-    out.writeUInt16BE(len, 2)
-  } else {
-    out[1] = 0x80 | 127
-    out.writeBigUInt64BE(BigInt(len), 2)
-  }
-  const [m0, m1, m2, m3] = nextMaskBytes()
-  out[hdrLen] = m0
-  out[hdrLen + 1] = m1
-  out[hdrLen + 2] = m2
-  out[hdrLen + 3] = m3
-  const bodyStart = hdrLen + 4
-  const src = Buffer.isBuffer(payload) ? payload : Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength)
-  const mask32 = (m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)) | 0
-  let i = 0
-  const alignedEnd = len & ~3
-  while (i < alignedEnd) {
-    const val = src[i] | (src[i + 1] << 8) | (src[i + 2] << 16) | (src[i + 3] << 24)
-    const x = val ^ mask32
-    out[bodyStart + i] = x & 0xff
-    out[bodyStart + i + 1] = (x >>> 8) & 0xff
-    out[bodyStart + i + 2] = (x >>> 16) & 0xff
-    out[bodyStart + i + 3] = (x >>> 24) & 0xff
-    i += 4
-  }
-  const maskBytes = [m0, m1, m2, m3]
-  for (; i < len; i++) {
-    out[bodyStart + i] = src[i] ^ maskBytes[i & 3]
-  }
-  return out
-}
 
 export type WsClientState = 'connecting' | 'open' | 'closed'
 
@@ -218,7 +161,7 @@ export class WsClient extends EventEmitter {
     if (this.socket.writableLength + framedLength > limit) {
       throw Object.assign(new Error('ws client: send buffer full'), { code: 'ERR_PEER_BACKPRESSURE' })
     }
-    this.socket.write(encodeClientFrame(text ? 0x1 : 0x2, text ? Buffer.from(data, 'utf8') : data))
+    this.socket.write(encodeRfc6455Frame(text ? 0x1 : 0x2, text ? Buffer.from(data, 'utf8') : data, true))
   }
 
   get localAddress(): string | undefined {
@@ -241,7 +184,7 @@ export class WsClient extends EventEmitter {
       const body = Buffer.alloc(2 + Buffer.byteLength(reason, 'utf8'))
       body.writeUInt16BE(code, 0)
       body.write(reason, 2, 'utf8')
-      try { this.socket?.write(encodeClientFrame(0x8, body)) } catch {}
+      try { this.socket?.write(encodeRfc6455Frame(0x8, body, true)) } catch {}
     }
     if (this.closeTimer === null) {
       this.closeTimer = setTimeout(() => {
@@ -282,7 +225,7 @@ export class WsClient extends EventEmitter {
       this.gotClose = true
       if (!this.closeSent) {
         this.closeSent = true
-        try { this.socket?.write(encodeClientFrame(0x8, Buffer.alloc(0))) } catch {}
+        try { this.socket?.write(encodeRfc6455Frame(0x8, Buffer.alloc(0), true)) } catch {}
       }
       this.finish(code, reason)
       return
@@ -290,7 +233,7 @@ export class WsClient extends EventEmitter {
     if (opcode === 0x9) {
       this.touchActivity()
       // ping → pong（回显载荷）。
-      try { this.socket?.write(encodeClientFrame(0xa, payload)) } catch { /* dying */ }
+      try { this.socket?.write(encodeRfc6455Frame(0xa, payload, true)) } catch { /* dying */ }
       return
     }
     if (opcode === 0xa) {
@@ -364,7 +307,7 @@ export class WsClient extends EventEmitter {
       return
     }
     try {
-      this.socket.write(encodeClientFrame(0x9, Buffer.alloc(0)))
+      this.socket.write(encodeRfc6455Frame(0x9, Buffer.alloc(0), true))
       if (this.pingSentAt === null) this.pingSentAt = performance.now()
     } catch {
     }

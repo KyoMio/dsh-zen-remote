@@ -328,6 +328,8 @@ function matchesViaGatewayRefusal(rule: ViaGatewayRefusalRule, path: string, met
  * authenticated browser as an owner; keep its native login invitations,
  * approvals, and host-local desktop operations local, plus any caller-supplied
  * plugin refusal rules. Both PWA transports set `x-zen-remote-via`.
+ * `/api/pluginManager/*` is intentionally left reachable over `via-gateway`
+ * so direct phone PWA users can inspect and manage host plugins in DSH Settings.
  */
 export function createRemoteConnectionGuard(
   options?: RemoteConnectionGuardOptions,

@@ -241,6 +241,18 @@ function isStrictPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === null || proto === Object.prototype
 }
 
+function isSafeRelativePackagePath(value: unknown): value is string {
+  return (
+    typeof value === 'string'
+    && value !== ''
+    && !value.startsWith('/')
+    && !value.startsWith('\\')
+    && !/^[A-Za-z]:/u.test(value)
+    && !value.includes('..')
+    && !value.includes('\0')
+  )
+}
+
 /** Validate an adapter's optional `surfaceExtractor` descriptor. Exported so
  * host wiring can verify `entryFile` before reading from disk, using the same
  * rules as `normalizeAdapter`. */
@@ -253,15 +265,7 @@ export function validateSurfaceExtractor(value: unknown): AdapterSurfaceExtracto
     }
   }
   const { entryFile, extract } = value
-  if (
-    typeof entryFile !== 'string'
-    || entryFile === ''
-    || entryFile.startsWith('/')
-    || entryFile.startsWith('\\')
-    || /^[A-Za-z]:/u.test(entryFile)
-    || entryFile.includes('..')
-    || entryFile.includes('\0')
-  ) {
+  if (!isSafeRelativePackagePath(entryFile)) {
     fail('surfaceExtractor.entryFile', 'must be a non-empty relative path without ".." or leading "/"')
   }
   if (typeof extract !== 'function') {
@@ -271,6 +275,26 @@ export function validateSurfaceExtractor(value: unknown): AdapterSurfaceExtracto
     entryFile,
     extract: extract as AdapterSurfaceExtractor['extract'],
   }
+}
+
+export function validateBackendFiles(value: unknown): readonly string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length === 0) {
+    fail('backendFiles', 'must be a non-empty array of relative paths')
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const [index, entry] of value.entries()) {
+    if (!isSafeRelativePackagePath(entry)) {
+      fail(`backendFiles[${index}]`, 'must be a non-empty relative path without ".." or leading "/"')
+    }
+    if (seen.has(entry)) {
+      fail(`backendFiles[${index}]`, `duplicate path "${entry}"`)
+    }
+    seen.add(entry)
+    out.push(entry)
+  }
+  return out
 }
 
 function validateViaGatewayRefusalRule(rule: unknown, ruleIndex: number): ViaGatewayRefusalRule {
@@ -504,7 +528,11 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
  * the digest and the table's size in the message, for the logs.
  * @throws with a field-naming message on any illegal shape.
  */
-export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
+export function normalizeAdapter(
+  input: unknown,
+  installedVersion: string,
+  options?: { surfaceDigest?: string; backendDigest?: string },
+): NormalizedAdapter {
   if (!isPlainObject(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
     if (
@@ -516,6 +544,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       && key !== 'surfaces'
       && key !== 'defaultConsent'
       && key !== 'surfaceExtractor'
+      && key !== 'backendFiles'
       && key !== 'viaGatewayRefusals'
       && key !== 'refusalTelemetry'
     ) {
@@ -529,6 +558,10 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
   if (viaGatewayRefusals !== undefined) validateViaGatewayRefusals(viaGatewayRefusals)
   if (refusalTelemetry !== undefined) validateRefusalTelemetry(refusalTelemetry)
   validateSurfaceExtractor(input.surfaceExtractor)
+  validateBackendFiles(input.backendFiles)
+  if (options?.backendDigest !== undefined && !HEX16_PATTERN.test(options.backendDigest)) {
+    fail('backendDigest', 'must be a 16-hex digest')
+  }
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
   }
@@ -670,6 +703,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
   normalized.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 
   const digest = adapterDigestOf(plugin, installedVersion, normalized)
+  const routeTableDigest = adapterRouteTableDigestOf(plugin, normalized)
   // The registry entry: server-scope routes only (an adapter is whole-machine
   // data by definition — the consent wall applies per plugin, default off),
   // local routes left out (they never forward, so the server half must never
@@ -698,6 +732,12 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
         ...(route.upgrade && route.locator.in !== 'query' ? { locator: route.locator as BridgeLocator } : {}),
       })),
     digest,
+    adapterCompat: true,
+    routeTableDigest,
+    ...(installedSurfaceDigest !== undefined && HEX16_PATTERN.test(installedSurfaceDigest)
+      ? { surfaceDigest: installedSurfaceDigest }
+      : {}),
+    ...(options?.backendDigest !== undefined ? { backendDigest: options.backendDigest } : {}),
   }
   const hooks: AdapterHooks = {}
   if (isPlainObject(input.client) || input.client === undefined) {
@@ -718,15 +758,11 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
   return { plugin, versions: [...versions] as string[], routes: normalized, digest, declaration, defaultConsent: defaultConsent === true, hooks }
 }
 
-/** The digest of one adapter's route table: sha256 over a canonical JSON of
- * `{plugin, version, routes}` — the locator and the match mode INCLUDED (a
- * different locating rule is a different adapter), hex, first 16 chars.
- * Routes arrive path-sorted, so order never moves the hash. */
-export function adapterDigestOf(plugin: string, version: string, routes: NormalizedAdapterRoute[]): string {
+function hashAdapterRoutes(payload: { plugin: string; version?: string; routes: NormalizedAdapterRoute[] }): string {
   const canonical = JSON.stringify({
-    plugin,
-    version,
-    routes: routes.map((route) => ({
+    plugin: payload.plugin,
+    ...(payload.version !== undefined ? { version: payload.version } : {}),
+    routes: payload.routes.map((route) => ({
       path: route.path,
       match: route.match,
       methods: route.methods,
@@ -738,6 +774,18 @@ export function adapterDigestOf(plugin: string, version: string, routes: Normali
     })),
   })
   return createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16)
+}
+
+/** The digest of one adapter's route table: sha256 over a canonical JSON of
+ * `{plugin, version, routes}` — the locator and the match mode INCLUDED (a
+ * different locating rule is a different adapter), hex, first 16 chars.
+ * Routes arrive path-sorted, so order never moves the hash. */
+export function adapterDigestOf(plugin: string, version: string, routes: NormalizedAdapterRoute[]): string {
+  return hashAdapterRoutes({ plugin, version, routes })
+}
+
+export function adapterRouteTableDigestOf(plugin: string, routes: NormalizedAdapterRoute[]): string {
+  return hashAdapterRoutes({ plugin, routes })
 }
 
 /** The prefix-match rule, shared verbatim by both halves: equality, or any

@@ -45,18 +45,19 @@ test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port
   // System-assigned so parallel test-run copies cannot collide. The blocker
   // binds port 0 directly (the port the gateway must end up on); the upstream
   // port is never dialled by this test, it just needs a bound port number.
+  const cleanup = createCleanupStack(t)
   const dummyTarget = net.createServer(() => {})
   await new Promise((resolve, reject) => { dummyTarget.on('error', reject); dummyTarget.listen(0, '127.0.0.1', resolve) })
-  t.after(() => new Promise((resolve) => dummyTarget.close(() => resolve())))
+  cleanup.add(() => new Promise((resolve) => dummyTarget.close(() => resolve())))
   const TARGET_PORT = dummyTarget.address().port
   // Hold the configured port, start the gateway behind it: the first listen
   // attempt must hit EADDRINUSE and enter the same-port retry loop.
   const blocker = net.createServer(() => {})
   await new Promise((resolve, reject) => { blocker.on('error', reject); blocker.listen(0, '127.0.0.1', resolve) })
-  t.after(() => new Promise((resolve) => blocker.close(() => resolve())))
+  cleanup.add(() => new Promise((resolve) => blocker.close(() => resolve())))
   const PORT = blocker.address().port
   const gw = startGateway(PORT, TARGET_PORT)
-  t.after(() => stopAll(null, gw.child))
+  cleanup.add(() => stopAll(null, gw.child))
   try {
     // Free the port only after the retry is OBSERVED: this line is the
     // gateway's own announcement that it is inside the retry loop (one line

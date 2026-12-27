@@ -1,12 +1,11 @@
 import { connect as netConnect } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
-import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { pluginBridgeError, responseJson } from './http.js'
 import { adapterPathMatches, adapterTailShapeViolation, locateAdapterIds, type NormalizedAdapterRoute } from './plugin-adapter-core.js'
-import { routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from './plugin-bridge.js'
-import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
+import { matchPluginIdentity, pluginCompatFields, routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from './plugin-bridge.js'
+import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration, PluginIdentityDescriptor } from './plugin-bridge.js'
 import type { PluginLoopback } from './plugin-loopback.js'
 import { isPlainObject as isRecord } from './plain-object.js'
 import { ChunkedByteQueue } from './chunked-byte-queue.js'
@@ -52,14 +51,29 @@ function asAdapterRoute(route: NormalizedBridgeRoute): NormalizedAdapterRoute {
 
 export async function validatePluginCall(
   bridge: { registry: BridgeRegistry; getConsent: (device?: string) => Record<string, boolean> },
-  coords: { pluginName: string; pluginVersion: string; pluginDigest: string; routePath: string; rawQuery: string },
+  coords: {
+    pluginName: string
+    pluginVersion: string
+    pluginDigest: string
+    adapterCompat?: boolean
+    routeTableDigest?: string
+    surfaceDigest?: string
+    backendDigest?: string
+    routePath: string
+    rawQuery: string
+  },
   isAccessible: (sessionId: string) => boolean,
   readJsonBody?: PluginCallBodyReader,
   device?: string,
 ): Promise<PluginCallValidation> {
   const declaration = bridge.registry.get(coords.pluginName)
   if (declaration === undefined) return { ok: false, status: 404, code: 'plugin-unknown' }
-  if (declaration.version !== coords.pluginVersion || declaration.digest !== coords.pluginDigest) {
+  const clientIdentity: PluginIdentityDescriptor = {
+    version: coords.pluginVersion,
+    digest: coords.pluginDigest,
+    ...pluginCompatFields(coords),
+  }
+  if (!matchPluginIdentity(declaration, clientIdentity).ok) {
     return { ok: false, status: 409, code: 'plugin-mismatch' }
   }
   const route = declaration.routes.find((candidate) => adapterPathMatches(asAdapterRoute(candidate), coords.routePath))
@@ -171,36 +185,7 @@ export function parseRfc6455FramesFromQueue(queue: ChunkedByteQueue): { frames: 
   })
 }
 
-/** Encode one RFC 6455 frame. `mask: true` produces the CLIENT side's
- * masked form (4 fresh random bytes, payload XORed) — the bytes the sub-
- * client forwards must look like the browser's own. `false` is the server
- * side's plain form (frames toward the browser). `fin` (default true) is
- * the frame's FIN bit — a fragmented frame keeps its fragmentation shape
- * when the gate re-frames it. */
-export function encodeRfc6455Frame(opcode: number, payload: Buffer, mask: boolean, fin = true): Buffer {
-  const firstByte = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
-  const maskBit = mask ? 0x80 : 0
-  const length = payload.length
-  let head: Buffer
-  if (length < 126) {
-    head = Buffer.from([firstByte, maskBit | length])
-  } else if (length < 65536) {
-    head = Buffer.alloc(4)
-    head[0] = firstByte
-    head[1] = maskBit | 126
-    head.writeUInt16BE(length, 2)
-  } else {
-    head = Buffer.alloc(10)
-    head[0] = firstByte
-    head[1] = maskBit | 127
-    head.writeBigUInt64BE(BigInt(length), 2)
-  }
-  if (!mask) return Buffer.concat([head, payload])
-  const maskKey = randomBytes(4)
-  const masked = Buffer.from(payload)
-  for (let i = 0; i < masked.length; i += 1) masked[i] ^= maskKey[i % 4]
-  return Buffer.concat([head, maskKey, masked])
-}
+export { encodeRfc6455Frame } from './rfc6455-frame-parser.js'
 
 function frameShareVerdict(route: NormalizedBridgeRoute, frame: Rfc6455Frame, isAccessible: (sessionId: string) => boolean): { ok: true } | { ok: false; status: number; code: string } {
   if (!frame.fin || frame.opcode === 0x0) return { ok: false, status: 400, code: 'bad-request' }
@@ -380,6 +365,12 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         pluginName: coordOf(req, 'x-zr-plugin') ?? '',
         pluginVersion: coordOf(req, 'x-zr-plugin-version') ?? '',
         pluginDigest: coordOf(req, 'x-zr-plugin-digest') ?? '',
+        ...pluginCompatFields({
+          adapterCompat: coordOf(req, 'x-zr-plugin-adapter-compat') === '1',
+          routeTableDigest: coordOf(req, 'x-zr-plugin-route-digest'),
+          surfaceDigest: coordOf(req, 'x-zr-plugin-surface-digest'),
+          backendDigest: coordOf(req, 'x-zr-plugin-backend-digest'),
+        }),
         routePath: coordOf(req, 'x-zr-path') ?? '',
         rawQuery: coordOf(req, 'x-zr-query') ?? '',
       }

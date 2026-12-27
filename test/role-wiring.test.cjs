@@ -373,7 +373,47 @@ test('T16: client routes register on the client role (the host mounts the prefix
     const status = await request(port, { method: 'GET', path: `${CLIENT_PREFIX}/remote-status` })
     assert.equal(status.status, 200)
     const expectedHome = (() => { try { return fs.realpathSync.native(os.homedir()) } catch { return os.homedir() } })()
-    assert.deepEqual(JSON.parse(status.body), { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, hostHome: expectedHome, hostPlatform: process.platform })
+    const { DEFAULT_COMPAT_POLICY } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'compat-policy.js')).href)
+    const statusBody = JSON.parse(status.body)
+    assert.equal(typeof statusBody.localDshVersion, 'string')
+    assert.notEqual(statusBody.localDshVersion, '')
+    assert.deepEqual(statusBody, {
+      state: 'unpaired',
+      versionMismatch: false,
+      serverName: '',
+      closed: {},
+      bridgedPlugins: [],
+      workspaceManage: true,
+      hostHome: expectedHome,
+      hostPlatform: process.platform,
+      localDshVersion: statusBody.localDshVersion,
+      localPlugins: [],
+      compatPolicy: DEFAULT_COMPAT_POLICY,
+    })
+
+    const clientConfigRoute = hostRoutes.find((r) => r.path === index.CLIENT_CONFIG_ROUTE)
+    assert.ok(clientConfigRoute, 'client-config route is registered on host')
+    const cfgServer = http.createServer((req, res) => { void clientConfigRoute.handler(req, res) })
+    await new Promise((resolve) => cfgServer.listen(0, '127.0.0.1', resolve))
+    const cfgPort = cfgServer.address().port
+    const prevDshMin = process.env.ZR_COMPAT_DSH_MIN
+    const prevTrigger = process.env.ZR_COMPAT_NEXT_TRIGGER
+    try {
+      process.env.ZR_COMPAT_DSH_MIN = '0.3.0'
+      process.env.ZR_COMPAT_NEXT_TRIGGER = '0.6.0-rc'
+      const cfgRes = await request(cfgPort, { method: 'GET', path: index.CLIENT_CONFIG_ROUTE })
+      assert.equal(cfgRes.status, 200)
+      const cfgBody = JSON.parse(cfgRes.body)
+      assert.equal(cfgBody.compatPolicy.dsh.minSupported, '0.3.0')
+      assert.equal(cfgBody.compatPolicy.dsh.nextMinTrigger, '0.6.0-rc')
+      assert.equal(cfgBody.compatPolicy.betterSidebar.nextMinTrigger, '0.6.0-rc')
+    } finally {
+      if (prevDshMin === undefined) delete process.env.ZR_COMPAT_DSH_MIN
+      else process.env.ZR_COMPAT_DSH_MIN = prevDshMin
+      if (prevTrigger === undefined) delete process.env.ZR_COMPAT_NEXT_TRIGGER
+      else process.env.ZR_COMPAT_NEXT_TRIGGER = prevTrigger
+      await new Promise((resolve) => cfgServer.close(resolve))
+    }
     const claim = await request(port, { method: 'POST', path: `${CLIENT_PREFIX}/claim`, headers: { origin: `http://127.0.0.1:${port}`, 'content-type': 'application/json' }, body: { serverUrl: 'http://127.0.0.1:9', code: '123456', name: 'x' } })
     assert.equal(claim.status, 404, 'the pairing claim must not answer on a host')
     const unshare = await request(port, { method: 'POST', path: `${CLIENT_PREFIX}/unshare`, headers: { origin: `http://127.0.0.1:${port}`, 'content-type': 'application/json' }, body: { sessionId: 'zr~abcd1234~s' } })
@@ -634,7 +674,7 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
     // T33a adds the fresh-creation feed right behind the activity feed; T17b
     // adds the loader's volatile-update signal (the restart watcher's
     // immediate trigger) with the watcher effect.
-    ['webserver/request', 'session/event', 'agent/created', 'loader/volatile-update'],
+    ['webserver/request', 'session/event', 'agent/created', 'workspace/session-deleted', 'loader/volatile-update'],
     'the host guards browser delegation, subscribes to session feeds and watches volatile updates',
   )
   assert.equal(typeof host.listeners[0].listener, 'function')
@@ -1466,6 +1506,12 @@ test('T17: the client-config route re-reads volatile row fields and the effectiv
     assert.equal(first.turnFoldDesktop, false)
     assert.equal(first.hideInactiveRemoteWorkspaces, true)
     assert.ok(!('keyboardLiftRatio' in first), 'an unset knob is omitted, not zeroed')
+    assert.equal(typeof first.localDshVersion, 'string')
+    assert.notEqual(first.localDshVersion, '')
+    assert.ok(Array.isArray(first.localPlugins), 'client-config exposes localPlugins array')
+
+    const reg = index.getBridgeRegistry()
+    reg.register({ plugin: 'probe-local-plugin', version: '0.33.0', routes: [{ path: '/probe/x', scope: 'session' }] })
 
     // Same process, same route, same row object: only the volatile getters
     // moved. An apply-time snapshot would keep answering the old values.
@@ -1478,6 +1524,11 @@ test('T17: the client-config route re-reads volatile row fields and the effectiv
     assert.equal(second.hideInactiveRemoteWorkspaces, false)
     assert.equal(second.keyboardLiftRatio, 0.9)
     assert.equal(second.role, 'client', 'the role follows the row without a reload')
+    assert.equal(second.localDshVersion, first.localDshVersion)
+    assert.ok(
+      second.localPlugins.some((p) => p.plugin === 'probe-local-plugin' && p.version === '0.33.0' && p.adapted === false),
+      'client-config reflects live localPlugins snapshot',
+    )
   } finally {
     await close(server)
   }
@@ -2419,8 +2470,9 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
     res.writeHead(401)
     res.end('unauthorized')
   })
+  const cleanup = createCleanupStack(t)
   const dshBase = await listen(dshServer)
-  t.after(() => { dshServer.closeAllConnections(); return close(dshServer) })
+  cleanup.add(() => { dshServer.closeAllConnections(); return close(dshServer) })
   const dshPort = Number(new URL(dshBase).port)
 
   const webRoutes = []
@@ -2462,7 +2514,7 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
       }
     },
   }
-  t.after(() => { while (disposers.length > 0) disposers.pop()() })
+  cleanup.add(() => { while (disposers.length > 0) disposers.pop()() })
 
   index.apply(ctx, { role: 'peer', autoShareNewSessions: true, pluginBridgeConsent: { 'entry-url-panel': true } })
   const onCreated = listeners.find((l) => l.event === 'agent/created')?.listener
@@ -2478,7 +2530,7 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
 
   const relaySrv = http.createServer((req, res) => { void relayEntry.handler(req, res) })
   const relayBase = await listen(relaySrv)
-  t.after(() => { relaySrv.closeAllConnections(); return close(relaySrv) })
+  cleanup.add(() => { relaySrv.closeAllConnections(); return close(relaySrv) })
 
   const hsRes = await fetch(`${relayBase}/_dsh/zen-remote/relay/v1/handshake`, {
     method: 'POST',
@@ -2511,4 +2563,52 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
   })
   assert.equal(res.status, 200)
   assert.deepEqual(await res.json(), { ok: true, from: 'loopback-entry-url' })
+})
+
+test('0.4.0-alpha.2 host role: workspace/session-deleted unshares deleted sessions, clears manuallyUnshared, swallows errors, and stays absent on client role', async () => {
+  const index = await import(INDEX_URL)
+  const { ctx, listeners, warns } = makeCtx()
+  const sharesFile = path.join(TEMP_HOME, 'zen-remote-state.json')
+  try { fs.unlinkSync(sharesFile) } catch {}
+
+  index.apply(ctx, { role: 'host', autoShareNewSessions: true })
+  const onCreated = listeners.find((l) => l.event === 'agent/created')?.listener
+  const onEvent = listeners.find((l) => l.event === 'session/event')?.listener
+  const onDeleted = listeners.find((l) => l.event === 'workspace/session-deleted')?.listener
+  assert.equal(typeof onDeleted, 'function', 'host role subscribes workspace/session-deleted')
+
+  const stamp = Date.now()
+  for (const id of ['del-s1', 'del-s2', 'keep-s3']) {
+    onCreated({
+      agent: { id, session: { header: { version: 4, id, createdAt: stamp, isSeeded: false } } },
+      source: 'startup',
+    })
+  }
+  let state = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  assert.ok(state.sessions['del-s1'])
+  assert.ok(state.sessions['del-s2'])
+  assert.ok(state.sessions['keep-s3'])
+
+  onDeleted({ sessionIds: ['del-s1', '', 42, 'del-s2', 'never-shared'] })
+  state = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  assert.equal(state.sessions['del-s1'], undefined)
+  assert.equal(state.sessions['del-s2'], undefined)
+  assert.ok(state.sessions['keep-s3'])
+
+  onEvent(
+    { id: 'del-s1', header: { version: 4, id: 'del-s1', createdAt: stamp, isSeeded: false } },
+    { type: 'turn/start', data: { turn: 1 } },
+  )
+  state = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  assert.ok(state.sessions['del-s1'], 'deleted session id was purged from manuallyUnshared')
+
+  assert.doesNotThrow(() => onDeleted(undefined))
+  assert.doesNotThrow(() => onDeleted({ sessionIds: 'not-an-array' }))
+  const warnsBefore = warns.length
+  assert.doesNotThrow(() => onDeleted({ get sessionIds() { throw new Error('boom') } }))
+  assert.equal(warns.length, warnsBefore + 1)
+
+  const client = makeCtx()
+  index.apply(client.ctx, { role: 'client' })
+  assert.equal(client.listeners.filter((l) => l.event === 'workspace/session-deleted').length, 0)
 })

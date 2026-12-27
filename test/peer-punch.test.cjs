@@ -36,6 +36,10 @@ const {
   probeStunNatType,
   PeerPunchManager,
   collectLanEndpoints,
+  collectLocalIps,
+  capDualStackEndpoints,
+  MAX_LAN_ENDPOINTS,
+  MIN_IPV6_LAN_ENDPOINTS,
   classifyPunchEndpoint,
   DELAYED_COORDINATE_HOLD_GRACE_MS,
 } = require('../lib/peer/punch.js')
@@ -368,6 +372,473 @@ test('classifyPunchEndpoint: LAN subnets + loopback + exact local ips → lan, e
   assert.equal(classifyPunchEndpoint('[fd00:9999::9]:1234', ['fd00:1234::1']), 'p2p', 'different /64 ULA is p2p')
   assert.equal(classifyPunchEndpoint('[2409:8a1e::1]:1234', ['fd00:1234::1']), 'p2p', 'global unicast IPv6 is p2p')
   assert.equal(classifyPunchEndpoint('[2409:8a1e::1]:1234', ['2409:8a1e::1']), 'lan', 'exact local IPv6 match is lan')
+})
+
+test('virtual NIC filter: network-interfaces exports single source shared with direct-bridge and filters virtual NICs while preserving overlay VPNs', () => {
+  const { isExcludedVirtualInterface } = require('../lib/network-interfaces.js')
+  const directBridge = require('../lib/hosted-pwa/direct-bridge.js')
+  assert.equal(
+    directBridge.isExcludedVirtualInterface,
+    isExcludedVirtualInterface,
+    'direct-bridge must reuse the exact shared isExcludedVirtualInterface implementation',
+  )
+
+  const excludedNames = [
+    'docker0',
+    'br-1234567890ab',
+    'br-abc123',
+    'veth0a1b2c3',
+    'cni0',
+    'flannel.1',
+    'virbr0',
+    'cali987654',
+    'awdl0',
+    'llw0',
+    'anpi0',
+    'vEthernet (Default Switch)',
+    'vEthernet (WSL)',
+    'vEthernet (WSL (Hyper-V firewall))',
+    'vEthernet (WSLCore)',
+    'vEthernet (DockerNAT)',
+    'vEthernet (Internal)',
+    'vEthernet (Private Switch)',
+    'WSL',
+    'Loopback Pseudo-Interface 1',
+  ]
+  for (const name of excludedNames) {
+    assert.equal(isExcludedVirtualInterface(name), true, `expected virtual NIC excluded: ${name}`)
+  }
+
+  const allowedNames = [
+    'en0',
+    'eth0',
+    'wlan0',
+    'br0',
+    'br-lan',
+    'br-wan',
+    'br-eth0',
+    'vEthernet (External)',
+    'vEthernet (External Switch)',
+    'vEthernet (Ethernet)',
+    'tailscale0',
+    'utun3',
+    'wg0',
+    'zt0',
+    'zt123456',
+  ]
+  for (const name of allowedNames) {
+    assert.equal(isExcludedVirtualInterface(name), false, `expected physical/LAN-bridge/VPN NIC allowed: ${name}`)
+  }
+})
+
+test('collectLanEndpoints & collectLocalIps preserve br-lan and vEthernet (External) while still filtering container/virtual switches', () => {
+  const brLanOnly = {
+    'br-lan': [{ address: '192.168.50.10', family: 'IPv4', internal: false }],
+  }
+  assert.deepEqual(collectLanEndpoints(brLanOnly, 40000), ['192.168.50.10:40000'])
+  const brLanIps = collectLocalIps(brLanOnly)
+  assert.deepEqual(brLanIps, ['192.168.50.10'])
+  assert.equal(classifyPunchEndpoint('192.168.50.99:40000', brLanIps), 'lan')
+
+  const vEthernetExternalOnly = {
+    'vEthernet (External)': [{ address: '192.168.60.10', family: 'IPv4', internal: false }],
+  }
+  assert.deepEqual(collectLanEndpoints(vEthernetExternalOnly, 40000), ['192.168.60.10:40000'])
+  const vEthIps = collectLocalIps(vEthernetExternalOnly)
+  assert.deepEqual(vEthIps, ['192.168.60.10'])
+  assert.equal(classifyPunchEndpoint('192.168.60.99:40000', vEthIps), 'lan')
+
+  const virtualOnly = {
+    'br-1234567890ab': [{ address: '172.18.0.1', family: 'IPv4', internal: false }],
+    'vEthernet (Default Switch)': [{ address: '172.24.0.1', family: 'IPv4', internal: false }],
+    'vEthernet (WSL)': [{ address: '172.25.0.1', family: 'IPv4', internal: false }],
+    'vEthernet (WSL (Hyper-V firewall))': [{ address: '172.26.0.1', family: 'IPv4', internal: false }],
+    'vEthernet (DockerNAT)': [{ address: '10.0.75.1', family: 'IPv4', internal: false }],
+  }
+  assert.deepEqual(collectLanEndpoints(virtualOnly, 40000), [])
+  assert.deepEqual(collectLocalIps(virtualOnly), [])
+})
+
+test('collectLanEndpoints excludes >16 virtual NICs and preserves physical IPv4, overlay VPNs, and routable IPv6', () => {
+  const interfaces = {
+    lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+    docker0: [{ address: '172.17.0.1', family: 'IPv4', internal: false }],
+    'br-abc123': [{ address: '172.18.0.1', family: 'IPv4', internal: false }],
+    cni0: [{ address: '10.88.0.1', family: 'IPv4', internal: false }],
+    'flannel.1': [{ address: '10.244.0.1', family: 'IPv4', internal: false }],
+    virbr0: [{ address: '192.168.122.1', family: 'IPv4', internal: false }],
+    cali001: [{ address: '10.244.1.1', family: 'IPv4', internal: false }],
+    awdl0: [
+      { address: '172.20.1.1', family: 'IPv4', internal: false },
+      { address: 'fd00:awdl::1'.replace('awdl', '1111'), family: 'IPv6', internal: false },
+    ],
+    llw0: [{ address: '172.20.2.1', family: 'IPv4', internal: false }],
+    anpi0: [{ address: '172.20.3.1', family: 'IPv4', internal: false }],
+    'vEthernet (WSL)': [{ address: '172.25.0.1', family: 'IPv4', internal: false }],
+    WSL: [{ address: '172.26.0.1', family: 'IPv4', internal: false }],
+    'Loopback Pseudo-Interface 1': [{ address: '192.168.99.1', family: 'IPv4', internal: false }],
+  }
+  for (let i = 0; i < 10; i += 1) {
+    interfaces[`veth${i}abcd`] = [{ address: `172.30.${i}.1`, family: 'IPv4', internal: false }]
+  }
+  // Real physical NIC + overlay VPNs placed AFTER >20 virtual interfaces
+  interfaces.en0 = [
+    { address: '192.168.1.10', family: 'IPv4', internal: false },
+    { address: '2409:8a1e::10', family: 'IPv6', internal: false },
+    { address: 'fd12:3456:789a::10', family: 'IPv6', internal: false },
+  ]
+  interfaces.tailscale0 = [{ address: '100.64.10.2', family: 'IPv4', internal: false }]
+  interfaces.utun3 = [{ address: '100.64.10.3', family: 'IPv4', internal: false }]
+  interfaces.wg0 = [{ address: '10.200.0.2', family: 'IPv4', internal: false }]
+  interfaces.zt0 = [{ address: '10.147.17.5', family: 'IPv4', internal: false }]
+
+  const endpoints = collectLanEndpoints(interfaces, 40000, 40006)
+  assert.ok(endpoints.length <= MAX_LAN_ENDPOINTS, `capped to ${MAX_LAN_ENDPOINTS}`)
+  assert.deepEqual(endpoints, [
+    '192.168.1.10:40000',
+    '100.64.10.2:40000',
+    '100.64.10.3:40000',
+    '10.200.0.2:40000',
+    '10.147.17.5:40000',
+    '[2409:8a1e::10]:40006',
+    '[fd12:3456:789a::10]:40006',
+  ])
+
+  const localIps = collectLocalIps(interfaces)
+  assert.deepEqual(localIps, [
+    '192.168.1.10',
+    '2409:8a1e::10',
+    'fd12:3456:789a::10',
+    '100.64.10.2',
+    '100.64.10.3',
+    '10.200.0.2',
+    '10.147.17.5',
+  ])
+  assert.equal(
+    classifyPunchEndpoint('172.17.0.55:40000', localIps),
+    'p2p',
+    'excluded docker0 subnet must not classify as lan',
+  )
+  assert.equal(
+    classifyPunchEndpoint('192.168.122.99:40000', localIps),
+    'p2p',
+    'excluded virbr0 subnet must not classify as lan',
+  )
+  assert.equal(
+    classifyPunchEndpoint('192.168.1.55:40000', localIps),
+    'lan',
+    'real physical en0 subnet still classifies as lan',
+  )
+})
+
+test('collectLanEndpoints & capDualStackEndpoints reserve dual-stack IPv6 quota under the 16-endpoint cap', () => {
+  const interfaces = {}
+  for (let i = 1; i <= 18; i += 1) {
+    interfaces[`eth${i}`] = [{ address: `192.168.${i}.10`, family: 'IPv4', internal: false }]
+  }
+  interfaces.en0 = [
+    { address: '2409:8a1e::1', family: 'IPv6', internal: false },
+    { address: '2409:8a1e::2', family: 'IPv6', internal: false },
+    { address: 'fd00:1234::1', family: 'IPv6', internal: false },
+    { address: 'fd00:1234::2', family: 'IPv6', internal: false },
+    { address: '2001:db8::99', family: 'IPv6', internal: false },
+  ]
+
+  const endpoints = collectLanEndpoints(interfaces, 40000, 40006)
+  assert.equal(endpoints.length, MAX_LAN_ENDPOINTS)
+  const v6 = endpoints.filter((ep) => ep.startsWith('['))
+  const v4 = endpoints.filter((ep) => !ep.startsWith('['))
+  assert.equal(v6.length, MIN_IPV6_LAN_ENDPOINTS, 'reserves MIN_IPV6_LAN_ENDPOINTS slots for IPv6')
+  assert.equal(v4.length, MAX_LAN_ENDPOINTS - MIN_IPV6_LAN_ENDPOINTS)
+  assert.deepEqual(v6, [
+    '[2409:8a1e::1]:40006',
+    '[2409:8a1e::2]:40006',
+    '[fd00:1234::1]:40006',
+    '[fd00:1234::2]:40006',
+  ])
+
+  // When fewer IPv6 than quota exist, IPv4 fills remaining slots up to 16.
+  const twoV6 = capDualStackEndpoints([
+    ...Array.from({ length: 18 }, (_, idx) => `10.0.${idx}.1:40000`),
+    '[2409:8a1e::1]:40006',
+    '[fd00:1234::1]:40006',
+  ])
+  assert.equal(twoV6.length, MAX_LAN_ENDPOINTS)
+  assert.equal(twoV6.filter((ep) => ep.startsWith('[')).length, 2)
+  assert.equal(twoV6.filter((ep) => !ep.startsWith('[')).length, 14)
+
+  // When fewer IPv4 exist, IPv6 can expand beyond the minimum quota up to 16.
+  const twoV4 = capDualStackEndpoints([
+    '192.168.1.10:40000',
+    '192.168.2.10:40000',
+    ...Array.from({ length: 18 }, (_, idx) => `[2409:8a1e::${idx + 1}]:40006`),
+  ])
+  assert.equal(twoV4.length, MAX_LAN_ENDPOINTS)
+  assert.equal(twoV4.filter((ep) => !ep.startsWith('[')).length, 2)
+  assert.equal(twoV4.filter((ep) => ep.startsWith('[')).length, 14)
+})
+
+test('PeerPunchManager.classifyEndpoint ignores excluded virtual NIC subnets', async (t) => {
+  const sock = dgram.createSocket('udp4')
+  await new Promise((resolve) => sock.bind(0, '127.0.0.1', resolve))
+  const id = generatePeerIdentity()
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: id,
+    socket: sock,
+    enableIpv6: false,
+    clock: manualClock(),
+    interfaces: () => ({
+      docker0: [{ address: '172.17.0.1', family: 'IPv4', internal: false }],
+      'vEthernet (Default Switch)': [{ address: '172.24.0.1', family: 'IPv4', internal: false }],
+      en0: [{ address: '192.168.10.2', family: 'IPv4', internal: false }],
+    }),
+  })
+  t.after(async () => {
+    await mgr.close()
+    try { sock.close() } catch {}
+  })
+
+  assert.equal(mgr.classifyEndpoint('172.17.0.42:40000'), 'p2p', 'docker0 /24 must not classify as lan')
+  assert.equal(mgr.classifyEndpoint('172.24.0.42:40000'), 'p2p', 'vEthernet /24 must not classify as lan')
+  assert.equal(mgr.classifyEndpoint('192.168.10.42:40000'), 'lan', 'en0 /24 classifies as lan')
+})
+
+test('PeerPunchManager IPv4-only (socket6: null) does not evict IPv4 LAN/reflexive targets for unsendable IPv6 and enforces 16-candidate cap', async (t) => {
+  const createMockSocket = (family, port) => {
+    const sock = new EventEmitter()
+    sock.sent = []
+    sock.closed = false
+    sock.address = () => ({ address: family === 6 ? '::' : '0.0.0.0', port, family: family === 6 ? 'IPv6' : 'IPv4' })
+    sock.send = (_buf, remotePort, host) => {
+      sock.sent.push(family === 6 ? `[${host}]:${remotePort}` : `${host}:${remotePort}`)
+    }
+    sock.close = () => { sock.closed = true }
+    sock.unref = () => sock
+    return sock
+  }
+
+  const sock4 = createMockSocket(4, 41000)
+  const localId = generatePeerIdentity()
+  const peerId1 = generatePeerIdentity()
+  const peerId2 = generatePeerIdentity()
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: localId,
+    socket: sock4,
+    socket6: null,
+    clock: manualClock(),
+    interfaces: () => ({}),
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+
+  // 12 IPv4 LAN + 4 IPv6 LAN + 1 distinct IPv4 reflexive -> round 0 must send all 13 IPv4 HELLOs
+  const lan12V4 = Array.from({ length: 12 }, (_, idx) => `10.1.0.${idx + 1}:40000`)
+  const lan4V6 = Array.from({ length: 4 }, (_, idx) => `[2409:8a1e::${idx + 1}]:40006`)
+  const reflexiveV4 = '203.0.113.10:45000'
+  mgr.beginPunch({
+    peerNodeId: peerId1.nodeId,
+    peerPublicKeyHex: peerId1.publicKeyHex,
+    lanEndpoints: [...lan12V4, ...lan4V6],
+    reflexiveEndpoint: reflexiveV4,
+  })
+  assert.deepEqual(
+    sock4.sent,
+    [...lan12V4, reflexiveV4],
+    'IPv4-only manager must send all 12 IPv4 LAN + 1 IPv4 reflexive HELLOs on round 0 without dropping the 12th IPv4 LAN',
+  )
+
+  // Exceeding 16 candidates on IPv4-only: 16 IPv4 LAN + 4 IPv6 LAN + 1 distinct IPv4 reflexive -> strictly capped at 16 IPv4 (15 LAN + reflexive)
+  sock4.sent.length = 0
+  const lan16V4 = Array.from({ length: 16 }, (_, idx) => `10.2.0.${idx + 1}:40000`)
+  const reflexiveV4Two = '203.0.113.20:45000'
+  mgr.beginPunch({
+    peerNodeId: peerId2.nodeId,
+    peerPublicKeyHex: peerId2.publicKeyHex,
+    lanEndpoints: [...lan16V4, ...lan4V6],
+    reflexiveEndpoint: reflexiveV4Two,
+  })
+  assert.equal(sock4.sent.length, MAX_LAN_ENDPOINTS, 'IPv4-only round 0 must respect 16-candidate cap')
+  assert.deepEqual(
+    sock4.sent,
+    [...lan16V4.slice(0, 15), reflexiveV4Two],
+    'IPv4-only manager must fill all 16 slots with 15 IPv4 LAN + reserved IPv4 reflexive',
+  )
+})
+
+test('PeerPunchManager dual-stack sends IPv4 + reserved IPv6 HELLO targets within 16-candidate cap and preserves active/reflexive', async (t) => {
+  const createMockSocket = (family, port) => {
+    const sock = new EventEmitter()
+    sock.sent = []
+    sock.closed = false
+    sock.address = () => ({ address: family === 6 ? '::' : '0.0.0.0', port, family: family === 6 ? 'IPv6' : 'IPv4' })
+    sock.send = (_buf, remotePort, host) => {
+      sock.sent.push(family === 6 ? `[${host}]:${remotePort}` : `${host}:${remotePort}`)
+    }
+    sock.close = () => { sock.closed = true }
+    sock.unref = () => sock
+    return sock
+  }
+
+  const sock4 = createMockSocket(4, 42000)
+  const sock6 = createMockSocket(6, 42006)
+  const localId = generatePeerIdentity()
+  const peerId = generatePeerIdentity()
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: localId,
+    socket: sock4,
+    socket6: sock6,
+    clock: manualClock(),
+    interfaces: () => ({}),
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+
+  // 12 IPv4 LAN + 4 IPv6 LAN + 1 distinct IPv4 reflexive -> 16 total (11 IPv4 LAN + 1 IPv4 reflexive + 4 IPv6 LAN)
+  const lan12V4 = Array.from({ length: 12 }, (_, idx) => `10.3.0.${idx + 1}:40000`)
+  const lan4V6 = Array.from({ length: 4 }, (_, idx) => `[2409:8a1e::${idx + 1}]:40006`)
+  const reflexiveV4 = '203.0.113.30:45000'
+  mgr.beginPunch({
+    peerNodeId: peerId.nodeId,
+    peerPublicKeyHex: peerId.publicKeyHex,
+    lanEndpoints: [...lan12V4, ...lan4V6],
+    reflexiveEndpoint: reflexiveV4,
+  })
+  assert.equal(sock4.sent.length + sock6.sent.length, MAX_LAN_ENDPOINTS, 'dual-stack total round 0 targets capped at 16')
+  assert.deepEqual(
+    sock4.sent,
+    [...lan12V4.slice(0, 11), reflexiveV4],
+    'dual-stack round 0 preserves reflexive IPv4 and 11 IPv4 LAN targets',
+  )
+  assert.deepEqual(
+    sock6.sent,
+    lan4V6,
+    'dual-stack round 0 reserves all 4 IPv6 targets',
+  )
+})
+
+test('PeerPunchManager preserves dual-stack IPv6 candidate quota during temporary owned socket6 recovery', async (t) => {
+  const clock = manualClock()
+  const recovered = []
+  const ipv6Sockets = []
+  const bindPlan = ['ok', 'async-error', 'ok']
+  let nextPort6 = 43001
+
+  class ScriptedUdp6Socket extends EventEmitter {
+    constructor(port) {
+      super()
+      this.assignedPort = port
+      this.port = 0
+      this.bound = false
+      this.closed = false
+      this.sent = []
+    }
+    unref() { return this }
+    address() {
+      if (!this.bound || this.closed) {
+        throw Object.assign(new Error('not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      return { address: '::', port: this.port, family: 'IPv6' }
+    }
+    bind() {
+      const outcome = bindPlan.shift() ?? 'ok'
+      process.nextTick(() => {
+        if (this.closed) return
+        if (outcome === 'async-error') {
+          this.emit('error', Object.assign(new Error('v6 bind failed'), { code: 'EADDRNOTAVAIL' }))
+          return
+        }
+        this.bound = true
+        this.port = this.assignedPort
+        this.emit('listening')
+      })
+    }
+    send(_buf, port, host) {
+      this.sent.push(`[${host}]:${port}`)
+    }
+    close() {
+      this.closed = true
+      this.bound = false
+    }
+  }
+
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    if (opts && typeof opts === 'object' && opts.type === 'udp6') {
+      const sock = new ScriptedUdp6Socket(nextPort6++)
+      ipv6Sockets.push(sock)
+      return sock
+    }
+    return origCreateSocket(opts)
+  })
+
+  const sock4 = new EventEmitter()
+  sock4.sent = []
+  sock4.address = () => ({ address: '0.0.0.0', port: 43000, family: 'IPv4' })
+  sock4.send = (_buf, port, host) => { sock4.sent.push(`${host}:${port}`) }
+  sock4.close = () => {}
+  sock4.unref = () => sock4
+
+  const localId = generatePeerIdentity()
+  const peerId = generatePeerIdentity()
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: localId,
+    socket: sock4,
+    enableIpv6: true,
+    clock,
+    interfaces: () => ({}),
+    onSocketRecovered: (family) => recovered.push(family),
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+
+  assert.equal(ipv6Sockets.length, 1)
+  // Trigger transient IPv6 socket recovery (replacement #1 fails bind -> recoveringSocket6 stays true, socket6 === null)
+  ipv6Sockets[0].emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
+  await tick()
+  assert.equal(ipv6Sockets.length, 2)
+  assert.equal(recovered.length, 0)
+
+  // Start punching while socket6 is temporarily null & recovering: IPv6 quota must still be reserved
+  const lan14V4 = Array.from({ length: 14 }, (_, idx) => `10.4.0.${idx + 1}:40000`)
+  const lan4V6 = Array.from({ length: 4 }, (_, idx) => `[2409:8a1e::${idx + 1}]:40006`)
+  const reflexiveV4 = '203.0.113.40:45000'
+  mgr.beginPunch({
+    peerNodeId: peerId.nodeId,
+    peerPublicKeyHex: peerId.publicKeyHex,
+    lanEndpoints: [...lan14V4, ...lan4V6],
+    reflexiveEndpoint: reflexiveV4,
+  })
+  assert.deepEqual(
+    sock4.sent,
+    [...lan14V4.slice(0, 11), reflexiveV4],
+    'while socket6 is recovering, IPv4-only candidates still leave 4 slots reserved for IPv6',
+  )
+
+  // Advance clock so socket6 retry fires, then clear sock4.sent before nextTick bind completes so we measure only the reprobe round
+  clock.advance(500)
+  sock4.sent.length = 0
+  await tick()
+  assert.deepEqual(recovered, [6], 'owned socket6 recovered')
+  const recovered6 = ipv6Sockets[2]
+  assert.deepEqual(
+    recovered6.sent,
+    lan4V6,
+    'after socket6 recovers, reprobe sends HELLOs to all 4 reserved IPv6 targets',
+  )
+  assert.deepEqual(
+    sock4.sent,
+    [...lan14V4.slice(0, 11), reflexiveV4],
+    'after socket6 recovers, reprobe also preserves the 11 IPv4 LAN + 1 IPv4 reflexive targets',
+  )
+  assert.equal(
+    sock4.sent.length + recovered6.sent.length,
+    MAX_LAN_ENDPOINTS,
+    'recovered reprobe respects 16-candidate cap across IPv4 + IPv6',
+  )
 })
 
 test('PeerPunchManager dual-stack IPv6 direct handshake and encrypted delivery', async (t) => {

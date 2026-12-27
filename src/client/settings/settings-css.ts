@@ -34,6 +34,60 @@ export const SETTINGS_CSS = `
   color: var(--dsw-alias-label-secondary);
   margin: 0;
 }
+[data-zen-remote="settings"] .zr-settings-compat {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 36%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+  padding: 12px 14px;
+}
+[data-zen-remote="settings"] .zr-settings-compat[data-severity="hard"] {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 40%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 9%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
+}
+[data-zen-remote="settings"] .zr-settings-compat-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+[data-zen-remote="settings"] .zr-settings-compat-dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+}
+[data-zen-remote="settings"] .zr-settings-compat[data-severity="hard"] .zr-settings-compat-dot {
+  background: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+}
+[data-zen-remote="settings"] .zr-settings-compat-title {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+}
+[data-zen-remote="settings"] .zr-settings-compat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 13px;
+}
+[data-zen-remote="settings"] .zr-settings-compat-item-title {
+  margin: 0;
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+}
+[data-zen-remote="settings"] .zr-settings-compat-item-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+}
 [data-zen-remote="settings"] .zr-settings-card {
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 12px;

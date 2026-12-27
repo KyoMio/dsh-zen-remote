@@ -37,10 +37,12 @@ import type {} from '@deepseek-ai/dsh-session'
 declare module '@deepseek-ai/cordis' {
   interface Events {
     'loader/volatile-update'(paths: string[][]): void
+    'workspace/session-deleted'(req: { readonly sessionIds?: readonly string[] } | undefined): void
   }
 }
 import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
 import type { VapidSubjectStatus } from './config.js'
+import { resolveCompatPolicy } from './compat-policy.js'
 import { safeNetworkInterfaces } from './network-interfaces.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
@@ -83,6 +85,7 @@ import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebSe
 import {
   normalizeAdapter,
   adapterOwnsRegistryEntry,
+  validateBackendFiles,
   validateSurfaceExtractor,
   collectViaGatewayRefusals,
   collectRefusalTelemetry,
@@ -92,7 +95,7 @@ import { ADAPTERS } from './adapters/index.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
 import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
-import { createBridgeRegistry, compareBridges } from './plugin-bridge.js'
+import { createBridgeRegistry, compareBridges, pluginCompatFields } from './plugin-bridge.js'
 import { createWizardHandler, WIZARD_ROUTE_PREFIX } from './wizard/routes.js'
 import type { WizardHandlerOptions } from './wizard/routes.js'
 import { createCaddyManager } from './wizard/caddy-process.js'
@@ -796,13 +799,18 @@ export function resolveAdapterSurfaceDigest(
     versions: readonly string[]
     routes: readonly { requiresSurface?: unknown }[]
     surfaceExtractor?: unknown
+    backendFiles?: unknown
   },
   installedVersion: string,
   found: { dir?: unknown } | undefined,
   warn: (text: string) => void,
 ): string | undefined {
   const unlisted = !adapter.versions.includes(installedVersion)
-  const needsSurface = unlisted || adapter.routes.some((route) => route.requiresSurface !== undefined)
+  const hasBackendFiles = Array.isArray(adapter.backendFiles) && adapter.backendFiles.length > 0
+  const needsSurface =
+    unlisted
+    || adapter.routes.some((route) => route.requiresSurface !== undefined)
+    || (hasBackendFiles && adapter.surfaceExtractor !== undefined)
   if (!needsSurface) return undefined
   const extractor = validateSurfaceExtractor(adapter.surfaceExtractor)
   if (extractor === undefined) {
@@ -852,6 +860,59 @@ export function resolveAdapterSurfaceDigest(
     return undefined
   }
   return digest
+}
+
+export function resolveAdapterBackendDigest(
+  adapter: {
+    plugin: string
+    backendFiles?: unknown
+  },
+  found: { dir?: unknown } | undefined,
+  warn: (text: string) => void,
+): string | undefined {
+  if (adapter.backendFiles === undefined) return undefined
+  let files: readonly string[] | undefined
+  try {
+    files = validateBackendFiles(adapter.backendFiles)
+  } catch (error) {
+    warn(`${adapter.plugin}: invalid backendFiles descriptor: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  if (files === undefined || files.length === 0) return undefined
+  const dir = typeof found?.dir === 'string' && found.dir !== '' ? found.dir : undefined
+  if (dir === undefined) {
+    warn(`${adapter.plugin}: packageOf gave no dir; no backend digest to offer`)
+    return undefined
+  }
+  const entries: Array<{ relPath: string; buf: Buffer }> = []
+  const primaryRel = files[0]!
+  const primaryPath = join(dir, primaryRel)
+  try {
+    entries.push({ relPath: primaryRel, buf: readFileSync(primaryPath) })
+  } catch (error) {
+    warn(`${adapter.plugin}: cannot read primary backend file ${primaryPath}: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  for (const relPath of files.slice(1)) {
+    const filePath = join(dir, relPath)
+    try {
+      entries.push({ relPath, buf: readFileSync(filePath) })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') continue
+      warn(`${adapter.plugin}: cannot read backend file ${filePath}: ${error instanceof Error ? error.message : String(error)}`)
+      return undefined
+    }
+  }
+  entries.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+  const hash = createHash('sha256')
+  for (const entry of entries) {
+    hash.update(entry.relPath, 'utf8')
+    hash.update('\0', 'utf8')
+    hash.update(String(entry.buf.byteLength), 'utf8')
+    hash.update('\0', 'utf8')
+    hash.update(entry.buf)
+  }
+  return hash.digest('hex').slice(0, 16)
 }
 
 /**
@@ -1045,7 +1106,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // closed inside normalizeAdapter rather than bridging half a table.
         const unlisted = !adapter.versions.includes(installedVersion)
         const surfaceDigest = resolveAdapterSurfaceDigest(adapter, installedVersion, found, adapterWarn)
-        const normalized = normalizeAdapter(adapter, installedVersion, surfaceDigest === undefined ? undefined : { surfaceDigest })
+        const backendDigest = resolveAdapterBackendDigest(adapter, found, adapterWarn)
+        const normalized = normalizeAdapter(adapter, installedVersion, { surfaceDigest, backendDigest })
         if (registry.get(normalized.plugin) !== undefined) {
           adapterWarn(`${normalized.plugin}: the plugin registers its own bridge declaration; the adapter yields`)
           continue
@@ -1061,6 +1123,18 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         adapterWarn(`${adapter.plugin} refused: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+  }
+  const localPluginsSnapshot = (): Array<{ plugin: string; version: string; adapted: boolean }> => {
+    const adapted = new Set(
+      adapters
+        .filter((adapter) => adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin)))
+        .map((adapter) => adapter.plugin),
+    )
+    return registry.list().map((declaration) => ({
+      plugin: declaration.plugin,
+      version: declaration.version,
+      adapted: adapted.has(declaration.plugin),
+    }))
   }
   // CU-3: the debug-report route's profile fact — read per call through the
   // reflection layer's store lookup (a composition without profileContext
@@ -1605,6 +1679,23 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       })
     } catch (error) {
       logWarn('dsh-zen-remote cannot listen on "agent/created": %s', message(error))
+    }
+    try {
+      ctx.on('workspace/session-deleted', (req) => {
+        try {
+          const ids = req?.sessionIds
+          if (!Array.isArray(ids)) return
+          for (const id of ids) {
+            if (typeof id !== 'string' || id === '') continue
+            store.unshare(id, 'manual')
+            manuallyUnshared.delete(id)
+          }
+        } catch (error) {
+          logWarn('dsh-zen-remote cannot clean deleted sessions: %s', message(error))
+        }
+      })
+    } catch (error) {
+      logWarn('dsh-zen-remote cannot listen on "workspace/session-deleted": %s', message(error))
     }
     // Busy restore (T33a): `busy` is never persisted, so right after a row
     // restart every shared session believes itself idle — including one whose
@@ -2496,6 +2587,43 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           hasWorkspaceManageSupport,
           fsLimiter: remoteFsLimiter,
           checkSessionActivity,
+          resolveWorkspaceLocalRoot: async (sessionId, signal) => {
+            try {
+              const wf = reflectNow()?.get('workspaceFiles') as {
+                scopeOf?: (id: string, sig?: AbortSignal) => Promise<unknown> | unknown
+              } | undefined
+              if (typeof wf?.scopeOf !== 'function') return undefined
+              const scope = await wf.scopeOf(sessionId, signal)
+              if (!isPlainObject(scope)) return undefined
+              if (typeof scope.workspaceRoot === 'string' && scope.workspaceRoot !== '') {
+                return scope.workspaceRoot
+              }
+              if (Array.isArray(scope.roots)) {
+                for (const entry of scope.roots) {
+                  if (
+                    isPlainObject(entry) &&
+                    isPlainObject(entry.host) &&
+                    entry.host.kind === 'local' &&
+                    typeof entry.rootDir === 'string' &&
+                    entry.rootDir !== ''
+                  ) {
+                    return entry.rootDir
+                  }
+                }
+              }
+              return undefined
+            } catch {
+              return undefined
+            }
+          },
+          getArchivedSessionIds: () => {
+            try {
+              const reg = reflectNow()?.get('workspaceRegistry') as { archivedSessionIds?: readonly string[] } | undefined
+              return Array.isArray(reg?.archivedSessionIds) ? [...reg.archivedSessionIds] : undefined
+            } catch {
+              return undefined
+            }
+          },
           serverInfo: {
             serverId: loadServerId(home),
             // serverName is a volatile row setting ({ get() } wrapped) that
@@ -2526,6 +2654,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                   version: declaration.version,
                   digest: declaration.digest,
                   serverScopeConsent: consent[declaration.plugin] === true,
+                  ...pluginCompatFields(declaration),
                 }
               }
               return table
@@ -2655,6 +2784,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             getGatewaySummary: gatewaySummary,
             getProfileName: profileName,
             getPluginVersion: () => pluginVersion,
+            getLocalPlugins: localPluginsSnapshot,
             getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
             lang: resolveActiveLang,
             telemetry: telemetryClient,
@@ -2675,6 +2805,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         getGatewaySummary: gatewaySummary,
         getProfileName: profileName,
         getPluginVersion: () => pluginVersion,
+        getLocalPlugins: localPluginsSnapshot,
         getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
         lang: resolveActiveLang,
         telemetry: telemetryClient,
@@ -3510,6 +3641,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       pairingStateFile: clientStateFile,
       pairingClient: sharedPairingClient,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,
+      getLocalPlugins: localPluginsSnapshot,
       getIntercept: interceptDiagnostics,
       getFetchRouteIntercept: fetchRouteDiagnostics,
       getServiceProbe: uploadServiceProbe(probeCtx),
@@ -3761,6 +3893,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           return
         }
         const resolved = resolveConfig(config, readFileConfig(), process.env)
+        const localDshVersion = resolveDshVersion()
         responseJson(res, 200, {
           role: resolved.values.role,
           hideInactiveRemoteWorkspaces: resolved.values.hideInactiveRemoteWorkspaces,
@@ -3768,6 +3901,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           ...clamped('keyboardLiftRatio', unwrapVolatile(config.keyboardLiftRatio) as number | undefined, 0, 1),
           ...clamped('keyboardLiftMaxPx', unwrapVolatile(config.keyboardLiftMaxPx) as number | undefined, 0, 2000),
           ...clamped('keyboardSafetyPadPx', unwrapVolatile(config.keyboardSafetyPadPx) as number | undefined, 0, 200),
+          ...(localDshVersion !== '' ? { localDshVersion } : {}),
+          localPlugins: localPluginsSnapshot(),
+          compatPolicy: resolveCompatPolicy(process.env),
         })
       },
     }

@@ -53,12 +53,14 @@ import {
 import type { ParsedPeerHandshakeEnvelope, PeerEphemeralKeyPair, PeerIdentityKeyPair, PeerSessionCiphers } from './crypto.js'
 import { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFrame } from './wire.js'
 import type { PeerFrameHeader } from './wire.js'
-import { safeNetworkInterfaces } from '../network-interfaces.js'
+import { isExcludedVirtualInterface, safeNetworkInterfaces } from '../network-interfaces.js'
 import type { NetworkInterfacesDict } from '../network-interfaces.js'
 
 const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
 const HEX64 = /^[0-9a-fA-F]{64}$/
+export const MAX_LAN_ENDPOINTS = 16
+export const MIN_IPV6_LAN_ENDPOINTS = 4
 const MAX_PUNCH_CANDIDATES = 16
 const MAX_PREDICTED_PORTS = 24
 const PREDICTED_FORWARD_STEPS = 20
@@ -290,10 +292,38 @@ function parseEndpoint(endpoint: string): { host: string; port: number; family: 
 }
 
 /**
+ * Cap a dual-stack endpoint list to `limit` while reserving up to `minIpv6`
+ * slots for IPv6 (`[...]:port`) endpoints whenever both families are present,
+ * so multi-IPv4 hosts cannot starve routable IPv6 candidates.
+ */
+export function capDualStackEndpoints(
+  endpoints: readonly string[],
+  limit = MAX_LAN_ENDPOINTS,
+  minIpv6 = MIN_IPV6_LAN_ENDPOINTS,
+): string[] {
+  if (limit <= 0 || endpoints.length === 0) return []
+  if (endpoints.length <= limit) return [...endpoints]
+  const ipv4: string[] = []
+  const ipv6: string[] = []
+  for (const ep of endpoints) {
+    if (ep.startsWith('[')) {
+      ipv6.push(ep)
+    } else {
+      ipv4.push(ep)
+    }
+  }
+  const reservedIpv6 = Math.min(Math.max(0, minIpv6), limit)
+  const ipv6Take = Math.min(ipv6.length, Math.max(reservedIpv6, limit - ipv4.length))
+  const ipv4Take = Math.min(ipv4.length, limit - ipv6Take)
+  return [...ipv4.slice(0, ipv4Take), ...ipv6.slice(0, ipv6Take)]
+}
+
+/**
  * All non-loopback IPv4 (when `port` is bound) plus routable global/ULA IPv6
  * (when `port6` is bound) addresses of `interfaces` as punch candidates
- * (`ip:port` / `[ipv6]:port6`). Link-local 169.254/16, fe80::/10, multicast,
- * and loopback are excluded.
+ * (`ip:port` / `[ipv6]:port6`). Excluded virtual interfaces, link-local
+ * 169.254/16, fe80::/10, multicast, and loopback are excluded; results are
+ * capped to `MAX_LAN_ENDPOINTS` with a reserved dual-stack IPv6 quota.
  */
 export function collectLanEndpoints(
   interfaces: Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>,
@@ -305,7 +335,8 @@ export function collectLanEndpoints(
   const seen = new Set<string>()
   const includeIpv4 = Number.isInteger(port) && port > 0 && port <= 65535
   const includeIpv6 = typeof port6 === 'number' && Number.isInteger(port6) && port6 > 0 && port6 <= 65535
-  for (const list of Object.values(interfaces)) {
+  for (const [name, list] of Object.entries(interfaces)) {
+    if (isExcludedVirtualInterface(name)) continue
     for (const entry of list ?? []) {
       if (entry.internal) continue
       const address = entry.address
@@ -328,7 +359,7 @@ export function collectLanEndpoints(
       }
     }
   }
-  return [...ipv4, ...ipv6]
+  return capDualStackEndpoints([...ipv4, ...ipv6], MAX_LAN_ENDPOINTS, MIN_IPV6_LAN_ENDPOINTS)
 }
 
 /**
@@ -391,7 +422,8 @@ function isReflexiveIpLocal(ip: string, interfacesReader?: () => NetworkInterfac
   if (ip.startsWith('127.')) return true
   const nets = safeNetworkInterfaces(interfacesReader)
   if (nets === null) return false
-  for (const list of Object.values(nets)) {
+  for (const [name, list] of Object.entries(nets)) {
+    if (isExcludedVirtualInterface(name)) continue
     for (const entry of list ?? []) {
       if (isIPv4Family(entry.family) && !entry.internal && entry.address === ip) return true
     }
@@ -820,6 +852,7 @@ function buildCappedCandidates(
   pool: readonly string[],
   reserved: readonly (string | null | undefined)[],
   limit = MAX_PUNCH_CANDIDATES,
+  minIpv6 = MIN_IPV6_LAN_ENDPOINTS,
 ): string[] {
   const validReserved: string[] = []
   const reservedSet = new Set<string>()
@@ -830,24 +863,31 @@ function buildCappedCandidates(
     }
   }
   const maxOther = Math.max(0, limit - validReserved.length)
-  const result: string[] = []
+  const reservedIpv6Count = validReserved.reduce((count, ep) => count + (ep.startsWith('[') ? 1 : 0), 0)
+  const remainingMinIpv6 = Math.max(0, minIpv6 - reservedIpv6Count)
+  const nonReservedPool: string[] = []
   const seen = new Set<string>()
-  let otherCount = 0
   for (const ep of pool) {
     if (typeof ep !== 'string' || parseEndpoint(ep) === null || seen.has(ep)) continue
-    if (reservedSet.has(ep)) {
-      seen.add(ep)
+    seen.add(ep)
+    if (!reservedSet.has(ep)) {
+      nonReservedPool.push(ep)
+    }
+  }
+  const selectedOther = new Set(capDualStackEndpoints(nonReservedPool, maxOther, remainingMinIpv6))
+  const result: string[] = []
+  const emitted = new Set<string>()
+  for (const ep of pool) {
+    if (typeof ep !== 'string' || parseEndpoint(ep) === null || emitted.has(ep)) continue
+    if (reservedSet.has(ep) || selectedOther.has(ep)) {
+      emitted.add(ep)
       result.push(ep)
-    } else if (otherCount < maxOther) {
-      seen.add(ep)
-      result.push(ep)
-      otherCount += 1
     }
   }
   for (const ep of validReserved) {
     if (result.length >= limit) break
-    if (!seen.has(ep)) {
-      seen.add(ep)
+    if (!emitted.has(ep)) {
+      emitted.add(ep)
       result.push(ep)
     }
   }
@@ -860,6 +900,7 @@ function syncSessionCandidates(
   nextReflexive: string | null,
   explicitReflexive: boolean,
   mode: CandidateSyncMode,
+  minIpv6 = MIN_IPV6_LAN_ENDPOINTS,
 ): { candidates: string[]; reflexiveEndpoint: string | null } {
   const activeEndpoint =
     existing.state === 'direct' &&
@@ -892,7 +933,7 @@ function syncSessionCandidates(
     pool.push(effectiveReflexive)
   }
   return {
-    candidates: buildCappedCandidates(pool, [activeEndpoint, effectiveReflexive]),
+    candidates: buildCappedCandidates(pool, [activeEndpoint, effectiveReflexive], MAX_PUNCH_CANDIDATES, minIpv6),
     reflexiveEndpoint: effectiveReflexive,
   }
 }
@@ -1613,11 +1654,12 @@ export class PeerPunchManager {
         }
       }
     }
+    const candidateMinIpv6 = this.candidateMinIpv6Quota()
     const existing = this.sessions.get(nodeId)
     let preservedEndpoint: string | null = null
     if (existing) {
       if (existing.state === 'direct' && existing.peerPublicKeyHex === peer.peerPublicKeyHex && existing.ciphers) {
-        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode, candidateMinIpv6)
         existing.reflexiveEndpoint = synced.reflexiveEndpoint
         existing.candidates = synced.candidates
         existing.predictedTargets = []
@@ -1629,7 +1671,7 @@ export class PeerPunchManager {
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
         if (!this.isWindowLive(existing)) {
           this.onPunchWindowExpired(existing)
-          const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+          const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode, candidateMinIpv6)
           existing.reflexiveEndpoint = synced.reflexiveEndpoint
           existing.candidates = synced.candidates
           const predictionPeer: PunchPeerInfo = explicitReflexive
@@ -1645,7 +1687,7 @@ export class PeerPunchManager {
           return
         }
         const prevCandidates = new Set(existing.candidates)
-        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode, candidateMinIpv6)
         existing.reflexiveEndpoint = synced.reflexiveEndpoint
         existing.candidates = synced.candidates
         const addedCandidates = synced.candidates.filter((ep) => !prevCandidates.has(ep))
@@ -1691,6 +1733,8 @@ export class PeerPunchManager {
     const candidates = buildCappedCandidates(
       basePool,
       [nextReflexive, preservedEndpoint],
+      MAX_PUNCH_CANDIDATES,
+      candidateMinIpv6,
     )
     const predictedTargets = buildPredictedEndpoints(peer, candidates)
     const retryBudget =
@@ -2125,6 +2169,15 @@ export class PeerPunchManager {
       if (parsed.family === 4) return port4 > 0 && parsed.port === port4
       return port6 > 0 && parsed.port === port6
     })
+  }
+
+  private supportsIpv6(): boolean {
+    if (this.closed) return false
+    return this.socket6 !== null || this.recoveringSocket6
+  }
+
+  private candidateMinIpv6Quota(): number {
+    return this.supportsIpv6() ? MIN_IPV6_LAN_ENDPOINTS : 0
   }
 
   private socketForFamily(family: 4 | 6): DgramSocket | null {
@@ -2740,11 +2793,12 @@ function tuneUdpSocketBuffers(socket: DgramSocket): void {
   }
 }
 
-function collectLocalIps(
+export function collectLocalIps(
   interfaces: Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>,
 ): string[] {
   const ips: string[] = []
-  for (const list of Object.values(interfaces)) {
+  for (const [name, list] of Object.entries(interfaces)) {
+    if (isExcludedVirtualInterface(name)) continue
     for (const entry of list ?? []) {
       if ((isIPv4Family(entry.family) || isIPv6Family(entry.family)) && !entry.internal) {
         ips.push(entry.address)

@@ -12,7 +12,6 @@ import { shareCardRemoteView, shareFailText, subscribeWhileOpen } from '../clien
 import type { SharesStore } from '../client-data/shares.ts'
 import { useFocusTrap } from './a11y/useFocusTrap.ts'
 import { workspaceTitleOf } from './compat/store.ts'
-import { agentPresetOf } from './compat/types.ts'
 import type { RenameResult, SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
 import { FormError } from './LiveRegion.tsx'
@@ -510,7 +509,6 @@ export function MobileSessionInfo({
   const cacheHit = usage === undefined ? null : cacheHitPercent(usage)
   const tokensEmpty = usage === undefined || (billedInputTokens(usage) === 0 && usage.outputTokens === 0)
   const cwd = row?.cwd === undefined || row.cwd === '' ? undefined : workspaceTitleOf(row.cwd)
-  const preset = agentPresetOf(row)
   // Known-empty sessions (stats observed, zero turns) disable the share
   // button outright; unknown-stats sessions stay enabled and let the fetch's
   // empty-turns guard speak. Known 口径 gap, accepted for v1: the projection
@@ -658,7 +656,6 @@ export function MobileSessionInfo({
         </div>
 
         <div data-mobile-nav="info-badges">
-          {preset !== undefined && <span data-mobile-nav="info-badge">{preset}</span>}
           {subagentCount > 0 && (
             <span data-mobile-nav="info-badge">{t('infoSubagents', { count: subagentCount })}</span>
           )}
@@ -775,7 +772,6 @@ export function MobileSessionInfo({
           >
             <ShareCard
               title={row?.displayTitle ?? t('sessionInfo')}
-              {...(preset !== undefined ? { subtitle: preset } : {})}
               {...(shareData.createdAt !== undefined ? { createdAt: shareData.createdAt } : {})}
               turns={shareData.turns}
               copy={shareCardCopy}

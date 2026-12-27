@@ -6,6 +6,7 @@ import type { AdminAdmission } from './admin-routes.js'
 import { classifyClaimResponse, classifyProbe, CLAIM_PATH, normalizeServerUrl, RELAY_PING_PATH } from './client-pairing.js'
 import type { ClaimOutcome, ProbeState } from './client-pairing.js'
 import { readFileConfig, resolveConfig, unwrapVolatile } from './config.js'
+import { resolveCompatPolicy } from './compat-policy.js'
 import { assembleDebugReport } from './debug-report.js'
 import type { LogRingEntry } from './log-ring.js'
 import type { FetchRouteInterceptDiagnostics } from './fetch-route-intercept.js'
@@ -174,6 +175,7 @@ export interface ClientHandlerOptions {
   getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined
   getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined
   getPluginBridgeStatus?: () => BridgeStatus[]
+  getLocalPlugins?: () => readonly { plugin: string; version: string; adapted?: boolean }[]
   remoteStatusOnly?: boolean
   onCurrentSession?: (read: CurrentSessionRead, reportedLang?: 'zh' | 'en') => void
   lang?: 'zh' | 'en' | (() => 'zh' | 'en') | undefined
@@ -325,6 +327,18 @@ function handshakeExtras(info: RelayClient['handshakeInfo']): Record<string, unk
     ...(info.capabilities !== undefined ? { capabilities: [...info.capabilities] } : {}),
     ...(info.hostPlatform !== undefined ? { hostPlatform: info.hostPlatform } : {}),
     ...(info.hostHome !== undefined ? { hostHome: info.hostHome } : {}),
+    ...(typeof info.dshVersion === 'string' && info.dshVersion !== '' ? { dshVersion: info.dshVersion } : {}),
+  }
+}
+
+function serializeRemoteBridgeStatus(status: BridgeStatus): Record<string, unknown> {
+  return {
+    plugin: status.plugin,
+    bridged: status.bridged,
+    ...(status.reason !== undefined ? { reason: status.reason } : {}),
+    localVersion: typeof status.localVersion === 'string' ? status.localVersion : '',
+    ...(status.serverVersion !== undefined ? { serverVersion: status.serverVersion } : {}),
+    ...(status.compatibility !== undefined ? { compatibility: status.compatibility } : {}),
   }
 }
 
@@ -617,12 +631,18 @@ function probeStateOfRelayError(error: unknown): ProbeState | 'unpaired' | 'inco
   return 'unexpected'
 }
 
-function deviceStatusBody(state: string, info: { serverName: string, deviceName?: string }, serverUrl: string, deviceNameSyncing: boolean): Record<string, unknown> {
+function deviceStatusBody(
+  state: string,
+  info: { serverName: string; deviceName?: string; dshVersion?: string },
+  serverUrl: string,
+  deviceNameSyncing: boolean,
+): Record<string, unknown> {
   return {
     state,
     serverName: info.serverName,
     serverUrl,
     deviceName: !deviceNameSyncing && typeof info.deviceName === 'string' ? info.deviceName : '',
+    ...(typeof info.dshVersion === 'string' && info.dshVersion !== '' ? { dshVersion: info.dshVersion } : {}),
   }
 }
 
@@ -686,8 +706,25 @@ function diagnosticsDecorator(
           incompatibleCalls: intercept?.incompatibleCalls ?? [],
         }
       : undefined
+  const localDshVersion = resolveDshVersion()
+  const localPlugins = options.getLocalPlugins?.()
+  const compatPolicy = resolveCompatPolicy(process.env)
   return (body: Record<string, unknown>): Record<string, unknown> => {
-    let next: Record<string, unknown> = { ...body, pluginBridge: pluginBridgeOverride ?? options.getPluginBridgeStatus?.() ?? [] }
+    let next: Record<string, unknown> = {
+      ...body,
+      pluginBridge: pluginBridgeOverride ?? options.getPluginBridgeStatus?.() ?? [],
+      ...(localDshVersion !== '' ? { localDshVersion } : {}),
+      ...(localPlugins !== undefined
+        ? {
+            localPlugins: localPlugins.map((entry) => ({
+              plugin: entry.plugin,
+              version: entry.version,
+              ...(entry.adapted !== undefined ? { adapted: entry.adapted } : {}),
+            })),
+          }
+        : {}),
+      compatPolicy,
+    }
     if (intercept !== undefined) next = { ...next, intercept }
     if (fetchRouteIntercept !== undefined) next = { ...next, fetchRouteIntercept }
     if (serviceProbe !== undefined) next = { ...next, serviceProbe }
@@ -698,6 +735,7 @@ function diagnosticsDecorator(
 
 function poolServerStatus(entry: RelayPoolEntryView, options: ClientHandlerOptions): Record<string, unknown> {
   const client = entry.client
+  const dshVersion = client.handshakeInfo?.dshVersion
   const body: Record<string, unknown> = {
     entryId: entry.entryId,
     serverId: entry.serverId,
@@ -706,6 +744,7 @@ function poolServerStatus(entry: RelayPoolEntryView, options: ClientHandlerOptio
     displayName: entry.displayName,
     state: client.state,
     nextRetryAt: client.nextRetryAt ?? null,
+    ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),
     ...(client.lastError !== undefined ? { lastError: client.lastError } : {}),
     ...(client.compat !== undefined
       ? { compat: { identical: client.compat.identical, different: client.compat.different, unavailable: client.compat.unavailable } }
@@ -745,7 +784,11 @@ async function poolStatusBodyOf(options: ClientHandlerOptions): Promise<Record<s
   }
   const body = deviceStatusBody(
     first.client.state,
-    { serverName: first.serverName ?? '', deviceName: first.client.handshakeInfo?.deviceName },
+    {
+      serverName: first.serverName ?? '',
+      deviceName: first.client.handshakeInfo?.deviceName,
+      dshVersion: first.client.handshakeInfo?.dshVersion,
+    },
     first.serverUrl,
     first.client.deviceNameSyncing,
   )
@@ -1567,8 +1610,19 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         }
         const pool = options.pool
         const intercept = options.getIntercept?.()
-        const bridgedOf = (serverId: string | undefined, client: RelayClient): string[] =>
-          (options.getPluginBridgeStatusForServer?.(serverId, client) ?? [])
+        const localDshVersion = resolveDshVersion()
+        const localPluginsRaw = options.getLocalPlugins?.()
+        const localMeta: Record<string, unknown> = {
+          ...(localDshVersion !== '' ? { localDshVersion } : {}),
+          ...(localPluginsRaw !== undefined
+            ? { localPlugins: localPluginsRaw.map((entry) => ({ plugin: entry.plugin, version: entry.version })) }
+            : {}),
+          compatPolicy: resolveCompatPolicy(process.env),
+        }
+        const bridgeStatusesOf = (serverId: string | undefined, client: RelayClient): BridgeStatus[] =>
+          options.getPluginBridgeStatusForServer?.(serverId, client) ?? []
+        const bridgedOf = (statuses: readonly BridgeStatus[]): string[] =>
+          statuses
             .filter((status) => status.bridged)
             .map((status) => status.plugin)
             .sort()
@@ -1580,11 +1634,15 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           const servers: Record<string, Record<string, unknown>> = {}
           for (const entry of entries) {
             if (entry.serverId === undefined) continue
+            const statuses = bridgeStatusesOf(entry.serverId, entry.client)
             servers[entry.serverId] = {
               state: remoteStatusStateOf(entry.client),
               versionMismatch: (entry.client.compat?.different?.length ?? 0) > 0,
               serverName: entry.displayName || entry.serverName || '',
-              bridgedPlugins: bridgedOf(entry.serverId, entry.client),
+              bridgedPlugins: bridgedOf(statuses),
+              ...(options.getPluginBridgeStatusForServer !== undefined
+                ? { pluginBridge: statuses.map(serializeRemoteBridgeStatus) }
+                : {}),
               ...handshakeExtras(entry.client.handshakeInfo),
             }
           }
@@ -1614,39 +1672,48 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                     ? 'unpaired'
                     : 'offline'
                 : remoteStatusStateOf(undefined)
+          const firstStatuses = first !== undefined ? bridgeStatusesOf(first.serverId, first.client) : []
+          const firstDshVersion = first?.client.handshakeInfo?.dshVersion
           const workspaceManage = options.getAllowRemoteWorkspaceManage?.() ?? true
           responseJson(res, 200, {
             state: topState,
             versionMismatch: (first?.client.compat?.different?.length ?? 0) > 0,
             serverName: first?.displayName || first?.serverName || '',
             closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
-            bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
+            bridgedPlugins: bridgedOf(firstStatuses),
+            ...(options.getPluginBridgeStatusForServer !== undefined
+              ? { pluginBridge: firstStatuses.map(serializeRemoteBridgeStatus) }
+              : {}),
+            ...(typeof firstDshVersion === 'string' && firstDshVersion !== '' ? { dshVersion: firstDshVersion } : {}),
             servers,
             workspaceManage,
             ...(workspaceManage ? { hostHome: canonicalHome(), hostPlatform: process.platform } : {}),
             ...(peerEngine !== undefined ? { peerMode: true } : {}),
             ...(peerStatus !== undefined && req.headers['x-zen-remote-via'] !== undefined
               ? { peerOverview: peerOverview(peerStatus) } : {}),
+            ...localMeta,
           })
           return
         }
         const relay = options.getRelayClient?.()
         const extras = handshakeExtras(relay?.handshakeInfo)
+        const singleStatuses = options.getPluginBridgeStatus?.() ?? []
         const workspaceManage = options.getAllowRemoteWorkspaceManage?.() ?? true
         responseJson(res, 200, {
           state: remoteStatusStateOf(relay),
           versionMismatch: (relay?.compat?.different?.length ?? 0) > 0,
           serverName: relay?.handshakeInfo?.serverName ?? '',
           closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
-          bridgedPlugins: (options.getPluginBridgeStatus?.() ?? [])
-            .filter((status) => status.bridged)
-            .map((status) => status.plugin)
-            .sort(),
+          bridgedPlugins: bridgedOf(singleStatuses),
+          ...(options.getPluginBridgeStatus !== undefined
+            ? { pluginBridge: singleStatuses.map(serializeRemoteBridgeStatus) }
+            : {}),
           ...extras,
           workspaceManage,
           ...(workspaceManage && relay === undefined
             ? { hostHome: canonicalHome(), hostPlatform: process.platform }
             : {}),
+          ...localMeta,
         })
         return
       }

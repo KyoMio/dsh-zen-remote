@@ -15,6 +15,7 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const PEER_OAUTH_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'peer-oauth.js')).href
 const I18N_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'i18n.js')).href
@@ -104,14 +105,15 @@ test('CLI resumes an expired persisted session with silent renewal, then signs o
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
-  t.after(async () => {
+  const cleanup = createCleanupStack(t)
+  cleanup.add(async () => {
     server.closeAllConnections?.()
     await new Promise((resolve) => server.close(() => resolve()))
   })
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-cli-'))
   const file = path.join(dir, 'zen-remote-state.json')
-  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }) } catch {} })
+  cleanup.rmTempDir(dir)
   writePairingOAuth(file, {
     gateway: `http://127.0.0.1:${port}`,
     token: oldAccess,
@@ -127,7 +129,7 @@ test('CLI resumes an expired persisted session with silent renewal, then signs o
     save: (record) => writePairingOAuth(file, record),
     clear: () => writePairingOAuth(file, undefined),
   })
-  t.after(() => shared.dispose())
+  cleanup.add(() => shared.dispose())
   const actions = []
   const ipc = {
     async request(_method, route, body) {
