@@ -9,27 +9,25 @@ This file tracks user-visible changes (Compatibility / Added / Improved / Fixed)
 
 #### Compatibility
 
-- **DeepSeek Harness `0.4.0-rc.1` support.** Adapted host relay, cross-node session search, multi-host file downloads, native settings navigation, and the `0.4.0-rc.1` mobile composer layout while keeping DSH `0.3.0` working smoothly.
-- **Rolling support window & runtime override.** Defined the DSH and `dsh-better-sidebar` support window in a single `compat-window.json` manifest (minimum `DSH >= 0.2.1-alpha.2`, next scheduled raise to `DSH >= 0.3.0` and `dsh-better-sidebar >= 0.34.0` at `DSH 0.5.0-rc`) with live `ZR_COMPAT_*` environment variable overrides, and removed legacy pre-0.2.1 compatibility code.
-- **Smoother `dsh-better-sidebar` cross-version bridging.** Compatible patch differences and backend-identical minor versions (such as `0.34.x` with `0.35.x`) now stay bridged with a gentle notice instead of pausing, while protocol-breaking mismatches remain blocked safely.
+- **DeepSeek Harness 0.4.0-rc.1 support.** Works with DeepSeek Harness 0.4.0-rc.1 across remote search, file downloads, settings navigation, and the mobile composer, while keeping 0.3.0 working smoothly.
+- **Smoother sidebar plugin compatibility.** Minor `dsh-better-sidebar` version differences between computers now stay connected with a gentle notice instead of pausing.
 
 #### Added
 
-- **Unified compatibility & upgrade reminders.** Desktop sidebar, remote session banner, mobile/tablet PWA home, and Settings diagnostics now share one reminder style for sunsetting versions, unsupported hosts, and plugin bridge drift. Soft reminders support session dismissal or 7-day snooze and reset automatically on version or policy changes; hard blocks stay visible without locking the chat input.
-- **Faster direct DataChannel transfers.** Direct peer and mobile WebRTC connections now negotiate bidirectional binary framing when both sides support it, falling back automatically for older versions.
-- **Mobile update banner & remote action feedback.** The PWA update banner now appears below the mobile header with a Later dismiss option; remote workspace actions display inline error messages and a Cancel button when editing paths.
+- **Upgrade and compatibility reminders.** Desktop, mobile, and Settings now show clear notices when a host or plugin is outdated or mismatched. Routine reminders can be dismissed or snoozed for 7 days.
+- **Mobile update dismiss and action feedback.** The mobile update banner now sits below the top bar with a Later button, and remote workspace actions show inline error messages and a Cancel button when editing paths.
 
 #### Improved
 
-- **Lower latency and idle overhead.** Reduced copies and CPU usage across direct connections, WebSocket framing, and local gateway page caching; background tabs now pause polling and skip redundant UI updates.
-- **Better mobile dialogs and accessibility.** Prevented iOS input zoom on workspace forms, refined narrow-screen stacked rows and back navigation, and improved keyboard and screen-reader support in the remote directory browser.
-- **Faster self-hosted gateway heartbeats.** Batched relay heartbeat and quota queries in the self-hosted gateway to reduce database load with many active nodes.
+- Direct connections and local page loading are faster, and hidden browser tabs pause background refresh to save CPU and battery.
+- Mobile workspace dialogs and the remote folder browser work more smoothly on small screens, with better keyboard and screen-reader support.
+- Self-hosted gateways handle many online devices more efficiently with lower database load.
 
 #### Fixed
 
-- Fixed direct peer candidate selection on VPN, virtual-adapter, and dual-stack IPv6 networks, and unified ICE/STUN/TURN URL parsing.
-- Fixed the non-standalone iOS push reminder not remembering its 7-day snooze after dismissal.
-- Fixed self-hosted gateway console toasts appearing behind modals, modal form validation and account switching issues, narrow-screen OTP row wrapping and login toolbar overlap, and light-mode tunnel error page colors.
+- Fixed direct connections failing on some VPN or IPv6 networks.
+- Fixed the iOS push reminder not staying dismissed for 7 days.
+- Fixed self-hosted gateway console notices appearing behind dialogs, form and account-switching glitches, narrow-screen sign-in wrapping, and light-mode error page colors.
 
 ---
 
@@ -37,27 +35,25 @@ This file tracks user-visible changes (Compatibility / Added / Improved / Fixed)
 
 #### 兼容
 
-- **支持 DeepSeek Harness `0.4.0-rc.1`。** 完整适配 `0.4.0-alpha.2` 与 `0.4.0-rc.1` 的多主机文件访问与下载、跨端会话搜索、原生设置页跳转及手机输入区布局变化，同时保持 DSH `0.3.0` 正常使用。
-- **滑动支持窗口与运行期配置。** 将 DSH 与 `dsh-better-sidebar` 支持基线收敛至根目录 `compat-window.json`（当前最低支持 `DSH >= 0.2.1-alpha.2`，计划在 `DSH 0.5.0-rc` 起滚动至 `DSH >= 0.3.0` 与 `dsh-better-sidebar >= 0.34.0`），支持通过 `ZR_COMPAT_*` 环境变量运行期调整，并清理低于 `0.2.1` 的历史兼容代码。
-- **放宽 `dsh-better-sidebar` 兼容桥接。** 同小版本补丁差异及后端协议一致的跨版本（如 `0.34.x` 与 `0.35.x`）现可继续桥接并给出轻提示，协议变化的版本跳跃仍保持安全拦截。
+- **支持 DeepSeek Harness 0.4.0-rc.1。** 完整适配 0.4.0-rc.1 的远程搜索、文件下载、设置跳转与手机输入区，同时保持 0.3.0 正常使用。
+- **放宽侧边栏插件跨版本兼容。** 两端 `dsh-better-sidebar` 存在小版本差异时继续保持可用并给出轻提示，不再轻易中断。
 
 #### 新增
 
-- **统一前台版本兼容与升级提醒。** 桌面侧栏、远程会话横幅、手机/平板 PWA 首页与设置页诊断统一展示退场预警、版本过旧阻断与插件版本偏移提示。软提醒支持本次会话忽略或 7 天暂缓，版本或策略变化后自动重置；硬阻断常驻提示且不禁用输入框。
-- **直连双向二进制帧传输。** 手机与设备间 WebRTC 直连支持按能力协商启用双向二进制帧封装以降低传输开销，对旧版本自动回退兼容。
-- **手机更新横幅与远程操作反馈。** 手机 PWA 更新提示移至顶栏下方并新增「稍后」按钮；远程工作区操作新增内联错误提示，编辑远程路径时新增取消按钮。
+- **升级与版本兼容提醒。** 电脑端、手机端与设置页统一提示过旧版本或插件版本不一致，常规提醒可本次忽略或 7 天内不再提示。
+- **手机更新提示与操作反馈。** 更新横幅移至顶栏下方并新增「稍后」按钮；远程工作区操作新增内联错误提示，编辑路径时支持取消。
 
 #### 优化
 
-- **降低直连与后台开销。** 优化直连编解码、WebSocket 帧处理与本地网关页面缓存；浏览器标签切到后台时自动暂停轮询并跳过无变化的界面重绘。
-- **改善手机弹窗与无障碍体验。** 修复 iOS 表单自动放大问题，优化窄屏堆叠排版与返回手势衔接，完善远程目录浏览器的键盘导航与读屏支持。
-- **优化自建网关批量查询。** 自建网关合并中继心跳与配额刷新查询，降低多节点在线时的数据库负载。
+- 直连传输与页面加载更快，浏览器切到后台时自动暂停轮询以降低耗电。
+- 改善手机工作区弹窗在窄屏和 iOS 上的输入排版，完善远程目录浏览器的键盘与读屏操作。
+- 降低自建网关在多设备同时在线时的数据库负载。
 
 #### 修复
 
-- 修复含 VPN、虚拟网卡与双栈 IPv6 环境下的直连候选筛选异常，并统一 ICE/STUN/TURN 地址解析。
-- 修复未安装到主屏的 iOS 推送提示卡片关闭后未记住 7 天暂缓的问题。
-- 修复自建网关控制台提示条被弹窗遮挡、弹窗表单校验与切换账号异常、窄屏验证码换行与登录工具栏重叠，以及浅色模式下隧道错误页配色异常的问题。
+- 修复部分 VPN 或 IPv6 网络下难以直连的问题。
+- 修复 iOS 推送提示关闭后未记住 7 天不再提示的问题。
+- 修复自建网关控制台提示被弹窗遮挡、表单校验与切账号异常、窄屏登录排版错位，以及浅色模式错误页配色异常的问题。
 
 ## 3.1.8（2026-12-25）
 
