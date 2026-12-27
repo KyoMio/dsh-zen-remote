@@ -4,6 +4,8 @@
 // resolves imports (including build-output to source mapping for tests), and fails
 // only on findings absent from the baseline. Public API, dynamic entries, fixtures
 // and living-doc entry points are exempted explicitly in the config.
+// Known limitation: namespace imports (`import * as ns`) and `export * from` mark
+// the whole target module as used instead of tracking individual symbols.
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
@@ -43,7 +45,6 @@ const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'))
 
 const CODE_EXTS = new Set(config.codeExts ?? ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
 const ORPHAN_EXTS = new Set(config.orphanExts ?? [...CODE_EXTS, '.svg', '.png', '.webp', '.jpg', '.jpeg', '.woff2'])
-const TEXT_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.html', '.htm', '.md', '.mdx', '.css', '.scss', '.svg', '.yml', '.yaml', '.toml', '.sh', '.txt'])
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'dist-ssr', '.client-build', 'output', '.worktrees', 'coverage'])
 const SKIP_PATHS = new Set(config.skipDirs ?? [])
 
@@ -89,7 +90,6 @@ const isUnderRoots = (rel) => roots.some((r) => rel === r || rel.startsWith(r + 
 const ignoreFile = (rel) => matchesAny(rel, config.ignoreFiles ?? [])
 const sourceFiles = allRepoFiles.filter((rel) => isUnderRoots(rel) && !ignoreFile(rel))
 const codeFiles = allRepoFiles.filter((rel) => CODE_EXTS.has(path.extname(rel)) && !rel.endsWith('.d.ts') && !ignoreFile(rel) && !matchesAny(rel, config.ignoreConsumerFiles ?? []))
-const textFiles = allRepoFiles.filter((rel) => TEXT_EXTS.has(path.extname(rel)) && !ignoreFile(rel))
 const textCache = new Map()
 function readText(rel) {
   if (!textCache.has(rel)) {
@@ -143,13 +143,6 @@ function hasDefaultModifier(node) {
   const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined
   return !!mods?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)
 }
-function bindingNames(name, out) {
-  if (ts.isIdentifier(name)) out.push(name.text)
-  else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
-    for (const el of name.elements) if (ts.isBindingElement(el)) bindingNames(el.name, out)
-  }
-}
-
 function bindingNameNodes(name, out) {
   if (ts.isIdentifier(name)) out.push(name)
   else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
@@ -169,8 +162,15 @@ function collectExports(rel, text) {
       }
       continue
     }
-    if (ts.isExportAssignment(stmt)) continue
-    if (!hasExportModifier(stmt) || hasDefaultModifier(stmt)) continue
+    if (ts.isExportAssignment(stmt)) {
+      if (!stmt.isExportEquals) names.set('default', null)
+      continue
+    }
+    if (!hasExportModifier(stmt)) continue
+    if (hasDefaultModifier(stmt)) {
+      names.set('default', null)
+      continue
+    }
     if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isEnumDeclaration(stmt)) {
       if (stmt.name) names.set(stmt.name.text, stmt.name)
     } else if (ts.isVariableStatement(stmt)) {
@@ -182,41 +182,10 @@ function collectExports(rel, text) {
   return { names, sf }
 }
 
-function selfReferenced(sf, declNode) {
-  if (!declNode) return false
-  const name = declNode.text
-  let found = false
-  const visit = (node) => {
-    if (found) return
-    if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node) || ts.isExportDeclaration(node)) return
-    if (ts.isIdentifier(node) && node.text === name && node !== declNode) {
-      // skip property names like { Foo: 1 } / obj.Foo
-      const parent = node.parent
-      const isPropName = parent && (ts.isPropertyAssignment(parent) && parent.name === node || ts.isPropertySignature(parent) && parent.name === node || ts.isPropertyAccessExpression(parent) && parent.name === node || ts.isMethodDeclaration(parent) && parent.name === node || ts.isMethodSignature(parent) && parent.name === node)
-      if (!isPropName) { found = true; return }
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(sf)
-  return found
-}
-
 const exportMap = new Map() // file -> Map(name -> declNode|null)
-const exportSfs = new Map()
-const defaultExportNames = new Map() // file -> local name of default export
 for (const rel of codeFiles.filter((f) => isUnderRoots(f))) {
   const text = readText(rel)
-  const collected = collectExports(rel, text)
-  exportMap.set(rel, collected.names)
-  exportSfs.set(rel, collected.sf)
-  const sf = collected.sf
-  for (const stmt of sf.statements) {
-    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
-      defaultExportNames.set(rel, stmt.expression.text)
-    } else if (hasExportModifier(stmt) && hasDefaultModifier(stmt) && stmt.name && ts.isIdentifier(stmt.name)) {
-      defaultExportNames.set(rel, stmt.name.text)
-    }
-  }
+  exportMap.set(rel, collectExports(rel, text).names)
 }
 
 const usedExports = new Set() // "file#name"
@@ -239,10 +208,7 @@ for (const rel of codeFiles) {
       if (target) {
         importedFiles.add(target)
         const clause = node.importClause
-        if (clause?.name) {
-          const defName = defaultExportNames.get(target)
-          if (defName) usedExports.add(`${target}#${defName}`)
-        }
+        if (clause?.name) usedExports.add(`${target}#default`)
         if (clause?.namedBindings) {
           if (ts.isNamedImports(clause.namedBindings)) {
             for (const el of clause.namedBindings.elements) {
@@ -267,6 +233,13 @@ for (const rel of codeFiles) {
           markModuleAllUsed(target)
         }
       }
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+      const target = resolveModule(rel, node.argument.literal.text)
+      if (target) {
+        importedFiles.add(target)
+        if (node.qualifier && ts.isIdentifier(node.qualifier)) usedExports.add(`${target}#${node.qualifier.text}`)
+        else markModuleAllUsed(target)
+      }
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && node.moduleReference.expression && ts.isStringLiteral(node.moduleReference.expression)) {
       const target = resolveModule(rel, node.moduleReference.expression.text)
       if (target) markModuleAllUsed(target)
@@ -277,7 +250,7 @@ for (const rel of codeFiles) {
         const target = resolveModule(rel, node.arguments[0].text)
         if (target) markModuleAllUsed(target)
       }
-      if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === 'import' && ts.isIdentifier(node.expression.name) && node.expression.name.text === 'glob') {
+      if (ts.isPropertyAccessExpression(node.expression) && ts.isMetaProperty(node.expression.expression) && node.expression.expression.keywordToken === ts.SyntaxKind.ImportKeyword && ts.isIdentifier(node.expression.name) && node.expression.name.text === 'glob') {
         for (const arg of node.arguments) {
           if (ts.isStringLiteral(arg)) globPatterns.push({ from: rel, pattern: arg.text })
         }
@@ -288,36 +261,28 @@ for (const rel of codeFiles) {
   visit(sf)
 }
 
-function fileMatchesGlob(fromRel, pattern, candidate) {
-  if (!pattern.startsWith('.')) return false
+function resolveGlobMatches(fromRel, pattern) {
+  if (!pattern.startsWith('.') || pattern.startsWith('!')) return []
+  const clean = pattern.split('?')[0].split('#')[0]
   const base = path.posix.dirname(fromRel)
-  const normalized = path.posix.normalize(path.posix.join(base, pattern))
+  const normalized = path.posix.normalize(path.posix.join(base, clean))
   const re = globToRegExp(normalized)
-  return re.test(candidate)
+  return sourceFiles.filter((candidate) => re.test(candidate))
+}
+
+for (const { from, pattern } of globPatterns) {
+  for (const rel of resolveGlobMatches(from, pattern)) markModuleAllUsed(rel)
 }
 
 const publicApi = config.publicApi ?? []
 const exemptExports = config.exemptExports ?? []
 
-function textReferencedByOtherCode(selfRel, name) {
-  const re = new RegExp(`(^|[^A-Za-z0-9_$])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Za-z0-9_$]|$)`)
-  for (const other of codeFiles) {
-    if (other === selfRel) continue
-    const txt = readText(other)
-    if (txt && re.test(txt)) return true
-  }
-  return false
-}
-
 const unusedExports = []
 for (const [rel, namesMap] of exportMap) {
   if (matchesAny(rel, publicApi)) continue
-  const sf = exportSfs.get(rel)
   for (const name of [...namesMap.keys()].sort()) {
     const key = `${rel}#${name}`
     if (usedExports.has(key) || namespaceUsed.has(rel)) continue
-    if (selfReferenced(sf, namesMap.get(name))) continue
-    if (textReferencedByOtherCode(rel, name)) continue
     const exempt = exemptExports.some((e) => {
       const nameOk = e.name ? e.name === name : e.namePattern ? new RegExp(e.namePattern).test(name) : false
       const fileOk = e.file ? e.file === rel : e.filePattern ? new RegExp(e.filePattern).test(rel) : false
@@ -332,28 +297,10 @@ const baselineUnused = new Set(config.baseline?.unusedExports ?? [])
 const baselineOrphan = new Set(config.baseline?.orphanFiles ?? [])
 const newUnused = unusedExports.filter((k) => !baselineUnused.has(k))
 
-// Orphan files
+// Orphan files: only the import graph, entry files, and explicit config exemptions count.
 const entryFiles = config.entryFiles ?? []
 const orphanCandidates = sourceFiles.filter((rel) => ORPHAN_EXTS.has(path.extname(rel)) && !matchesAny(rel, publicApi) && !matchesAny(rel, entryFiles))
-const orphanFindings = []
-for (const rel of orphanCandidates) {
-  if (importedFiles.has(rel)) continue
-  if (globPatterns.some((g) => fileMatchesGlob(g.from, g.pattern, rel))) { importedFiles.add(rel); continue }
-  const base = path.posix.basename(rel)
-  const stem = base.replace(/\.[^.]+$/, '')
-  const relNoExt = rel.replace(/\.[^.]+$/, '')
-  const genericStem = new Set(['index', 'main', 'types', 'utils', 'config', 'shared', 'helpers'])
-  let referenced = false
-  for (const other of textFiles) {
-    if (other === rel) continue
-    const txt = readText(other)
-    if (!txt) continue
-    if (txt.includes(rel) || txt.includes(relNoExt)) { referenced = true; break }
-    if (base.includes('.') && base.length > 4 && txt.includes(base)) { referenced = true; break }
-    if (!genericStem.has(stem) && stem.length >= 4 && new RegExp(`(^|[^A-Za-z0-9_$])${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Za-z0-9_$]|$)`).test(txt)) { referenced = true; break }
-  }
-  if (!referenced) orphanFindings.push(rel)
-}
+const orphanFindings = orphanCandidates.filter((rel) => !importedFiles.has(rel))
 const newOrphans = orphanFindings.filter((r) => !baselineOrphan.has(r))
 
 const result = {
