@@ -353,7 +353,8 @@ class TunnelDuplex extends Duplex {
   private streamClosed = false;
   private openTimer: NodeJS.Timeout | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
-  private retryTimer: NodeJS.Timeout | null = null;
+  private creditRetryTimer: NodeJS.Timeout | null = null;
+  private outRetryTimer: NodeJS.Timeout | null = null;
   private retryWaitMs = 0;
   private onOpenResolve: ((duplex: TunnelDuplex) => void) | null = null;
   private onOpenReject: ((err: Error) => void) | null = null;
@@ -428,9 +429,13 @@ class TunnelDuplex extends Duplex {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
-    if (this.retryTimer !== null) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
+    if (this.creditRetryTimer !== null) {
+      clearTimeout(this.creditRetryTimer);
+      this.creditRetryTimer = null;
+    }
+    if (this.outRetryTimer !== null) {
+      clearTimeout(this.outRetryTimer);
+      this.outRetryTimer = null;
     }
   }
 
@@ -538,12 +543,12 @@ class TunnelDuplex extends Duplex {
   private scheduleOrEmitCredit(delayMs: number): void {
     if (this.streamClosed || this.unackedRecv <= 0) return;
     if (delayMs > 0) {
-      if (this.retryTimer !== null) return;
-      this.retryTimer = setTimeout(() => {
-        this.retryTimer = null;
+      if (this.creditRetryTimer !== null) return;
+      this.creditRetryTimer = setTimeout(() => {
+        this.creditRetryTimer = null;
         this.emitCredit();
       }, delayMs);
-      this.retryTimer.unref?.();
+      this.creditRetryTimer.unref?.();
       return;
     }
     this.emitCredit();
@@ -551,6 +556,10 @@ class TunnelDuplex extends Duplex {
 
   private emitCredit(): void {
     if (this.streamClosed || this.unackedRecv <= 0) return;
+    if (this.creditRetryTimer !== null) {
+      clearTimeout(this.creditRetryTimer);
+      this.creditRetryTimer = null;
+    }
     const delta = this.unackedRecv;
     this.unackedRecv = 0;
     const ok = this.owner.sendFrame(
@@ -631,12 +640,12 @@ class TunnelDuplex extends Duplex {
           this.destroy(new Error('tunnel rate limit exceeded'));
           return;
         }
-        if (this.retryTimer === null) {
-          this.retryTimer = setTimeout(() => {
-            this.retryTimer = null;
+        if (this.outRetryTimer === null) {
+          this.outRetryTimer = setTimeout(() => {
+            this.outRetryTimer = null;
             this.flushOut();
           }, traffic.retryAfterMs);
-          this.retryTimer.unref?.();
+          this.outRetryTimer.unref?.();
         }
         return;
       }
