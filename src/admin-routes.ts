@@ -5,6 +5,7 @@ import { classifyVapidSubject } from './config.js'
 import type { ConfigSource, VapidSubjectStatus, ZenRemoteConfig } from './config.js'
 import { resolveCompatPolicy } from './compat-policy.js'
 import { responseJson, sameOriginPost } from './http.js'
+import { readJsonObjectBody } from './http-json-body.js'
 import type { BridgeRegistry } from './plugin-bridge.js'
 import type { RelayGateway } from './relay-server.js'
 import { restoreBusy } from './share-ops.js'
@@ -205,36 +206,22 @@ export type AdminHandler = (req: IncomingMessage, res: ServerResponse) => Promis
  * way, and the push-test button posts no body at all.
  */
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  // A declared oversized body is refused before a byte is read, so the client
-  // gets its 400 without the server (or the phone) spending the whole body on
-  // the wire. The streaming cap below remains as the chunked-body guard.
-  const declared = req.headers['content-length']
-  const expected = declared === undefined ? undefined : Number(declared)
-  if (expected !== undefined && Number.isSafeInteger(expected) && expected > MAX_BODY_BYTES) {
+  const result = await readJsonObjectBody(req, {
+    maxBytes: MAX_BODY_BYTES,
+    emptyBodyMode: 'trimmed-whitespace',
+    oversizeMode: 'abort',
+  })
+  if (result.kind === 'too-large') {
     throw new AdminError(400, 'bad-request', `request body exceeds the ${MAX_BODY_BYTES}-byte limit`)
   }
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of req) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
-    size += bytes.length
-    if (size > MAX_BODY_BYTES) {
-      throw new AdminError(400, 'bad-request', `request body exceeds the ${MAX_BODY_BYTES}-byte limit`)
-    }
-    chunks.push(bytes)
+  if (result.kind === 'invalid') {
+    throw new AdminError(
+      400,
+      'bad-request',
+      result.reason === 'not-object' ? 'request body must be a JSON object' : 'request body must be valid JSON',
+    )
   }
-  const text = Buffer.concat(chunks).toString('utf8')
-  if (text.trim() === '') return {}
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    throw new AdminError(400, 'bad-request', 'request body must be valid JSON')
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new AdminError(400, 'bad-request', 'request body must be a JSON object')
-  }
-  return parsed as Record<string, unknown>
+  return result.body
 }
 
 interface GatewayReply {
