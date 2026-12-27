@@ -1,0 +1,62 @@
+{
+  "roots": [
+    "src",
+    "gateway-server/src"
+  ],
+  "skipDirs": [
+    "lib",
+    "gateway-server/lib",
+    "gateway-server/dist",
+    "gateway-server/.client-build"
+  ],
+  "ignoreFiles": [
+    "**/*.d.ts",
+    "**/__fixtures__/**"
+  ],
+  "buildOutputToSource": {
+    "lib/": "src/",
+    "gateway-server/lib/": "gateway-server/src/",
+    "gateway-server/dist/": "gateway-server/src/",
+    "gateway-server/.client-build/": "gateway-server/src/"
+  },
+  "entryFiles": [
+    "src/index.ts",
+    "src/client/index.tsx",
+    "src/cli/main.ts",
+    "gateway-server/src/main.ts",
+    "gateway-server/src/web/main.tsx"
+  ],
+  "publicApi": [
+    "src/index.ts",
+    "src/client/index.tsx"
+  ],
+  "exemptExports": [
+    {
+      "filePattern": "^src/adapters/.*\\.ts$",
+      "namePattern": "^.*$",
+      "reason": "plugin adapter registry: adapters are wired through src/adapters/index.ts and contract-tested as a pluggable surface"
+    }
+  ],
+  "baseline": {
+    "unusedExports": [
+      "gateway-server/src/http/auth.ts#resolveTrustedProxyCidrs",
+      "gateway-server/src/peer-hub/peer-crypto.ts#IdentityBinding",
+      "gateway-server/src/server.ts#ApiServerOptions",
+      "gateway-server/src/web/components/Icons.tsx#InfoIcon",
+      "gateway-server/src/web/components/Icons.tsx#KeyIcon",
+      "gateway-server/src/web/components/Icons.tsx#MailIcon",
+      "src/client/compat/types.ts#SubagentCatalogEntryLike",
+      "src/client/remote-fetch.ts#resolveSameOriginWebSocketPathname",
+      "src/client-data/wizard.ts#PeerAdvancedJoinError",
+      "src/telemetry/schema.ts#bucketDurationMs",
+      "src/wizard/cloudflare.ts#cfCheckDomainOnCloudflare",
+      "src/wizard/cloudflare.ts#cfConfigureIngress",
+      "src/wizard/cloudflare.ts#cfCreateDnsRecord",
+      "src/wizard/cloudflare.ts#cfCreateTunnel",
+      "src/wizard/cloudflare.ts#cfGetTunnelToken",
+      "src/wizard/cloudflare.ts#cfListDnsRecords",
+      "src/wizard/cloudflare.ts#cfListTunnels"
+    ],
+    "orphanFiles": []
+  }
+}

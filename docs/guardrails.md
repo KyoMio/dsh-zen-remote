@@ -8,6 +8,7 @@
 | --- | --- |
 | 根 `AGENTS.md` 索引预算（≤ 80 行且 ≤ 6000 字节）与活跃文档断链 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
 | `lib/` 与源码严格一一对应，无残留过期产物 | `scripts/check-orphan-lib.mjs`（`pnpm verify`） |
+| 未引用导出与孤儿源文件（只拦新增，历史基线白名单） | `scripts/check-dead-code.mjs` + `scripts/dead-code-gate.config.json`（`pnpm verify`） |
 | 禁止借口类注释、死 `eslint-disable`、`@ts-ignore`/`@ts-nocheck`/无理由 `@ts-expect-error` 与生产站点词汇（扫描覆盖 `.css`） | `scripts/check-excuse-comments.mjs`（`pnpm verify`）+ `test/architecture-guardrails.test.cjs` ⑥（`pnpm test`） |
 | 生产代码评审过程噪音零容忍，存量工单/轮次标注只降不升 | `scripts/check-excuse-comments.mjs` + `scripts/comment-noise-baseline.json`（`pnpm verify`） |
 | 非测试 `src/` 文件进入 `tsconfig` 编译闭包 | `test/architecture-guardrails.test.cjs` ①（`pnpm test`） |
