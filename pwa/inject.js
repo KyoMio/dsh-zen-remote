@@ -1787,10 +1787,99 @@
     document.head.appendChild(g)
   }
   if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted) {
-    var d = document.createElement('script')
-    d.src = '/pwa/direct-client.js'
-    d.async = true
-    document.head.appendChild(d)
+    var DIRECT_SCRIPT_RETRY_DELAYS = [1000, 3000, 8000]
+    var directLoaderStopped = false
+    var directScriptInFlight = false
+    var directScriptRetryTimer = null
+    var directScriptRetries = 0
+    var directClientLoaded = false
+
+    function clearDirectScriptRetryTimer() {
+      if (directScriptRetryTimer) {
+        if (typeof clearTimeout === 'function') clearTimeout(directScriptRetryTimer)
+        directScriptRetryTimer = null
+      }
+    }
+
+    function stopDirectScriptLoader() {
+      directLoaderStopped = true
+      clearDirectScriptRetryTimer()
+    }
+
+    function scheduleDirectScriptRetry() {
+      if (directLoaderStopped || isAuthLost() || directClientLoaded || directScriptInFlight || directScriptRetryTimer) return
+      if (directScriptRetries >= DIRECT_SCRIPT_RETRY_DELAYS.length) return
+      if (typeof setTimeout !== 'function') return
+      var delay = DIRECT_SCRIPT_RETRY_DELAYS[directScriptRetries]
+      directScriptRetries += 1
+      directScriptRetryTimer = setTimeout(function () {
+        directScriptRetryTimer = null
+        loadHostedDirectScripts()
+      }, delay)
+    }
+
+    function loadHostedDirectScripts() {
+      if (directLoaderStopped || isAuthLost() || directClientLoaded || directScriptInFlight) return
+      if (!document.head || typeof document.createElement !== 'function' || typeof document.head.appendChild !== 'function') return
+      if (window.__DSH_ICE_URL_UTILS__) {
+        directScriptInFlight = true
+        var d = document.createElement('script')
+        d.src = '/pwa/direct-client.js'
+        d.async = false
+        d.onload = function () {
+          directScriptInFlight = false
+          directClientLoaded = true
+          directScriptRetries = 0
+          clearDirectScriptRetryTimer()
+        }
+        d.onerror = function () {
+          directScriptInFlight = false
+          if (d.parentNode && typeof d.parentNode.removeChild === 'function') {
+            try { d.parentNode.removeChild(d) } catch (e) {}
+          }
+          scheduleDirectScriptRetry()
+        }
+        document.head.appendChild(d)
+        return
+      }
+      directScriptInFlight = true
+      var u = document.createElement('script')
+      u.src = '/pwa/ice-url-utils.js'
+      u.async = false
+      u.onload = function () {
+        directScriptInFlight = false
+        if (directLoaderStopped || isAuthLost()) return
+        if (window.__DSH_ICE_URL_UTILS__) {
+          directScriptRetries = 0
+          clearDirectScriptRetryTimer()
+          loadHostedDirectScripts()
+        } else {
+          scheduleDirectScriptRetry()
+        }
+      }
+      u.onerror = function () {
+        directScriptInFlight = false
+        if (u.parentNode && typeof u.parentNode.removeChild === 'function') {
+          try { u.parentNode.removeChild(u) } catch (e) {}
+        }
+        scheduleDirectScriptRetry()
+      }
+      document.head.appendChild(u)
+    }
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('dsh-pwa:auth-lost', stopDirectScriptLoader)
+      window.addEventListener('online', function () {
+        if (directLoaderStopped || isAuthLost() || directClientLoaded || directScriptInFlight) return
+        clearDirectScriptRetryTimer()
+        directScriptRetries = 0
+        loadHostedDirectScripts()
+      })
+    }
+
+    if (!isAuthLost()) {
+      loadHostedDirectScripts()
+    }
   }
 
   if (isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {

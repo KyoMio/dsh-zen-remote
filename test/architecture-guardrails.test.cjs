@@ -2160,15 +2160,25 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
     "'Cache-Control': 'no-store, private'",
     "if (pathname === '/pwa/direct/ice')",
     "if (key !== 'iceServers') sanitized[key] = body[key]",
-    'function validHostedIceHost',
-    'if (hasTurn && username !== undefined) entry.username = username',
+    'ice-url-utils.cjs',
+    'function sanitizeHostedIceServers',
+    'iceUrlUtils.normalizeIceServerList(raw)',
     'function sanitizeHostedStunServers',
+    'iceUrlUtils.normalizeStunServerList(raw)',
     'HOSTED_STUN_SERVERS = sanitizeHostedStunServers(body.stunServers)',
     "const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'",
     'LAN_GATE_VAPID_SUBJECT_EXPLICIT',
     'EXPLICIT_USER_VAPID',
   ]) {
     assert.ok(gatewaySrc.includes(needle), `lan-gate-server.cjs missing ${needle}`)
+  }
+  const iceUrlUtilsSrc = read('pwa', 'ice-url-utils.cjs')
+  for (const needle of [
+    'if (!validIceHost(bracketedHost)) return null',
+    'var parsed = parseIceUrl(rawUrls[j])',
+    'if (hasTurn && username !== undefined) entry.username = username',
+  ]) {
+    assert.ok(iceUrlUtilsSrc.includes(needle), `pwa/ice-url-utils.cjs missing ${needle}`)
   }
   assert.ok(!gatewaySrc.includes('hostedObj.iceServers = HOSTED_ICE_SERVERS'), 'pwaBoot must never embed TURN credentials')
   const indexSrc = read('src', 'index.ts')
@@ -2192,7 +2202,9 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
     "NativeFetch('/pwa/direct/ice'",
     "fallbackToRoadB('pc-init-error', true)",
     'function sanitizeIceServers',
-    'function parseIceUrl',
+    'iceUrlUtils.normalizeIceServerList(raw)',
+    'var ice = sanitizeIceServers(data.iceServers)',
+    'iceUrlUtils.normalizeStunServerList(raw)',
   ]) {
     assert.ok(clientSrc.includes(needle), `pwa/direct-client.js missing ${needle}`)
   }

@@ -1,7 +1,7 @@
 import { RESTART_FIELDS } from '../restart-fields.ts'
 import { derivePluginBridgeStatuses, type PluginBridgeStatusView } from './plugin-bridge.ts'
 import { isFullyQualifiedPath } from './remote-path.ts'
-import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance.ts'
+import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance-types.ts'
 export type { HostedPwaGuidance, HostedPwaTunnelMode }
 
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'

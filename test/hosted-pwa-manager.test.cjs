@@ -385,7 +385,7 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   assert.equal(parseIceUrl('turn:relay.example.test:3478')?.port, 3478)
   assert.equal(parseIceUrl('turns:relay.example.test')?.port, 5349)
   assert.deepEqual(parseIceUrl('turns:[2001:db8::1]:5349?transport=tcp'), {
-    scheme: 'turns', host: '2001:db8::1', port: 5349, transport: 'tcp',
+    scheme: 'turns', host: '2001:db8::1', bracketedHost: '[2001:db8::1]', port: 5349, transport: 'tcp',
   })
   assert.deepEqual(
     normalizeIceServerList([

@@ -5,7 +5,13 @@ import { ChunkedByteQueue } from '../chunked-byte-queue.js'
 import { isExcludedVirtualInterface, safeNetworkInterfaces } from '../network-interfaces.js'
 export { isExcludedVirtualInterface } from '../network-interfaces.js'
 import { encodeRfc6455Frame, readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
-import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
+import {
+  hasSharedTurnIceServer,
+  normalizeIceServerList,
+  normalizeStunServerList,
+  parseIceUrl,
+  type HostedIceServer,
+} from './guidance.js'
 
 export interface NdcDataChannel {
   getLabel(): string
@@ -195,18 +201,7 @@ export function isRemoteIceCandidateType(type: IceCandidateType | null): boolean
 }
 
 export function hasTurnIceServer(servers: ReadonlyArray<string | NdcIceServerObject>): boolean {
-  return servers.some((entry) => {
-    if (typeof entry === 'string') {
-      const parsed = parseIceUrl(entry)
-      return parsed !== null && parsed.scheme === 'turn' && parsed.transport === 'udp'
-    }
-    return (
-      typeof entry === 'object' &&
-      entry !== null &&
-      typeof entry.hostname === 'string' &&
-      entry.relayType === 'TurnUdp'
-    )
-  })
+  return hasSharedTurnIceServer(servers, { udpOnly: true })
 }
 
 export interface NdcIceServerDiagnostics {

@@ -20,7 +20,8 @@ const { waitFor } = require('./helpers/wait.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
 const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
-const DIRECT_CLIENT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
+const ICE_URL_UTILS_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'ice-url-utils.cjs'), 'utf8')
+const DIRECT_CLIENT_JS = ICE_URL_UTILS_JS + ';\n' + fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
 
 function makeTestCert(dir, cn) {
   const keyPath = path.join(dir, 'leaf.key.pem')

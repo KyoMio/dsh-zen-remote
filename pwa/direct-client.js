@@ -3,6 +3,28 @@
   var pwa = window.__DSH_PWA__
   if (!pwa || !pwa.hosted) return
   if (typeof window.RTCPeerConnection !== 'function') return
+  if (window.__DSH_DIRECT_CLIENT_STARTED__) return
+
+  function getIceUrlUtils() {
+    return (window && window.__DSH_ICE_URL_UTILS__) ||
+      (typeof globalThis !== 'undefined' && globalThis.__DSH_ICE_URL_UTILS__) ||
+      null
+  }
+
+  function isPreloadAuthLost() {
+    try {
+      return Boolean(window.__DSH_PWA__ && window.__DSH_PWA__.authLost === true)
+    } catch (e) {
+      return false
+    }
+  }
+
+  var booted = false
+
+  function bootDirectClient(iceUrlUtils) {
+    if (booted || window.__DSH_DIRECT_CLIENT_STARTED__ || isPreloadAuthLost()) return
+    booted = true
+    window.__DSH_DIRECT_CLIENT_STARTED__ = true
 
   var NativeFetch = window.fetch.bind(window)
   var NativeWebSocket = window.WebSocket
@@ -810,112 +832,12 @@
     }
   }
 
-  var MAX_ICE_SERVERS = 16
-  var MAX_ICE_URLS_PER_SERVER = 8
-  var ICE_URL_RE = /^(stun|stuns|turn|turns):([^\s]+)$/i
-  var ICE_HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
-
-  function validIceHost(host) {
-    if (host.charAt(0) === '[' || host.charAt(host.length - 1) === ']') {
-      if (host.charAt(0) !== '[' || host.charAt(host.length - 1) !== ']') return false
-      var inner = host.slice(1, -1)
-      if (inner.indexOf('%') >= 0) return false
-      try { new URL('http://[' + inner + ']/'); return true } catch (e) { return false }
-    }
-    if (host.indexOf(':') >= 0) return false
-    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-      return host.split('.').every(function (part) { return Number(part) >= 0 && Number(part) <= 255 && String(Number(part)) === part })
-    }
-    if (host.length === 0 || host.length > 253 || /^[0-9.]+$/.test(host)) return false
-    return host.split('.').every(function (label) { return ICE_HOST_LABEL_RE.test(label) })
-  }
-
-  function parseIceUrl(raw) {
-    if (typeof raw !== 'string') return null
-    var value = raw.trim()
-    if (value === '' || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) return null
-    var match = ICE_URL_RE.exec(value)
-    if (!match) return null
-    var scheme = match[1].toLowerCase()
-    var rest = match[2]
-    var queryAt = rest.indexOf('?')
-    var authority = queryAt >= 0 ? rest.slice(0, queryAt) : rest
-    var query = queryAt >= 0 ? rest.slice(queryAt + 1) : ''
-    if (authority.indexOf('/') >= 0 || authority.indexOf('#') >= 0 || authority.indexOf('@') >= 0) return null
-    if (query !== '') {
-      if (scheme === 'stun' || scheme === 'stuns') return null
-      if (!/^transport=(udp|tcp)$/.test(query)) return null
-    }
-    var host
-    var portText = null
-    if (authority.charAt(0) === '[') {
-      var close = authority.indexOf(']')
-      if (close < 0) return null
-      host = authority.slice(0, close + 1)
-      var after = authority.slice(close + 1)
-      if (after !== '') {
-        if (after.charAt(0) !== ':') return null
-        portText = after.slice(1)
-      }
-    } else {
-      var colon = authority.indexOf(':')
-      if (colon >= 0) {
-        if (authority.lastIndexOf(':') !== colon) return null
-        host = authority.slice(0, colon)
-        portText = authority.slice(colon + 1)
-      } else {
-        host = authority
-      }
-    }
-    if (!validIceHost(host)) return null
-    var port = (scheme === 'stuns' || scheme === 'turns') ? 5349 : 3478
-    if (portText !== null) {
-      if (!/^[1-9]\d{0,4}$/.test(portText)) return null
-      port = Number(portText)
-      if (port < 1 || port > 65535) return null
-    }
-    return { scheme: scheme, host: host, port: port }
-  }
-
   function sanitizeIceServers(raw) {
-    if (!Array.isArray(raw)) return []
-    var out = []
-    for (var i = 0; i < raw.length && out.length < MAX_ICE_SERVERS; i++) {
-      var item = raw[i]
-      if (!item || typeof item !== 'object') continue
-      var rawUrls = typeof item.urls === 'string' ? [item.urls] : (Array.isArray(item.urls) ? item.urls : [])
-      if (rawUrls.length === 0 || rawUrls.length > MAX_ICE_URLS_PER_SERVER) continue
-      var urls = []
-      var valid = true
-      var hasTurn = false
-      for (var j = 0; j < rawUrls.length; j++) {
-        var parsed = parseIceUrl(rawUrls[j])
-        if (!parsed) { valid = false; break }
-        if (parsed.scheme === 'turn' || parsed.scheme === 'turns') hasTurn = true
-        urls.push(String(rawUrls[j]).trim())
-      }
-      if (!valid) continue
-      var username = typeof item.username === 'string' && item.username !== '' ? item.username : undefined
-      var credential = typeof item.credential === 'string' && item.credential !== '' ? item.credential : undefined
-      if (hasTurn && (username === undefined || credential === undefined)) continue
-      var entry = { urls: typeof item.urls === 'string' ? urls[0] : urls }
-      if (hasTurn && username !== undefined) entry.username = username
-      if (hasTurn && credential !== undefined) entry.credential = credential
-      out.push(entry)
-    }
-    return out
+    return iceUrlUtils.normalizeIceServerList(raw)
   }
 
   function sanitizeStunList(raw) {
-    if (!Array.isArray(raw)) return []
-    var out = []
-    for (var i = 0; i < raw.length && out.length < 8; i++) {
-      var parsed = parseIceUrl(raw[i])
-      if (!parsed || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) continue
-      var value = String(raw[i]).trim()
-      if (out.indexOf(value) < 0) out.push(value)
-    }
-    return out
+    return iceUrlUtils.normalizeStunServerList(raw)
   }
 
   function stunListToIceServers(stuns) {
@@ -923,17 +845,7 @@
   }
 
   function hasTurnIceServer(servers) {
-    if (!Array.isArray(servers)) return false
-    for (var i = 0; i < servers.length; i++) {
-      var item = servers[i]
-      if (!item || typeof item !== 'object') continue
-      var urls = typeof item.urls === 'string' ? [item.urls] : (Array.isArray(item.urls) ? item.urls : [])
-      for (var j = 0; j < urls.length; j++) {
-        var parsed = parseIceUrl(urls[j])
-        if (parsed && (parsed.scheme === 'turn' || parsed.scheme === 'turns')) return true
-      }
-    }
-    return false
+    return iceUrlUtils.hasTurnIceServer(servers)
   }
 
   function loadIceConfig(token, callback) {
@@ -1928,4 +1840,101 @@
   if (!isAuthLost()) {
     connectDirect()
   }
+  }
+
+  var initialUtils = getIceUrlUtils()
+  if (initialUtils) {
+    bootDirectClient(initialUtils)
+    return
+  }
+
+  if (isPreloadAuthLost()) return
+  if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function' || typeof document.head.appendChild !== 'function') {
+    return
+  }
+
+  var UTILS_RETRY_DELAYS = [1000, 3000, 8000]
+  var preloadStopped = false
+  var utilsInFlight = false
+  var utilsRetryTimer = null
+  var utilsRetries = 0
+
+  function clearUtilsRetryTimer() {
+    if (utilsRetryTimer) {
+      if (typeof clearTimeout === 'function') clearTimeout(utilsRetryTimer)
+      utilsRetryTimer = null
+    }
+  }
+
+  function cleanupPreloadListeners() {
+    clearUtilsRetryTimer()
+    if (typeof window.removeEventListener === 'function') {
+      window.removeEventListener('dsh-pwa:auth-lost', onPreloadAuthLost)
+      window.removeEventListener('online', onPreloadOnline)
+    }
+  }
+
+  function onPreloadAuthLost() {
+    preloadStopped = true
+    cleanupPreloadListeners()
+  }
+
+  function onPreloadOnline() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight) return
+    clearUtilsRetryTimer()
+    utilsRetries = 0
+    loadIceUrlUtilsScript()
+  }
+
+  function scheduleUtilsRetry() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight || utilsRetryTimer) return
+    if (utilsRetries >= UTILS_RETRY_DELAYS.length) return
+    if (typeof setTimeout !== 'function') return
+    var delay = UTILS_RETRY_DELAYS[utilsRetries]
+    utilsRetries += 1
+    utilsRetryTimer = setTimeout(function () {
+      utilsRetryTimer = null
+      loadIceUrlUtilsScript()
+    }, delay)
+  }
+
+  function loadIceUrlUtilsScript() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight) return
+    var existing = getIceUrlUtils()
+    if (existing) {
+      cleanupPreloadListeners()
+      bootDirectClient(existing)
+      return
+    }
+    utilsInFlight = true
+    var u = document.createElement('script')
+    u.src = '/pwa/ice-url-utils.js'
+    u.async = false
+    u.onload = function () {
+      utilsInFlight = false
+      if (preloadStopped || booted || isPreloadAuthLost()) return
+      var loaded = getIceUrlUtils()
+      if (loaded) {
+        cleanupPreloadListeners()
+        bootDirectClient(loaded)
+      } else {
+        scheduleUtilsRetry()
+      }
+    }
+    u.onerror = function () {
+      utilsInFlight = false
+      if (u.parentNode && typeof u.parentNode.removeChild === 'function') {
+        try { u.parentNode.removeChild(u) } catch (e) {}
+      }
+      scheduleUtilsRetry()
+    }
+    document.head.appendChild(u)
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('dsh-pwa:auth-lost', onPreloadAuthLost)
+    window.addEventListener('online', onPreloadOnline)
+  }
+
+  loadIceUrlUtilsScript()
 })()
