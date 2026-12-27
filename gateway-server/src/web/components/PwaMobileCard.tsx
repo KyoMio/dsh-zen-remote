@@ -84,9 +84,13 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
   activeTargetKeyRef.current = activeTargetKey;
   const grantReqSeqRef = useRef(0);
   const subdomainReqSeqRef = useRef(0);
+  const copyReqSeqRef = useRef(0);
   const copiedTimerRef = useRef<number | null>(null);
 
   const [grant, setGrant] = useState<DevicePwaGrantResult | null>(null);
+  const activeGrantKey = grant === null ? null : JSON.stringify([grant.grantId, grant.loginUrl]);
+  const activeGrantKeyRef = useRef<string | null>(activeGrantKey);
+  activeGrantKeyRef.current = activeGrantKey;
   const [autoApprove, setAutoApprove] = useState(true);
   const [busyGrant, setBusyGrant] = useState(false);
   const [grantErrorKey, setGrantErrorKey] = useState<LocaleKey | null>(null);
@@ -98,26 +102,29 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
   const [subdomainBusy, setSubdomainBusy] = useState(false);
   const subdomainErrorId = useId();
 
+  const clearCopiedTimer = (): void => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       grantReqSeqRef.current += 1;
       subdomainReqSeqRef.current += 1;
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = null;
-      }
+      copyReqSeqRef.current += 1;
+      clearCopiedTimer();
     };
   }, []);
 
   useEffect(() => {
     grantReqSeqRef.current += 1;
     subdomainReqSeqRef.current += 1;
-    if (copiedTimerRef.current !== null) {
-      window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = null;
-    }
+    copyReqSeqRef.current += 1;
+    clearCopiedTimer();
     setBusyGrant(false);
     setSubdomainBusy(false);
     setGrant(null);
@@ -145,6 +152,9 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
         setSubdomainErrorKey(errKey);
         return;
       }
+      copyReqSeqRef.current += 1;
+      clearCopiedTimer();
+      setCopiedLogin(false);
       setEditingSubdomain(false);
       setGrant(null);
     } finally {
@@ -162,12 +172,17 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
     const isStale = (): boolean =>
       !isMountedRef.current || grantReqSeqRef.current !== reqSeq || activeTargetKeyRef.current !== reqTargetKey;
 
+    copyReqSeqRef.current += 1;
+    clearCopiedTimer();
     setBusyGrant(true);
     setGrantErrorKey(null);
     setCopiedLogin(false);
     try {
       const minted = await onMintGrant(targetNodeId, autoApprove);
       if (isStale()) return;
+      copyReqSeqRef.current += 1;
+      clearCopiedTimer();
+      setCopiedLogin(false);
       setGrant(minted);
     } catch (err) {
       if (isStale()) return;
@@ -184,9 +199,7 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
   };
 
   const scheduleCopiedReset = (): void => {
-    if (copiedTimerRef.current !== null) {
-      window.clearTimeout(copiedTimerRef.current);
-    }
+    clearCopiedTimer();
     copiedTimerRef.current = window.setTimeout(() => {
       copiedTimerRef.current = null;
       if (isMountedRef.current) {
@@ -196,7 +209,15 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
   };
 
   const handleCopyLogin = async (url: string): Promise<void> => {
+    const reqSeq = ++copyReqSeqRef.current;
     const reqTargetKey = activeTargetKeyRef.current;
+    const reqGrantKey = activeGrantKeyRef.current;
+    const isStale = (): boolean =>
+      !isMountedRef.current ||
+      copyReqSeqRef.current !== reqSeq ||
+      activeTargetKeyRef.current !== reqTargetKey ||
+      activeGrantKeyRef.current !== reqGrantKey;
+
     let copied = false;
     try {
       copied =
@@ -206,9 +227,13 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
     } catch {
       copied = false;
     }
-    if (copied && isMountedRef.current && activeTargetKeyRef.current === reqTargetKey) {
+    if (isStale()) return;
+    if (copied) {
       setCopiedLogin(true);
       scheduleCopiedReset();
+    } else {
+      clearCopiedTimer();
+      setCopiedLogin(false);
     }
   };
 
