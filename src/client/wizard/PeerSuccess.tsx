@@ -11,7 +11,7 @@ import {
 export { ticketMatchesReadyUrl, type HostedSuccessTicket }
 import { pairingSecondsLeft } from '../../client-data/wizard.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
-import { useAnnouncer } from '../LiveRegion.tsx'
+import { FormError, useAnnouncer } from '../LiveRegion.tsx'
 import type { NS } from '../locales.ts'
 
 type RelayProbe = { relayId: string; name?: string | undefined; rttMs: number | null }
@@ -109,6 +109,7 @@ export function PeerSuccess({
   hostedPresentation,
   hostedTicket,
   hostedTicketBusy,
+  hostedTicketFailed,
   onMintHostedTicket,
   disabled,
 }: PropsLocale<typeof NS> & {
@@ -127,6 +128,7 @@ export function PeerSuccess({
   hostedPresentation?: HostedPwaPresentation | undefined
   hostedTicket?: HostedSuccessTicket | null | undefined
   hostedTicketBusy?: boolean | undefined
+  hostedTicketFailed?: boolean | undefined
   onMintHostedTicket?: (() => void) | undefined
   disabled?: boolean | undefined
 }) {
@@ -296,6 +298,9 @@ export function PeerSuccess({
             </div>
           </div>
         )}
+        <FormError className="zr-wizard-notice" data-tone="error">
+          {hostedTicketFailed ? t('wizard.peer.actionFailed') : null}
+        </FormError>
       </div>
     ) : showIssuingHero ? (
       <div className="zr-wizard-peerHero" data-zen-remote="peer-success-handoff" data-state="issuing">
