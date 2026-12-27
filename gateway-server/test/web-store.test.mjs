@@ -3748,3 +3748,67 @@ describe('UX invariants: on-demand short-lived invite & hidden user-group/speed-
     }
   });
 });
+
+describe('OTP row wrapping and login toolbar document flow', () => {
+  const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  test('auth.resendCooldown uses compact symmetric copy in zh and en', () => {
+    assert.equal(LOCALES.zh['auth.resendCooldown'], '{n}s 后重发');
+    assert.equal(LOCALES.en['auth.resendCooldown'], 'Resend ({n}s)');
+    assert.equal(translate('zh', 'auth.resendCooldown', { n: 60 }), '60s 后重发');
+    assert.equal(translate('en', 'auth.resendCooldown', { n: 60 }), 'Resend (60s)');
+  });
+
+  test('global.css defines wrapping .otp-row with protected input width and document-flow .login-toolbar', () => {
+    const css = fs.readFileSync(path.join(gatewayRoot, 'src/web/styles/global.css'), 'utf8');
+    const ruleBody = (selector) => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+      assert.ok(match, `expected CSS rule for ${selector}`);
+      return match[1];
+    };
+
+    const otpRow = ruleBody('.otp-row');
+    assert.match(otpRow, /display:\s*flex\b/);
+    assert.match(otpRow, /flex-wrap:\s*wrap\b/);
+    assert.match(otpRow, /gap:\s*8px\b/);
+
+    const otpInput = ruleBody('.otp-row .input');
+    assert.match(otpInput, /flex:\s*1\s+1\s+130px\b/);
+    assert.match(otpInput, /min-width:\s*130px\b/);
+
+    const otpBtn = ruleBody('.otp-row .btn');
+    assert.match(otpBtn, /flex:\s*0\s+0\s+auto\b/);
+    assert.match(otpBtn, /white-space:\s*nowrap\b/);
+
+    const loginView = ruleBody('.login-view');
+    assert.match(loginView, /display:\s*flex\b/);
+    assert.match(loginView, /flex-direction:\s*column\b/);
+    assert.match(loginView, /align-items:\s*center\b/);
+    assert.match(loginView, /padding:\s*16px\s+24px\s+24px\b/);
+
+    const loginToolbar = ruleBody('.login-toolbar');
+    assert.match(loginToolbar, /align-self:\s*flex-end\b/);
+    assert.match(loginToolbar, /display:\s*flex\b/);
+    assert.match(loginToolbar, /gap:\s*8px\b/);
+    assert.match(loginToolbar, /margin-bottom:\s*16px\b/);
+    assert.doesNotMatch(loginToolbar, /position:\s*fixed\b/);
+
+    const loginCard = ruleBody('.login-card');
+    assert.match(loginCard, /margin:\s*auto\s+0\b/);
+  });
+
+  test('LoginView and AccountSettingsModal reuse .otp-row and LoginView uses .login-toolbar in flow', () => {
+    const loginViewSrc = fs.readFileSync(path.join(gatewayRoot, 'src/web/components/LoginView.tsx'), 'utf8');
+    const accountModalSrc = fs.readFileSync(path.join(gatewayRoot, 'src/web/components/AccountSettingsModal.tsx'), 'utf8');
+
+    assert.match(loginViewSrc, /className="otp-row"/);
+    assert.doesNotMatch(loginViewSrc, /flex:\s*'none'/);
+    assert.match(loginViewSrc, /className="login-toolbar"/);
+    assert.doesNotMatch(loginViewSrc, /position:\s*'fixed'/);
+
+    assert.match(accountModalSrc, /className="otp-row"/);
+    assert.doesNotMatch(accountModalSrc, /flex:\s*'none'/);
+  });
+});
+
