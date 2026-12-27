@@ -4493,13 +4493,86 @@ describe('TunnelDuplex Bidirectional Rate-Limit Retry Timers', () => {
     }
 
     const h2 = await createRateLimitedUpgradeHarness();
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalClearTimeout = globalThis.clearTimeout;
+    let fakeNow = 0;
+    let nextTimerId = 1;
+    const trackedTimers = new Map();
+    const retryTimers = () =>
+      [...trackedTimers.values()].filter((entry) => entry.delay === 50 && !entry.cleared && !entry.fired);
+    const advanceFakeTimers = (ms) => {
+      fakeNow += ms;
+      while (true) {
+        const due = [...trackedTimers.values()]
+          .filter((entry) => !entry.cleared && !entry.fired && entry.dueAt <= fakeNow)
+          .sort((a, b) => a.dueAt - b.dueAt || a.id - b.id);
+        if (due.length === 0) break;
+        const entry = due[0];
+        entry.fired = true;
+        entry.fn(...entry.args);
+      }
+    };
+    globalThis.setTimeout = (fn, delay = 0, ...args) => {
+      const id = nextTimerId++;
+      const handle = {
+        id,
+        unref() {
+          return handle;
+        },
+        ref() {
+          return handle;
+        },
+      };
+      trackedTimers.set(handle, {
+        id,
+        handle,
+        fn,
+        args,
+        delay: Number(delay) || 0,
+        dueAt: fakeNow + (Number(delay) || 0),
+        cleared: false,
+        fired: false,
+      });
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      const entry = trackedTimers.get(handle);
+      if (entry) {
+        entry.cleared = true;
+        return;
+      }
+      originalClearTimeout(handle);
+    };
     try {
       const creditThreshold = Math.floor(HOSTED_DEFAULT_WINDOW_BYTES * HOSTED_CREDIT_THRESHOLD_RATIO);
       h2.setRateLimited(true);
       h2.sendInboundData(creditThreshold);
+      const pendingAfterInbound = retryTimers();
+      assert.equal(pendingAfterInbound.length, 1, 'creditRetryTimer must be pending after inbound rate limit');
+      const creditTimer = pendingAfterInbound[0];
+
       const hitsAfterInbound = h2.getRateLimitHits();
       h2.clientSocket.push(Buffer.from('pending-before-rst'));
-      await waitFor(() => h2.getRateLimitHits() >= hitsAfterInbound + 1, 200);
+      const deadline = Date.now() + 200;
+      while (h2.getRateLimitHits() < hitsAfterInbound + 1) {
+        if (Date.now() >= deadline) {
+          throw new Error('timed out waiting for outbound rate limit hit');
+        }
+        await new Promise((resolve) => originalSetTimeout(resolve, 1));
+      }
+
+      const pendingBeforeRst = retryTimers();
+      assert.equal(
+        pendingBeforeRst.length,
+        2,
+        'both creditRetryTimer and outRetryTimer must be pending before RST',
+      );
+      const outTimer = pendingBeforeRst.find((entry) => entry !== creditTimer);
+      assert.ok(outTimer, 'outRetryTimer must be distinct from creditRetryTimer');
+      assert.equal(creditTimer.cleared, false);
+      assert.equal(creditTimer.fired, false);
+      assert.equal(outTimer.cleared, false);
+      assert.equal(outTimer.fired, false);
       assert.equal(h2.sentFrames.length, 0);
 
       // Peer resets stream while both creditRetryTimer and outRetryTimer are pending
@@ -4508,14 +4581,22 @@ describe('TunnelDuplex Bidirectional Rate-Limit Retry Timers', () => {
         h2.nodeId,
         encodeHostedFrame(HostedFrameType.RST, h2.connHash, 0),
       );
+      assert.equal(creditTimer.cleared, true, 'creditRetryTimer must be cleared on RST');
+      assert.equal(outTimer.cleared, true, 'outRetryTimer must be cleared on RST');
+      assert.equal(retryTimers().length, 0, 'no retry timers may remain active after RST');
+
       h2.setRateLimited(false);
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      advanceFakeTimers(100);
+      assert.equal(creditTimer.fired, false, 'creditRetryTimer callback must not fire after RST');
+      assert.equal(outTimer.fired, false, 'outRetryTimer callback must not fire after RST');
       assert.equal(
         h2.sentFrames.filter((f) => f.type === HostedFrameType.CREDIT || f.type === HostedFrameType.DATA).length,
         0,
         'no CREDIT or DATA frames may be emitted after stream close',
       );
     } finally {
+      globalThis.setTimeout = originalSetTimeout;
+      globalThis.clearTimeout = originalClearTimeout;
       h2.clientSocket.destroy();
     }
   });
