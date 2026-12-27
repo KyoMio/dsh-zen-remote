@@ -55,7 +55,7 @@ export interface DeviceDetailProps {
   onEditNote?: (nodeId: string, note: string) => void;
   onEditSubdomain?: (nodeId: string, pwaSubdomain: string | null) => Promise<LocaleKey | null>;
   onMintPwaGrant?: (nodeId: string, autoApprove: boolean) => Promise<DevicePwaGrantResult>;
-  onCopyField?: (value: string, toastKey: LocaleKey) => void;
+  onCopyField?: (value: string, toastKey: LocaleKey) => Promise<boolean> | boolean | void;
   onOpenAdminGateway?: () => void;
   onRemoveMember: (nodeId: string) => void;
 }

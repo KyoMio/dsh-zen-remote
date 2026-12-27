@@ -24,6 +24,7 @@ declare module 'react' {
 
 import { AccountSettingsModal } from './components/AccountSettingsModal';
 import { AdminView } from './components/AdminView';
+import type { AdminTab } from './components/AdminView';
 import { copyTextToClipboard } from './clipboard';
 import { LoginView } from './components/LoginView';
 import type { LoginMode } from './components/LoginView';
@@ -180,6 +181,7 @@ export function App() {
   const [locale, setLocale] = useState<Locale>(readStoredLocale);
   const [theme, setTheme] = useState<Theme>(readStoredTheme);
   const [view, setView] = useState<ViewKind>('networks');
+  const [adminInitialTab, setAdminInitialTab] = useState<AdminTab>('users');
   const [selectedNetworkId, setSelectedNetworkId] = useState<string | null>(null);
   const selectedNetworkRef = useRef(selectedNetworkId);
   selectedNetworkRef.current = selectedNetworkId;
@@ -451,6 +453,7 @@ export function App() {
   useEffect(() => {
     if (view !== 'admin' || !isAdmin) {
       if (view === 'admin') setView('networks');
+      setAdminInitialTab('users');
       store.clearAdminSlices();
     }
   }, [view, isAdmin]);
@@ -604,6 +607,7 @@ export function App() {
     }
     store.logout(store.getState().meta);
     setSelectedNetworkId(null);
+    setAdminInitialTab('users');
     setView('networks');
     setToast(null);
   }, []);
@@ -845,17 +849,17 @@ export function App() {
   );
 
   const handleCopyField = useCallback(
-    (value: string, toastKey: LocaleKey): void => {
-      void copyTextToClipboard(value).then((copied) => {
-        showToast(copied ? toastKey : 'toast.copyFailed');
-      });
+    async (value: string, toastKey: LocaleKey): Promise<boolean> => {
+      const copied = await copyTextToClipboard(value);
+      showToast(copied ? toastKey : 'toast.copyFailed');
+      return copied;
     },
     [showToast],
   );
 
   const handleCopyInvite = useCallback(
     (joinUri: string): void => {
-      handleCopyField(joinUri, 'toast.inviteCopied');
+      void handleCopyField(joinUri, 'toast.inviteCopied');
     },
     [handleCopyField],
   );
@@ -887,8 +891,19 @@ export function App() {
     [refreshSessionAndNetworks, showToast],
   );
 
+  const handleChangeView = useCallback((nextView: ViewKind): void => {
+    setAdminInitialTab('users');
+    setView(nextView);
+  }, []);
+
+  const handleOpenAdminGateway = useCallback((): void => {
+    setAdminInitialTab('gateway');
+    setView('admin');
+  }, []);
+
   /** 点击左上角品牌标识一键回到默认主页面：第一个网络概览（无网络时回空态引导页） */
   const handleGoHome = useCallback((): void => {
+    setAdminInitialTab('users');
     setView('networks');
     setSelectedNetworkId(state.networks[0]?.id ?? null);
     setHomeEpoch((n) => n + 1);
@@ -954,7 +969,7 @@ export function App() {
         onCreateNetwork={handleCreateNetworkOpen}
         onGoHome={handleGoHome}
         view={view}
-        onChangeView={setView}
+        onChangeView={handleChangeView}
         theme={theme}
         onToggleTheme={handleToggleTheme}
         onToggleLocale={handleToggleLocale}
@@ -967,6 +982,7 @@ export function App() {
         {view === 'admin' && isAdmin ? (
           <AdminView
             t={t}
+            initialTab={adminInitialTab}
             client={client}
             runtime={state.adminRuntime}
             settings={state.adminSettings}
@@ -1010,7 +1026,7 @@ export function App() {
             onEditNote={(nodeId, note) => void handleEditMemberNote(selected.id, nodeId, note)}
             onEditSubdomain={(nodeId, pwaSubdomain) => handleEditMemberSubdomain(selected.id, nodeId, pwaSubdomain)}
             onMintPwaGrant={(nodeId, autoApprove) => client.mintDevicePwaGrant(selected.id, nodeId, { autoApprove })}
-            onOpenAdminGateway={() => setView('admin')}
+            onOpenAdminGateway={handleOpenAdminGateway}
             onRemoveMember={(nodeId) => void handleRemoveMember(selected.id, nodeId)}
           />
         ) : (

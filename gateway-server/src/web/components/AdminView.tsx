@@ -76,6 +76,8 @@ export interface AdminViewProps {
   tls: AdminTlsView | null;
   /** TLS 启停 / 上传 / 选证 / 重载成功：更新 TLS 切片并按需刷新运行态 */
   onTlsChanged: (next: AdminTlsView) => void;
+  /** 进入管理页时的初始激活标签；缺省默认 'users' */
+  initialTab?: AdminTab;
 }
 
 /** 浏览器侧读取当前界面语言（formatQuotaExpiry / formatBytesQuota 的入参）；与 Modal.resolveCloseLabel 同源 */
@@ -343,7 +345,7 @@ function SecurityAdvisories(props: { t: TranslateFn; warnings: SecurityWarning[]
 }
 
 const TAB_ORDER = ['users', 'groups', 'gateway', 'advanced', 'tls', 'email', 'apiKey'] as const;
-type AdminTab = (typeof TAB_ORDER)[number];
+export type AdminTab = (typeof TAB_ORDER)[number];
 
 export function AdminView(props: AdminViewProps) {
   const {
@@ -365,10 +367,19 @@ export function AdminView(props: AdminViewProps) {
     onRefreshRuntime,
     onSettingsChanged,
     onTlsChanged,
+    initialTab,
   } = props;
 
-  const [tab, setTab] = useState<AdminTab>('users');
+  const [tab, setTab] = useState<AdminTab>(initialTab ?? 'users');
+  const prevInitialTabRef = useRef<AdminTab | undefined>(initialTab);
   const tabRefs = useRef<Partial<Record<AdminTab, HTMLButtonElement | null>>>({});
+
+  useEffect(() => {
+    if (prevInitialTabRef.current !== initialTab) {
+      prevInitialTabRef.current = initialTab;
+      setTab(initialTab ?? 'users');
+    }
+  }, [initialTab]);
   const [updateView, setUpdateView] = useState<AdminUpdateView | null>(null);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [restartingVersion, setRestartingVersion] = useState<string | null>(null);

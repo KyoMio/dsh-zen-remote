@@ -89,7 +89,7 @@ export interface NetworkViewProps {
   /** 复制完整邀请链接（App 负责剪贴板与 Toast） */
   onCopyInvite: () => void;
   /** 分项复制（网关地址 / 网络 ID / 入网口令 / 无头命令） */
-  onCopyField?: (value: string, toastKey: LocaleKey) => void;
+  onCopyField?: (value: string, toastKey: LocaleKey) => Promise<boolean> | boolean | void;
   /** 当前登录用户的有效配额视图（GC-9 组限额指标与月度流量条）；缺省不渲染增强段 */
   quota?: UserQuotaSummary | null;
   /** formatBytesQuota 的语言实参（GC-10b 起 App 接线真实界面语言）；未传回落 readUiLocale() */
