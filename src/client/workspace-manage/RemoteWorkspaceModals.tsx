@@ -1282,7 +1282,7 @@ export function RemoteWorkspaceModals({
         </div>
 
         {request.mode === 'create' ? (
-          <form onSubmit={handleCreateSubmit} style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+          <form onSubmit={handleCreateSubmit} style={{ display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0 }}>
             <div className="zr-ws-body">
               {statusNoticeNode}
               {showHostSelect ? (
@@ -1384,7 +1384,7 @@ export function RemoteWorkspaceModals({
               </div>
             </>
           ) : (
-            <form onSubmit={handleEditSubmit} style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+            <form onSubmit={handleEditSubmit} style={{ display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0 }}>
               <div className="zr-ws-body">
                 {statusNoticeNode}
                 {activeHostBadge !== undefined ? (
@@ -1408,11 +1408,12 @@ export function RemoteWorkspaceModals({
                 </div>
 
                 <div className="zr-ws-field">
-                  <div className="zr-ws-pathRow" style={{ justifyContent: 'space-between' }}>
+                  <div className="zr-ws-pathRow zr-ws-foldersHead" style={{ justifyContent: 'space-between' }}>
                     <span className="zr-ws-label">{t('wsManage.foldersLabel')}</span>
                     <button
                       type="button"
                       className="zr-ws-btn"
+                      data-action="add-folder"
                       disabled={!canInteractWithServer || controlsLocked || !hasCompleteEnvironmentFolders}
                       onClick={() => setDirBrowserOpen(true)}
                     >

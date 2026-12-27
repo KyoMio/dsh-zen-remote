@@ -1727,8 +1727,23 @@ test('workspace-manage mobile CSS binds visual viewport/safe-area, 16px inputs, 
 
   // Desktop base rules stay untouched (no mobile visual-viewport vars or vertical folder stacking).
   assert.doesNotMatch(desktopBase, /--mnav-vvh|--mnav-vvt|--mnav-sat|--mnav-sab/)
+  const baseBody = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-body', 'desktop body')
+  assert.match(baseBody, /flex:\s*1 1 auto;/)
+  assert.match(baseBody, /overscroll-behavior:\s*contain;/)
+  const baseField = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-field', 'desktop field')
+  assert.match(baseField, /flex-shrink:\s*0;/)
+  const baseHostBadge = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-hostBadge', 'desktop hostBadge')
+  assert.match(baseHostBadge, /flex-shrink:\s*0;/)
   const baseFolderRow = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderRow', 'desktop folderRow')
   assert.doesNotMatch(baseFolderRow, /flex-direction:\s*column/)
+  assert.doesNotMatch(baseFolderRow, /flex-wrap:\s*wrap/)
+  assert.match(baseFolderRow, /flex-shrink:\s*0;/)
+  const baseNotice = ruleBody(
+    desktopBase,
+    '[data-zen-remote="ws-manage-modal"] .zr-ws-notice,\n[data-zen-remote="compact-dir-browser"] .zr-dir-notice',
+    'desktop notice',
+  )
+  assert.match(baseNotice, /flex-shrink:\s*0;/)
 
   // Phone (<768px): visual viewport + safe-area insets on backdrops and modals.
   const phoneBackdrop = ruleBody(
@@ -1761,19 +1776,42 @@ test('workspace-manage mobile CSS binds visual viewport/safe-area, 16px inputs, 
   assert.match(phoneInputs, /min-height:\s*44px;/)
   assert.match(phoneInputs, /font-size:\s*16px;/)
 
-  // Phone (<768px): vertical folder row stacking with right-aligned wrapping actions.
+  // Phone (<768px): compact header/footer optical alignment, lightweight add-folder action, and shared badge/action folder card row.
+  const phoneHead = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-head', 'phone head')
+  assert.match(phoneHead, /padding:\s*6px 6px 6px 16px;/)
+  const phoneAddFolder = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-btn[data-action="add-folder"]', 'phone addFolder')
+  assert.match(phoneAddFolder, /min-height:\s*44px;/)
+  assert.match(phoneAddFolder, /background:\s*transparent;/)
+  assert.match(phoneAddFolder, /color:\s*var\(--zr-accent,\s*#2f55c6\);/)
   const phoneFolderRow = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderRow', 'phone folderRow')
-  assert.match(phoneFolderRow, /flex-direction:\s*column;/)
-  assert.match(phoneFolderRow, /align-items:\s*stretch;/)
-  const phoneFolderMeta = ruleBody(
-    phoneBlock,
-    '[data-zen-remote="ws-manage-modal"] .zr-ws-folderMeta,\n  [data-zen-remote="ws-manage-modal"] .zr-ws-folderPath',
-    'phone folderMeta/folderPath',
-  )
-  assert.match(phoneFolderMeta, /width:\s*100%;/)
+  assert.match(phoneFolderRow, /flex-direction:\s*row;/)
+  assert.match(phoneFolderRow, /flex-wrap:\s*wrap;/)
+  assert.match(phoneFolderRow, /align-items:\s*center;/)
+  const phoneFolderMeta = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderMeta', 'phone folderMeta')
+  assert.match(phoneFolderMeta, /display:\s*contents;/)
+  const phoneFolderPath = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderPath', 'phone folderPath')
+  assert.match(phoneFolderPath, /flex:\s*1 0 100%;/)
+  assert.match(phoneFolderPath, /width:\s*100%;/)
+  const phoneBadges = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-badges', 'phone badges')
+  assert.match(phoneBadges, /margin-right:\s*auto;/)
   const phoneFolderActions = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderActions', 'phone folderActions')
+  assert.match(phoneFolderActions, /margin-left:\s*auto;/)
   assert.match(phoneFolderActions, /justify-content:\s*flex-end;/)
   assert.match(phoneFolderActions, /flex-wrap:\s*wrap;/)
+  const phoneFolderBtn = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderActions .zr-ws-btn', 'phone folderActionBtn')
+  assert.match(phoneFolderBtn, /position:\s*relative;/)
+  assert.match(phoneFolderBtn, /min-height:\s*32px;/)
+  const phoneFolderBtnHit = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderActions .zr-ws-btn::after', 'phone folderActionBtnHit')
+  assert.match(phoneFolderBtnHit, /inset:\s*-6px 0;/)
+  const phoneDangerText = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-foot .zr-ws-btn[data-variant="danger-text"]', 'phone dangerText')
+  assert.match(phoneDangerText, /margin-left:\s*-8px;/)
+
+  // Tablet (768-1023px): generic modal stretch in MISC_CSS excludes ws-manage modals so they retain their own max-width.
+  const tabletMisc = stripCssComments(MISC_CSS)
+  assert.match(
+    tabletMisc,
+    /\[aria-modal="true"\]:not\(:has\(> :first-child > :last-child > button\)\):not\(\[data-zen-remote="ws-manage-modal"\]\):not\(\[data-zen-remote="compact-dir-browser"\]\)/,
+  )
 
   // Short landscape (<=1023px): visual viewport + safe-area compact sizing, overflow fallback, and 16px/44px inputs.
   assert.match(landscapeBlock, /var\(--mnav-sat, 0px\)/)

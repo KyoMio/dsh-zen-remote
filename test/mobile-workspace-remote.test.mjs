@@ -801,6 +801,12 @@ test('MF-07: generic modal width clamp excludes the full-bleed phone sheets', ()
     rule[0].includes(':not([data-shortcut-modal="settings"])'),
     'settings source dialog remains excluded from the generic clamp',
   )
+  for (const zr of ['ws-manage-modal', 'compact-dir-browser']) {
+    assert.ok(
+      rule[0].includes(`:not([data-zen-remote="${zr}"])`),
+      `width clamp must exclude data-zen-remote="${zr}"`,
+    )
+  }
 })
 
 test('MobileHome mixed: subscribes to remote status, renders shared rows, header, capsule and pulse dot', () => {

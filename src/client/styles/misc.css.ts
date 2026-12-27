@@ -137,7 +137,7 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
      to win; the generic export/other-modal rule is covered by the second
      selector. */
   [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):has([class$="_navList"]),
-  [aria-modal="true"]:not(:has(> :first-child > :last-child > button)) {
+  [aria-modal="true"]:not(:has(> :first-child > :last-child > button)):not([data-zen-remote="ws-manage-modal"]):not([data-zen-remote="compact-dir-browser"]) {
     left: 0 !important;
     right: 0 !important;
     margin-left: auto !important;

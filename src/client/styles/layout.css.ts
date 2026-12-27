@@ -432,7 +432,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      :not([data-mobile-nav="home-sheet"]):not([data-mobile-nav="pwa-install-sheet"]):
      the phone workspace drawer and the PWA install guide are full-bleed
      bottom sheets too; the clamp shrank them to calc(100vw - 32px). */
-  [aria-modal="true"]:not(:has(> :first-child > :last-child > button)):not([data-mobile-nav="info-sheet"]):not([data-mobile-nav="share-range-sheet"]):not([data-mobile-nav="home-sheet"]):not([data-mobile-nav="pwa-install-sheet"]):not([data-shortcut-modal="settings"]) {
+  [aria-modal="true"]:not(:has(> :first-child > :last-child > button)):not([data-mobile-nav="info-sheet"]):not([data-mobile-nav="share-range-sheet"]):not([data-mobile-nav="home-sheet"]):not([data-mobile-nav="pwa-install-sheet"]):not([data-shortcut-modal="settings"]):not([data-zen-remote="ws-manage-modal"]):not([data-zen-remote="compact-dir-browser"]) {
     max-width: calc(100vw - 32px) !important;
   }
   /* Nav bar: hide the "Settings" caption (redundant on a full-width sheet)

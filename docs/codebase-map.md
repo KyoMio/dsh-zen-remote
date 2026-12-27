@@ -95,7 +95,7 @@
 | `src/client/workspace-manage/RemoteWorkspaceHeaderAction.tsx` | 侧栏工作区头部 `sidebar.workspaces.header.action` 远端新建分体下拉按钮（`data-split="chevron"`、`aria-controls="zr-remote-ws-add-menu"`；`host` 角色不订阅状态轮询并返回空） |
 | `src/client/workspace-manage/RemoteWorkspaceModals.tsx` | `shell.overlay` 统一工作区管理弹窗与 `#zr-remote-ws-add-menu` 头部新建菜单（同时支持远程与本机 PWA `target: 'local'`、新建/编辑/删除与编辑→删除跳转、复用 `renderFactorySlot('directory.browser.dialog')` 与 `CompactRemoteDirectoryBrowser` 回退、两阶段编辑重试、删除活跃会话拒绝与 `awaiting-follow-remove`、能力热撤锁控） |
 | `src/client/styles/workspace-dialogs.css.ts` | 窄屏 `<768px` 官方 `DirectoryBrowser` 与 `EditProjectDialog` 响应修正（单栏化 Miller 视图、两行底栏与 `>=44px` 触控热区，全量包裹于 `@media (max-width: 767px)`，桌面端严格无操作） |
-| `src/client/styles/workspace-manage.css.ts` | 远程工作区管理弹窗、回退目录浏览器与侧栏头部按钮样式（严格作用域限定、兼容亮暗与强制高对比主题、`<768px` 与横屏矮屏视口高度/安全区适配、`16px` 输入/选择框字号防 iOS 自动缩放、窄屏 `>=44px` 触控热区与 `.zr-ws-folderRow` 纵向堆叠） |
+| `src/client/styles/workspace-manage.css.ts` | 远程工作区管理弹窗、回退目录浏览器与侧栏头部按钮样式（严格作用域限定、兼容亮暗与强制高对比主题、`<768px` 与横屏矮屏视口高度/安全区适配、`16px` 输入/选择框字号防 iOS 自动缩放、窄屏 `>=44px` 触控热区与 `.zr-ws-folderRow` 首行路径加底行徽章操作排版） |
 | `src/client/effects/dom-observer-bus.ts` | 移动端共享按帧批处理 `document.body` `MutationObserver` 调度器：合并容忍一帧延迟的订阅方、`requestAnimationFrame` 合帧派发、按节点/属性过滤并在零订阅时自动断开；`MAX_PENDING_RECORDS = 256` 队列硬上限与 `document.hidden` 后台折叠为单次全量重扫，防后台标签无界积压 |
 | `src/client/effects/session-panel-bridge.ts` | 手机活动药丸与会话面板的桥接状态机（0.2.x 无面板时交回旧触发 overlay） |
 | `src/client/mobile-workspace-list.ts` | 手机 PWA 工作区列表整形纯函数（本地/远程分组、标题与状态摘要、目录订阅判定） |
