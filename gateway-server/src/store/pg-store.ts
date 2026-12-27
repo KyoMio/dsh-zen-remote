@@ -82,6 +82,8 @@ import type {
 const HOSTED_ROUTE_BACKFILL_BATCH_SIZE = 500;
 /** hosted_route_id 索引创建的事务级咨询锁 key：双实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
 const HOSTED_ROUTE_INDEX_LOCK_KEY = 1515279694;
+/** 管理查询索引创建的事务级咨询锁 key：多实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
+const ADMIN_QUERY_INDEX_LOCK_KEY = 1515279695;
 
 const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `CREATE TABLE IF NOT EXISTS system_settings (
@@ -166,7 +168,6 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     relay_bytes BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, year_month)
   )`,
-  'CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_ym ON monthly_relay_usage(year_month, user_id, relay_bytes)',
   ...RELAY_LEDGER_SCHEMA,
   `CREATE TABLE IF NOT EXISTS email_otps (
     id TEXT PRIMARY KEY,
@@ -184,7 +185,6 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS group_id TEXT NOT NULL DEFAULT 'grp_default'`,
   'ALTER TABLE users ADD COLUMN IF NOT EXISTS group_expires_at TIMESTAMPTZ',
   'ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ',
-  'CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id)',
 ];
 
 /** 兼容 pg Pool.query 的最小查询接口（注入便于单测） */
@@ -423,6 +423,17 @@ export class PgStore implements GatewayStore {
       await tx('SELECT pg_advisory_xact_lock($1::bigint)', [HOSTED_ROUTE_INDEX_LOCK_KEY]);
       await tx(
         'CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)',
+        [],
+      );
+    });
+    await this.inTransaction(async (tx) => {
+      await tx('SELECT pg_advisory_xact_lock($1::bigint)', [ADMIN_QUERY_INDEX_LOCK_KEY]);
+      await tx(
+        'CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_month_user ON monthly_relay_usage(year_month, user_id)',
+        [],
+      );
+      await tx(
+        'CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id)',
         [],
       );
     });

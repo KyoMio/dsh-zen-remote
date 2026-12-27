@@ -1808,17 +1808,26 @@ function runTestChild(mode, schema, deadlineMs) {
     assert.equal((usage.get(net.ownerId) ?? 0) - usageBefore, delta);
   });
 
-  test('PgStore creates idx_users_group_id & idx_monthly_relay_usage_ym, migrates legacy users, and EXPLAIN uses both indexes', { timeout: 30_000 }, async () => {
-    // 1. Verify both indexes exist in the primary test schema
-    const indexes = await withRootClient(rawUrl, async (c) => {
+  test('PgStore creates idx_users_group_id & idx_monthly_relay_usage_month_user, migrates legacy users, serializes concurrent startup, and EXPLAIN uses both indexes', { timeout: 30_000 }, async () => {
+    // 1. Verify both indexes exist in the primary test schema and relay_bytes is excluded (preserving HOT updates)
+    const indexDefs = await withRootClient(rawUrl, async (c) => {
       const { rows } = await c.query(
-        'SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND indexname = ANY($2::text[])',
-        [ownedSchema, ['idx_users_group_id', 'idx_monthly_relay_usage_ym']],
+        'SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = ANY($2::text[])',
+        [ownedSchema, ['idx_users_group_id', 'idx_monthly_relay_usage_month_user']],
       );
-      return new Set(rows.map((r) => r.indexname));
+      return new Map(rows.map((r) => [r.indexname, String(r.indexdef)]));
     });
-    assert.equal(indexes.has('idx_users_group_id'), true, 'idx_users_group_id must exist on users');
-    assert.equal(indexes.has('idx_monthly_relay_usage_ym'), true, 'idx_monthly_relay_usage_ym must exist on monthly_relay_usage');
+    assert.equal(indexDefs.has('idx_users_group_id'), true, 'idx_users_group_id must exist on users');
+    assert.equal(
+      indexDefs.has('idx_monthly_relay_usage_month_user'),
+      true,
+      'idx_monthly_relay_usage_month_user must exist on monthly_relay_usage',
+    );
+    assert.doesNotMatch(
+      indexDefs.get('idx_monthly_relay_usage_month_user'),
+      /\brelay_bytes\b/i,
+      'idx_monthly_relay_usage_month_user must exclude relay_bytes to preserve HOT updates',
+    );
 
     // 2. Verify PostgreSQL planner can use both indexes (with seqscan disabled in a local tx)
     const plans = await withRootClient(rawUrl, async (c) => {
@@ -1843,13 +1852,18 @@ function runTestChild(mode, schema, deadlineMs) {
     });
     assert.match(plans.groupByPlan, /idx_users_group_id/, `expected idx_users_group_id in GROUP BY plan:\n${plans.groupByPlan}`);
     assert.match(plans.singleGroupPlan, /idx_users_group_id/, `expected idx_users_group_id in single-group plan:\n${plans.singleGroupPlan}`);
-    assert.match(plans.monthlyPlan, /idx_monthly_relay_usage_ym/, `expected idx_monthly_relay_usage_ym in monthly usage plan:\n${plans.monthlyPlan}`);
+    assert.match(
+      plans.monthlyPlan,
+      /idx_monthly_relay_usage_month_user/,
+      `expected idx_monthly_relay_usage_month_user in monthly usage plan:\n${plans.monthlyPlan}`,
+    );
 
-    // 3. Verify legacy schema migration (users table without group_id column) is idempotent
+    // 3. Verify legacy schema migration (users table without group_id column) and concurrent startup index creation
     const legacySchema = await createOwnedSchema(rawUrl);
     const appName = `zr_legacy_idx_${randomBytes(4).toString('hex')}`;
     let migratedStore;
-    let reopenedStore;
+    let raceStoreA;
+    let raceStoreB;
     try {
       await withRootClient(rawUrl, async (c) => {
         await c.query(`
@@ -1875,19 +1889,48 @@ function runTestChild(mode, schema, deadlineMs) {
       const legacyIndexes = await withRootClient(rawUrl, async (c) => {
         const { rows } = await c.query(
           'SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND indexname = ANY($2::text[])',
-          [legacySchema, ['idx_users_group_id', 'idx_monthly_relay_usage_ym']],
+          [legacySchema, ['idx_users_group_id', 'idx_monthly_relay_usage_month_user']],
         );
         return new Set(rows.map((r) => r.indexname));
       });
       assert.equal(legacyIndexes.has('idx_users_group_id'), true);
-      assert.equal(legacyIndexes.has('idx_monthly_relay_usage_ym'), true);
+      assert.equal(legacyIndexes.has('idx_monthly_relay_usage_month_user'), true);
 
-      // Re-connecting must be idempotent
-      reopenedStore = await PgStore.connect(databaseUrlFor(legacySchema, `${appName}_2`));
-      assert.equal(await reopenedStore.countUsersInGroup('grp_default'), 1);
+      // Drop both indexes and launch two concurrent PgStore.connect() instances to verify
+      // advisory-locked DDL serializes cleanly without 23505 catalog unique violations.
+      await withRootClient(rawUrl, async (c) => {
+        await c.query(`DROP INDEX IF EXISTS "${legacySchema}".idx_users_group_id`);
+        await c.query(`DROP INDEX IF EXISTS "${legacySchema}".idx_monthly_relay_usage_month_user`);
+      });
+
+      const settled = await Promise.allSettled([
+        PgStore.connect(databaseUrlFor(legacySchema, `${appName}_race_a`)),
+        PgStore.connect(databaseUrlFor(legacySchema, `${appName}_race_b`)),
+      ]);
+      if (settled[0].status === 'fulfilled') raceStoreA = settled[0].value;
+      if (settled[1].status === 'fulfilled') raceStoreB = settled[1].value;
+      const failures = settled
+        .filter((r) => r.status === 'rejected')
+        .map((r) => `${r.reason?.code ?? 'error'}: ${r.reason?.message ?? r.reason}`);
+      assert.deepEqual(failures, [], 'concurrent PgStore.connect calls must serialize index creation without 23505');
+
+      const afterRaceIndexes = await withRootClient(rawUrl, async (c) => {
+        const { rows } = await c.query(
+          'SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND indexname = ANY($2::text[])',
+          [legacySchema, ['idx_users_group_id', 'idx_monthly_relay_usage_month_user']],
+        );
+        return new Set(rows.map((r) => r.indexname));
+      });
+      assert.equal(afterRaceIndexes.has('idx_users_group_id'), true);
+      assert.equal(afterRaceIndexes.has('idx_monthly_relay_usage_month_user'), true);
+      assert.equal(await raceStoreA.countUsersInGroup('grp_default'), 1);
+      assert.equal(await raceStoreB.countUsersInGroup('grp_default'), 1);
     } finally {
-      if (reopenedStore !== undefined) {
-        await bounded('reopenedStore.close', TEARDOWN_STEP_MS, reopenedStore.close());
+      if (raceStoreB !== undefined) {
+        await bounded('raceStoreB.close', TEARDOWN_STEP_MS, raceStoreB.close());
+      }
+      if (raceStoreA !== undefined) {
+        await bounded('raceStoreA.close', TEARDOWN_STEP_MS, raceStoreA.close());
       }
       if (migratedStore !== undefined) {
         await bounded('migratedStore.close', TEARDOWN_STEP_MS, migratedStore.close());

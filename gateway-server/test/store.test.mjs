@@ -1315,63 +1315,69 @@ describe('SqliteStore GC-2 扩展', () => {
   test('旧库迁移：预建无新列的 users 表，打开后新列与默认组自动补齐', async () => {
     const dir = tmpDir('gc2-migrate');
     const dbPath = path.join(dir, 'legacy.db');
-    // 旧版形：users 没有 group_id/group_expires_at/email_verified_at；settings 只有 3 个键
-    const legacy = new DatabaseSync(dbPath);
     try {
-      legacy.exec(`
-        CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE users (
-          id TEXT PRIMARY KEY,
-          email TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL,
-          role TEXT NOT NULL CHECK (role IN ('admin','user')),
-          active INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL
-        );
-        INSERT INTO system_settings (key, value) VALUES ('max_networks_per_user', '5'), ('default_max_peers', '6'), ('relay_rate_kbps', '2048');
-        INSERT INTO users (id, email, password_hash, role, active, created_at) VALUES ('legacy1', 'old@local', 'scrypt:aa:bb', 'user', 1, '2026-01-01T00:00:00.000Z');
-      `);
-    } finally {
-      legacy.close();
-    }
-    const store = new SqliteStore({ path: dbPath });
-    try {
-      const user = await store.findUserByEmail('old@local');
-      assert.equal(user.groupId, 'grp_default');
-      assert.equal(user.groupExpiresAt, null);
-      assert.equal(user.emailVerifiedAt, null);
-      const groups = await store.listUserGroups();
-      assert.equal(groups.length, 1);
-      assert.equal(groups[0].id, 'grp_default');
-      assert.equal(groups[0].code, 'default');
-      assert.equal(groups[0].isDefault, true);
-      assert.equal(groups[0].maxNetworks, 5);
-      assert.equal(groups[0].maxPeersPerNetwork, 6);
-      assert.equal(groups[0].relayRateKbps, 2048);
-      const raw = new DatabaseSync(dbPath);
+      // 旧版形：users 没有 group_id/group_expires_at/email_verified_at；settings 只有 3 个键
+      const legacy = new DatabaseSync(dbPath);
       try {
-        const cols = raw.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-        assert.ok(cols.includes('group_id') && cols.includes('group_expires_at') && cols.includes('email_verified_at'));
-        const indexes = raw
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
-          .all()
-          .map((r) => r.name);
-        assert.ok(indexes.includes('idx_users_group_id'), 'legacy migration must create idx_users_group_id');
-        assert.ok(indexes.includes('idx_monthly_relay_usage_ym'), 'legacy migration must create idx_monthly_relay_usage_ym');
+        legacy.exec(`
+          CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('admin','user')),
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+          );
+          INSERT INTO system_settings (key, value) VALUES ('max_networks_per_user', '5'), ('default_max_peers', '6'), ('relay_rate_kbps', '2048');
+          INSERT INTO users (id, email, password_hash, role, active, created_at) VALUES ('legacy1', 'old@local', 'scrypt:aa:bb', 'user', 1, '2026-01-01T00:00:00.000Z');
+        `);
       } finally {
-        raw.close();
+        legacy.close();
       }
-      assert.equal(await store.countUsersInGroup('grp_default'), 1);
-      assert.equal((await store.countUsersByGroup()).get('grp_default'), 1);
+      const store = new SqliteStore({ path: dbPath });
+      try {
+        const user = await store.findUserByEmail('old@local');
+        assert.equal(user.groupId, 'grp_default');
+        assert.equal(user.groupExpiresAt, null);
+        assert.equal(user.emailVerifiedAt, null);
+        const groups = await store.listUserGroups();
+        assert.equal(groups.length, 1);
+        assert.equal(groups[0].id, 'grp_default');
+        assert.equal(groups[0].code, 'default');
+        assert.equal(groups[0].isDefault, true);
+        assert.equal(groups[0].maxNetworks, 5);
+        assert.equal(groups[0].maxPeersPerNetwork, 6);
+        assert.equal(groups[0].relayRateKbps, 2048);
+        const raw = new DatabaseSync(dbPath);
+        try {
+          const cols = raw.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+          assert.ok(cols.includes('group_id') && cols.includes('group_expires_at') && cols.includes('email_verified_at'));
+          const indexes = raw
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .all()
+            .map((r) => r.name);
+          assert.ok(indexes.includes('idx_users_group_id'), 'legacy migration must create idx_users_group_id');
+          assert.ok(
+            indexes.includes('idx_monthly_relay_usage_month_user'),
+            'legacy migration must create idx_monthly_relay_usage_month_user',
+          );
+        } finally {
+          raw.close();
+        }
+        assert.equal(await store.countUsersInGroup('grp_default'), 1);
+        assert.equal((await store.countUsersByGroup()).get('grp_default'), 1);
+      } finally {
+        await store.close();
+      }
+      // Idempotent reopen after migration must succeed without errors
+      const reopened = new SqliteStore({ path: dbPath });
+      try {
+        assert.equal(await reopened.countUsersInGroup('grp_default'), 1);
+      } finally {
+        await reopened.close();
+      }
     } finally {
-      await store.close();
-    }
-    // Idempotent reopen after migration must succeed without errors
-    const reopened = new SqliteStore({ path: dbPath });
-    try {
-      assert.equal(await reopened.countUsersInGroup('grp_default'), 1);
-    } finally {
-      await reopened.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -2988,7 +2994,30 @@ describe('GatewayStore batch aggregate methods', () => {
     assert.deepEqual(lastCall.params, [['n1', 'n2']], 'duplicate networkIds are deduplicated');
   });
 
-  test('SqliteStore EXPLAIN QUERY PLAN uses covering indexes for user group counts and monthly relay usage', async () => {
+  test('PgStore initSchema serializes idx_monthly_relay_usage_month_user and idx_users_group_id under pg_advisory_xact_lock', async () => {
+    const executedSql = [];
+    const pg = new PgStore(async (sql) => {
+      executedSql.push(sql.trim());
+      return { rows: [] };
+    });
+    await pg.initSchema();
+
+    const monthlyIdx = executedSql.findIndex((sql) =>
+      /^CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_month_user ON monthly_relay_usage\(year_month, user_id\)$/i.test(
+        sql,
+      ),
+    );
+    const groupIdx = executedSql.findIndex((sql) =>
+      /^CREATE INDEX IF NOT EXISTS idx_users_group_id ON users\(group_id\)$/i.test(sql),
+    );
+    assert.ok(monthlyIdx > 1, 'idx_monthly_relay_usage_month_user must be created without relay_bytes');
+    assert.equal(groupIdx, monthlyIdx + 1, 'idx_users_group_id must be created in the same locked transaction');
+    assert.match(executedSql[monthlyIdx - 1], /^SELECT pg_advisory_xact_lock\(\$1::bigint\)$/i);
+    assert.equal(executedSql[monthlyIdx - 2].toUpperCase(), 'BEGIN');
+    assert.equal(executedSql[groupIdx + 1].toUpperCase(), 'COMMIT');
+  });
+
+  test('SqliteStore EXPLAIN QUERY PLAN uses indexes for user group counts and monthly relay usage', async () => {
     const store = new SqliteStore();
     try {
       const explain = (sql, ...params) =>
@@ -3011,7 +3040,11 @@ describe('GatewayStore batch aggregate methods', () => {
         'SELECT user_id, CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE year_month = ?',
         '2026-12',
       );
-      assert.match(monthlyPlan, /COVERING INDEX idx_monthly_relay_usage_ym/i, `unexpected monthly usage plan: ${monthlyPlan}`);
+      assert.match(
+        monthlyPlan,
+        /INDEX idx_monthly_relay_usage_month_user/i,
+        `unexpected monthly usage plan: ${monthlyPlan}`,
+      );
     } finally {
       await store.close();
     }

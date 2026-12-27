@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS monthly_relay_usage (
   relay_bytes INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, year_month)
 );
-CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_ym ON monthly_relay_usage(year_month, user_id, relay_bytes);
+CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_month_user ON monthly_relay_usage(year_month, user_id);
 CREATE TABLE IF NOT EXISTS email_otps (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL,
