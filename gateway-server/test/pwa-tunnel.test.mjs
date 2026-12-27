@@ -8,6 +8,7 @@ import https from 'node:https';
 import { createRequire, Module } from 'node:module';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Duplex } from 'node:stream';
 
 import ts from 'typescript';
 import WebSocket, { WebSocketServer } from 'ws';
@@ -32,7 +33,9 @@ import {
   validateDeviceSubdomain,
 } from '../dist/pwa-tunnel/domain.js';
 import {
+  HOSTED_CREDIT_THRESHOLD_RATIO,
   HOSTED_DEFAULT_WINDOW_BYTES,
+  HOSTED_MAX_PAYLOAD_BYTES,
   HostedFrameType,
   decodeHostedFrame,
   encodeHostedFrame,
@@ -46,6 +49,7 @@ import {
   resolveIncomingPwaTarget,
 } from '../dist/pwa-tunnel/routes.js';
 import {
+  SelfHostedPwaTunnel,
   isCrossOriginTunnelRequest,
   renderTunnelErrorHtml,
   sanitizeTunnelRequestHeaders,
@@ -4260,6 +4264,259 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
         () => resolveGatewayConfig({ ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS: bad }),
         /ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS/,
       );
+    }
+  });
+});
+
+describe('TunnelDuplex Bidirectional Rate-Limit Retry Timers', () => {
+  async function createRateLimitedUpgradeHarness() {
+    const networkId = 'net-timer-split';
+    const nodeId = 'aabbccdd';
+    const routeId = deriveHostedRouteId(networkId, nodeId);
+    let rateLimited = false;
+    let rateLimitHits = 0;
+    let connHash = 0;
+    const sentFrames = [];
+    const receivedInbound = [];
+
+    const hub = {
+      isPeerOnline: () => true,
+      sendHostedFrame(_net, _node, buf) {
+        const frame = decodeHostedFrame(buf);
+        assert.ok(frame !== null, 'expected valid hosted frame');
+        sentFrames.push(frame);
+        if (frame.type === HostedFrameType.OPEN) {
+          connHash = frame.connHash;
+          queueMicrotask(() => {
+            tunnel.handlePeerBinaryFrame(
+              networkId,
+              nodeId,
+              encodeHostedFrame(HostedFrameType.OPEN_OK, frame.connHash, HOSTED_DEFAULT_WINDOW_BYTES),
+            );
+          });
+        }
+        return true;
+      },
+      consumeTunnelTraffic() {
+        if (rateLimited) {
+          rateLimitHits += 1;
+          return { allowed: false, retryAfterMs: 50, reason: 'rate' };
+        }
+        return { allowed: true, retryAfterMs: 0 };
+      },
+    };
+
+    const tunnel = new SelfHostedPwaTunnel(hub);
+    tunnel.setRouteReady(routeId, networkId, nodeId, true, 1);
+
+    const clientSocket = new Duplex({
+      read() {},
+      write(chunk, _encoding, callback) {
+        receivedInbound.push(Buffer.from(chunk));
+        callback();
+      },
+    });
+
+    await tunnel.handleUpgradeRequest({
+      req: {
+        method: 'GET',
+        url: '/ws',
+        headers: {
+          host: 'studio.zr.example.com',
+          upgrade: 'websocket',
+          connection: 'Upgrade',
+        },
+      },
+      socket: clientSocket,
+      head: Buffer.alloc(0),
+      target: {
+        networkId,
+        nodeId,
+        status: 'authorized',
+        name: 'Test Desktop',
+        pwaSubdomain: 'studio',
+      },
+      routeId,
+      state: {
+        status: 'ready',
+        reason: 'ok',
+        tlsMode: 'native',
+        baseDomain: 'zr.example.com',
+        consoleHost: 'zr.example.com',
+        publicPort: 443,
+        consoleCoveredByCert: true,
+        allowUserSubdomain: true,
+        tutorialUrl: 'https://zen-remote.com/en/docs/gateway',
+      },
+      fqdn: 'studio.zr.example.com',
+      clientIp: '203.0.113.10',
+    });
+
+    await waitFor(() => sentFrames.some((f) => f.type === HostedFrameType.DATA), 1000);
+    sentFrames.length = 0;
+
+    return {
+      networkId,
+      nodeId,
+      get connHash() {
+        return connHash;
+      },
+      tunnel,
+      clientSocket,
+      sentFrames,
+      receivedInbound,
+      setRateLimited(value) {
+        rateLimited = value;
+      },
+      getRateLimitHits() {
+        return rateLimitHits;
+      },
+      sendInboundData(totalBytes) {
+        let remaining = totalBytes;
+        let seq = 0;
+        while (remaining > 0) {
+          const size = Math.min(remaining, HOSTED_MAX_PAYLOAD_BYTES);
+          tunnel.handlePeerBinaryFrame(
+            networkId,
+            nodeId,
+            encodeHostedFrame(HostedFrameType.DATA, connHash, seq++, Buffer.alloc(size, 0x61)),
+          );
+          remaining -= size;
+        }
+      },
+    };
+  }
+
+  test('Path A: inbound credit retry timer does not block concurrent outbound rate-limit retry', async () => {
+    const h = await createRateLimitedUpgradeHarness();
+    try {
+      const creditThreshold = Math.floor(HOSTED_DEFAULT_WINDOW_BYTES * HOSTED_CREDIT_THRESHOLD_RATIO);
+      h.setRateLimited(true);
+
+      // Inbound reaches 50% credit threshold under 50ms rate limit -> arms creditRetryTimer
+      h.sendInboundData(creditThreshold);
+      const hitsAfterInbound = h.getRateLimitHits();
+      assert.ok(hitsAfterInbound > 0, 'inbound should have hit rate limit');
+      assert.equal(h.sentFrames.length, 0, 'CREDIT must wait for retryAfterMs while rate limited');
+
+      // Within the 50ms window, client writes outbound data -> must arm independent outRetryTimer
+      const outboundPayload = Buffer.from('outbound-during-credit-retry-window');
+      h.clientSocket.push(outboundPayload);
+      await waitFor(() => h.getRateLimitHits() >= hitsAfterInbound + 1, 200);
+      assert.equal(h.sentFrames.length, 0);
+
+      // Lift rate limit before timers fire; both CREDIT and outbound DATA must be emitted
+      h.setRateLimited(false);
+      await waitFor(
+        () =>
+          h.sentFrames.some((f) => f.type === HostedFrameType.CREDIT) &&
+          h.sentFrames.some((f) => f.type === HostedFrameType.DATA),
+        1000,
+      );
+
+      const totalCredit = h.sentFrames
+        .filter((f) => f.type === HostedFrameType.CREDIT)
+        .reduce((sum, f) => sum + f.streamSeq, 0);
+      assert.equal(totalCredit, creditThreshold);
+
+      const outboundData = Buffer.concat(
+        h.sentFrames.filter((f) => f.type === HostedFrameType.DATA).map((f) => f.payload),
+      );
+      assert.equal(outboundData.toString('utf8'), outboundPayload.toString('utf8'));
+    } finally {
+      h.clientSocket.destroy();
+    }
+  });
+
+  test('Path B: outbound rate-limit retry timer does not drop concurrent inbound CREDIT replenishment', async () => {
+    const h = await createRateLimitedUpgradeHarness();
+    try {
+      h.setRateLimited(true);
+
+      // Outbound hits 50ms rate limit first -> arms outRetryTimer
+      const outboundPayload = Buffer.from('outbound-arms-out-retry-timer');
+      h.clientSocket.push(outboundPayload);
+      await waitFor(() => h.getRateLimitHits() >= 1, 200);
+      const hitsAfterOutbound = h.getRateLimitHits();
+      assert.equal(h.sentFrames.length, 0);
+
+      // Within the 50ms window, peer fills the entire 512 KiB initial window -> must arm independent creditRetryTimer
+      h.sendInboundData(HOSTED_DEFAULT_WINDOW_BYTES);
+      assert.ok(h.getRateLimitHits() > hitsAfterOutbound);
+      assert.equal(h.sentFrames.length, 0, 'neither DATA nor CREDIT should be sent while rate limited');
+
+      // Lift rate limit before timers fire; both outbound DATA and CREDIT for full 512 KiB must be emitted
+      h.setRateLimited(false);
+      await waitFor(
+        () =>
+          h.sentFrames.some((f) => f.type === HostedFrameType.DATA) &&
+          h.sentFrames.some((f) => f.type === HostedFrameType.CREDIT),
+        1000,
+      );
+
+      const outboundData = Buffer.concat(
+        h.sentFrames.filter((f) => f.type === HostedFrameType.DATA).map((f) => f.payload),
+      );
+      assert.equal(outboundData.toString('utf8'), outboundPayload.toString('utf8'));
+
+      const totalCredit = h.sentFrames
+        .filter((f) => f.type === HostedFrameType.CREDIT)
+        .reduce((sum, f) => sum + f.streamSeq, 0);
+      assert.equal(totalCredit, HOSTED_DEFAULT_WINDOW_BYTES);
+    } finally {
+      h.clientSocket.destroy();
+    }
+  });
+
+  test('early emitCredit clears pending creditRetryTimer and stream close clears both pending timers', async () => {
+    const h1 = await createRateLimitedUpgradeHarness();
+    try {
+      const creditThreshold = Math.floor(HOSTED_DEFAULT_WINDOW_BYTES * HOSTED_CREDIT_THRESHOLD_RATIO);
+      h1.setRateLimited(true);
+      h1.sendInboundData(creditThreshold);
+      assert.equal(h1.sentFrames.length, 0);
+
+      // Rate limit lifts and another inbound chunk triggers immediate emitCredit() before the 50ms timer fires
+      h1.setRateLimited(false);
+      h1.sendInboundData(HOSTED_MAX_PAYLOAD_BYTES);
+      const creditsImmediate = h1.sentFrames.filter((f) => f.type === HostedFrameType.CREDIT);
+      assert.equal(creditsImmediate.length, 1);
+      assert.equal(creditsImmediate[0].streamSeq, creditThreshold + HOSTED_MAX_PAYLOAD_BYTES);
+
+      // A small subsequent chunk must NOT be credited early by a stale creditRetryTimer
+      h1.sendInboundData(1024);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const creditsAfterWait = h1.sentFrames.filter((f) => f.type === HostedFrameType.CREDIT);
+      assert.equal(creditsAfterWait.length, 1, 'stale creditRetryTimer must not emit early credit for small chunk');
+    } finally {
+      h1.clientSocket.destroy();
+    }
+
+    const h2 = await createRateLimitedUpgradeHarness();
+    try {
+      const creditThreshold = Math.floor(HOSTED_DEFAULT_WINDOW_BYTES * HOSTED_CREDIT_THRESHOLD_RATIO);
+      h2.setRateLimited(true);
+      h2.sendInboundData(creditThreshold);
+      const hitsAfterInbound = h2.getRateLimitHits();
+      h2.clientSocket.push(Buffer.from('pending-before-rst'));
+      await waitFor(() => h2.getRateLimitHits() >= hitsAfterInbound + 1, 200);
+      assert.equal(h2.sentFrames.length, 0);
+
+      // Peer resets stream while both creditRetryTimer and outRetryTimer are pending
+      h2.tunnel.handlePeerBinaryFrame(
+        h2.networkId,
+        h2.nodeId,
+        encodeHostedFrame(HostedFrameType.RST, h2.connHash, 0),
+      );
+      h2.setRateLimited(false);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(
+        h2.sentFrames.filter((f) => f.type === HostedFrameType.CREDIT || f.type === HostedFrameType.DATA).length,
+        0,
+        'no CREDIT or DATA frames may be emitted after stream close',
+      );
+    } finally {
+      h2.clientSocket.destroy();
     }
   });
 });
