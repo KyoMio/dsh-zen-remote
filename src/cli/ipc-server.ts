@@ -32,6 +32,7 @@ import { posix, resolve as resolvePath, win32 } from 'node:path'
 import { connectsRole, servesRole } from '../config.js'
 import type { ZenRemoteConfig } from '../config.js'
 import { responseJson } from '../http.js'
+import { readJsonObjectBody } from '../http-json-body.js'
 import { ADMIN_ROUTE_PREFIX } from '../admin-routes.js'
 import { CLIENT_ROUTE_PREFIX } from '../client-routes.js'
 import { WIZARD_ROUTE_PREFIX } from '../wizard/routes.js'
@@ -184,26 +185,12 @@ function probeAlive(socketPath: string): Promise<boolean> {
  * contract as every route module's reader: empty body → `{}`, malformed or
  * oversized → null. */
 async function readJsonObject(req: IncomingMessage): Promise<Record<string, unknown> | null> {
-  const declared = req.headers['content-length']
-  const expected = declared === undefined ? undefined : Number(declared)
-  if (expected !== undefined && Number.isSafeInteger(expected) && expected > MAX_BODY_BYTES) return null
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of req) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
-    size += bytes.length
-    if (size > MAX_BODY_BYTES) return null
-    chunks.push(bytes)
-  }
-  const text = Buffer.concat(chunks).toString('utf8')
-  if (text.trim() === '') return {}
-  try {
-    const parsed: unknown = JSON.parse(text)
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-    return parsed as Record<string, unknown>
-  } catch {
-    return null
-  }
+  const result = await readJsonObjectBody(req, {
+    maxBytes: MAX_BODY_BYTES,
+    emptyBodyMode: 'trimmed-whitespace',
+    oversizeMode: 'abort',
+  })
+  return result.kind === 'ok' ? result.body : null
 }
 
 function plainObject(value: unknown): Record<string, unknown> | undefined {

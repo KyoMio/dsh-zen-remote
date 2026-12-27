@@ -28,6 +28,7 @@ import type { PeerEngine, PeerEngineStatus } from './peer/engine.js'
 import type { PeerMemberPath, PeerMemberState } from './peer/engine.js'
 import { PairingError, PairingOAuthClient } from './peer/pairing-oauth.js'
 import { responseJson, sameOriginPost } from './http.js'
+import { readJsonObjectBody } from './http-json-body.js'
 import type { BridgeStatus } from './plugin-bridge.js'
 import { RELAY_HTTP_ROUTES } from './relay-access.js'
 import { relayCredentialsDigest, RelayError } from './relay-client.js'
@@ -262,31 +263,22 @@ class ClientRouteError extends Error {
  * cap stays as the chunked-body guard.
  */
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const declared = req.headers['content-length']
-  const expected = declared === undefined ? undefined : Number(declared)
-  if (expected !== undefined && Number.isSafeInteger(expected) && expected > MAX_BODY_BYTES) {
+  const result = await readJsonObjectBody(req, {
+    maxBytes: MAX_BODY_BYTES,
+    emptyBodyMode: 'trimmed-whitespace',
+    oversizeMode: 'abort',
+  })
+  if (result.kind === 'too-large') {
     throw new ClientRouteError(400, 'bad-request', `request body exceeds the ${MAX_BODY_BYTES}-byte limit`)
   }
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of req) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
-    size += bytes.length
-    if (size > MAX_BODY_BYTES) throw new ClientRouteError(400, 'bad-request', `request body exceeds the ${MAX_BODY_BYTES}-byte limit`)
-    chunks.push(bytes)
+  if (result.kind === 'invalid') {
+    throw new ClientRouteError(
+      400,
+      'bad-request',
+      result.reason === 'not-object' ? 'request body must be a JSON object' : 'request body must be valid JSON',
+    )
   }
-  const text = Buffer.concat(chunks).toString('utf8')
-  if (text.trim() === '') return {}
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    throw new ClientRouteError(400, 'bad-request', 'request body must be valid JSON')
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new ClientRouteError(400, 'bad-request', 'request body must be a JSON object')
-  }
-  return parsed as Record<string, unknown>
+  return result.body
 }
 
 function stringOrEmpty(value: unknown): string {
