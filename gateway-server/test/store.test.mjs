@@ -1315,48 +1315,69 @@ describe('SqliteStore GC-2 扩展', () => {
   test('旧库迁移：预建无新列的 users 表，打开后新列与默认组自动补齐', async () => {
     const dir = tmpDir('gc2-migrate');
     const dbPath = path.join(dir, 'legacy.db');
-    // 旧版形：users 没有 group_id/group_expires_at/email_verified_at；settings 只有 3 个键
-    const legacy = new DatabaseSync(dbPath);
     try {
-      legacy.exec(`
-        CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE users (
-          id TEXT PRIMARY KEY,
-          email TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL,
-          role TEXT NOT NULL CHECK (role IN ('admin','user')),
-          active INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL
-        );
-        INSERT INTO system_settings (key, value) VALUES ('max_networks_per_user', '5'), ('default_max_peers', '6'), ('relay_rate_kbps', '2048');
-        INSERT INTO users (id, email, password_hash, role, active, created_at) VALUES ('legacy1', 'old@local', 'scrypt:aa:bb', 'user', 1, '2026-01-01T00:00:00.000Z');
-      `);
-    } finally {
-      legacy.close();
-    }
-    const store = new SqliteStore({ path: dbPath });
-    try {
-      const user = await store.findUserByEmail('old@local');
-      assert.equal(user.groupId, 'grp_default');
-      assert.equal(user.groupExpiresAt, null);
-      assert.equal(user.emailVerifiedAt, null);
-      const groups = await store.listUserGroups();
-      assert.equal(groups.length, 1);
-      assert.equal(groups[0].id, 'grp_default');
-      assert.equal(groups[0].code, 'default');
-      assert.equal(groups[0].isDefault, true);
-      assert.equal(groups[0].maxNetworks, 5);
-      assert.equal(groups[0].maxPeersPerNetwork, 6);
-      assert.equal(groups[0].relayRateKbps, 2048);
-      const raw = new DatabaseSync(dbPath);
+      // 旧版形：users 没有 group_id/group_expires_at/email_verified_at；settings 只有 3 个键
+      const legacy = new DatabaseSync(dbPath);
       try {
-        const cols = raw.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-        assert.ok(cols.includes('group_id') && cols.includes('group_expires_at') && cols.includes('email_verified_at'));
+        legacy.exec(`
+          CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('admin','user')),
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+          );
+          INSERT INTO system_settings (key, value) VALUES ('max_networks_per_user', '5'), ('default_max_peers', '6'), ('relay_rate_kbps', '2048');
+          INSERT INTO users (id, email, password_hash, role, active, created_at) VALUES ('legacy1', 'old@local', 'scrypt:aa:bb', 'user', 1, '2026-01-01T00:00:00.000Z');
+        `);
       } finally {
-        raw.close();
+        legacy.close();
+      }
+      const store = new SqliteStore({ path: dbPath });
+      try {
+        const user = await store.findUserByEmail('old@local');
+        assert.equal(user.groupId, 'grp_default');
+        assert.equal(user.groupExpiresAt, null);
+        assert.equal(user.emailVerifiedAt, null);
+        const groups = await store.listUserGroups();
+        assert.equal(groups.length, 1);
+        assert.equal(groups[0].id, 'grp_default');
+        assert.equal(groups[0].code, 'default');
+        assert.equal(groups[0].isDefault, true);
+        assert.equal(groups[0].maxNetworks, 5);
+        assert.equal(groups[0].maxPeersPerNetwork, 6);
+        assert.equal(groups[0].relayRateKbps, 2048);
+        const raw = new DatabaseSync(dbPath);
+        try {
+          const cols = raw.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+          assert.ok(cols.includes('group_id') && cols.includes('group_expires_at') && cols.includes('email_verified_at'));
+          const indexes = raw
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .all()
+            .map((r) => r.name);
+          assert.ok(indexes.includes('idx_users_group_id'), 'legacy migration must create idx_users_group_id');
+          assert.ok(
+            indexes.includes('idx_monthly_relay_usage_month_user'),
+            'legacy migration must create idx_monthly_relay_usage_month_user',
+          );
+        } finally {
+          raw.close();
+        }
+        assert.equal(await store.countUsersInGroup('grp_default'), 1);
+        assert.equal((await store.countUsersByGroup()).get('grp_default'), 1);
+      } finally {
+        await store.close();
+      }
+      // Idempotent reopen after migration must succeed without errors
+      const reopened = new SqliteStore({ path: dbPath });
+      try {
+        assert.equal(await reopened.countUsersInGroup('grp_default'), 1);
+      } finally {
+        await reopened.close();
       }
     } finally {
-      await store.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -2716,12 +2737,37 @@ describe('GatewayStore batch aggregate methods', () => {
     try {
       assert.equal(await store.sumCumulativeRelayBytes(), 0);
       assert.equal((await store.countNetworksByOwner()).size, 0);
+      assert.equal((await store.countUsersByGroup()).size, 0);
+      assert.equal(await store.countUsersInGroup('grp_default'), 0);
       assert.equal((await store.countNetworkMemberStats([])).size, 0);
       assert.equal((await store.listMonthlyRelayUsage('2026-12')).size, 0);
 
       const u1 = await store.createUser({ email: 'agg-u1@local', passwordHash: TENANT_HASH, role: 'user' });
       const u2 = await store.createUser({ email: 'agg-u2@local', passwordHash: TENANT_HASH, role: 'user' });
-      const u3 = await store.createUser({ email: 'agg-u3@local', passwordHash: TENANT_HASH, role: 'user' });
+      const customGrp = await store.createUserGroup({
+        code: 'agg-grp',
+        name: 'Agg Group',
+        maxNetworks: 4,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 2048,
+      });
+      const emptyGrp = await store.createUserGroup({
+        code: 'agg-empty',
+        name: 'Agg Empty',
+        maxNetworks: 4,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 2048,
+      });
+      const u3 = await store.createUser({ email: 'agg-u3@local', passwordHash: TENANT_HASH, role: 'user', groupId: customGrp.id });
+
+      const groupCounts = await store.countUsersByGroup();
+      assert.equal(groupCounts.get('grp_default'), 2);
+      assert.equal(groupCounts.get(customGrp.id), 1);
+      assert.equal(groupCounts.has(emptyGrp.id), false);
+      assert.equal(await store.countUsersInGroup('grp_default'), 2);
+      assert.equal(await store.countUsersInGroup(customGrp.id), 1);
+      assert.equal(await store.countUsersInGroup(emptyGrp.id), 0);
+      assert.equal(await store.countUsersInGroup('grp_missing'), 0);
 
       const n1 = await store.createNetwork({ ownerId: u1.id, name: 'n1', admissionMode: 'both', joinKeyEnc: 'k1', maxPeers: 8 });
       const n2 = await store.createNetwork({ ownerId: u1.id, name: 'n2', admissionMode: 'both', joinKeyEnc: 'k2', maxPeers: 8 });
@@ -2904,6 +2950,14 @@ describe('GatewayStore batch aggregate methods', () => {
       if (sql.includes('FROM networks GROUP BY owner_id')) {
         return { rows: [{ owner_id: 'u1', count: '3' }, { owner_id: 'u2', count: '1' }] };
       }
+      if (sql.includes('FROM users GROUP BY group_id')) {
+        assert.ok(!sql.includes('password_hash') && !sql.includes('email'), 'countUsersByGroup must not select sensitive user columns');
+        return { rows: [{ group_id: 'grp_default', count: '5' }, { group_id: 'grp_pro', count: '2' }] };
+      }
+      if (sql.includes('FROM users WHERE group_id = $1')) {
+        assert.ok(!sql.includes('password_hash') && !sql.includes('email'), 'countUsersInGroup must not select sensitive user columns');
+        return { rows: [{ count: params[0] === 'grp_pro' ? '2' : '0' }] };
+      }
       if (sql.includes('FROM monthly_relay_usage WHERE year_month = $1')) {
         return { rows: [{ user_id: 'u1', relay_bytes: '4096' }] };
       }
@@ -2918,6 +2972,13 @@ describe('GatewayStore batch aggregate methods', () => {
     assert.equal(ownerCounts.get('u1'), 3);
     assert.equal(ownerCounts.get('u2'), 1);
 
+    const groupCounts = await store.countUsersByGroup();
+    assert.equal(groupCounts.get('grp_default'), 5);
+    assert.equal(groupCounts.get('grp_pro'), 2);
+    assert.equal(groupCounts.has('grp_empty'), false);
+    assert.equal(await store.countUsersInGroup('grp_pro'), 2);
+    assert.equal(await store.countUsersInGroup('grp_empty'), 0);
+
     const usage = await store.listMonthlyRelayUsage('2026-12');
     assert.equal(usage.get('u1'), 4096);
 
@@ -2931,6 +2992,62 @@ describe('GatewayStore batch aggregate methods', () => {
     assert.equal(stats.get('n2'), undefined);
     const lastCall = calls.at(-1);
     assert.deepEqual(lastCall.params, [['n1', 'n2']], 'duplicate networkIds are deduplicated');
+  });
+
+  test('PgStore initSchema serializes idx_monthly_relay_usage_month_user and idx_users_group_id under pg_advisory_xact_lock', async () => {
+    const executedSql = [];
+    const pg = new PgStore(async (sql) => {
+      executedSql.push(sql.trim());
+      return { rows: [] };
+    });
+    await pg.initSchema();
+
+    const monthlyIdx = executedSql.findIndex((sql) =>
+      /^CREATE INDEX IF NOT EXISTS idx_monthly_relay_usage_month_user ON monthly_relay_usage\(year_month, user_id\)$/i.test(
+        sql,
+      ),
+    );
+    const groupIdx = executedSql.findIndex((sql) =>
+      /^CREATE INDEX IF NOT EXISTS idx_users_group_id ON users\(group_id\)$/i.test(sql),
+    );
+    assert.ok(monthlyIdx > 1, 'idx_monthly_relay_usage_month_user must be created without relay_bytes');
+    assert.equal(groupIdx, monthlyIdx + 1, 'idx_users_group_id must be created in the same locked transaction');
+    assert.match(executedSql[monthlyIdx - 1], /^SELECT pg_advisory_xact_lock\(\$1::bigint\)$/i);
+    assert.equal(executedSql[monthlyIdx - 2].toUpperCase(), 'BEGIN');
+    assert.equal(executedSql[groupIdx + 1].toUpperCase(), 'COMMIT');
+  });
+
+  test('SqliteStore EXPLAIN QUERY PLAN uses indexes for user group counts and monthly relay usage', async () => {
+    const store = new SqliteStore();
+    try {
+      const explain = (sql, ...params) =>
+        store.db
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all(...params)
+          .map((row) => String(row.detail))
+          .join(' | ');
+
+      const groupByPlan = explain('SELECT group_id, COUNT(*) AS count FROM users GROUP BY group_id');
+      assert.match(groupByPlan, /COVERING INDEX idx_users_group_id/i, `unexpected GROUP BY plan: ${groupByPlan}`);
+
+      const singleGroupPlan = explain('SELECT COUNT(*) AS count FROM users WHERE group_id = ?', 'grp_default');
+      assert.match(singleGroupPlan, /COVERING INDEX idx_users_group_id/i, `unexpected single-group COUNT plan: ${singleGroupPlan}`);
+
+      const deleteCheckPlan = explain('SELECT COUNT(*) AS n FROM users WHERE group_id = ?', 'grp_default');
+      assert.match(deleteCheckPlan, /COVERING INDEX idx_users_group_id/i, `unexpected deleteUserGroup COUNT plan: ${deleteCheckPlan}`);
+
+      const monthlyPlan = explain(
+        'SELECT user_id, CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE year_month = ?',
+        '2026-12',
+      );
+      assert.match(
+        monthlyPlan,
+        /INDEX idx_monthly_relay_usage_month_user/i,
+        `unexpected monthly usage plan: ${monthlyPlan}`,
+      );
+    } finally {
+      await store.close();
+    }
   });
 });
 

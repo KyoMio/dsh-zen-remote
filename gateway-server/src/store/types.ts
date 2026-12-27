@@ -856,6 +856,10 @@ export interface GatewayStore {
   updateUserGroup(id: string, patch: UpdateUserGroupPatch): Promise<UserGroupRecord>;
   /** 默认组抛 cannot-delete-default-group；仍有用户引用抛 group-in-use */
   deleteUserGroup(id: string): Promise<void>;
+  /** 按用户组聚合统计每个用户组的用户数（无用户的组不在 Map 中） */
+  countUsersByGroup(): Promise<Map<string, number>>;
+  /** 统计指定用户组内的用户数（空组或不存在的组返回 0） */
+  countUsersInGroup(groupId: string): Promise<number>;
   /**
    * 用户的有效配额：登记组不存在时回退默认组（isExpiredFallback=false）；仅 groupExpiresAt
    * 已到期时回退默认组并置 isExpiredFallback=true。同时带出当月（UTC）已用中转字节。

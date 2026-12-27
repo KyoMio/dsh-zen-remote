@@ -6,6 +6,7 @@
 | 路径 | 作用与非显然注记 |
 | --- | --- |
 | `package.json` | 单包声明：`dsh.bundle.patch` → `cordis.patch.yml`，`dsh.client` → `exports["./client"]` |
+| `compat-window.json` | 随包分发（`package.json#files`）的 DSH 与内置适配器滑动支持窗口单一事实源，由 `scripts/sync-doc-version.mjs` 同步至 `src/compat-window-defaults.ts` |
 | `cordis.patch.yml` | 组合层，**一行** insert（`dsh-zen-remote`）；网关与推送由主入口按角色加载，不各占一行 |
 | `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：读 `role`，host 就 `ctx.plugin()` 加载网关与推送子插件，并挂 host 路由（附件上传 / 客户端配置 / 分享导出 / 管理 / 子客户端 / 中继，向中继注入 `resolveWorkspaceLocalRoot` 与 `getArchivedSessionIds` 回调）；监听 `workspace/session-deleted`（DSH `0.4.0-alpha.2`）清理已删会话的共享与手动停享状态；按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载）；也是 `src/adapters/` 的唯一接线点 |
 | `src/config.ts` | 配置模型：四层回退（env > 插件行 > `<DSH_HOME>/lan-gate.config.json` > 默认值）、loader 的 `Config` schema（全 volatile）、`resolveRole`（`host` / `client` / `peer`，非精确串降级 host）、`servesRole`（host+peer）/ `connectsRole`（client+peer）两个角色闸 |
@@ -145,9 +146,11 @@
 | `scripts/run-tests.mjs` | 自适应并发测试运行器：按 `ZR_TEST_CONCURRENCY`（默认 Windows `CI` 下 `min(availableParallelism(), 2)`、非 Windows `CI` 下 `min(availableParallelism(), 4)`、本地 `min(availableParallelism(), 6)`）、`LPT_PRIORITY_FILES` 长耗时优先调度与 `DEFAULT_TEST_TIMEOUT_MS`（300 秒）单文件超时驱动 `node --test` |
 | `scripts/clean-build.mjs` | 跨平台清理 `lib/` 与 `.client-build/`（`pnpm build` 入口步骤，防止本地残留过期编译产物） |
 | `scripts/check-orphan-lib.mjs` | 本地死产物门禁：比对 `lib/` 与源码产物，拦截未清理的过期产物（挂 `pnpm verify`） |
+| `scripts/check-dead-code.mjs` | 静态死代码门禁：检测未引用导出与孤儿源文件，只拦新增（挂 `pnpm verify`） |
+| `scripts/dead-code-gate.config.json` | 死代码门禁配置：声明扫描范围、豁免规则与历史存量基线（只降不升） |
 | `scripts/check-excuse-comments.mjs` | 注释治理门禁：借口注释、生产站点词（支持仓外词表注入）、死 `eslint-disable`、TS 抑制注释与评审过程噪音棘轮（挂 `pnpm verify`） |
 | `scripts/comment-noise-baseline.json` | 生产代码存量工单/评审轮次标注上限基线（只降不升，归零移出） |
-| `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion`、`docs/remote-access*.md` 依赖示例版本与两份 README 的 DSH 支持版本徽章；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |
+| `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion`、`src/compat-window-defaults.ts`（由 `compat-window.json` 生成）、`docs/remote-access*.md` 依赖示例版本与两份 README 的 DSH 支持版本徽章；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |
 | `scripts/extract-dsh-host-surface.mjs` | 宿主 UI 表面快照抽取与离线校验（从安装的 app.asar 或仓库快照对照 node_modules） |
 | `scripts/verify-pwa-ui.mjs` | 隔离真实 DSH + Playwright 的 PWA UI 契约验证（`pnpm test:pwa-ui`） |
 | `scripts/verify-better-sidebar-tarballs.mjs` | 离线维护者脚本：校验 `/tmp/bs-versions/` 历史 tarball 与 better-sidebar 适配器表（不进默认 `npm test`） |

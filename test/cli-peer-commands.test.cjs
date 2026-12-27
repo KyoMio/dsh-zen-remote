@@ -3093,6 +3093,7 @@ test('MF-08: aborting a pending OAuth handshake sends atomic onlyIfPending cance
     const pairingActions = []
     const cancelBodies = []
     let started = false
+    let abortedOnce = false
     let revoked = false
     const { handle: h } = await startIpcServer(home, {
       role: 'peer',
@@ -3105,6 +3106,10 @@ test('MF-08: aborting a pending OAuth handshake sends atomic onlyIfPending cance
             sendJsonResponse(res, 200, started
               ? { ok: true, state: 'pending', expiresAt: Date.now() + 60_000 }
               : { ok: true, state: 'idle', expiresAt: null })
+            if (started && !abortedOnce) {
+              abortedOnce = true
+              controller.abort()
+            }
           } else if (action === 'start') {
             started = true
             sendJsonResponse(res, 200, {
@@ -3138,24 +3143,19 @@ test('MF-08: aborting a pending OAuth handshake sends atomic onlyIfPending cance
       abortSignal: controller.signal,
     })
     ctx.openBrowser = async () => true
-    const abortTimer = setTimeout(() => controller.abort(), 40)
-    try {
-      const code = await mods.runPeerJoinCommand(ctx)
-      assert.equal(code, 130)
-      assert.equal(cancelBodies.length, 1)
-      assert.equal(cancelBodies[0].action, 'cancel')
-      assert.equal(cancelBodies[0].onlyIfPending, true, 'abort cleanup must use atomic pending-only cancel')
-      assert.equal('abortSignal' in cancelBodies[0], false)
-      assert.equal(revoked, false, 'completed authorization must not be revoked')
-      assert.equal(pairingActions.includes('start'), true)
-      assert.equal(pairingActions.includes('join'), false)
-      const parsed = JSON.parse(out.text())
-      assert.equal(parsed.ok, false)
-      assert.equal(parsed.reason, 'aborted')
-      assert.equal(parsed.submitted, false)
-    } finally {
-      clearTimeout(abortTimer)
-    }
+    const code = await mods.runPeerJoinCommand(ctx)
+    assert.equal(code, 130)
+    assert.equal(cancelBodies.length, 1)
+    assert.equal(cancelBodies[0].action, 'cancel')
+    assert.equal(cancelBodies[0].onlyIfPending, true, 'abort cleanup must use atomic pending-only cancel')
+    assert.equal('abortSignal' in cancelBodies[0], false)
+    assert.equal(revoked, false, 'completed authorization must not be revoked')
+    assert.equal(pairingActions.includes('start'), true)
+    assert.equal(pairingActions.includes('join'), false)
+    const parsed = JSON.parse(out.text())
+    assert.equal(parsed.ok, false)
+    assert.equal(parsed.reason, 'aborted')
+    assert.equal(parsed.submitted, false)
   } finally {
     if (handle !== undefined) await handle.close()
     cleanup(home)

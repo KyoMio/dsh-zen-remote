@@ -3453,6 +3453,42 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
         assert.equal(card.pendingCount, 1);
         assert.equal(card.onlineDevices, 1);
       }
+
+      // 4. GET /api/v1/admin/groups: uses countUsersByGroup, never listUsers
+      counts.clear();
+      const groupsRes = await api(h.base, 'GET', '/api/v1/admin/groups', { cookie: admin.cookie });
+      assert.equal(groupsRes.status, 200);
+      assert.equal(counts.get('listUsers') ?? 0, 0, 'GET /admin/groups must not call listUsers');
+      assert.equal(counts.get('countUsersByGroup'), 1);
+      assert.equal(counts.get('listUserGroups'), 1);
+      const defaultRow = groupsRes.json.data.find((g) => g.id === 'grp_default');
+      const proRow = groupsRes.json.data.find((g) => g.id === proGroup.id);
+      assert.equal(defaultRow.userCount, 1);
+      assert.equal(proRow.userCount, 8);
+
+      // 5. POST /api/v1/admin/groups: returns userCount 0 without scanning users
+      counts.clear();
+      const createdGroup = await api(h.base, 'POST', '/api/v1/admin/groups', {
+        cookie: admin.cookie,
+        body: { code: 'vip', name: 'VIP', maxNetworks: 10, maxPeersPerNetwork: 16, relayRateKbps: 4096 },
+      });
+      assert.equal(createdGroup.status, 200);
+      assert.equal(createdGroup.json.data.userCount, 0);
+      assert.equal(counts.get('listUsers') ?? 0, 0, 'POST /admin/groups must not call listUsers');
+      assert.equal(counts.get('countUsersByGroup') ?? 0, 0, 'POST /admin/groups must not call countUsersByGroup');
+      assert.equal(counts.get('countUsersInGroup') ?? 0, 0, 'POST /admin/groups must not call countUsersInGroup');
+
+      // 6. PATCH /api/v1/admin/groups/:id: uses countUsersInGroup, never listUsers or countUsersByGroup
+      counts.clear();
+      const patchedGroup = await api(h.base, 'PATCH', `/api/v1/admin/groups/${proGroup.id}`, {
+        cookie: admin.cookie,
+        body: { name: 'Pro Updated' },
+      });
+      assert.equal(patchedGroup.status, 200);
+      assert.equal(patchedGroup.json.data.userCount, 8);
+      assert.equal(counts.get('listUsers') ?? 0, 0, 'PATCH /admin/groups/:id must not call listUsers');
+      assert.equal(counts.get('countUsersByGroup') ?? 0, 0, 'PATCH /admin/groups/:id must not call countUsersByGroup');
+      assert.equal(counts.get('countUsersInGroup'), 1);
     } finally {
       await stopServer(h);
     }
