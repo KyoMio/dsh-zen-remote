@@ -3,6 +3,62 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 未发布
+
+### English
+
+#### Compatibility
+
+- **DeepSeek Harness `0.4.0-rc.1` support.** Adapted host relay, cross-node session search, multi-host file downloads, native settings navigation, and the `0.4.0-rc.1` mobile composer layout while keeping DSH `0.3.0` working smoothly.
+- **Rolling support window & runtime override.** Defined the DSH and `dsh-better-sidebar` support window in a single `compat-window.json` manifest (minimum `DSH >= 0.2.1-alpha.2`, next scheduled raise to `DSH >= 0.3.0` and `dsh-better-sidebar >= 0.34.0` at `DSH 0.5.0-rc`) with live `ZR_COMPAT_*` environment variable overrides, and removed legacy pre-0.2.1 compatibility code.
+- **Smoother `dsh-better-sidebar` cross-version bridging.** Compatible patch differences and backend-identical minor versions (such as `0.34.x` with `0.35.x`) now stay bridged with a gentle notice instead of pausing, while protocol-breaking mismatches remain blocked safely.
+
+#### Added
+
+- **Unified compatibility & upgrade reminders.** Desktop sidebar, remote session banner, mobile/tablet PWA home, and Settings diagnostics now share one reminder style for sunsetting versions, unsupported hosts, and plugin bridge drift. Soft reminders support session dismissal or 7-day snooze and reset automatically on version or policy changes; hard blocks stay visible without locking the chat input.
+- **Faster direct DataChannel transfers.** Direct peer and mobile WebRTC connections now negotiate bidirectional binary framing when both sides support it, falling back automatically for older versions.
+- **Mobile update banner & remote action feedback.** The PWA update banner now appears below the mobile header with a Later dismiss option; remote workspace actions display inline error messages and a Cancel button when editing paths.
+
+#### Improved
+
+- **Lower latency and idle overhead.** Reduced copies and CPU usage across direct connections, WebSocket framing, and local gateway page caching; background tabs now pause polling and skip redundant UI updates.
+- **Better mobile dialogs and accessibility.** Prevented iOS input zoom on workspace forms, refined narrow-screen stacked rows and back navigation, and improved keyboard and screen-reader support in the remote directory browser.
+- **Faster self-hosted gateway heartbeats.** Batched relay heartbeat and quota queries in the self-hosted gateway to reduce database load with many active nodes.
+
+#### Fixed
+
+- Fixed direct peer candidate selection on VPN, virtual-adapter, and dual-stack IPv6 networks, and unified ICE/STUN/TURN URL parsing.
+- Fixed the non-standalone iOS push reminder not remembering its 7-day snooze after dismissal.
+- Fixed self-hosted gateway console toasts appearing behind modals, modal form validation and account switching issues, narrow-screen OTP row wrapping and login toolbar overlap, and light-mode tunnel error page colors.
+
+---
+
+### 中文
+
+#### 兼容
+
+- **支持 DeepSeek Harness `0.4.0-rc.1`。** 完整适配 `0.4.0-alpha.2` 与 `0.4.0-rc.1` 的多主机文件访问与下载、跨端会话搜索、原生设置页跳转及手机输入区布局变化，同时保持 DSH `0.3.0` 正常使用。
+- **滑动支持窗口与运行期配置。** 将 DSH 与 `dsh-better-sidebar` 支持基线收敛至根目录 `compat-window.json`（当前最低支持 `DSH >= 0.2.1-alpha.2`，计划在 `DSH 0.5.0-rc` 起滚动至 `DSH >= 0.3.0` 与 `dsh-better-sidebar >= 0.34.0`），支持通过 `ZR_COMPAT_*` 环境变量运行期调整，并清理低于 `0.2.1` 的历史兼容代码。
+- **放宽 `dsh-better-sidebar` 兼容桥接。** 同小版本补丁差异及后端协议一致的跨版本（如 `0.34.x` 与 `0.35.x`）现可继续桥接并给出轻提示，协议变化的版本跳跃仍保持安全拦截。
+
+#### 新增
+
+- **统一前台版本兼容与升级提醒。** 桌面侧栏、远程会话横幅、手机/平板 PWA 首页与设置页诊断统一展示退场预警、版本过旧阻断与插件版本偏移提示。软提醒支持本次会话忽略或 7 天暂缓，版本或策略变化后自动重置；硬阻断常驻提示且不禁用输入框。
+- **直连双向二进制帧传输。** 手机与设备间 WebRTC 直连支持按能力协商启用双向二进制帧封装以降低传输开销，对旧版本自动回退兼容。
+- **手机更新横幅与远程操作反馈。** 手机 PWA 更新提示移至顶栏下方并新增「稍后」按钮；远程工作区操作新增内联错误提示，编辑远程路径时新增取消按钮。
+
+#### 优化
+
+- **降低直连与后台开销。** 优化直连编解码、WebSocket 帧处理与本地网关页面缓存；浏览器标签切到后台时自动暂停轮询并跳过无变化的界面重绘。
+- **改善手机弹窗与无障碍体验。** 修复 iOS 表单自动放大问题，优化窄屏堆叠排版与返回手势衔接，完善远程目录浏览器的键盘导航与读屏支持。
+- **优化自建网关批量查询。** 自建网关合并中继心跳与配额刷新查询，降低多节点在线时的数据库负载。
+
+#### 修复
+
+- 修复含 VPN、虚拟网卡与双栈 IPv6 环境下的直连候选筛选异常，并统一 ICE/STUN/TURN 地址解析。
+- 修复未安装到主屏的 iOS 推送提示卡片关闭后未记住 7 天暂缓的问题。
+- 修复自建网关控制台提示条被弹窗遮挡、弹窗表单校验与切换账号异常、窄屏验证码换行与登录工具栏重叠，以及浅色模式下隧道错误页配色异常的问题。
+
 ## 3.1.8（2026-12-25）
 
 ### English
