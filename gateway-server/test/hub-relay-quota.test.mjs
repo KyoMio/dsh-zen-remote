@@ -1619,15 +1619,16 @@ describe('HubRelayQuotaManager', () => {
       }
     }
 
-    // Part C: fresh hub where all 4 reads execute post-commit -> fail-closed provisional upper bound reconciles back to exact 1500B on next quiet load
-    {
+    // Part C: two consecutive post-commit retry-exhausted rounds (via both loadOwnerQuota and refreshQuota)
+    // must keep the provisional marker so normal traffic auto-reloads and converges back to exact DB truth
+    for (const secondRoundMode of ['loadOwnerQuota', 'refreshQuota']) {
       const store = new SqliteStore();
-      const masterKey = deriveMasterKeyFromSecret('cold-retry-exhaustion-postcommit-test');
+      const masterKey = deriveMasterKeyFromSecret(`cold-retry-exhaustion-postcommit-${secondRoundMode}`);
       const def = await store.getUserGroupByCode('default');
       assert.ok(def);
-      await store.updateUserGroup(def.id, { relayRateKbps: 1024, monthlyRelayQuotaBytes: 2000 });
-      const user = await store.createUser({ email: 'cold-exhaust-c@local', passwordHash: 'h', role: 'user' });
-      const net = await store.createNetwork({ ownerId: user.id, name: 'cold-exhaust-net-c', admissionMode: 'key', maxPeers: 4 });
+      await store.updateUserGroup(def.id, { relayRateKbps: 1024, monthlyRelayQuotaBytes: 1980 });
+      const user = await store.createUser({ email: `cold-exhaust-c-${secondRoundMode}@local`, passwordHash: 'h', role: 'user' });
+      const net = await store.createNetwork({ ownerId: user.id, name: `cold-exhaust-net-c-${secondRoundMode}`, admissionMode: 'key', maxPeers: 4 });
       const mSrc = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '11111111', name: 'src', publicKeyHex: 'a'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
       const mDst = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '22222222', name: 'dst', publicKeyHex: 'b'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '', pairingOwnerId: user.id });
       assert.ok(mSrc && mSrc.status === 'authorized');
@@ -1644,27 +1645,65 @@ describe('HubRelayQuotaManager', () => {
         hub.relayQuota.recordNetworkOwner(net.id, user.id);
 
         const origResolve = store.resolveNetworkOwnerQuotas.bind(store);
-        let calls = 0;
+
+        // Round 1: 4 post-commit 250B flushes -> DB = 1500B, provisional cache = 1750B (< 1980B)
+        let round1Calls = 0;
         store.resolveNetworkOwnerQuotas = async (ids, atMs) => {
-          calls += 1;
-          if (calls <= 4) {
+          round1Calls += 1;
+          if (round1Calls <= 4) {
             hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 250));
             await hub.flushTelemetry();
           }
           return origResolve(ids, atMs);
         };
-
         await hub.relayQuota.loadOwnerQuota(net.id);
+        assert.equal(round1Calls, 4);
+        assert.equal(await store.getMonthlyRelayUsage(user.id, yearMonth), 1500);
+        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1750, 'round 1 post-commit cold exhaustion fails closed without undercounting');
+
+        // Round 2: 4 post-commit flushes (75, 75, 75, 250) -> DB = 1975B (< 1980B quota), provisional upper bound = 2050B (>= 1980B)
+        const round2Sizes = [75, 75, 75, 250];
+        let round2Calls = 0;
+        store.resolveNetworkOwnerQuotas = async (ids, atMs) => {
+          round2Calls += 1;
+          if (round2Calls <= round2Sizes.length) {
+            hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, round2Sizes[round2Calls - 1]));
+            await hub.flushTelemetry();
+          }
+          return origResolve(ids, atMs);
+        };
+        if (secondRoundMode === 'loadOwnerQuota') {
+          assert.ok(hub.relayQuota.currentOwnerQuota(net.id) !== null);
+          const round2InFlight = hub.relayQuota.ownerQuotaLoading.get(net.id);
+          assert.ok(round2InFlight !== undefined, 'provisional snapshot must auto-trigger background reload on traffic check');
+          await round2InFlight;
+        } else {
+          await hub.refreshQuota(user.id);
+        }
         store.resolveNetworkOwnerQuotas = origResolve;
 
-        assert.equal(await store.getMonthlyRelayUsage(user.id, yearMonth), 1500);
-        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1750, 'all-post-commit cold exhaustion fails closed without undercounting');
+        assert.equal(round2Calls, 4);
+        assert.equal(await store.getMonthlyRelayUsage(user.id, yearMonth), 1975);
+        assert.equal(hub.relayQuota.pendingRelayBytesByOwner.get(user.id) ?? 0, 0);
+        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 2050, 'round 2 keeps fail-closed provisional upper bound 2050B');
 
-        // Next traffic check triggers quiet background reload and reconciles provisional 1750B back to exact 1500B
-        assert.ok(hub.relayQuota.currentOwnerQuota(net.id) !== null);
-        await new Promise((resolve) => setImmediate(resolve));
-        await hub.relayQuota.loadOwnerQuota(net.id);
-        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1500, 'quiet reload must reconcile provisional upper bound back to exact DB total');
+        // Quiet recovery: normal DATA traffic hits provisional 2050B (>= 1980B) AND auto-triggers background reload (NO manual loadOwnerQuota call!)
+        const sentBeforeProvisionalHit = dstWs.sent.length;
+        hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 64));
+        assert.equal(dstWs.sent.length, sentBeforeProvisionalHit, 'provisional 2050B temporarily rejects before quiet reload finishes');
+        const quietReloadP = hub.relayQuota.ownerQuotaLoading.get(net.id);
+        assert.ok(quietReloadP !== undefined, `provisional flag must survive consecutive retry-exhausted ${secondRoundMode} round and auto-schedule quiet reload`);
+        await quietReloadP;
+
+        assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1975, 'quiet auto-reload must converge provisional cache back to exact DB total 1975B');
+        assert.equal(hub.relayQuota.pendingRelayBytesByOwner.get(user.id) ?? 0, 0);
+        assert.equal(hub.relayQuota.ownerQuotaLoading.size, 0);
+
+        // Next 64B DATA frame (1975 < 1980) must now be accepted cleanly without false quota lockout
+        const sentAfterRecovery = dstWs.sent.length;
+        hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 64));
+        assert.equal(dstWs.sent.length, sentAfterRecovery + 1, 'recovered exact snapshot (1975 < 1980) must allow 64B DATA frame');
+        assert.equal(hub.relayQuota.getMonthlyQuotaDroppedCount(net.id), 1, 'only the single pre-recovery provisional probe frame should have dropped');
       } finally {
         await hub.close();
         await store.close();

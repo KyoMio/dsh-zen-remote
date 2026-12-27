@@ -457,16 +457,18 @@ export class HubRelayQuotaManager {
       existing !== undefined &&
       existing.ownerId === snapshot.ownerId &&
       existing.yearMonth === snapshot.yearMonth;
+    const existingIsProvisional = hasWarmExisting && this.provisionalQuotaNetworks.has(networkId);
+    const hasExactWarmExisting = hasWarmExisting && !existingIsProvisional;
     const hasExactBaseline =
       baseline !== undefined && baseline.yearMonth === snapshot.yearMonth;
     let isProvisional = false;
-    if (hasWarmExisting || hasExactBaseline) {
+    if (hasExactWarmExisting || hasExactBaseline) {
       const knownUsed = Math.max(
-        hasWarmExisting ? existing.dbUsedBytes : 0,
+        hasExactWarmExisting ? existing.dbUsedBytes : 0,
         hasExactBaseline ? baseline.dbUsedBytes : 0,
       );
       const knownEpoch = Math.max(
-        hasWarmExisting ? existing.seqBeforeRead : 0,
+        hasExactWarmExisting ? existing.seqBeforeRead : 0,
         hasExactBaseline ? baseline.epoch : 0,
       );
       if (knownUsed > snapshot.dbUsedBytes) {
@@ -477,8 +479,20 @@ export class HubRelayQuotaManager {
       }
     } else {
       const upperBound = this.computeColdFallbackUpperBound(record.ownerId, record.yearMonth, observations);
-      if (upperBound !== undefined && upperBound > snapshot.dbUsedBytes) {
-        snapshot = { ...snapshot, dbUsedBytes: upperBound };
+      let provisionalUsed = upperBound;
+      if (existingIsProvisional) {
+        provisionalUsed =
+          provisionalUsed !== undefined
+            ? Math.min(existing.dbUsedBytes, provisionalUsed)
+            : existing.dbUsedBytes;
+        if (existing.seqBeforeRead > snapshot.seqBeforeRead) {
+          snapshot = { ...snapshot, seqBeforeRead: existing.seqBeforeRead };
+        }
+      }
+      if (provisionalUsed !== undefined && provisionalUsed > snapshot.dbUsedBytes) {
+        snapshot = { ...snapshot, dbUsedBytes: provisionalUsed };
+        isProvisional = true;
+      } else if (existingIsProvisional) {
         isProvisional = true;
       }
     }
