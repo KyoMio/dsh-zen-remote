@@ -19,8 +19,9 @@ export interface NdcDataChannel {
   onOpen(cb: () => void): void
   onClosed(cb: () => void): void
   onError(cb: (err: string) => void): void
-  onMessage(cb: (msg: string | Buffer | ArrayBufferView) => void): void
+  onMessage(cb: (msg: string | Buffer | ArrayBufferView | ArrayBuffer) => void): void
   sendMessage(msg: string): boolean
+  sendMessageBinary?(msg: Buffer | Uint8Array): boolean
   bufferedAmount?: () => number
   setBufferedAmountLowThreshold?: (newSize: number) => void
   onBufferedAmountLow?: (cb: () => void) => void
@@ -298,7 +299,81 @@ export const MAX_DC_MESSAGE_BYTES = 128 * 1024
 export const COMPLETE_DRAIN_CAP_MS = 150
 export const COMPLETE_DRAIN_DEBOUNCE_MS = 40
 const MAX_WS_INBOUND_BYTES = 32 * 1024 * 1024
+export const MAX_WS_INBOUND_CHUNKS = 4096
 const MAX_WS_OUTBOUND_BYTES = 64 * 1024 * 1024
+
+export const BINARY_PROTOCOL_VERSION = 2
+export const BIN_MAGIC_0 = 0x5a // 'Z'
+export const BIN_MAGIC_1 = 0x52 // 'R'
+export const BIN_FRAME_REQ_CHUNK = 0x01
+export const BIN_FRAME_RES_CHUNK = 0x02
+export const BIN_FRAME_WS_FRAME = 0x03
+export const BIN_FRAME_WS_FRAME_CHUNK = 0x04
+export const BIN_FLAG_WS_BINARY = 0x01
+
+export type BinaryDataFrame =
+  | { type: typeof BIN_FRAME_REQ_CHUNK; id: string; payload: Buffer }
+  | { type: typeof BIN_FRAME_RES_CHUNK; id: string; payload: Buffer }
+  | { type: typeof BIN_FRAME_WS_FRAME; id: string; binary: boolean; payload: Buffer }
+  | { type: typeof BIN_FRAME_WS_FRAME_CHUNK; id: string; binary: boolean; seq: number; total: number; payload: Buffer }
+
+export function encodeBinaryDataFrame(
+  type: typeof BIN_FRAME_REQ_CHUNK | typeof BIN_FRAME_RES_CHUNK | typeof BIN_FRAME_WS_FRAME | typeof BIN_FRAME_WS_FRAME_CHUNK,
+  flags: number,
+  id: string,
+  payload: Uint8Array,
+  seq = 0,
+  total = 0,
+): Buffer | null {
+  const idBytes = Buffer.from(id, 'utf8')
+  if (idBytes.length === 0 || idBytes.length > 255) return null
+  const isChunk = type === BIN_FRAME_WS_FRAME_CHUNK
+  const headerLen = 5 + idBytes.length + (isChunk ? 8 : 0)
+  const out = Buffer.allocUnsafe(headerLen + payload.byteLength)
+  out[0] = BIN_MAGIC_0
+  out[1] = BIN_MAGIC_1
+  out[2] = type
+  out[3] = flags & 0xff
+  out[4] = idBytes.length
+  idBytes.copy(out, 5)
+  let off = 5 + idBytes.length
+  if (isChunk) {
+    out.writeUInt32BE(seq >>> 0, off)
+    out.writeUInt32BE(total >>> 0, off + 4)
+    off += 8
+  }
+  if (payload.byteLength > 0) {
+    if (Buffer.isBuffer(payload)) payload.copy(out, off)
+    else out.set(payload, off)
+  }
+  return out
+}
+
+export function decodeBinaryDataFrame(buf: Buffer): BinaryDataFrame | null {
+  if (buf.length < 6 || buf[0] !== BIN_MAGIC_0 || buf[1] !== BIN_MAGIC_1) return null
+  const type = buf[2]!
+  const flags = buf[3]!
+  const idLen = buf[4]!
+  if (idLen === 0 || 5 + idLen > buf.length) return null
+  const id = buf.toString('utf8', 5, 5 + idLen)
+  const off = 5 + idLen
+  if (type === BIN_FRAME_REQ_CHUNK) {
+    return { type, id, payload: buf.subarray(off) }
+  }
+  if (type === BIN_FRAME_RES_CHUNK) {
+    return { type, id, payload: buf.subarray(off) }
+  }
+  if (type === BIN_FRAME_WS_FRAME) {
+    return { type, id, binary: (flags & BIN_FLAG_WS_BINARY) !== 0, payload: buf.subarray(off) }
+  }
+  if (type === BIN_FRAME_WS_FRAME_CHUNK) {
+    if (off + 8 > buf.length) return null
+    const seq = buf.readUInt32BE(off)
+    const total = buf.readUInt32BE(off + 4)
+    return { type, id, binary: (flags & BIN_FLAG_WS_BINARY) !== 0, seq, total, payload: buf.subarray(off + 8) }
+  }
+  return null
+}
 
 const DIRECT_PATH_FORBIDDEN_CHAR_RE = /[\u0000-\u001f\u007f\s\\]/
 const DIRECT_PATH_DECODED_CTL_RE = /[\u0000-\u001f\u007f]/
@@ -415,8 +490,10 @@ interface DirectSession {
   upstreamReqs: Set<http.ClientRequest>
   upstreamResponses: Set<http.IncomingMessage>
   pauseTargets: Set<{ pause(): void; resume(): void }>
-  outQueue: string[]
+  outQueue: Array<string | Uint8Array>
   outQueueHead: number
+  binaryEnabled: boolean
+  helloSent: boolean
   drainTimer: ReturnType<typeof setTimeout> | null
   handshakeTimer: ReturnType<typeof setTimeout> | null
   idleTimer: ReturnType<typeof setTimeout> | null
@@ -652,6 +729,11 @@ export class HostedDirectBridge {
     if (session.closed || session.dc !== dc) return
     this.#clearHandshakeTimer(session)
     this.#refreshIdleTimer(session)
+    if (!session.helloSent && typeof dc.sendMessageBinary === 'function') {
+      if (this.#sendJson(session, dc, { t: 'hello', v: BINARY_PROTOCOL_VERSION, binary: true })) {
+        session.helloSent = true
+      }
+    }
   }
 
   #isHealthyOpenSession(session: DirectSession): boolean {
@@ -764,6 +846,8 @@ export class HostedDirectBridge {
       pauseTargets: new Set(),
       outQueue: [],
       outQueueHead: 0,
+      binaryEnabled: false,
+      helloSent: false,
       drainTimer: null,
       handshakeTimer: null,
       idleTimer: null,
@@ -963,19 +1047,11 @@ export class HostedDirectBridge {
           try { dc.close() } catch { /* ignore */ }
           return
         }
-        if (session.dc !== null && session.dc !== dc) {
-          if (session.drainTimer !== null) {
-            clearTimeout(session.drainTimer)
-            session.drainTimer = null
-          }
-          session.outQueue.length = 0
-          session.outQueueHead = 0
-          session.pumping = false
-          for (const target of session.pauseTargets) {
-            try { target.resume() } catch { /* ignore */ }
-          }
-        }
+        const prevDc = session.dc
         session.dc = dc
+        if (prevDc !== null && prevDc !== dc) {
+          this.#resetDataChannelState(session)
+        }
         try {
           dc.setBufferedAmountLowThreshold?.(64 * 1024)
           dc.onBufferedAmountLow?.(() => {
@@ -994,16 +1070,25 @@ export class HostedDirectBridge {
         }
         dc.onMessage((raw) => {
           if (session.closed || session.dc !== dc) return
-          const text = typeof raw === 'string'
+          if (typeof raw === 'string') {
+            queueMicrotask(() => {
+              if (session.closed || session.dc !== dc) return
+              this.#clearHandshakeTimer(session)
+              this.#refreshIdleTimer(session)
+              void this.#handleDcMessage(session, dc, raw)
+            })
+            return
+          }
+          const buf = Buffer.isBuffer(raw)
             ? raw
-            : Buffer.isBuffer(raw)
-              ? raw.toString('utf8')
-              : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8')
+            : ArrayBuffer.isView(raw)
+              ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+              : Buffer.from(raw)
           queueMicrotask(() => {
             if (session.closed || session.dc !== dc) return
             this.#clearHandshakeTimer(session)
             this.#refreshIdleTimer(session)
-            void this.#handleDcMessage(session, dc, text)
+            this.#handleDcBinaryMessage(session, dc, buf)
           })
         })
         dc.onError(() => {
@@ -1163,42 +1248,54 @@ export class HostedDirectBridge {
     this.#disposeSession(session)
   }
 
-  #disposeSession(s: DirectSession): void {
-    s.cancelGather?.()
+  #resetDataChannelState(s: DirectSession): void {
     if (s.drainTimer !== null) {
       clearTimeout(s.drainTimer)
       s.drainTimer = null
     }
+    s.outQueue.length = 0
+    s.outQueueHead = 0
+    s.pumping = false
+    s.binaryEnabled = false
+    s.helloSent = false
+    const responses = [...s.upstreamResponses]
+    s.upstreamResponses.clear()
+    const reqs = [...s.upstreamReqs]
+    s.upstreamReqs.clear()
+    s.pauseTargets.clear()
+    const wsSockets = [...s.wsSockets.values()]
+    s.wsSockets.clear()
+    const wsPending = [...s.wsPendingReqs.values()]
+    s.wsPendingReqs.clear()
+    s.wsInChunks.clear()
+    const reqInStreams = [...s.reqInStreams.values()]
+    s.reqInStreams.clear()
+    for (const res of responses) {
+      try { res.destroy() } catch { /* ignore */ }
+    }
+    for (const req of reqs) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+    for (const sock of wsSockets) {
+      try { sock.destroy() } catch { /* ignore */ }
+    }
+    for (const req of wsPending) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+    for (const req of reqInStreams) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+  }
+
+  #disposeSession(s: DirectSession): void {
+    s.cancelGather?.()
     this.#clearHandshakeTimer(s)
     if (s.idleTimer !== null) {
       clearTimeout(s.idleTimer)
       s.idleTimer = null
     }
     this.#clearDisconnectGraceTimer(s)
-    s.outQueue.length = 0
-    s.outQueueHead = 0
-    for (const res of [...s.upstreamResponses]) {
-      try { res.destroy() } catch { /* ignore */ }
-    }
-    s.upstreamResponses.clear()
-    for (const req of [...s.upstreamReqs]) {
-      try { req.destroy() } catch { /* ignore */ }
-    }
-    s.upstreamReqs.clear()
-    s.pauseTargets.clear()
-    for (const sock of [...s.wsSockets.values()]) {
-      try { sock.destroy() } catch { /* ignore */ }
-    }
-    s.wsSockets.clear()
-    for (const req of [...s.wsPendingReqs.values()]) {
-      try { req.destroy() } catch { /* ignore */ }
-    }
-    s.wsPendingReqs.clear()
-    s.wsInChunks.clear()
-    for (const req of [...s.reqInStreams.values()]) {
-      try { req.destroy() } catch { /* ignore */ }
-    }
-    s.reqInStreams.clear()
+    this.#resetDataChannelState(s)
     try { s.dc?.close() } catch { /* ignore */ }
     try { s.pc.close() } catch { /* ignore */ }
   }
@@ -1234,7 +1331,15 @@ export class HostedDirectBridge {
         session.outQueue[session.outQueueHead] = ''
         session.outQueueHead += 1
         try {
-          dc.sendMessage(head)
+          if (typeof head === 'string') {
+            dc.sendMessage(head)
+          } else if (typeof dc.sendMessageBinary === 'function') {
+            dc.sendMessageBinary(head)
+          } else {
+            this.opts.onLog?.(`datachannel sendMessageBinary unavailable session=${session.sessionId.slice(0, 8)}`)
+            this.#closeSession(session.sessionId)
+            return
+          }
         } catch {
           this.opts.onLog?.(`datachannel sendMessage failed session=${session.sessionId.slice(0, 8)}`)
           this.#closeSession(session.sessionId)
@@ -1258,10 +1363,8 @@ export class HostedDirectBridge {
     }
   }
 
-  #sendJson(session: DirectSession, dc: NdcDataChannel, obj: Record<string, unknown>): boolean {
+  #enqueueOutbound(session: DirectSession, dc: NdcDataChannel, frame: string | Uint8Array, wireBytes: number): boolean {
     if (session.closed || session.dc !== dc || !dc.isOpen()) return false
-    const serialized = JSON.stringify(obj)
-    const wireBytes = Buffer.byteLength(serialized, 'utf8')
     if (wireBytes > MAX_DC_MESSAGE_BYTES) {
       this.opts.onLog?.(`datachannel message exceeds safe wire limit (${wireBytes} > ${MAX_DC_MESSAGE_BYTES}), closing session ${session.sessionId}`)
       this.#closeSession(session.sessionId)
@@ -1273,7 +1376,7 @@ export class HostedDirectBridge {
       this.#closeSession(session.sessionId)
       return false
     }
-    session.outQueue.push(serialized)
+    session.outQueue.push(frame)
     if (this.#outQueueLength(session) >= 64) {
       for (const target of session.pauseTargets) {
         try { target.pause() } catch { /* ignore */ }
@@ -1283,14 +1386,50 @@ export class HostedDirectBridge {
     return !session.closed
   }
 
+  #sendJson(session: DirectSession, dc: NdcDataChannel, obj: Record<string, unknown>): boolean {
+    if (session.closed || session.dc !== dc || !dc.isOpen()) return false
+    const serialized = JSON.stringify(obj)
+    const wireBytes = Buffer.byteLength(serialized, 'utf8')
+    return this.#enqueueOutbound(session, dc, serialized, wireBytes)
+  }
+
+  #sendBinary(session: DirectSession, dc: NdcDataChannel, frame: Uint8Array): boolean {
+    if (session.closed || session.dc !== dc || !dc.isOpen() || typeof dc.sendMessageBinary !== 'function') return false
+    return this.#enqueueOutbound(session, dc, frame, frame.byteLength)
+  }
+
+  #sendResChunk(session: DirectSession, dc: NdcDataChannel, id: string, chunk: Buffer): boolean {
+    if (session.binaryEnabled && typeof dc.sendMessageBinary === 'function') {
+      const bin = encodeBinaryDataFrame(BIN_FRAME_RES_CHUNK, 0, id, chunk)
+      if (bin !== null) return this.#sendBinary(session, dc, bin)
+    }
+    return this.#sendJson(session, dc, { t: 'resChunk', id, dataB64: chunk.toString('base64') })
+  }
+
   #sendWsFrame(session: DirectSession, dc: NdcDataChannel, id: string, payload: Buffer, binary: boolean): void {
+    const useBin = session.binaryEnabled && typeof dc.sendMessageBinary === 'function'
+    const flags = binary ? BIN_FLAG_WS_BINARY : 0
     if (payload.length <= MAX_CHUNK_BYTES) {
+      if (useBin) {
+        const bin = encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, flags, id, payload)
+        if (bin !== null) {
+          this.#sendBinary(session, dc, bin)
+          return
+        }
+      }
       this.#sendJson(session, dc, { t: 'wsFrame', id, dataB64: payload.toString('base64'), binary })
       return
     }
     const total = Math.ceil(payload.length / MAX_CHUNK_BYTES)
     for (let seq = 0, off = 0; off < payload.length; seq += 1, off += MAX_CHUNK_BYTES) {
       const slice = payload.subarray(off, off + MAX_CHUNK_BYTES)
+      if (useBin) {
+        const bin = encodeBinaryDataFrame(BIN_FRAME_WS_FRAME_CHUNK, flags, id, slice, seq, total)
+        if (bin !== null) {
+          if (!this.#sendBinary(session, dc, bin)) break
+          continue
+        }
+      }
       if (!this.#sendJson(session, dc, {
         t: 'wsFrameChunk',
         id,
@@ -1323,7 +1462,7 @@ export class HostedDirectBridge {
         status: 403,
         headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
       })
-      this.#sendJson(session, dc, { t: 'resChunk', id, dataB64: forbidden.toString('base64') })
+      this.#sendResChunk(session, dc, id, forbidden)
       this.#sendJson(session, dc, { t: 'resEnd', id })
       return null
     }
@@ -1404,7 +1543,7 @@ export class HostedDirectBridge {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           for (let off = 0; off < buf.length; off += MAX_CHUNK_BYTES) {
             const slice = buf.subarray(off, off + MAX_CHUNK_BYTES)
-            if (!this.#sendJson(session, dc, { t: 'resChunk', id, dataB64: slice.toString('base64') })) {
+            if (!this.#sendResChunk(session, dc, id, slice)) {
               proxyRes.destroy()
               return
             }
@@ -1422,14 +1561,91 @@ export class HostedDirectBridge {
     session.upstreamReqs.add(proxyReq)
     proxyReq.on('error', () => {
       session.upstreamReqs.delete(proxyReq)
-      session.reqInStreams.delete(id)
+      if (session.reqInStreams.get(id) === proxyReq) {
+        session.reqInStreams.delete(id)
+      }
       this.#sendJson(session, dc, { t: 'res', id, status: 502, headers: { 'content-type': 'text/plain' } })
       this.#sendJson(session, dc, { t: 'resEnd', id })
     })
     proxyReq.on('close', () => {
       session.upstreamReqs.delete(proxyReq)
+      if (session.reqInStreams.get(id) === proxyReq) {
+        session.reqInStreams.delete(id)
+      }
     })
     return proxyReq
+  }
+
+  #handleReqChunk(session: DirectSession, id: string, payload: Buffer): void {
+    const proxyReq = session.reqInStreams.get(id)
+    if (!proxyReq || payload.length === 0) return
+    proxyReq.write(payload)
+  }
+
+  #handleWsFrame(session: DirectSession, id: string, payload: Buffer, binary: boolean): void {
+    const sock = session.wsSockets.get(id)
+    if (!sock || sock.destroyed) return
+    sock.write(encodeRfc6455Frame(binary ? 0x2 : 0x1, payload, true))
+  }
+
+  #handleWsFrameChunk(
+    session: DirectSession,
+    dc: NdcDataChannel,
+    id: string,
+    seq: number,
+    total: number,
+    chunkBuf: Buffer,
+    binary: boolean,
+  ): void {
+    const sock = session.wsSockets.get(id)
+    if (!sock || sock.destroyed) return
+    if (!Number.isInteger(seq) || !Number.isInteger(total) || total <= 0 || seq < 0 || seq >= total) {
+      session.wsInChunks.delete(id)
+      return
+    }
+    if (total > MAX_WS_INBOUND_CHUNKS || (total > 1 && chunkBuf.length === 0)) {
+      session.wsInChunks.delete(id)
+      if (session.wsSockets.get(id) === sock) session.wsSockets.delete(id)
+      sock.destroy()
+      this.#sendJson(session, dc, { t: 'wsClose', id, code: 1009, reason: 'message-too-big' })
+      return
+    }
+    let entry = session.wsInChunks.get(id)
+    if (!entry) {
+      if (seq !== 0) return
+      entry = { total, binary, chunks: [], bytes: 0 }
+      session.wsInChunks.set(id, entry)
+    }
+    if (entry.total !== total || seq !== entry.chunks.length || entry.bytes + chunkBuf.length > MAX_WS_INBOUND_BYTES) {
+      session.wsInChunks.delete(id)
+      if (session.wsSockets.get(id) === sock) session.wsSockets.delete(id)
+      sock.destroy()
+      this.#sendJson(session, dc, { t: 'wsClose', id, code: 1009, reason: 'message-too-big' })
+      return
+    }
+    entry.chunks.push(chunkBuf)
+    entry.bytes += chunkBuf.length
+    if (entry.chunks.length === entry.total) {
+      session.wsInChunks.delete(id)
+      sock.write(encodeRfc6455Frame(entry.binary ? 0x2 : 0x1, Buffer.concat(entry.chunks, entry.bytes), true))
+    }
+  }
+
+  #handleDcBinaryMessage(session: DirectSession, dc: NdcDataChannel, buf: Buffer): void {
+    if (!session.binaryEnabled) return
+    const frame = decodeBinaryDataFrame(buf)
+    if (frame === null) return
+    if (frame.type === BIN_FRAME_REQ_CHUNK) {
+      this.#handleReqChunk(session, frame.id, frame.payload)
+      return
+    }
+    if (frame.type === BIN_FRAME_WS_FRAME) {
+      this.#handleWsFrame(session, frame.id, frame.payload, frame.binary)
+      return
+    }
+    if (frame.type === BIN_FRAME_WS_FRAME_CHUNK) {
+      this.#handleWsFrameChunk(session, dc, frame.id, frame.seq, frame.total, frame.payload, frame.binary)
+    }
   }
 
   async #handleDcMessage(session: DirectSession, dc: NdcDataChannel, text: string): Promise<void> {
@@ -1440,6 +1656,23 @@ export class HostedDirectBridge {
       return
     }
     const t = msg['t']
+    if (t === 'hello') {
+      const canBin =
+        msg['v'] === BINARY_PROTOCOL_VERSION &&
+        msg['binary'] === true &&
+        typeof dc.sendMessageBinary === 'function'
+      const ackSent = this.#sendJson(session, dc, { t: 'helloAck', v: BINARY_PROTOCOL_VERSION, binary: canBin })
+      session.binaryEnabled = canBin && ackSent
+      return
+    }
+    if (t === 'helloAck') {
+      if (!session.helloSent) return
+      session.binaryEnabled =
+        msg['v'] === BINARY_PROTOCOL_VERSION &&
+        msg['binary'] === true &&
+        typeof dc.sendMessageBinary === 'function'
+      return
+    }
     if (t === 'ping') {
       this.#sendJson(session, dc, { t: 'pong', ts: msg['ts'] ?? Date.now() })
       return
@@ -1471,9 +1704,8 @@ export class HostedDirectBridge {
     }
     if (t === 'reqChunk') {
       const id = String(msg['id'] ?? '')
-      const proxyReq = session.reqInStreams.get(id)
-      if (!proxyReq || typeof msg['dataB64'] !== 'string' || msg['dataB64'].length === 0) return
-      proxyReq.write(Buffer.from(msg['dataB64'], 'base64'))
+      if (typeof msg['dataB64'] !== 'string' || msg['dataB64'].length === 0) return
+      this.#handleReqChunk(session, id, Buffer.from(msg['dataB64'], 'base64'))
       return
     }
     if (t === 'reqEnd') {
@@ -1528,8 +1760,10 @@ export class HostedDirectBridge {
       }
       session.wsPendingReqs.set(id, upgradeReq)
       upgradeReq.once('upgrade', (_res, sock, head) => {
-        session.wsPendingReqs.delete(id)
-        if (session.closed) {
+        if (session.wsPendingReqs.get(id) === upgradeReq) {
+          session.wsPendingReqs.delete(id)
+        }
+        if (session.closed || session.dc !== dc) {
           sock.destroy()
           return
         }
@@ -1548,13 +1782,19 @@ export class HostedDirectBridge {
           fragChunks = []
           fragBytes = 0
           session.pauseTargets.delete(sock)
-          session.wsSockets.delete(id)
-          session.wsInChunks.delete(id)
+          if (session.wsSockets.get(id) === sock) {
+            session.wsSockets.delete(id)
+            session.wsInChunks.delete(id)
+          }
           sock.destroy()
           this.#sendJson(session, dc, { t: 'wsClose', id, code, reason })
         }
         const processData = (chunk: Buffer | string): void => {
           if (wsClosed) return
+          if (session.closed || session.dc !== dc) {
+            closeSocket(1000, '')
+            return
+          }
           const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           rxQueue.push(b)
           for (;;) {
@@ -1615,16 +1855,18 @@ export class HostedDirectBridge {
         if (head && head.length > 0) processData(head)
       })
       upgradeReq.once('response', (res) => {
-        if (!session.wsPendingReqs.delete(id)) {
+        if (session.wsPendingReqs.get(id) !== upgradeReq) {
           res.resume()
           return
         }
+        session.wsPendingReqs.delete(id)
         res.resume()
         upgradeReq.destroy()
         this.#sendJson(session, dc, { t: 'wsClose', id, code: 1008, reason: 'upgrade-failed' })
       })
       upgradeReq.once('error', () => {
-        if (!session.wsPendingReqs.delete(id)) return
+        if (session.wsPendingReqs.get(id) !== upgradeReq) return
+        session.wsPendingReqs.delete(id)
         this.#sendJson(session, dc, { t: 'wsClose', id, code: 1011, reason: 'upstream-error' })
       })
       upgradeReq.end()
@@ -1633,43 +1875,17 @@ export class HostedDirectBridge {
 
     if (t === 'wsFrame') {
       const id = String(msg['id'] ?? '')
-      const sock = session.wsSockets.get(id)
-      if (!sock || sock.destroyed) return
       const payload = typeof msg['dataB64'] === 'string' ? Buffer.from(msg['dataB64'], 'base64') : Buffer.alloc(0)
-      sock.write(encodeRfc6455Frame(msg['binary'] === true ? 0x2 : 0x1, payload, true))
+      this.#handleWsFrame(session, id, payload, msg['binary'] === true)
       return
     }
 
     if (t === 'wsFrameChunk') {
       const id = String(msg['id'] ?? '')
-      const sock = session.wsSockets.get(id)
-      if (!sock || sock.destroyed) return
       const seq = Number(msg['seq'])
       const total = Number(msg['total'])
-      if (!Number.isInteger(seq) || !Number.isInteger(total) || total <= 0 || seq < 0 || seq >= total) {
-        session.wsInChunks.delete(id)
-        return
-      }
       const chunkBuf = typeof msg['dataB64'] === 'string' ? Buffer.from(msg['dataB64'], 'base64') : Buffer.alloc(0)
-      let entry = session.wsInChunks.get(id)
-      if (!entry) {
-        if (seq !== 0) return
-        entry = { total, binary: msg['binary'] === true, chunks: [], bytes: 0 }
-        session.wsInChunks.set(id, entry)
-      }
-      if (entry.total !== total || seq !== entry.chunks.length || entry.bytes + chunkBuf.length > MAX_WS_INBOUND_BYTES) {
-        session.wsInChunks.delete(id)
-        session.wsSockets.delete(id)
-        sock.destroy()
-        this.#sendJson(session, dc, { t: 'wsClose', id, code: 1009, reason: 'message-too-big' })
-        return
-      }
-      entry.chunks.push(chunkBuf)
-      entry.bytes += chunkBuf.length
-      if (entry.chunks.length === entry.total) {
-        session.wsInChunks.delete(id)
-        sock.write(encodeRfc6455Frame(entry.binary ? 0x2 : 0x1, Buffer.concat(entry.chunks, entry.bytes), true))
-      }
+      this.#handleWsFrameChunk(session, dc, id, seq, total, chunkBuf, msg['binary'] === true)
       return
     }
 
