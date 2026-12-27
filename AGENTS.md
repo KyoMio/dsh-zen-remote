@@ -11,7 +11,7 @@ pnpm test      # 全量 test/*.test.{cjs,mjs} + 文档版本同步校验（单�
 pnpm --dir gateway-server verify && pnpm --dir gateway-server build && pnpm --dir gateway-server test
 ```
 
-新增未引用导出/孤儿源文件由 `pnpm verify` 的 `scripts/check-dead-code.mjs` 拦截，历史基线在 `scripts/dead-code-gate.config.json`；除草只处理基线旧账，不再靠人工发现新增。
+新增未引用导出/孤儿源文件由 `pnpm verify` 的 `scripts/check-dead-code.mjs` 拦截，历史基线在 `scripts/dead-code-gate.config.json`；除草只处理基线旧账，不再靠人工发现新增（已知限制：namespace import 与 export * 整模块视为已用，基线只增不减）。
 
 完成判据：改动 `src/` 后跑完 `pnpm build && pnpm verify && pnpm test` 全绿；改动 `gateway-server/` 则同步跑完其三件套。
 
