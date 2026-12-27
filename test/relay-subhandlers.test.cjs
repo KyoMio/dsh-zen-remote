@@ -11,8 +11,10 @@ const { createDeferredRewindTracker } = require('../lib/share-ops.js')
 const { RelayRuntimeState, RelayUplinkQueue } = require('../lib/relay/runtime-state.js')
 const { readBodyOrRespond, responseCompressedJson, responseJson } = require('../lib/relay/http-helpers.js')
 const { createInvokeRouteHandler } = require('../lib/relay/invoke-route.js')
+const { createControlRoutesHandler } = require('../lib/relay/control-routes.js')
 const { createPluginRoutesHandler } = require('../lib/relay/plugin-routes.js')
 const { createStreamRouteHandler } = require('../lib/relay/stream-route.js')
+const { createRelayHandler } = require('../lib/relay-server.js')
 
 const PREFIX = '/_dsh/zen-remote/relay'
 
@@ -438,5 +440,251 @@ test('createStreamRouteHandler: standalone unit tests for NDJSON streaming, $eve
     const lines = res.ndjson()
     assert.deepEqual(lines[0], { type: 'error', error: { code: 'server-restart', message: 'maintenance' } })
     assert.equal(state.viewerCount('sess-1'), 0)
+  }
+})
+
+test('concurrency regression: same-turn invoke + unshare never dispatches to gateway after unshared', async (t) => {
+  const store = makeTempStore(t)
+  store.share('sess-1')
+  const events = []
+  const unsub = store.subscribe((ev) => {
+    if (ev.type === 'unshared') events.push(`unshared:${ev.sessionId}`)
+  })
+  t.after(() => unsub())
+
+  const secret = 'test-relay-secret'
+  const authHeaders = {
+    'x-zen-remote-secret': secret,
+    'x-zen-remote-via': 'gateway',
+    'x-zen-remote-role': 'desktop-client',
+    'x-zen-remote-device': 'dev-1',
+  }
+
+  const relay = createRelayHandler({
+    secret,
+    store,
+    gateway: {
+      invoke: async (call) => {
+        const sid = call.args?.request?.sessionId
+        events.push(`invoke:${call.namespace}/${call.method}:shared=${store.isShared(sid)}`)
+        return { ok: true }
+      },
+      stream: async () => (async function* () {})(),
+    },
+    serverInfo: {
+      serverId: 'srv-1',
+      serverName: () => 'unit-host',
+      dshVersion: '0.4.0',
+    },
+  })
+
+  // Case 1: invoke body completes before unshare body in the same event-loop turn.
+  // Ordinary synchronous invoke (session/rename) must not yield a microtask between
+  // decideInvoke and gateway.invoke, so dispatch runs while shared=true before unshare.
+  {
+    const invokeReq = Object.assign(new PassThrough(), {
+      method: 'POST',
+      url: `${PREFIX}/v1/invoke`,
+      headers: { ...authHeaders },
+    })
+    const unshareReq = Object.assign(new PassThrough(), {
+      method: 'POST',
+      url: `${PREFIX}/v1/unshare`,
+      headers: { ...authHeaders },
+    })
+    const invokeRes = makeFakeRes()
+    const unshareRes = makeFakeRes()
+
+    const pInvoke = relay(invokeReq, invokeRes)
+    const pUnshare = relay(unshareReq, unshareRes)
+
+    invokeReq.end(
+      JSON.stringify({
+        namespace: 'session',
+        method: 'rename',
+        args: { request: { sessionId: 'sess-1', title: 'renamed' } },
+      }),
+    )
+    unshareReq.end(JSON.stringify({ sessionId: 'sess-1' }))
+
+    await Promise.all([pInvoke, pUnshare])
+    assert.equal(invokeRes.statusCode, 200)
+    assert.equal(unshareRes.statusCode, 200)
+    assert.deepEqual(events, ['invoke:session/rename:shared=true', 'unshared:sess-1'])
+  }
+
+  // Case 2: unshare body completes before invoke body in the same event-loop turn.
+  // Invoke must be rejected with 403 not-shared and never reach gateway.invoke.
+  events.length = 0
+  store.share('sess-2')
+  {
+    const invokeReq = Object.assign(new PassThrough(), {
+      method: 'POST',
+      url: `${PREFIX}/v1/invoke`,
+      headers: { ...authHeaders },
+    })
+    const unshareReq = Object.assign(new PassThrough(), {
+      method: 'POST',
+      url: `${PREFIX}/v1/unshare`,
+      headers: { ...authHeaders },
+    })
+    const invokeRes = makeFakeRes()
+    const unshareRes = makeFakeRes()
+
+    const pUnshare = relay(unshareReq, unshareRes)
+    const pInvoke = relay(invokeReq, invokeRes)
+
+    unshareReq.end(JSON.stringify({ sessionId: 'sess-2' }))
+    invokeReq.end(
+      JSON.stringify({
+        namespace: 'session',
+        method: 'rename',
+        args: { request: { sessionId: 'sess-2', title: 'renamed-late' } },
+      }),
+    )
+
+    await Promise.all([pUnshare, pInvoke])
+    assert.equal(unshareRes.statusCode, 200)
+    assert.equal(invokeRes.statusCode, 403)
+    assert.equal(invokeRes.json().error.code, 'not-shared')
+    assert.deepEqual(events, ['unshared:sess-2'])
+  }
+})
+
+test('concurrency regression: unshare during async pre-invoke guards blocks gateway.invoke', async (t) => {
+  const store = makeTempStore(t)
+  const gatewayCalls = []
+
+  let ownsJobEnteredResolve
+  let ownsJobGateResolve
+  let workspaceExistsEnteredResolve
+  let workspaceExistsGateResolve
+
+  const isAccessible = (id) => store.isAccessible(id, () => undefined)
+  const gateway = {
+    invoke: async (call) => {
+      gatewayCalls.push(call)
+      return { ok: true }
+    },
+    stream: async () => (async function* () {})(),
+  }
+
+  const invokeHandler = createInvokeRouteHandler({
+    prefix: PREFIX,
+    store,
+    gateway,
+    isAccessible,
+    deferredRewinds: createDeferredRewindTracker(),
+    maxInvokeBodyBytes: 1024 * 1024,
+    ownsJob: async () => {
+      ownsJobEnteredResolve?.()
+      return await new Promise((resolve) => {
+        ownsJobGateResolve = resolve
+      })
+    },
+    workspaceExists: async () => {
+      workspaceExistsEnteredResolve?.()
+      return await new Promise((resolve) => {
+        workspaceExistsGateResolve = resolve
+      })
+    },
+    resolveAltWorkspaceFilesArgs: async () => undefined,
+    acquireInvokeSlot: () => () => {},
+    readBody: readBodyOrRespond,
+    sendJson: responseJson,
+    sendCompressedJson: responseCompressedJson,
+  })
+
+  const controlHandler = createControlRoutesHandler({
+    prefix: PREFIX,
+    relayProtocol: 1,
+    store,
+    gateway,
+    serverInfo: {
+      serverId: 'srv-1',
+      serverName: () => 'unit-host',
+      dshVersion: '0.4.0',
+    },
+    liveEventSubscriptions: new Set(),
+    isAccessible,
+    canonicalHome: () => '/tmp',
+    readBody: readBodyOrRespond,
+    sendJson: responseJson,
+  })
+
+  // Case 1: job/kill awaits ownsJob; unshare completes before ownsJob resolves.
+  store.share('sess-job')
+  {
+    const ownsJobEntered = new Promise((resolve) => {
+      ownsJobEnteredResolve = resolve
+    })
+    const invokeRes = makeFakeRes()
+    const pInvoke = invokeHandler(
+      makeFakeReq(
+        'POST',
+        `${PREFIX}/v1/invoke`,
+        JSON.stringify({
+          namespace: 'job',
+          method: 'kill',
+          args: { request: { sessionId: 'sess-job', jobId: 'job-1' } },
+        }),
+      ),
+      invokeRes,
+      `${PREFIX}/v1/invoke`,
+    )
+    await ownsJobEntered
+
+    const unshareRes = makeFakeRes()
+    await controlHandler(
+      makeFakeReq('POST', `${PREFIX}/v1/unshare`, JSON.stringify({ sessionId: 'sess-job' })),
+      unshareRes,
+      `${PREFIX}/v1/unshare`,
+    )
+    assert.equal(unshareRes.statusCode, 200)
+    assert.equal(store.isShared('sess-job'), false)
+
+    ownsJobGateResolve(true)
+    await pInvoke
+    assert.equal(invokeRes.statusCode, 403)
+    assert.equal(invokeRes.json().error.code, 'not-shared')
+    assert.equal(gatewayCalls.length, 0)
+  }
+
+  // Case 2: workspace/insertSessionBefore awaits workspaceExists; unshare completes before it resolves.
+  store.share('sess-ws')
+  {
+    const workspaceExistsEntered = new Promise((resolve) => {
+      workspaceExistsEnteredResolve = resolve
+    })
+    const invokeRes = makeFakeRes()
+    const pInvoke = invokeHandler(
+      makeFakeReq(
+        'POST',
+        `${PREFIX}/v1/invoke`,
+        JSON.stringify({
+          namespace: 'workspace',
+          method: 'insertSessionBefore',
+          args: { request: { workspaceId: 'ws-1', sessionId: 'sess-ws' } },
+        }),
+      ),
+      invokeRes,
+      `${PREFIX}/v1/invoke`,
+    )
+    await workspaceExistsEntered
+
+    const unshareRes = makeFakeRes()
+    await controlHandler(
+      makeFakeReq('POST', `${PREFIX}/v1/unshare`, JSON.stringify({ sessionId: 'sess-ws' })),
+      unshareRes,
+      `${PREFIX}/v1/unshare`,
+    )
+    assert.equal(unshareRes.statusCode, 200)
+    assert.equal(store.isShared('sess-ws'), false)
+
+    workspaceExistsGateResolve(true)
+    await pInvoke
+    assert.equal(invokeRes.statusCode, 403)
+    assert.equal(invokeRes.json().error.code, 'not-shared')
+    assert.equal(gatewayCalls.length, 0)
   }
 })

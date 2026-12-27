@@ -412,13 +412,39 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
     sendCompressedJson,
   } = options
 
-  async function runPreInvokeGuards(
+  function checkReferencedSessions(
+    res: ServerResponse,
+    namespace: string,
+    method: string,
+    args: Record<string, unknown>,
+  ): boolean {
+    // A canonical `dsh-session:` address in an injectable text makes DSH
+    // inject the referenced session's content with no access check of its own
+    // (dsh-session-reference prepareDirectMessages → readSurface). Every
+    // referenced session must pass the share table before the call is
+    // forwarded — the prompt-text sibling of the job/kill ownership probe
+    // above. Beyond prompt text, two additional injection surfaces must be
+    // scanned: a queue EDIT replaces a queued USER message's content verbatim
+    // (RT dsh-api-session-controller updateQueue), and a slash command's raw
+    // input is steered in as a USER message by its handler (`/plan <text>`
+    // does exactly that, RT dsh-plan-mode) — both are parsed at the next turn
+    // start, exactly like prompt text. WHERE the injectable texts live is the
+    // shared rule (session-reference.ts), the same one the sub-client rewrites
+    // by; everything else in the arguments is not parsed by the host.
+    if (referencedSessionIds(namespace, method, args).some((id) => !isAccessible(id))) {
+      sendJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+      return false
+    }
+    return true
+  }
+
+  function runPreInvokeGuards(
     res: ServerResponse,
     namespace: string,
     method: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
-  ): Promise<boolean> {
+  ): boolean | Promise<boolean> {
     if (namespace === 'job' && method === 'kill') {
       const request = isPlainObject(args.request) ? args.request : undefined
       const jobId =
@@ -426,14 +452,21 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
           ? request.jobId
           : undefined
       const sessionId = request !== undefined && typeof request.sessionId === 'string' ? request.sessionId : ''
-      if (jobId === undefined || sessionId === '' || !(await ownsJob(sessionId, jobId, signal))) {
+      if (jobId === undefined || sessionId === '') {
         sendJson(res, 403, { ok: false, error: { code: 'forbidden' } })
         return false
       }
-      if (!isAccessible(sessionId)) {
-        sendJson(res, 403, { ok: false, error: { code: 'not-shared' } })
-        return false
-      }
+      return (async () => {
+        if (!(await ownsJob(sessionId, jobId, signal))) {
+          sendJson(res, 403, { ok: false, error: { code: 'forbidden' } })
+          return false
+        }
+        if (!isAccessible(sessionId)) {
+          sendJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+          return false
+        }
+        return checkReferencedSessions(res, namespace, method, args)
+      })()
     }
     if (namespace === 'agentPresets' && (method === 'list' || method === 'read')) {
       if (store.list().length === 0) {
@@ -461,14 +494,21 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
         request !== undefined && typeof request.workspaceId === 'string' && request.workspaceId !== ''
           ? request.workspaceId
           : undefined
-      if (workspaceId === undefined || !(await workspaceExists(workspaceId, signal))) {
+      if (workspaceId === undefined) {
         sendJson(res, 403, { ok: false, error: { code: 'workspace/not-found' } })
         return false
       }
-      if (!decideInvoke(namespace, method, args, isAccessible).allow) {
-        sendJson(res, 403, { ok: false, error: { code: 'not-shared' } })
-        return false
-      }
+      return (async () => {
+        if (!(await workspaceExists(workspaceId, signal))) {
+          sendJson(res, 403, { ok: false, error: { code: 'workspace/not-found' } })
+          return false
+        }
+        if (!decideInvoke(namespace, method, args, isAccessible).allow) {
+          sendJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+          return false
+        }
+        return checkReferencedSessions(res, namespace, method, args)
+      })()
     }
     if (namespace === 'session' && method === 'create') {
       const request = isPlainObject(args.request) ? args.request : undefined
@@ -476,35 +516,25 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
         request !== undefined && typeof request.workspaceId === 'string' && request.workspaceId !== ''
           ? request.workspaceId
           : undefined
-      if (workspaceId === undefined || !(await workspaceExists(workspaceId, signal))) {
+      if (workspaceId === undefined) {
         sendJson(res, 403, { ok: false, error: { code: 'workspace/not-found' } })
         return false
       }
-      args.request = {
-        workspaceId,
-        ...(request !== undefined && typeof request.agentPreset === 'string'
-          ? { agentPreset: request.agentPreset }
-          : {}),
-      }
+      return (async () => {
+        if (!(await workspaceExists(workspaceId, signal))) {
+          sendJson(res, 403, { ok: false, error: { code: 'workspace/not-found' } })
+          return false
+        }
+        args.request = {
+          workspaceId,
+          ...(request !== undefined && typeof request.agentPreset === 'string'
+            ? { agentPreset: request.agentPreset }
+            : {}),
+        }
+        return checkReferencedSessions(res, namespace, method, args)
+      })()
     }
-    // A canonical `dsh-session:` address in an injectable text makes DSH
-    // inject the referenced session's content with no access check of its own
-    // (dsh-session-reference prepareDirectMessages → readSurface). Every
-    // referenced session must pass the share table before the call is
-    // forwarded — the prompt-text sibling of the job/kill ownership probe
-    // above. Beyond prompt text, two additional injection surfaces must be
-    // scanned: a queue EDIT replaces a queued USER message's content verbatim
-    // (RT dsh-api-session-controller updateQueue), and a slash command's raw
-    // input is steered in as a USER message by its handler (`/plan <text>`
-    // does exactly that, RT dsh-plan-mode) — both are parsed at the next turn
-    // start, exactly like prompt text. WHERE the injectable texts live is the
-    // shared rule (session-reference.ts), the same one the sub-client rewrites
-    // by; everything else in the arguments is not parsed by the host.
-    if (referencedSessionIds(namespace, method, args).some((id) => !isAccessible(id))) {
-      sendJson(res, 403, { ok: false, error: { code: 'not-shared' } })
-      return false
-    }
-    return true
+    return checkReferencedSessions(res, namespace, method, args)
   }
 
   // Dual-endpoint translation between `models/catalog` ↔ `session/modelCatalog`
@@ -759,7 +789,16 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
     res.on('close', onClientGone)
     let unsharedDuringRewind: Set<string> | undefined
     try {
-      if (!(await runPreInvokeGuards(res, namespace, method, args, hangUp.signal))) return
+      const guardResult = runPreInvokeGuards(res, namespace, method, args, hangUp.signal)
+      if (guardResult === false) return
+      if (guardResult !== true) {
+        if (!(await guardResult)) return
+        const recheck = decideInvoke(namespace, method, args, isAccessible)
+        if (!recheck.allow) {
+          sendJson(res, 403, { ok: false, error: { code: recheck.reason } })
+          return
+        }
+      }
 
       let value: unknown
       if (namespace === 'rewind' && method === 'rewind') {
