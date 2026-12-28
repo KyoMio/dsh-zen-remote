@@ -248,6 +248,7 @@
               if (authLost) return
               wsReady = true
               markShellWarmReady('ws')
+              try { retryPendingPushResync() } catch (e) {}
             }
             if (socket.readyState === 1) onOpen()
             else if (typeof socket.addEventListener === 'function') socket.addEventListener('open', onOpen, { once: true })
@@ -2033,6 +2034,7 @@
   function clearPushFailure() {
     window.__DSH_PWA__.pushFailure = null
     window.__DSH_PWA__.pushFallback = null
+    pushFailureRetryable = false
     try {
       if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.removeItem === 'function') {
         sessionStorage.removeItem('dsh-pwa-push-fail-shown')
@@ -2133,8 +2135,29 @@
     if (manual) alert(T.pushUnavailableTitle + ': ' + pushReasonText(reason) + ' ' + T.pushBrowserGuidance)
   }
 
+  function showPushAuthFailureCard(manual) {
+    clearPushFailure()
+    var body = '<div>' + T.authLost + '</div>'
+    try {
+      if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+        var old = document.getElementById('dsh-pwa-notif-hint')
+        if (old && typeof old.remove === 'function') old.remove()
+        var el = card(T.pushUnavailableTitle, body, BTN_CLOSE)
+        var close = el.querySelector('[data-act="off"]')
+        if (close && typeof close.addEventListener === 'function') {
+          close.addEventListener('click', function () {
+            if (typeof el.__dshDismiss === 'function') el.__dshDismiss(false)
+            else if (el.parentNode) el.remove()
+          })
+        }
+        return
+      }
+    } catch (e) {}
+    if (manual && typeof alert === 'function') alert(T.pushUnavailableTitle + ': ' + T.authLost)
+  }
+
   window.__DSH_PWA__.subscribe = function subscribe() {
-    if (authLost) return Promise.resolve(null)
+    if (isAuthLost()) return Promise.resolve(null)
     if (!pushSupported) {
       markPushFailure('unsupported')
       return Promise.reject(pushError('unsupported', T.unsupported))
@@ -2170,9 +2193,30 @@
       window.__DSH_PWA__.reg = reg
       return doSubscribe(reg)
     }).catch(function (err) {
-      if (isAuthLost() || (err && err.authLost)) {
+      if (isAuthLost()) {
         pushResyncPending = false
+        pushFailureRetryable = false
+        resyncRecoveryQueued = false
+        clearPushResyncRetryTimer()
+        clearPushFailure()
         return null
+      }
+      if (err && err.authLost) {
+        pushResyncPending = false
+        pushFailureRetryable = false
+        resyncRecoveryQueued = false
+        clearPushResyncRetryTimer()
+        clearPushFailure()
+        throw err
+      }
+      var retryable = isTransientPushError(err)
+      pushFailureRetryable = retryable
+      if (!retryable) {
+        pushResyncPending = false
+        resyncRecoveryQueued = false
+        clearPushResyncRetryTimer()
+      } else if (navigator.onLine !== false) {
+        schedulePushResyncBackoff()
       }
       var reason = classifyPushFailure(err, pushContext())
       markPushFailure(reason)
@@ -2196,10 +2240,44 @@
   }
 
   var pushResyncPending = false
+  var pushFailureRetryable = false
   var pushAuthStopped = false
   var resyncInFlight = null
   var resyncInFlightReady = null
   var resyncInFlightManual = false
+  var resyncRecoveryQueued = false
+  var PUSH_RESYNC_BACKOFF_MS = [5000, 15000, 30000, 60000]
+  var pushResyncRetryTimer = null
+  var pushResyncRetryAttempt = 0
+
+  function clearPushResyncRetryTimer() {
+    if (pushResyncRetryTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(pushResyncRetryTimer)
+    }
+    pushResyncRetryTimer = null
+  }
+
+  function schedulePushResyncBackoff() {
+    if (isAuthLost() || pushAuthStopped) {
+      clearPushResyncRetryTimer()
+      return
+    }
+    if (!pushSupported || !window.Notification || window.Notification.permission !== 'granted') return
+    if (navigator.onLine === false) {
+      clearPushResyncRetryTimer()
+      return
+    }
+    if (!pushResyncPending && !pushFailureRetryable) return
+    if (resyncInFlight || pushResyncRetryTimer !== null) return
+    if (pushResyncRetryAttempt >= PUSH_RESYNC_BACKOFF_MS.length) return
+    if (typeof setTimeout !== 'function') return
+    var delay = PUSH_RESYNC_BACKOFF_MS[pushResyncRetryAttempt]
+    pushResyncRetryAttempt += 1
+    pushResyncRetryTimer = setTimeout(function () {
+      pushResyncRetryTimer = null
+      retryPendingPushResync({ fromTimer: true })
+    }, delay)
+  }
 
   function isTransientPushError(err) {
     if (!err) return navigator.onLine === false
@@ -2210,10 +2288,14 @@
     if (err.transient === true) return true
     var hint = String(err.pushReason || err.reason || '')
     if (hint === 'vapid-invalid' || hint === 'permission-denied' || hint === 'unsupported') return false
-    if (navigator.onLine === false) return true
     var name = String(err.name || '')
     var msg = String(err.message || err || '')
     var text = name + ' ' + msg
+    if (name === 'InvalidStateError' || name === 'InvalidAccessError' || name === 'NotAllowedError' ||
+        /vapid|applicationserverkey|invalidaccesserror|invalidstateerror|badjwttoken|invalid.*(?:key|subject)|notallowed|permission|denied/i.test(text)) {
+      return false
+    }
+    if (navigator.onLine === false) return true
     if (name === 'AbortError' || name === 'NetworkError' || name === 'TimeoutError') return true
     if (/network|timeout|abort|failed to fetch|load failed|offline|unreachable|econnrefused|econnreset|etimedout/i.test(text)) return true
     return false
@@ -2229,14 +2311,22 @@
       if (isAuthLost()) return null
       if (!res || res.ok) {
         pushResyncPending = false
+        pushFailureRetryable = false
         pushAuthStopped = false
+        resyncRecoveryQueued = false
+        pushResyncRetryAttempt = 0
+        clearPushResyncRetryTimer()
         clearPushFailure()
         return res
       }
       var status = Number(res.status) || 0
       if (status === 401 || status === 403) {
         pushResyncPending = false
+        pushFailureRetryable = false
         pushAuthStopped = true
+        resyncRecoveryQueued = false
+        pushResyncRetryAttempt = 0
+        clearPushResyncRetryTimer()
         var authErr = new Error('push subscribe auth lost (' + status + ')')
         authErr.authLost = true
         authErr.status = status
@@ -2328,11 +2418,15 @@
     var manual = Boolean(opts && opts.manual === true)
     if (isAuthLost() || (!manual && pushAuthStopped)) {
       pushResyncPending = false
+      pushFailureRetryable = false
+      resyncRecoveryQueued = false
+      clearPushResyncRetryTimer()
       return Promise.resolve()
     }
     if (!pushSupported || window.Notification.permission !== 'granted') return Promise.resolve()
     if (!manual && navigator.onLine === false) {
       pushResyncPending = true
+      clearPushResyncRetryTimer()
       return Promise.resolve()
     }
     var ready = navigator.serviceWorker.ready
@@ -2340,10 +2434,14 @@
       if (manual) resyncInFlightManual = true
       return resyncInFlight
     }
+    clearPushResyncRetryTimer()
     resyncInFlightManual = manual
+    resyncRecoveryQueued = false
     var p = ready.then(function (reg) {
       if (isAuthLost() || (!resyncInFlightManual && pushAuthStopped)) {
         pushResyncPending = false
+        pushFailureRetryable = false
+        resyncRecoveryQueued = false
         return
       }
       if (!reg) return
@@ -2354,6 +2452,8 @@
       return reg.pushManager.getSubscription().then(function (sub) {
         if (isAuthLost() || (!resyncInFlightManual && pushAuthStopped)) {
           pushResyncPending = false
+          pushFailureRetryable = false
+          resyncRecoveryQueued = false
           return
         }
         if (!resyncInFlightManual && navigator.onLine === false) {
@@ -2380,14 +2480,38 @@
         })
       })
     }).catch(function (err) {
-      if (isAuthLost() || (err && err.authLost)) {
+      if (isAuthLost()) {
         pushResyncPending = false
+        pushFailureRetryable = false
+        resyncRecoveryQueued = false
+        clearPushResyncRetryTimer()
+        clearPushFailure()
+        return
+      }
+      if (err && err.authLost) {
+        pushResyncPending = false
+        pushFailureRetryable = false
+        resyncRecoveryQueued = false
+        clearPushResyncRetryTimer()
+        clearPushFailure()
+        if (resyncInFlightManual) {
+          console.warn('[dsh-pwa] push resync failed (auth-lost):', err)
+          showPushAuthFailureCard(true)
+        }
         return
       }
       if (!resyncInFlightManual && isTransientPushError(err)) {
         pushResyncPending = true
+        pushFailureRetryable = false
         console.warn('[dsh-pwa] push resync deferred (transient error):', err)
         return
+      }
+      var retryable = resyncInFlightManual && isTransientPushError(err)
+      pushResyncPending = false
+      pushFailureRetryable = retryable
+      if (!retryable) {
+        resyncRecoveryQueued = false
+        clearPushResyncRetryTimer()
       }
       var reason = classifyPushFailure(err, pushContext())
       markPushFailure(reason)
@@ -2404,10 +2528,29 @@
         showPushFailureCard(reason, false)
       }
     }).then(function (result) {
+      var shouldFollowUp = false
+      var shouldScheduleBackoff = false
       if (resyncInFlight === p) {
         resyncInFlight = null
         resyncInFlightReady = null
         resyncInFlightManual = false
+        var canRetryNow = !isAuthLost() && !pushAuthStopped && pushSupported &&
+          window.Notification && window.Notification.permission === 'granted' &&
+          navigator.onLine !== false && (pushResyncPending || pushFailureRetryable)
+        if (canRetryNow && resyncRecoveryQueued) {
+          resyncRecoveryQueued = false
+          shouldFollowUp = true
+        } else {
+          resyncRecoveryQueued = false
+          if (canRetryNow) shouldScheduleBackoff = true
+        }
+      }
+      if (shouldFollowUp) {
+        pushResyncRetryAttempt = 0
+        clearPushResyncRetryTimer()
+        resyncPush()
+      } else if (shouldScheduleBackoff) {
+        schedulePushResyncBackoff()
       }
       return result
     })
@@ -2417,34 +2560,62 @@
   }
   window.__DSH_PWA__.resyncPush = resyncPush
 
-  function retryPendingPushResync() {
+  function retryPendingPushResync(opts) {
     if (isAuthLost() || pushAuthStopped) {
+      clearPushResyncRetryTimer()
       pushResyncPending = false
+      pushFailureRetryable = false
+      resyncRecoveryQueued = false
       return
     }
     if (!pushSupported || window.Notification.permission !== 'granted') return
-    if (navigator.onLine === false) return
-    var failure = window.__DSH_PWA__ && window.__DSH_PWA__.pushFailure
-    var hasChannelFailure = Boolean(failure && failure.reason === 'channel-unreachable')
-    if (!pushResyncPending && !hasChannelFailure) return
+    if (navigator.onLine === false) {
+      clearPushResyncRetryTimer()
+      return
+    }
+    var fromTimer = Boolean(opts && opts.fromTimer === true)
+    if (!fromTimer) {
+      pushResyncRetryAttempt = 0
+      clearPushResyncRetryTimer()
+    }
+    if (resyncInFlight && resyncInFlightReady === navigator.serviceWorker.ready) {
+      if (!fromTimer) resyncRecoveryQueued = true
+      return
+    }
+    if (!pushResyncPending && !pushFailureRetryable) return
     resyncPush()
   }
 
   if (pushSupported && typeof window.addEventListener === 'function') {
+    window.addEventListener('offline', function () {
+      clearPushResyncRetryTimer()
+    })
     window.addEventListener('online', function () {
       retryPendingPushResync()
     })
+    window.addEventListener('pageshow', function () {
+      retryPendingPushResync()
+    })
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') retryPendingPushResync()
+      })
+    }
     window.addEventListener('dsh-pwa:revalidation-status', function (ev) {
       var detail = ev && ev.detail
       if (detail && detail.status === 'reachable') retryPendingPushResync()
     })
     window.addEventListener('dsh-pwa:connection-state', function (ev) {
       var phase = ev && ev.detail && ev.detail.phase
-      if (phase === 'connected' || phase === 'ready' || phase === 'direct') retryPendingPushResync()
+      if (phase === 'direct' || phase === 'road-b' || phase === 'connected' || phase === 'ready') retryPendingPushResync()
     })
     window.addEventListener('dsh-pwa:auth-lost', function () {
       pushResyncPending = false
+      pushFailureRetryable = false
       pushAuthStopped = true
+      resyncRecoveryQueued = false
+      pushResyncRetryAttempt = 0
+      clearPushResyncRetryTimer()
     })
   }
 
@@ -2562,6 +2733,12 @@
       else clearNotifCard()
       // Must run inside the click gesture: Safari rejects subscribe() otherwise.
       window.__DSH_PWA__.subscribe().catch(function (err) {
+        if (isAuthLost()) return
+        if (err && err.authLost) {
+          console.warn('[dsh-pwa] subscribe failed (auth-lost):', err)
+          showPushAuthFailureCard(true)
+          return
+        }
         var reason = (err && err.pushReason) || classifyPushFailure(err, pushContext())
         console.warn('[dsh-pwa] subscribe failed (' + reason + '):', err)
         showPushFailureCard(reason, true)
