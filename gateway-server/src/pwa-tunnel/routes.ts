@@ -1,19 +1,18 @@
 import type { IncomingMessage } from 'node:http';
 
 import { MAX_ICE_SERVERS, type GatewayIceServer } from '../config.js';
+import type { TopologyPwaTunnelSummary } from '../shared/runtime-contracts.js';
+import { SlidingWindowRateLimiter } from '../shared/rate-limiter.js';
+import { requestClientIp } from '../shared/trusted-proxy.js';
 import {
   ApiError,
-  SlidingWindowRateLimiter,
   readJsonObjectBody,
-  requestClientIp,
-  requireAdmin,
-  requireUser,
   runHook,
   sendOk,
   type RouteContext,
   type RouteDef,
-  type TopologyPwaTunnelSummary,
-} from '../http/auth.js';
+} from '../http/primitives.js';
+import { requireAdmin, requireUser } from '../http/session-guard.js';
 import { loadOwnedNetwork } from '../http/routes-networks.js';
 import {
   normalizeNetworkId,

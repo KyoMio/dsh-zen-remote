@@ -15,17 +15,11 @@ import {
   normalizePublicKeyHex,
   verifyGatewayLeaveSignature,
 } from '../peer-hub/peer-crypto.js';
-import {
-  ApiError,
-  SlidingWindowRateLimiter,
-  readJsonObjectBody,
-  requestClientIp,
-  requestIsHttps,
-  requireUser,
-  runHook,
-  sendOk,
-} from './auth.js';
-import type { RouteContext, RouteDef } from './auth.js';
+import { SlidingWindowRateLimiter } from '../shared/rate-limiter.js';
+import { requestClientIp, requestIsHttps } from '../shared/trusted-proxy.js';
+import { ApiError, readJsonObjectBody, runHook, sendOk } from './primitives.js';
+import type { RouteContext, RouteDef } from './primitives.js';
+import { requireUser } from './session-guard.js';
 import {
   DEFAULT_INVITE_MAX_USES,
   DEFAULT_INVITE_TTL_MINUTES,

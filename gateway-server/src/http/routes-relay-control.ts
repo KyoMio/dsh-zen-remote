@@ -3,8 +3,9 @@ import type { RelayAuthority } from '../peer-hub/relay-authority.js';
 import type { NatObservation } from '../peer-hub/udp-stun.js';
 import { StoreError } from '../store/types.js';
 import type { RelayUsageBatch } from '../store/types.js';
-import { ApiError, readJsonObjectBody, requestIsHttps, sendOk } from './auth.js';
-import type { RouteDef } from './auth.js';
+import { requestIsHttps } from '../shared/trusted-proxy.js';
+import { ApiError, readJsonObjectBody, sendOk } from './primitives.js';
+import type { RouteDef } from './primitives.js';
 
 export function buildRelayControlRoutes(authority: RelayAuthority, onNat?: (record: NatObservation) => void): RouteDef[] {
   const route = (path: string, handler: RouteDef['handler']): RouteDef => ({

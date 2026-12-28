@@ -36,7 +36,7 @@ import {
   type UpdateManagerOptions,
 } from './update/update-manager.js';
 import { readPackageVersion, resolveAppRootPackagePath } from './update/version.js';
-import { bindRequestTrustedProxies, parseTrustedProxyCidrs, requestClientIp } from './http/auth.js';
+import { bindRequestTrustedProxies, parseTrustedProxyCidrs, requestClientIp } from './shared/trusted-proxy.js';
 import { PwaGrantStore } from './pwa-tunnel/grants.js';
 import { WildcardProbeRegistry } from './pwa-tunnel/probe.js';
 import {

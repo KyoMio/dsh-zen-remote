@@ -2,24 +2,23 @@
 // 与两步换绑邮箱（SMTP 未配置时一步直改，方便初始 admin@local 换绑真实邮箱）。
 // 三条路由都 requireUser 前置；响应只含用户公开字段，绝不携带 passwordHash、
 // smtpConfigEnc、SMTP 密码或验证码明文。
+import { SlidingWindowRateLimiter, otpSendRateLimiter } from '../shared/rate-limiter.js';
+import { requestClientIp } from '../shared/trusted-proxy.js';
+import { ApiError, readJsonObjectBody, sendOk } from './primitives.js';
+import type { RouteContext, RouteDef } from './primitives.js';
 import {
-  ApiError,
-  OTP_COOLDOWN_MS,
-  OTP_MAX_ATTEMPTS,
-  SlidingWindowRateLimiter,
   authUserPayload,
   currentSessionTokenHash,
+  isValidEmail,
+  requireUser,
+} from './session-guard.js';
+import {
+  OTP_COOLDOWN_MS,
+  OTP_MAX_ATTEMPTS,
   hashOtpCode,
   issueAndSendOtp,
-  isValidEmail,
   loadAuthEnvironment,
-  otpSendRateLimiter,
-  readJsonObjectBody,
-  requestClientIp,
-  requireUser,
-  sendOk,
-} from './auth.js';
-import type { RouteContext, RouteDef } from './auth.js';
+} from './smtp-otp.js';
 import { hashPassword, verifyPassword } from '../master-key.js';
 import type { MailLocale } from '../mail/templates.js';
 import type { UserRecord } from '../store/types.js';

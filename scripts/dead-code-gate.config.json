@@ -35,33 +35,16 @@
       "filePattern": "^src/adapters/.*\\.ts$",
       "namePattern": "^.*$",
       "reason": "plugin adapter registry: adapters are wired through src/adapters/index.ts and contract-tested as a pluggable surface"
+    },
+    {
+      "filePattern": "^gateway-server/src/http/auth\\.ts$",
+      "namePattern": "^.*$",
+      "reason": "compatibility re-export barrel preserving the legacy 91-symbol surface for gateway-server tests and downstream consumers while internal callers import from shared/* and http/* submodules"
     }
   ],
   "baseline": {
     "unusedExports": [
       "gateway-server/src/bootstrap.ts#BootstrapSupervisorOptions",
-      "gateway-server/src/http/auth.ts#AuthContextPayload",
-      "gateway-server/src/http/auth.ts#AuthEnvironment",
-      "gateway-server/src/http/auth.ts#AuthPublicPolicy",
-      "gateway-server/src/http/auth.ts#IpFamily",
-      "gateway-server/src/http/auth.ts#LOGIN_ACCOUNT_MAX_ATTEMPTS",
-      "gateway-server/src/http/auth.ts#LOGIN_IP_MAX_ATTEMPTS",
-      "gateway-server/src/http/auth.ts#LOGIN_RATE_WINDOW_MS",
-      "gateway-server/src/http/auth.ts#OTP_EMAIL_DAILY_WINDOW_MS",
-      "gateway-server/src/http/auth.ts#OTP_GLOBAL_HOURLY_WINDOW_MS",
-      "gateway-server/src/http/auth.ts#OTP_IP_WINDOW_MS",
-      "gateway-server/src/http/auth.ts#RouteHandler",
-      "gateway-server/src/http/auth.ts#SESSION_COOKIE_NAME",
-      "gateway-server/src/http/auth.ts#SmtpDeliveryStats",
-      "gateway-server/src/http/auth.ts#buildAuthContextPayload",
-      "gateway-server/src/http/auth.ts#buildSessionPayload",
-      "gateway-server/src/http/auth.ts#buildUserQuotaPayload",
-      "gateway-server/src/http/auth.ts#clearSessionCookie",
-      "gateway-server/src/http/auth.ts#generateOtpCode",
-      "gateway-server/src/http/auth.ts#issueSessionCookie",
-      "gateway-server/src/http/auth.ts#publicUser",
-      "gateway-server/src/http/auth.ts#readSessionToken",
-      "gateway-server/src/http/auth.ts#resolveTrustedProxyCidrs",
       "gateway-server/src/http/routes-account.ts#ACCOUNT_PASSWORD_RATE_WINDOW_MS",
       "gateway-server/src/http/routes-networks.ts#createOwnedNetwork",
       "gateway-server/src/http/routes-networks.ts#parseName",

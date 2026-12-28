@@ -10,8 +10,10 @@
 // 渲染，这里只做鉴权、信封与 SSE 帧。
 import type { ServerResponse } from 'node:http';
 
-import { ApiError, requireUser, sendOk } from './auth.js';
-import type { NetworkTopologySnapshot, RouteContext, RouteDef, TopologyProvider } from './auth.js';
+import type { NetworkTopologySnapshot, TopologyProvider } from '../shared/runtime-contracts.js';
+import { ApiError, sendOk } from './primitives.js';
+import type { RouteContext, RouteDef } from './primitives.js';
+import { requireUser } from './session-guard.js';
 import { parseStoredAdvancedTuning } from '../store/advanced-tuning.js';
 
 async function loadOwnedNetworkForTopology(ctx: RouteContext, userId: string, networkId: string): Promise<void> {
