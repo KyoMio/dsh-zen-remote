@@ -1008,19 +1008,22 @@ export function registerStoreContractSuite(label, createFixture) {
       );
       await assertTransactionCleanedUp();
 
-      // Negative relayBytesDelta must fail with RangeError before mutating either table
-      await assert.rejects(
-        store.flushMemberTelemetry([
-          {
-            networkId: net.id,
-            nodeId: 'cc000001',
-            relayBytesDelta: -50,
-            lastSeenAt: '2026-10-05T00:00:00.000Z',
-          },
-        ]),
-        (err) => err instanceof RangeError,
-      );
-      await assertTransactionCleanedUp();
+      // Non-integer, negative, and unsafe relayBytesDelta must fail with RangeError before mutating either table
+      for (const invalidDelta of [1.9, 0.75, -50, Number.MAX_SAFE_INTEGER + 1]) {
+        await assert.rejects(
+          store.flushMemberTelemetry([
+            {
+              networkId: net.id,
+              nodeId: 'cc000001',
+              relayBytesDelta: invalidDelta,
+              lastSeenAt: '2026-10-05T00:00:00.000Z',
+            },
+          ]),
+          (err) => err instanceof RangeError,
+          `expected RangeError for invalid relayBytesDelta ${invalidDelta}`,
+        );
+        await assertTransactionCleanedUp();
+      }
 
       // Verify zero side effects from rejected batches
       const [unchanged] = await store.listMembers(net.id);
@@ -1032,7 +1035,9 @@ export function registerStoreContractSuite(label, createFixture) {
       assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-10'), 0);
 
       // Duplicate (networkId, nodeId) entries coalesce deltas, preserve latest non-null fields,
-      // and split monthly accounting accurately across months
+      // and split monthly accounting accurately across months without double-billing separately-settled rows
+      const settledMonthBefore = new Date().toISOString().slice(0, 7);
+      const settledMonthUsageBefore = await store.getMonthlyRelayUsage(owner.id, settledMonthBefore);
       await store.flushMemberTelemetry([
         {
           networkId: net.id,
@@ -1058,6 +1063,7 @@ export function registerStoreContractSuite(label, createFixture) {
           lastIp: '198.51.100.22',
         },
       ]);
+      const settledMonthAfter = new Date().toISOString().slice(0, 7);
 
       const [coalesced] = await store.listMembers(net.id);
       assert.equal(coalesced.cumulativeRelayBytes, 400);
@@ -1066,6 +1072,34 @@ export function registerStoreContractSuite(label, createFixture) {
       assert.equal(coalesced.lastSeenAt, '2026-11-10T11:00:00.000Z');
       assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-10'), 100);
       assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-11'), 250);
+      for (const ym of new Set([settledMonthBefore, settledMonthAfter])) {
+        const expected = ym === '2026-10' ? 100 : ym === '2026-11' ? 250 : settledMonthUsageBefore;
+        assert.equal(
+          await store.getMonthlyRelayUsage(owner.id, ym),
+          expected,
+          `separately-settled update without lastSeenAt must not increment monthly_relay_usage for ${ym}`,
+        );
+      }
+
+      // Valid positive/negative timezone offsets crossing UTC month boundaries must attribute by UTC month
+      await store.flushMemberTelemetry([
+        {
+          networkId: net.id,
+          nodeId: 'cc000001',
+          relayBytesDelta: 21,
+          lastSeenAt: '2026-03-01T00:30:00+02:00',
+        },
+        {
+          networkId: net.id,
+          nodeId: 'cc000001',
+          relayBytesDelta: 22,
+          lastSeenAt: '2026-02-28T23:30:00-02:00',
+        },
+      ]);
+      const [afterTz] = await store.listMembers(net.id);
+      assert.equal(afterTz.cumulativeRelayBytes, 443);
+      assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-02'), 21);
+      assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-03'), 22);
 
       // Earlier invalid natType on a duplicate key must not be masked by a later valid duplicate
       await assert.rejects(
@@ -1088,7 +1122,7 @@ export function registerStoreContractSuite(label, createFixture) {
       );
       await assertTransactionCleanedUp();
       const [afterInvalidNat] = await store.listMembers(net.id);
-      assert.equal(afterInvalidNat.cumulativeRelayBytes, 400);
+      assert.equal(afterInvalidNat.cumulativeRelayBytes, 443);
       assert.equal(afterInvalidNat.natType, 'symmetric');
       assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-11'), 250);
     });

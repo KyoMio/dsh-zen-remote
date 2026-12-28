@@ -31,7 +31,7 @@ import {
   toNum,
 } from './row-mappers.js';
 import type { Row } from './row-mappers.js';
-import { prepareTelemetryBatch } from './telemetry-batch.js';
+import { prepareSqliteTelemetryBatch } from './telemetry-batch.js';
 import {
   BASE_SETTINGS_KEYS,
   DEFAULT_EXTENDED_SETTINGS,
@@ -1543,7 +1543,7 @@ export class SqliteStore implements GatewayStore {
 
   async flushMemberTelemetry(updates: TelemetryUpdate[]): Promise<void> {
     if (updates.length === 0) return;
-    const { memberRows, usageRows } = prepareTelemetryBatch(updates);
+    const usageRows = prepareSqliteTelemetryBatch(updates);
     const statement = this.db.prepare(
       `UPDATE network_members SET
          cumulative_relay_bytes = cumulative_relay_bytes + ?,
@@ -1560,14 +1560,14 @@ export class SqliteStore implements GatewayStore {
           )
         : null;
     this.tx(() => {
-      for (const row of memberRows) {
+      for (const update of updates) {
         statement.run(
-          row.relayBytesDelta,
-          row.lastIp,
-          row.natType,
-          row.lastSeenAt,
-          row.networkId,
-          row.nodeId,
+          update.relayBytesDelta ?? 0,
+          update.lastIp ?? null,
+          update.natType ?? null,
+          update.lastSeenAt ?? null,
+          update.networkId,
+          update.nodeId,
         );
       }
       if (ownerStatement !== null && usageStatement !== null) {

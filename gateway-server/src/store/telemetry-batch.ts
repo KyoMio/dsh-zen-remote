@@ -29,12 +29,16 @@ function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function telemetryDeltaToBigInt(delta: number): bigint {
+function validateTelemetryDelta(delta: number): void {
   // Reject non-integers, negative numbers, and unsafe integers before opening any transaction
   // so member and monthly accounting never diverge or lose precision.
   if (!Number.isSafeInteger(delta) || delta < 0) {
     throw new RangeError(`invalid relayBytesDelta: must be a non-negative safe integer, received ${String(delta)}`);
   }
+}
+
+function telemetryDeltaToBigInt(delta: number): bigint {
+  validateTelemetryDelta(delta);
   return BigInt(delta);
 }
 
@@ -102,19 +106,29 @@ export function prepareTelemetryBatch(
   updates: ReadonlyArray<TelemetryUpdate>,
   nowMs: number = Date.now(),
 ): PreparedTelemetryBatch {
-  const batchNowYearMonth = new Date(nowMs).toISOString().slice(0, 7);
-
   // Coalesce duplicate (networkId, nodeId) entries deterministically while aggregating monthly
   // usage per original update so cross-month entries and relayBytesSettledSeparately flags
   // preserve exact sequential semantics.
   const memberMap = new Map<string, CoalescedMemberTelemetry>();
   const usageMap = new Map<string, AggregatedMonthlyUsage>();
+  // Reuse the last validated timestamp within a batch (ws-hub assigns one ISO timestamp per flush).
+  let lastValidatedAt: string | undefined;
+  let lastValidatedYearMonth = '';
+  let batchNowYearMonth: string | undefined;
 
   for (const update of updates) {
     const lastSeenAt = update.lastSeenAt;
     // Validate every non-null lastSeenAt before coalescing so duplicates cannot hide invalid timestamps.
-    const yearMonth =
-      lastSeenAt !== undefined && lastSeenAt !== null ? telemetryYearMonth(lastSeenAt) : batchNowYearMonth;
+    let yearMonth: string | undefined;
+    if (lastSeenAt !== undefined && lastSeenAt !== null) {
+      if (lastSeenAt === lastValidatedAt) {
+        yearMonth = lastValidatedYearMonth;
+      } else {
+        yearMonth = telemetryYearMonth(lastSeenAt);
+        lastValidatedAt = lastSeenAt;
+        lastValidatedYearMonth = yearMonth;
+      }
+    }
     const delta = telemetryDeltaToBigInt(update.relayBytesDelta ?? 0);
     const memberKey = `${update.networkId}\0${update.nodeId}`;
     const existing = memberMap.get(memberKey);
@@ -144,6 +158,10 @@ export function prepareTelemetryBatch(
     }
 
     if (delta > 0n && update.relayBytesSettledSeparately !== true) {
+      if (yearMonth === undefined) {
+        batchNowYearMonth ??= new Date(nowMs).toISOString().slice(0, 7);
+        yearMonth = batchNowYearMonth;
+      }
       const usageKey = `${update.networkId}\0${yearMonth}`;
       const existingUsage = usageMap.get(usageKey);
       if (existingUsage === undefined) {
@@ -165,4 +183,57 @@ export function prepareTelemetryBatch(
     (a, b) => compareText(a.networkId, b.networkId) || compareText(a.yearMonth, b.yearMonth),
   );
   return { memberRows, usageRows };
+}
+
+/**
+ * Validate a telemetry batch and aggregate unsettled monthly usage for SQLite before opening a transaction.
+ * SQLite executes member UPDATEs sequentially inside a single write lock, so per-member coalescing and
+ * sorting are unnecessary while pre-transaction validation and monthly aggregation keep exact parity with PgStore.
+ */
+export function prepareSqliteTelemetryBatch(
+  updates: ReadonlyArray<TelemetryUpdate>,
+  nowMs: number = Date.now(),
+): AggregatedMonthlyUsage[] {
+  let lastValidatedAt: string | undefined;
+  let lastValidatedYearMonth = '';
+  let batchNowYearMonth: string | undefined;
+  let usageMap: Map<string, AggregatedMonthlyUsage> | undefined;
+
+  for (const update of updates) {
+    const lastSeenAt = update.lastSeenAt;
+    let yearMonth: string | undefined;
+    if (lastSeenAt !== undefined && lastSeenAt !== null) {
+      if (lastSeenAt === lastValidatedAt) {
+        yearMonth = lastValidatedYearMonth;
+      } else {
+        yearMonth = telemetryYearMonth(lastSeenAt);
+        lastValidatedAt = lastSeenAt;
+        lastValidatedYearMonth = yearMonth;
+      }
+    }
+    const rawDelta = update.relayBytesDelta ?? 0;
+    validateTelemetryDelta(rawDelta);
+
+    if (rawDelta > 0 && update.relayBytesSettledSeparately !== true) {
+      if (yearMonth === undefined) {
+        batchNowYearMonth ??= new Date(nowMs).toISOString().slice(0, 7);
+        yearMonth = batchNowYearMonth;
+      }
+      const delta = BigInt(rawDelta);
+      usageMap ??= new Map<string, AggregatedMonthlyUsage>();
+      const usageKey = `${update.networkId}\0${yearMonth}`;
+      const existingUsage = usageMap.get(usageKey);
+      if (existingUsage === undefined) {
+        usageMap.set(usageKey, {
+          networkId: update.networkId,
+          yearMonth,
+          relayBytes: delta,
+        });
+      } else {
+        existingUsage.relayBytes += delta;
+      }
+    }
+  }
+
+  return usageMap === undefined ? [] : [...usageMap.values()];
 }
