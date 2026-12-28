@@ -9499,7 +9499,7 @@ test('PeerOAuthPairing device-code copy shows inline error notice when both nati
   h.dispose()
 })
 
-test('PeerOAuthPairing clears copy reset timer on repeated clicks and unmount without leaking async updates', async (t) => {
+test('PeerOAuthPairing clears copy reset timer and resets prior copied state when a repeated click stays pending', async (t) => {
   const savedNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
   const savedSetTimeout = globalThis.setTimeout
   const savedClearTimeout = globalThis.clearTimeout
@@ -9580,25 +9580,483 @@ test('PeerOAuthPairing clears copy reset timer on repeated clicks and unmount wi
 
   getCopyBtn().props.onClick()
   await h.settle()
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copiedCode'])
   assert.equal(copyTimers.length, 1, 'first click schedules 1500ms reset timer')
   assert.equal(copyTimers[0].cleared, false)
 
+  // Click again within 1500ms while the second native clipboard request stays pending.
+  let resolveSecond
+  pendingWrite = { promise: new Promise((resolve) => { resolveSecond = resolve }) }
   getCopyBtn().props.onClick()
   await h.settle()
-  assert.equal(copyTimers[0].cleared, true, 'repeated click clears previous reset timer')
-  assert.equal(copyTimers.length, 2, 'repeated click schedules replacement reset timer')
+  assert.equal(copyTimers[0].cleared, true, 'repeated click clears previous reset timer immediately')
+  assert.equal(copyTimers.length, 1, 'pending second click does not schedule a timer yet')
+  assert.equal(
+    h.textOf(getCopyBtn()),
+    zh['wizard.peer.pairing.copyCode'],
+    'prior copied state is synchronously cleared while second copy is still pending',
+  )
+
+  resolveSecond()
+  await h.settle()
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copiedCode'])
+  assert.equal(copyTimers.length, 2, 'second click schedules a fresh 1500ms timer after succeeding')
   assert.equal(copyTimers[1].cleared, false)
 
-  // Start an in-flight async copy, then unmount before it resolves.
-  let resolveWrite
-  pendingWrite = { promise: new Promise((resolve) => { resolveWrite = resolve }) }
+  copyTimers[1].fn()
+  await h.settle()
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copyCode'], 'second timer resets copied label')
+  h.dispose()
+})
+
+test('PeerOAuthPairing ignores out-of-order stale copy completions and skips stale execCommand fallback', async (t) => {
+  const savedNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedHTMLElement = globalThis.HTMLElement
+  const savedSetTimeout = globalThis.setTimeout
+  const savedClearTimeout = globalThis.clearTimeout
+  const copyTimers = []
+  let nextTimerId = 21_000
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1500) {
+      const id = nextTimerId++
+      copyTimers.push({ id, fn, ms, cleared: false })
+      return id
+    }
+    return savedSetTimeout(fn, ms, ...args)
+  }
+  globalThis.clearTimeout = (id) => {
+    const entry = copyTimers.find((item) => item.id === id)
+    if (entry) {
+      entry.cleared = true
+      return
+    }
+    savedClearTimeout(id)
+  }
+  t.after(() => {
+    globalThis.setTimeout = savedSetTimeout
+    globalThis.clearTimeout = savedClearTimeout
+    if (savedNavigatorDesc) Object.defineProperty(globalThis, 'navigator', savedNavigatorDesc)
+    else delete globalThis.navigator
+    if (savedHTMLElement === undefined) delete globalThis.HTMLElement
+    else globalThis.HTMLElement = savedHTMLElement
+  })
+
+  const deferredWrites = []
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      clipboard: {
+        writeText: () => {
+          let resolve
+          let reject
+          const promise = new Promise((res, rej) => {
+            resolve = res
+            reject = rej
+          })
+          deferredWrites.push({ resolve, reject })
+          return promise
+        },
+      },
+    },
+    configurable: true,
+    writable: true,
+  })
+
+  let started = false
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (_url, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+      if (body.action === 'status') {
+        return new Response(JSON.stringify({ ok: true, state: started ? 'pending' : 'idle', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      }
+      if (body.action === 'start') {
+        started = true
+        return new Response(JSON.stringify({
+          ok: true,
+          authorizationUrl: 'https://gateway.example.net/device',
+          userCode: 'RACE-0001',
+          expiresAt: Date.now() + 60_000,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+
+  class MockHTMLElement {}
+  globalThis.HTMLElement = MockHTMLElement
+  let execCalls = 0
+  let createElementCalls = 0
+  let allowExecCopy = false
+  const bodyNode = {
+    appendChild(el) { el.parentNode = bodyNode },
+    removeChild(el) { if (el.parentNode === bodyNode) el.parentNode = null },
+  }
+  globalThis.document.body = bodyNode
+  globalThis.document.activeElement = null
+  globalThis.document.createElement = () => {
+    createElementCalls += 1
+    return {
+      value: '',
+      style: {},
+      parentNode: null,
+      setAttribute() {},
+      focus() {},
+      select() {},
+      setSelectionRange() {},
+    }
+  }
+  globalThis.document.execCommand = () => {
+    execCalls += 1
+    return allowExecCopy
+  }
+
+  await h.settle()
+  const deviceBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['wizard.peer.pairing.device'])[0]
+  deviceBtn.props.onClick()
+  await h.settle()
+
+  const getCopyBtn = () => h.collectNodes(h.getTree(), (n) => n.type === 'button' && String(n.props?.className).includes('zr-wizard-linkBtn'))[0]
+  const getErrorNotices = () => h.collectNodes(
+    h.getTree(),
+    (n) => n.type === 'p' && n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && n.props?.role === 'alert',
+  )
+
+  // Pair 1: attempt #1 and #2 both pending; #2 succeeds first, then #1 rejects late.
   getCopyBtn().props.onClick()
-  assert.equal(copyTimers[1].cleared, true, 'clicking again clears second timer immediately')
+  getCopyBtn().props.onClick()
+  assert.equal(deferredWrites.length, 2)
+
+  deferredWrites[1].resolve()
+  await h.settle()
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copiedCode'])
+  assert.equal(getErrorNotices().length, 0)
+  assert.equal(copyTimers.length, 1)
+
+  deferredWrites[0].reject(new Error('stale write rejected'))
+  await h.settle()
+  assert.equal(execCalls, 0, 'stale rejected attempt does not invoke execCommand fallback')
+  assert.equal(createElementCalls, 0, 'stale rejected attempt does not touch DOM')
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copiedCode'], 'stale rejection does not overwrite newer success')
+  assert.equal(getErrorNotices().length, 0, 'stale rejection does not render error notice')
+
+  // Pair 2: attempt #3 and #4 both pending; #4 fails (native + fallback), then #3 resolves late.
+  getCopyBtn().props.onClick()
+  getCopyBtn().props.onClick()
+  assert.equal(deferredWrites.length, 4)
+
+  deferredWrites[3].reject(new Error('latest write denied'))
+  await h.settle()
+  assert.equal(execCalls, 1, 'latest attempt falls back to execCommand')
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copyCode'])
+  assert.equal(getErrorNotices().length, 1, 'latest failure displays inline alert')
+  assert.equal(copyTimers.length, 1)
+
+  deferredWrites[2].resolve()
+  await h.settle()
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copyCode'], 'stale success does not overwrite newer failure')
+  assert.equal(getErrorNotices().length, 1, 'stale success does not clear newer error notice')
+  assert.equal(copyTimers.length, 1, 'stale success does not schedule a new reset timer')
+  h.dispose()
+})
+
+test('PeerOAuthPairing clears active copy reset timer on cancel and on direct unmount', async (t) => {
+  const savedNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedSetTimeout = globalThis.setTimeout
+  const savedClearTimeout = globalThis.clearTimeout
+  const copyTimers = []
+  let nextTimerId = 22_000
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1500) {
+      const id = nextTimerId++
+      copyTimers.push({ id, fn, ms, cleared: false })
+      return id
+    }
+    return savedSetTimeout(fn, ms, ...args)
+  }
+  globalThis.clearTimeout = (id) => {
+    const entry = copyTimers.find((item) => item.id === id)
+    if (entry) {
+      entry.cleared = true
+      return
+    }
+    savedClearTimeout(id)
+  }
+  t.after(() => {
+    globalThis.setTimeout = savedSetTimeout
+    globalThis.clearTimeout = savedClearTimeout
+    if (savedNavigatorDesc) Object.defineProperty(globalThis, 'navigator', savedNavigatorDesc)
+    else delete globalThis.navigator
+  })
+
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { clipboard: { writeText: async () => {} } },
+    configurable: true,
+    writable: true,
+  })
+
+  let started = false
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (_url, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+      if (body.action === 'status') {
+        return new Response(JSON.stringify({ ok: true, state: started ? 'pending' : 'idle', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      }
+      if (body.action === 'start') {
+        started = true
+        return new Response(JSON.stringify({
+          ok: true,
+          authorizationUrl: 'https://gateway.example.net/device',
+          userCode: 'UNMT-0001',
+          expiresAt: Date.now() + 60_000,
+        }), { status: 200 })
+      }
+      if (body.action === 'cancel') {
+        started = false
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+
+  await h.settle()
+  const getDeviceBtn = () => h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['wizard.peer.pairing.device'])[0]
+  const getCopyBtn = () => h.collectNodes(h.getTree(), (n) => n.type === 'button' && String(n.props?.className).includes('zr-wizard-linkBtn'))[0]
+  const getCancelBtn = () => h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['wizard.peer.pairing.cancel'])[0]
+
+  // Part 1: cancelling while a 1500ms timer is active clears that timer.
+  getDeviceBtn().props.onClick()
+  await h.settle()
+  getCopyBtn().props.onClick()
+  await h.settle()
+  assert.equal(copyTimers.length, 1)
+  assert.equal(copyTimers[0].cleared, false)
+
+  getCancelBtn().props.onClick()
+  await h.settle()
+  assert.equal(copyTimers[0].cleared, true, 'cancelling pairing clears active 1500ms copy timer')
+
+  // Part 2: unmounting directly while a 1500ms timer is active clears that timer.
+  getDeviceBtn().props.onClick()
+  await h.settle()
+  getCopyBtn().props.onClick()
+  await h.settle()
+  assert.equal(copyTimers.length, 2)
+  assert.equal(copyTimers[1].cleared, false, 'second timer is active right before unmount')
 
   h.dispose()
-  resolveWrite()
+  assert.equal(copyTimers[1].cleared, true, 'direct unmount clears active 1500ms copy timer')
+})
+
+test('PeerOAuthPairing skips execCommand fallback when stale copy rejects after code change, deactivation, or unmount', async (t) => {
+  const savedNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedHTMLElement = globalThis.HTMLElement
+  const savedDocument = globalThis.document
+  const savedSetTimeout = globalThis.setTimeout
+  const savedClearTimeout = globalThis.clearTimeout
+  const copyTimers = []
+  let nextTimerId = 23_000
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1500) {
+      const id = nextTimerId++
+      copyTimers.push({ id, fn, ms, cleared: false })
+      return id
+    }
+    return savedSetTimeout(fn, ms, ...args)
+  }
+  globalThis.clearTimeout = (id) => {
+    const entry = copyTimers.find((item) => item.id === id)
+    if (entry) {
+      entry.cleared = true
+      return
+    }
+    savedClearTimeout(id)
+  }
+  t.after(() => {
+    globalThis.setTimeout = savedSetTimeout
+    globalThis.clearTimeout = savedClearTimeout
+    if (savedNavigatorDesc) Object.defineProperty(globalThis, 'navigator', savedNavigatorDesc)
+    else delete globalThis.navigator
+    if (savedHTMLElement === undefined) delete globalThis.HTMLElement
+    else globalThis.HTMLElement = savedHTMLElement
+    if (savedDocument === undefined) delete globalThis.document
+    else globalThis.document = savedDocument
+  })
+
+  const pendingByCode = new Map()
+  let deferNextWrite = true
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      clipboard: {
+        writeText: (text) => {
+          if (!deferNextWrite) return Promise.resolve()
+          let resolve
+          let reject
+          const promise = new Promise((res, rej) => {
+            resolve = res
+            reject = rej
+          })
+          pendingByCode.set(text, { resolve, reject })
+          return promise
+        },
+      },
+    },
+    configurable: true,
+    writable: true,
+  })
+
+  let started = false
+  let active = true
+  let codeSeq = 0
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (_url, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+      if (body.action === 'status') {
+        return new Response(JSON.stringify({ ok: true, state: started ? 'pending' : 'idle', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      }
+      if (body.action === 'start') {
+        started = true
+        codeSeq += 1
+        return new Response(JSON.stringify({
+          ok: true,
+          authorizationUrl: 'https://gateway.example.net/device',
+          userCode: `CODE-${codeSeq}`,
+          expiresAt: Date.now() + 60_000,
+        }), { status: 200 })
+      }
+      if (body.action === 'cancel') {
+        started = false
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+
+  class MockHTMLElement {}
+  globalThis.HTMLElement = MockHTMLElement
+  let execCalls = 0
+  let createElementCalls = 0
+  const execCopiedValues = []
+  let lastTextarea = null
+  const bodyNode = {
+    appendChild(el) {
+      el.parentNode = bodyNode
+      lastTextarea = el
+    },
+    removeChild(el) {
+      if (el.parentNode === bodyNode) el.parentNode = null
+    },
+  }
+  const installFallbackDom = (doc) => {
+    doc.body = bodyNode
+    doc.activeElement = null
+    doc.createElement = () => {
+      createElementCalls += 1
+      return {
+        value: '',
+        style: {},
+        parentNode: null,
+        setAttribute() {},
+        focus() {},
+        select() {},
+        setSelectionRange() {},
+      }
+    }
+    doc.execCommand = () => {
+      execCalls += 1
+      execCopiedValues.push(lastTextarea?.value ?? '')
+      return true
+    }
+  }
+  installFallbackDom(globalThis.document)
+
+  await h.settle()
+  const getDeviceBtn = () => h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['wizard.peer.pairing.device'])[0]
+  const getCopyBtn = () => h.collectNodes(h.getTree(), (n) => n.type === 'button' && String(n.props?.className).includes('zr-wizard-linkBtn'))[0]
+  const getCancelBtn = () => h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['wizard.peer.pairing.cancel'])[0]
+
+  // Subcase 1: CODE-1 pending -> cancel & re-authorize -> CODE-2 copied -> CODE-1 rejects late.
+  getDeviceBtn().props.onClick()
+  await h.settle()
+  deferNextWrite = true
+  getCopyBtn().props.onClick()
+  assert.ok(pendingByCode.has('CODE-1'))
+
+  getCancelBtn().props.onClick()
+  await h.settle()
+  getDeviceBtn().props.onClick()
+  await h.settle()
+  deferNextWrite = false
+  getCopyBtn().props.onClick()
+  await h.settle()
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copiedCode'])
+
+  pendingByCode.get('CODE-1').reject(new Error('late CODE-1 failure'))
+  await h.settle()
+  assert.equal(execCalls, 0, 'stale CODE-1 rejection must not run execCommand fallback over CODE-2')
+  assert.equal(createElementCalls, 0, 'stale CODE-1 rejection must not create fallback textarea')
+  assert.deepEqual(execCopiedValues, [])
+  assert.equal(h.textOf(getCopyBtn()), zh['wizard.peer.pairing.copiedCode'])
+
+  // Subcase 2: CODE-2 pending -> deactivate (active = false) -> CODE-2 rejects late.
+  deferNextWrite = true
+  getCopyBtn().props.onClick()
+  assert.ok(pendingByCode.has('CODE-2'))
+
+  active = false
+  await h.settle()
+  pendingByCode.get('CODE-2').reject(new Error('late deactivation failure'))
+  await h.settle()
+  assert.equal(execCalls, 0, 'stale rejection after deactivation must not run execCommand fallback')
+  assert.equal(createElementCalls, 0, 'stale rejection after deactivation must not touch DOM')
+
+  // Subcase 3: CODE-3 pending -> unmount while document remains intact -> CODE-3 rejects late.
+  active = true
+  started = false
+  await h.settle()
+  getDeviceBtn().props.onClick()
+  await h.settle()
+  deferNextWrite = true
+  getCopyBtn().props.onClick()
+  assert.ok(pendingByCode.has('CODE-3'))
+
+  const timersBeforeUnmount = copyTimers.length
+  const liveDocumentAfterUnmount = {}
+  installFallbackDom(liveDocumentAfterUnmount)
+  h.dispose()
+  globalThis.document = liveDocumentAfterUnmount
+
+  pendingByCode.get('CODE-3').reject(new Error('late unmount failure'))
   await Promise.resolve()
   await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(copyTimers.length, 2, 'async copy resolving after unmount does not schedule a new timer')
+  await Promise.resolve()
+  assert.equal(execCalls, 0, 'stale rejection after unmount must not run execCommand fallback even when document remains')
+  assert.equal(createElementCalls, 0, 'stale rejection after unmount must not create DOM elements')
+  assert.equal(copyTimers.length, timersBeforeUnmount, 'stale rejection after unmount must not schedule timers')
 })
 

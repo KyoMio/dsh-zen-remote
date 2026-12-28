@@ -727,8 +727,11 @@ export function PeerOAuthPairing({
   const handleCopyCode = () => {
     const attempt = ++copyAttemptRef.current
     clearCopyCodeTimer()
-    void copyTextToClipboard(userCode).then((ok) => {
-      if (!mountedRef.current || copyAttemptRef.current !== attempt) return
+    setCopiedCode(false)
+    setCopyCodeFailed(false)
+    const isAttemptActive = () => mountedRef.current && copyAttemptRef.current === attempt
+    void copyTextToClipboard(userCode, { shouldContinue: isAttemptActive }).then((ok) => {
+      if (!isAttemptActive()) return
       if (ok) {
         setCopyCodeFailed(false)
         setCopiedCode(true)
