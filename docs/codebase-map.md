@@ -51,7 +51,7 @@
 | `src/plugin-adapter-core.ts` | 适配器框架核心（PB-11 / PB-27）：路由/定位器校验、三种定位（query/路径段/JSON 体）的「远程/本地/混合」判定与双向改写、`requiresSurface` 代次门（`string \| readonly string[]`、入表前严格校验 + 有 `surfaces` 时的 fail-closed 白名单闭包，不入路由表摘要）、通用 `surfaceExtractor` 校验（`validateSurfaceExtractor`）、服务端加载期冲突与形态校验（`assertValidAdapters`）、静态 `viaGatewayRefusals` 与 `refusalTelemetry` 校验/聚合（`collectViaGatewayRefusals` / `collectRefusalTelemetry`）、`AdapterVerdict.headerTimeoutMs` 逐次响应头超时覆写、摘要与让位判定；纯逻辑，框架两半只 import 这里 |
 | `src/adapter-reconciler.ts` | 插件适配器实时电平对账器：响应 `app-boot/config-reload` 与节流探活重新探测 `pluginPackages.packageOf`，原子刷新 `BridgeRegistry` 并向中继与路由拦截器暴露动态适配器列表；同时探测落盘新版本（`computeLatestResolution` / `package.json` / profile `node_modules`）并在运行态未切换时仅暴露 `stagedVersion`，避免伪桥接脑裂 |
 | `src/adapters/` | 适配器目录（`src/adapters/index.ts` 只导出 `ADAPTERS` 并在加载期调用 `assertValidAdapters`，`src/adapters/types.ts` 放作者接口）——可插拔铁律见 AGENTS.md 硬约束 |
-| `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义，覆盖 `0.25.0–0.36.0` 共 17 个版本，声明 `surfaceExtractor` / `viaGatewayRefusals` / `refusalTelemetry`，将 `/sidebar/api` 与 `/sidebar/write` 等路由转发到远程会话 |
+| `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义，覆盖 `0.25.0–0.37.0` 共 18 个版本（`0.37.0` 面向 DSH `>=0.4.0-rc.1`，与 `0.36.0` 共享线面摘要 `2a00a0507b8e4e25`），声明 `surfaceExtractor` / `viaGatewayRefusals` / `refusalTelemetry`，将 `/sidebar/api` 与 `/sidebar/write` 等路由转发到远程会话 |
 | `src/adapters/dsh-better-sidebar/methods.ts` | better-sidebar `/sidebar/api` 多版本方法表（覆盖已适配版本集合），未登记方法在远程会话一律拒绝 |
 | `src/adapters/dsh-better-sidebar/surface.ts` | better-sidebar 线面提取器：从已安装插件构建产物提取路由与方法集合并计算摘要，用于版本线面白名单 |
 | `src/client-data/plugin-bridge.ts` | 设置页纯函数（PB-5）：桥接状态 → 文案键、整机数据同意表切换；浏览器半边，不 import 主包 |
