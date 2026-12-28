@@ -6752,6 +6752,7 @@ test('inject.js: M1 in-flight recovery queueing, M2 bounded backoff & real recov
     const sessionStore = new Map()
     const pushPosts = []
     const timers = new Map()
+    const swListeners = {}
     let nextTimerId = 1
     const fakeSub = {
       options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer },
@@ -6783,7 +6784,7 @@ test('inject.js: M1 in-flight recovery queueing, M2 bounded backoff & real recov
     FakeWebSocket.CLOSED = 3
 
     const win = {
-      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '' },
+      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '', replace: () => {} },
       matchMedia: (q) => ({ matches: q.includes('standalone') }),
       localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
       sessionStorage: {
@@ -6813,7 +6814,7 @@ test('inject.js: M1 in-flight recovery queueing, M2 bounded backoff & real recov
         standalone: true,
         onLine,
         serviceWorker: {
-          addEventListener: () => {},
+          addEventListener: (ev, fn) => { (swListeners[ev] ||= []).push(fn) },
           register: async () => ({ active: { postMessage: () => {} } }),
           ready: Promise.resolve(fakeReg),
         },
@@ -6866,7 +6867,10 @@ test('inject.js: M1 in-flight recovery queueing, M2 bounded backoff & real recov
       return t.ms
     }
     const pendingBackoffDelays = () => [...timers.values()].map((t) => t.ms).filter((ms) => [5000, 15000, 30000, 60000].includes(ms))
-    return { win, pwa: win.__DSH_PWA__, doc, body, pushPosts, sessionStore, timers, runNextBackoffTimer, pendingBackoffDelays }
+    const emitSwMessage = (data) => {
+      for (const fn of [...(swListeners.message || [])]) fn({ data })
+    }
+    return { win, pwa: win.__DSH_PWA__, doc, body, pushPosts, sessionStore, timers, runNextBackoffTimer, pendingBackoffDelays, emitSwMessage }
   }
 
   // ---- M1: Recovery event arriving while a resync request is in-flight ----
@@ -7013,14 +7017,14 @@ test('inject.js: M1 in-flight recovery queueing, M2 bounded backoff & real recov
   m2Auth.win.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
   assert.deepStrictEqual(m2Auth.pendingBackoffDelays(), [], 'M2b: auth-lost cancels backoff timer')
 
-  // M2c: real production recovery signals (same-origin WS open, road-b, visibilitychange, pageshow)
+  // M2c: real production recovery signals (same-origin WS open, direct, visibilitychange, pageshow)
   const recoveryTriggers = [
     ['same-origin WebSocket open', (ctx) => {
       const ws = new ctx.win.WebSocket('wss://d.example/ws')
       ws.open()
     }],
-    ['connection-state road-b', (ctx) => {
-      ctx.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'road-b' } }))
+    ['connection-state direct', (ctx) => {
+      ctx.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct' } }))
     }],
     ['visibilitychange visible', (ctx) => {
       ctx.doc.visibilityState = 'hidden'
@@ -7048,6 +7052,421 @@ test('inject.js: M1 in-flight recovery queueing, M2 bounded backoff & real recov
     await flushMicrotasks()
     assert.strictEqual(ctx.pushPosts.length, 2, `M2c (${label}): recovers pending push resync`)
     assert.deepStrictEqual(ctx.pendingBackoffDelays(), [], `M2c (${label}): clears backoff after recovery`)
+  }
+
+  // M2d: integrated production inject.js + direct-client.js + ice-url-utils.cjs under virtual clock:
+  // continuous 503 with direct-client road-b fallback loops must NOT reset push backoff budget
+  {
+    const iceUtilsSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'ice-url-utils.cjs'), 'utf8')
+    const directSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
+    const mountIntegratedPushDirect = ({
+      permission = 'granted',
+      requestPermissionResult = 'granted',
+      fetchImpl,
+      autoConnectDirect = true,
+    } = {}) => {
+      let nowMs = 1_700_000_000_000
+      let nextTimerId = 1
+      const timers = new Map()
+      const winListeners = {}
+      const docListeners = {}
+      const swListeners = {}
+      const pushPosts = []
+      const directFetches = []
+      const roadBEvents = []
+      const authLostEvents = []
+      const locationReplaces = []
+      const localStore = new Map()
+      const sessionStore = new Map()
+      const makeEl = (tag) => {
+        const attrs = new Map()
+        const el = {
+          tagName: String(tag || 'div').toUpperCase(),
+          id: '',
+          innerHTML: '',
+          textContent: '',
+          style: {},
+          className: '',
+          children: [],
+          parentNode: null,
+          listeners: {},
+          setAttribute: (k, v) => { attrs.set(String(k), String(v)) },
+          getAttribute: (k) => attrs.has(String(k)) ? attrs.get(String(k)) : null,
+          addEventListener: (ev, fn) => { (el.listeners[ev] ||= []).push(fn) },
+          removeEventListener: (ev, fn) => {
+            if (!el.listeners[ev]) return
+            el.listeners[ev] = el.listeners[ev].filter((f) => f !== fn)
+          },
+          appendChild: (c) => { c.parentNode = el; el.children.push(c); return c },
+          remove: () => {
+            if (el.parentNode) {
+              el.parentNode.children = el.parentNode.children.filter((c) => c !== el)
+              el.parentNode = null
+            }
+          },
+          contains: () => false,
+          querySelector: (sel) => {
+            if (sel === '[data-act="on"]' || sel === '[data-act="off"]') {
+              return {
+                addEventListener: (ev, fn) => { (el.listeners[sel + ':' + ev] ||= []).push(fn) },
+              }
+            }
+            return null
+          },
+          clickButton: (sel) => {
+            for (const fn of (el.listeners[sel + ':click'] || [])) fn({})
+          },
+        }
+        return el
+      }
+      const body = makeEl('body')
+      const head = makeEl('head')
+      const doc = {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        body,
+        head,
+        documentElement: makeEl('html'),
+        activeElement: null,
+        createElement: makeEl,
+        getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+        querySelector: () => null,
+        addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn) },
+        removeEventListener: (ev, fn) => {
+          if (!docListeners[ev]) return
+          docListeners[ev] = docListeners[ev].filter((f) => f !== fn)
+        },
+        dispatchEvent: (ev) => {
+          for (const fn of [...(docListeners[ev.type] || [])]) fn(ev)
+          return true
+        },
+      }
+      const fakeSub = { endpoint: 'https://push.example/sub/int', toJSON: () => ({ endpoint: 'https://push.example/sub/int' }) }
+      const fakeReg = {
+        pushManager: {
+          getSubscription: async () => fakeSub,
+          subscribe: async () => fakeSub,
+        },
+      }
+      class FakeWS {
+        constructor(url) {
+          this.url = url
+          this.readyState = 0
+          this.listeners = {}
+        }
+        addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn) }
+        send() {}
+        close() { this.readyState = 3 }
+        open() {
+          this.readyState = 1
+          for (const fn of (this.listeners.open || [])) fn({})
+        }
+      }
+      FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSING = 2; FakeWS.CLOSED = 3
+      class FakeRTCPeerConnection {
+        constructor() {
+          this.iceConnectionState = 'new'
+          this.connectionState = 'new'
+          this.iceGatheringState = 'new'
+          this.localDescription = null
+          this.onicecandidate = null
+          this.onicegatheringstatechange = null
+          this.oniceconnectionstatechange = null
+          this.onconnectionstatechange = null
+        }
+        createDataChannel() {
+          return {
+            readyState: 'connecting',
+            bufferedAmount: 0,
+            close() { this.readyState = 'closed' },
+            send() {},
+          }
+        }
+        async createOffer() { return { type: 'offer', sdp: 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n' } }
+        async setLocalDescription(desc) {
+          this.localDescription = desc
+          this.iceGatheringState = 'complete'
+          if (typeof this.onicecandidate === 'function') this.onicecandidate({ candidate: null })
+          if (typeof this.onicegatheringstatechange === 'function') this.onicegatheringstatechange()
+        }
+        async setRemoteDescription() {}
+        async addIceCandidate() {}
+        close() { this.connectionState = 'closed'; this.iceConnectionState = 'closed' }
+      }
+      const VirtualDate = class extends Date {
+        constructor(...args) {
+          super(...(args.length ? args : [nowMs]))
+        }
+        static now() { return nowMs }
+      }
+      const win = {
+        location: { origin: 'https://d.example', host: 'd.example', protocol: 'https:', pathname: '/', search: '', hash: '', replace: (u) => { locationReplaces.push(u) } },
+        matchMedia: () => ({ matches: false }),
+        PushManager: function () {},
+        WebSocket: FakeWS,
+        RTCPeerConnection: FakeRTCPeerConnection,
+        AbortController: globalThis.AbortController,
+        localStorage: {
+          getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+          setItem: (k, v) => { localStore.set(k, String(v)) },
+          removeItem: (k) => { localStore.delete(k) },
+        },
+        sessionStorage: {
+          getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+          setItem: (k, v) => { sessionStore.set(k, String(v)) },
+          removeItem: (k) => { sessionStore.delete(k) },
+        },
+        Notification: {
+          permission,
+          requestPermission: async () => {
+            win.Notification.permission = requestPermissionResult
+            return requestPermissionResult
+          },
+        },
+        fetch: async (url, init) => {
+          const u = String(url)
+          if (u === '/pwa/push/subscribe') pushPosts.push({ url: u, at: nowMs })
+          if (u.startsWith('/pwa/direct/')) directFetches.push({ url: u, at: nowMs })
+          return fetchImpl(u, init)
+        },
+        navigator: {
+          userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+          maxTouchPoints: 0,
+          standalone: true,
+          onLine: true,
+          serviceWorker: {
+            addEventListener: (ev, fn) => { (swListeners[ev] ||= []).push(fn) },
+            register: async () => ({ active: { postMessage: () => {} } }),
+            ready: Promise.resolve(fakeReg),
+          },
+        },
+        document: doc,
+        addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn) },
+        removeEventListener: (ev, fn) => {
+          if (!winListeners[ev]) return
+          winListeners[ev] = winListeners[ev].filter((f) => f !== fn)
+        },
+        dispatchEvent: (ev) => {
+          if (ev.type === 'dsh-pwa:connection-state' && ev.detail && ev.detail.phase === 'road-b') {
+            roadBEvents.push({ at: nowMs, reason: ev.detail.reason })
+          }
+          if (ev.type === 'dsh-pwa:auth-lost') authLostEvents.push(nowMs)
+          for (const fn of [...(winListeners[ev.type] || [])]) fn(ev)
+          return true
+        },
+        __DSH_PWA__: {
+          lang: 'en',
+          vapid: 'AQIDBA',
+          hosted: { direct: true, stunServers: ['stun:stun.example:3478'] },
+        },
+      }
+      const sandbox = {
+        window: win,
+        self: win,
+        location: win.location,
+        document: doc,
+        navigator: win.navigator,
+        localStorage: win.localStorage,
+        sessionStorage: win.sessionStorage,
+        RTCPeerConnection: FakeRTCPeerConnection,
+        AbortController: globalThis.AbortController,
+        CustomEvent: globalThis.CustomEvent,
+        Response,
+        Headers,
+        URL,
+        Date: VirtualDate,
+        Math,
+        Object,
+        JSON,
+        Promise,
+        Uint8Array,
+        ArrayBuffer,
+        fetch: (...args) => win.fetch(...args),
+        setTimeout: (fn, ms) => {
+          const id = nextTimerId++
+          const delay = Math.max(0, Number(ms) || 0)
+          timers.set(id, { fn, due: nowMs + delay, ms: delay })
+          return id
+        },
+        clearTimeout: (id) => { timers.delete(id) },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+        console: { warn: () => {}, log: () => {}, error: () => {} },
+      }
+      const ctx = vm.createContext(sandbox)
+      vm.runInContext(injectSrc, ctx, { filename: 'inject.js' })
+      vm.runInContext(iceUtilsSrc, ctx, { filename: 'ice-url-utils.cjs' })
+      if (autoConnectDirect) {
+        vm.runInContext(directSrc, ctx, { filename: 'direct-client.js' })
+      }
+      const advanceTime = async (deltaMs) => {
+        const target = nowMs + deltaMs
+        for (let guard = 0; guard < 500; guard += 1) {
+          await flushMicrotasks()
+          let nextId = null
+          let nextTimer = null
+          for (const [id, t] of timers.entries()) {
+            if (t.due <= target && (!nextTimer || t.due < nextTimer.due)) {
+              nextId = id
+              nextTimer = t
+            }
+          }
+          if (!nextTimer) break
+          timers.delete(nextId)
+          nowMs = nextTimer.due
+          nextTimer.fn()
+        }
+        nowMs = target
+        await flushMicrotasks()
+      }
+      const emitSwMessage = (data) => {
+        for (const fn of [...(swListeners.message || [])]) fn({ data })
+      }
+      return {
+        win,
+        pwa: win.__DSH_PWA__,
+        doc,
+        pushPosts,
+        directFetches,
+        roadBEvents,
+        authLostEvents,
+        locationReplaces,
+        advanceTime,
+        emitSwMessage,
+      }
+    }
+
+    // Continuous 503 from hosted gateway (desktop offline, phone online)
+    let serverRecovered = false
+    const int503 = mountIntegratedPushDirect({
+      permission: 'granted',
+      fetchImpl: async (url) => {
+        if (serverRecovered && url === '/pwa/push/subscribe') {
+          return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        return new Response('{"ok":false,"reason":"gateway-503"}', { status: 503, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    await int503.advanceTime(120_000)
+    assert.ok(int503.roadBEvents.length >= 4, `M2d: direct-client emitted repeated road-b fallbacks (got ${int503.roadBEvents.length})`)
+    assert.strictEqual(int503.pushPosts.length, 5, 'M2d: push POSTs stay strictly capped at 5 after 120s despite direct-client road-b loops')
+    await int503.advanceTime(180_000) // total 300s
+    assert.strictEqual(int503.pushPosts.length, 5, 'M2d: push POSTs stay strictly capped at 5 after 300s with no recovery')
+
+    // Once a genuine recovery signal arrives (direct channel open), push resync recovers cleanly
+    serverRecovered = true
+    int503.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct', reason: 'channel-open' } }))
+    await flushMicrotasks()
+    assert.strictEqual(int503.pushPosts.length, 6, 'M2d: real direct recovery signal still resumes pending push resync')
+
+    // ---- M3d: Integrated inject.js + direct-client.js background resume & auth-lost orderings ----
+    // Helper: simulate page resumed from background where direct-client triggers ICE handshake and user clicks Enable
+    const runAuthRaceCase = async (ordering) => {
+      let resolveIce
+      let resolveSub
+      const iceReady = new Promise((r) => { resolveIce = r })
+      const subReady = new Promise((r) => { resolveSub = r })
+      const race = mountIntegratedPushDirect({
+        permission: 'default',
+        requestPermissionResult: 'granted',
+        fetchImpl: (url) => {
+          if (url === '/pwa/direct/ice') {
+            return iceReady.then(() => new Response('{"error":"unauthorized"}', { status: 401, headers: { 'Content-Type': 'application/json' } }))
+          }
+          if (url === '/pwa/push/subscribe') {
+            return subReady.then(() => new Response('{"error":"unauthorized"}', { status: 401, headers: { 'Content-Type': 'application/json' } }))
+          }
+          return Promise.resolve(new Response('{"ok":false}', { status: 401, headers: { 'Content-Type': 'application/json' } }))
+        },
+      })
+      await flushMicrotasks()
+      race.pwa.askPush(true)
+      const promptCard = race.doc.getElementById('dsh-pwa-notif-hint')
+      assert.ok(promptCard, `M3d (${ordering}): prompt card rendered`)
+
+      if (ordering === 'subscribe-first') {
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+        resolveSub()
+        await flushMicrotasks()
+        resolveIce()
+        await flushMicrotasks()
+      } else if (ordering === 'ice-first-while-sub-in-flight') {
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+        assert.strictEqual(race.pushPosts.length, 1, 'M3d (ice-first-while-sub-in-flight): subscribe POST is in-flight')
+        resolveIce()
+        await flushMicrotasks()
+        assert.strictEqual(race.pwa.authLost, true, 'M3d (ice-first-while-sub-in-flight): direct-client set pwa.authLost = true')
+        assert.strictEqual(race.authLostEvents.length, 0, 'M3d (ice-first-while-sub-in-flight): direct-client did not emit SW auth-lost event')
+        assert.strictEqual(race.locationReplaces.length, 0, 'M3d (ice-first-while-sub-in-flight): direct-client did not redirect')
+        resolveSub()
+        await flushMicrotasks()
+      } else if (ordering === 'ice-before-click') {
+        resolveIce()
+        await flushMicrotasks()
+        assert.strictEqual(race.pwa.authLost, true, 'M3d (ice-before-click): direct-client set pwa.authLost = true before click')
+        assert.strictEqual(race.authLostEvents.length, 0, 'M3d (ice-before-click): no SW auth-lost event emitted')
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+      } else if (ordering === 'sw-auth-lost-before-click') {
+        race.emitSwMessage({ type: 'dsh-pwa-auth-lost' })
+        await flushMicrotasks()
+        assert.strictEqual(race.authLostEvents.length, 1, 'M3d (sw-auth-lost-before-click): SW auth-lost event emitted')
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+      } else if (ordering === 'sw-auth-lost-while-sub-in-flight') {
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+        assert.strictEqual(race.pushPosts.length, 1)
+        race.emitSwMessage({ type: 'dsh-pwa-auth-lost' })
+        await flushMicrotasks()
+        resolveSub()
+        await flushMicrotasks()
+      }
+      return race
+    }
+
+    const r1 = await runAuthRaceCase('subscribe-first')
+    assert.strictEqual(r1.pushPosts.length, 1, 'M3d (subscribe-first): 1 POST')
+    const c1 = r1.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(c1 && /pairing has expired/i.test(c1.innerHTML), 'M3d (subscribe-first): shows pairing-expired card')
+
+    const r2 = await runAuthRaceCase('ice-first-while-sub-in-flight')
+    assert.strictEqual(r2.pushPosts.length, 1, 'M3d (ice-first-while-sub-in-flight): 1 POST')
+    const c2 = r2.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(c2 && /pairing has expired/i.test(c2.innerHTML), 'M3d (ice-first-while-sub-in-flight): still shows pairing-expired card despite direct-client pwa.authLost')
+
+    const r3 = await runAuthRaceCase('ice-before-click')
+    assert.strictEqual(r3.pushPosts.length, 0, 'M3d (ice-before-click): 0 POSTs after direct-client authLost')
+    const c3 = r3.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(c3 && /pairing has expired/i.test(c3.innerHTML), 'M3d (ice-before-click): still shows pairing-expired card on manual click')
+
+    // Also verify manual askPush(true) when permission is already granted after direct-client stopForAuthLost()
+    const grantedIceFirst = mountIntegratedPushDirect({
+      permission: 'granted',
+      fetchImpl: async (url) => {
+        if (url === '/pwa/direct/ice') return new Response('{"error":"unauthorized"}', { status: 401, headers: { 'Content-Type': 'application/json' } })
+        return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    await flushMicrotasks()
+    const postsBeforeManual = grantedIceFirst.pushPosts.length
+    assert.strictEqual(grantedIceFirst.pwa.authLost, true)
+    grantedIceFirst.pwa.askPush(true)
+    await flushMicrotasks()
+    assert.strictEqual(grantedIceFirst.pushPosts.length, postsBeforeManual, 'M3d (granted askPush after ICE 401): 0 extra POSTs')
+    const grantedCard = grantedIceFirst.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(grantedCard && /pairing has expired/i.test(grantedCard.innerHTML), 'M3d (granted askPush after ICE 401): shows pairing-expired card')
+
+    const rSwBefore = await runAuthRaceCase('sw-auth-lost-before-click')
+    assert.strictEqual(rSwBefore.pushPosts.length, 0, 'M3d (sw-auth-lost-before-click): 0 POSTs')
+    assert.strictEqual(rSwBefore.doc.getElementById('dsh-pwa-notif-hint'), null, 'M3d (sw-auth-lost-before-click): no duplicate push card when SW took over')
+
+    const rSwInFlight = await runAuthRaceCase('sw-auth-lost-while-sub-in-flight')
+    assert.strictEqual(rSwInFlight.pushPosts.length, 1, 'M3d (sw-auth-lost-while-sub-in-flight): 1 in-flight POST')
+    assert.strictEqual(rSwInFlight.doc.getElementById('dsh-pwa-notif-hint'), null, 'M3d (sw-auth-lost-while-sub-in-flight): no duplicate push card when SW took over in-flight')
   }
 
   // ---- M3: Manual subscribe / button click / askPush(true) on 401/403 ----
@@ -7111,19 +7530,21 @@ test('inject.js: M1 in-flight recovery queueing, M2 bounded backoff & real recov
     assert.ok(manualAuthCard && /pairing has expired/i.test(manualAuthCard.innerHTML), `M3b (${status}): manual askPush(true) shows auth-lost card`)
   }
 
-  // M3c: when real SW authLost has already taken over, manual subscribe() / askPush(true) avoid duplicate card
+  // M3c: when real SW dsh-pwa-auth-lost has already taken over, manual subscribe() / askPush(true) avoid duplicate card
   const swAuthTakenOver = mountRichPushSandbox({
     onLine: true,
     permission: 'granted',
     fetchImpl: async () => new Response('{"error":"unauthorized"}', { status: 401, headers: { 'Content-Type': 'application/json' } }),
   })
+  swAuthTakenOver.doc.readyState = 'interactive'
+  swAuthTakenOver.doc.dispatchEvent(new CustomEvent('readystatechange'))
   await flushMicrotasks()
-  swAuthTakenOver.pwa.authLost = true
+  swAuthTakenOver.emitSwMessage({ type: 'dsh-pwa-auth-lost' })
   const subRes = await swAuthTakenOver.pwa.subscribe()
-  assert.strictEqual(subRes, null, 'M3c: subscribe() resolves null when SW authLost is already active')
+  assert.strictEqual(subRes, null, 'M3c: subscribe() resolves null when real SW auth-lost is active')
   swAuthTakenOver.pwa.askPush(true)
   await flushMicrotasks()
-  assert.strictEqual(swAuthTakenOver.doc.getElementById('dsh-pwa-notif-hint'), null, 'M3c: no duplicate push card when SW authLost is active')
+  assert.strictEqual(swAuthTakenOver.doc.getElementById('dsh-pwa-notif-hint'), null, 'M3c: no duplicate push card when real SW auth-lost is active')
 
   // ---- M4: Persistent/deterministic failures do not auto-retry or re-pop cards ----
   // M4a: 400 bad-subscription & 429 too-many-subscriptions do not retry on online/direct/reachable/pageshow/visibilitychange

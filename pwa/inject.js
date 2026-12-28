@@ -539,6 +539,9 @@
       return false
     }
   }
+  function isSwAuthLostHandled() {
+    return authLost === true
+  }
   var unreachableReason = null
   var preparingTimer = null
   var slowTimer = null
@@ -2156,8 +2159,25 @@
     if (manual && typeof alert === 'function') alert(T.pushUnavailableTitle + ': ' + T.authLost)
   }
 
+  function pushAuthLostError(status) {
+    var authErr = new Error(status ? ('push subscribe auth lost (' + status + ')') : 'push subscribe auth lost')
+    authErr.authLost = true
+    if (status) authErr.status = status
+    return authErr
+  }
+
   window.__DSH_PWA__.subscribe = function subscribe() {
-    if (isAuthLost()) return Promise.resolve(null)
+    if (isAuthLost()) {
+      pushResyncPending = false
+      pushFailureRetryable = false
+      pushAuthStopped = true
+      resyncRecoveryQueued = false
+      pushResyncRetryAttempt = 0
+      clearPushResyncRetryTimer()
+      clearPushFailure()
+      if (isSwAuthLostHandled()) return Promise.resolve(null)
+      return Promise.reject(pushAuthLostError(0))
+    }
     if (!pushSupported) {
       markPushFailure('unsupported')
       return Promise.reject(pushError('unsupported', T.unsupported))
@@ -2185,15 +2205,22 @@
     // real iPhone PWA 2026-10-21; it worked after a restart, i.e. a race).
     // navigator.serviceWorker.ready is the only reliable gate.
     return perm.then(function (state) {
-      if (authLost) return null
+      if (isAuthLost()) {
+        if (isSwAuthLostHandled()) return null
+        throw pushAuthLostError(0)
+      }
       if (state !== 'granted') throw pushError('permission-denied', T.denied)
       return navigator.serviceWorker.ready
     }).then(function (reg) {
-      if (authLost || !reg) return null
+      if (isAuthLost()) {
+        if (isSwAuthLostHandled()) return null
+        throw pushAuthLostError(0)
+      }
+      if (!reg) return null
       window.__DSH_PWA__.reg = reg
       return doSubscribe(reg)
     }).catch(function (err) {
-      if (isAuthLost()) {
+      if (isSwAuthLostHandled()) {
         pushResyncPending = false
         pushFailureRetryable = false
         resyncRecoveryQueued = false
@@ -2201,13 +2228,15 @@
         clearPushFailure()
         return null
       }
-      if (err && err.authLost) {
+      if (isAuthLost() || (err && err.authLost)) {
         pushResyncPending = false
         pushFailureRetryable = false
+        pushAuthStopped = true
         resyncRecoveryQueued = false
+        pushResyncRetryAttempt = 0
         clearPushResyncRetryTimer()
         clearPushFailure()
-        throw err
+        throw (err && err.authLost) ? err : pushAuthLostError(0)
       }
       var retryable = isTransientPushError(err)
       pushFailureRetryable = retryable
@@ -2302,13 +2331,33 @@
   }
 
   function postSubscription(sub) {
-    if (isAuthLost() || !sub) return Promise.resolve(null)
+    if (!sub) return Promise.resolve(null)
+    if (isAuthLost()) {
+      pushResyncPending = false
+      pushFailureRetryable = false
+      pushAuthStopped = true
+      resyncRecoveryQueued = false
+      pushResyncRetryAttempt = 0
+      clearPushResyncRetryTimer()
+      if (isSwAuthLostHandled()) return Promise.resolve(null)
+      return Promise.reject(pushAuthLostError(0))
+    }
     return fetch('/pwa/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ subscription: sub.toJSON() })
     }).then(function (res) {
-      if (isAuthLost()) return null
+      if (isAuthLost()) {
+        pushResyncPending = false
+        pushFailureRetryable = false
+        pushAuthStopped = true
+        resyncRecoveryQueued = false
+        pushResyncRetryAttempt = 0
+        clearPushResyncRetryTimer()
+        if (isSwAuthLostHandled()) return null
+        var authStatus = res && (res.status === 401 || res.status === 403) ? Number(res.status) : 0
+        throw pushAuthLostError(authStatus)
+      }
       if (!res || res.ok) {
         pushResyncPending = false
         pushFailureRetryable = false
@@ -2327,10 +2376,7 @@
         resyncRecoveryQueued = false
         pushResyncRetryAttempt = 0
         clearPushResyncRetryTimer()
-        var authErr = new Error('push subscribe auth lost (' + status + ')')
-        authErr.authLost = true
-        authErr.status = status
-        throw authErr
+        throw pushAuthLostError(status)
       }
       return res.json().catch(function () { return null }).then(function (data) {
         var reason = data && typeof data.reason === 'string' ? data.reason : ''
@@ -2378,12 +2424,18 @@
   }
 
   function resubscribeWithKey(reg, sub, key) {
-    if (authLost) return Promise.resolve(null)
+    if (isAuthLost()) {
+      if (isSwAuthLostHandled()) return Promise.resolve(null)
+      return Promise.reject(pushAuthLostError(0))
+    }
     var unsub = sub && typeof sub.unsubscribe === 'function'
       ? Promise.resolve(sub.unsubscribe())
       : Promise.resolve()
     return unsub.then(function () {
-      if (authLost) return null
+      if (isAuthLost()) {
+        if (isSwAuthLostHandled()) return null
+        throw pushAuthLostError(0)
+      }
       return reg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: key
@@ -2392,14 +2444,20 @@
   }
 
   function doSubscribe(reg) {
-    if (authLost) return Promise.resolve(null)
+    if (isAuthLost()) {
+      if (isSwAuthLostHandled()) return Promise.resolve(null)
+      return Promise.reject(pushAuthLostError(0))
+    }
     var key
     try { key = vapidKeyBytes() } catch (err) { return Promise.reject(err) }
     var getSub = reg && reg.pushManager && typeof reg.pushManager.getSubscription === 'function'
       ? reg.pushManager.getSubscription()
       : Promise.resolve(null)
     return getSub.then(function (existing) {
-      if (authLost) return null
+      if (isAuthLost()) {
+        if (isSwAuthLostHandled()) return null
+        throw pushAuthLostError(0)
+      }
       if (existing && hasSubscriptionServerKey(existing)) {
         if (subscriptionKeyMatches(existing, key)) return existing
         return resubscribeWithKey(reg, existing, key)
@@ -2409,7 +2467,11 @@
         applicationServerKey: key
       })
     }).then(function (sub) {
-      if (authLost || !sub) return null
+      if (isAuthLost()) {
+        if (isSwAuthLostHandled()) return null
+        throw pushAuthLostError(0)
+      }
+      if (!sub) return null
       return postSubscription(sub)
     })
   }
@@ -2421,6 +2483,10 @@
       pushFailureRetryable = false
       resyncRecoveryQueued = false
       clearPushResyncRetryTimer()
+      if (manual && isAuthLost() && !isSwAuthLostHandled()) {
+        clearPushFailure()
+        showPushAuthFailureCard(true)
+      }
       return Promise.resolve()
     }
     if (!pushSupported || window.Notification.permission !== 'granted') return Promise.resolve()
@@ -2442,6 +2508,7 @@
         pushResyncPending = false
         pushFailureRetryable = false
         resyncRecoveryQueued = false
+        if (resyncInFlightManual && isAuthLost() && !isSwAuthLostHandled()) throw pushAuthLostError(0)
         return
       }
       if (!reg) return
@@ -2454,6 +2521,7 @@
           pushResyncPending = false
           pushFailureRetryable = false
           resyncRecoveryQueued = false
+          if (resyncInFlightManual && isAuthLost() && !isSwAuthLostHandled()) throw pushAuthLostError(0)
           return
         }
         if (!resyncInFlightManual && navigator.onLine === false) {
@@ -2465,22 +2533,38 @@
             var key = vapidKeyBytes()
             if (!subscriptionKeyMatches(sub, key)) {
               return resubscribeWithKey(reg, sub, key).then(function (newSub) {
-                if (isAuthLost() || (!resyncInFlightManual && pushAuthStopped) || !newSub) return
+                if (isAuthLost()) {
+                  if (resyncInFlightManual && !isSwAuthLostHandled()) throw pushAuthLostError(0)
+                  return
+                }
+                if ((!resyncInFlightManual && pushAuthStopped) || !newSub) return
                 return postSubscription(newSub)
               })
             }
           }
-          if (isAuthLost() || (!resyncInFlightManual && pushAuthStopped)) return
+          if (isAuthLost()) {
+            if (resyncInFlightManual && !isSwAuthLostHandled()) throw pushAuthLostError(0)
+            return
+          }
+          if (!resyncInFlightManual && pushAuthStopped) return
           return postSubscription(sub)
         }
-        if (isAuthLost() || (!resyncInFlightManual && pushAuthStopped)) return
+        if (isAuthLost()) {
+          if (resyncInFlightManual && !isSwAuthLostHandled()) throw pushAuthLostError(0)
+          return
+        }
+        if (!resyncInFlightManual && pushAuthStopped) return
         return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes() }).then(function (created) {
-          if (isAuthLost() || (!resyncInFlightManual && pushAuthStopped) || !created) return
+          if (isAuthLost()) {
+            if (resyncInFlightManual && !isSwAuthLostHandled()) throw pushAuthLostError(0)
+            return
+          }
+          if ((!resyncInFlightManual && pushAuthStopped) || !created) return
           return postSubscription(created)
         })
       })
     }).catch(function (err) {
-      if (isAuthLost()) {
+      if (isSwAuthLostHandled()) {
         pushResyncPending = false
         pushFailureRetryable = false
         resyncRecoveryQueued = false
@@ -2488,10 +2572,12 @@
         clearPushFailure()
         return
       }
-      if (err && err.authLost) {
+      if (isAuthLost() || (err && err.authLost)) {
         pushResyncPending = false
         pushFailureRetryable = false
+        pushAuthStopped = true
         resyncRecoveryQueued = false
+        pushResyncRetryAttempt = 0
         clearPushResyncRetryTimer()
         clearPushFailure()
         if (resyncInFlightManual) {
@@ -2607,7 +2693,7 @@
     })
     window.addEventListener('dsh-pwa:connection-state', function (ev) {
       var phase = ev && ev.detail && ev.detail.phase
-      if (phase === 'direct' || phase === 'road-b' || phase === 'connected' || phase === 'ready') retryPendingPushResync()
+      if (phase === 'direct' || phase === 'connected' || phase === 'ready') retryPendingPushResync()
     })
     window.addEventListener('dsh-pwa:auth-lost', function () {
       pushResyncPending = false
@@ -2733,8 +2819,8 @@
       else clearNotifCard()
       // Must run inside the click gesture: Safari rejects subscribe() otherwise.
       window.__DSH_PWA__.subscribe().catch(function (err) {
-        if (isAuthLost()) return
-        if (err && err.authLost) {
+        if (isSwAuthLostHandled()) return
+        if (isAuthLost() || (err && err.authLost)) {
           console.warn('[dsh-pwa] subscribe failed (auth-lost):', err)
           showPushAuthFailureCard(true)
           return
