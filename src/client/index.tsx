@@ -58,6 +58,7 @@ import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
 import { installRemoteWorkspaceSidebar } from './effects/remote-workspace-sidebar.ts'
 import { installRemoteWorkspaceGuard } from './effects/remote-workspace-guard.ts'
+import { installRemoteCheckResources } from './effects/remote-check-resources.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import { createLocalWorkspaceApi, type LocalWorkspacesServiceLike } from '../client-data/workspace-manage.ts'
 import { WORKSPACE_MANAGE_CSS } from './styles/workspace-manage.css.ts'
@@ -511,6 +512,7 @@ export function apply(ctx: ClientContext): void {
   // / 节点端同样生效。
   installRemoteWorkspaceSidebar(ctx)
   installRemoteWorkspaceGuard(ctx)
+  installRemoteCheckResources(ctx)
   ctx.effect(() => {
     const tag = document.createElement('style')
     tag.dataset.plugin = 'dsh-zen-remote-workspace-manage'

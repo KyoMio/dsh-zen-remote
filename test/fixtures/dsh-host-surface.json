@@ -3856,7 +3856,9 @@
         "data-activity-stopping",
         "data-activity-text",
         "data-activity-time"
-      ]
+      ],
+      "callsCheckResources": false,
+      "callsUiWorkspaceEditProject": false
     },
     "subagentHeader": {
       "slotsRegistered": [
@@ -3902,7 +3904,22 @@
       ],
       "usesPortal": true,
       "rendersDataContextMenu": true,
-      "rendersRoleSeparator": true
+      "rendersRoleSeparator": true,
+      "hasActiveTargetStore": false,
+      "hasSubmenuLayoutAttr": true
+    },
+    "openInApp": {
+      "hasFloatIcon": false,
+      "hasRevealIcon": false,
+      "hasCopyIcon": false,
+      "hasApplicationIcon": false,
+      "fileFloatBeforeReveal": false
+    },
+    "workspace": {
+      "hasUiWorkspaceEditProject": false,
+      "hasWorkspaceMenuIcons": false,
+      "hasProjectFolderAttr": false,
+      "callsCheckResources": false
     },
     "sessionLogExport": {
       "hasCopyAction": true,

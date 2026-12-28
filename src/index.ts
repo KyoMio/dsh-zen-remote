@@ -49,7 +49,7 @@ import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots,
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
-import { createRemoteConnectionGuard, responseJson, sameOriginPost } from './http.js'
+import { createDesktopOpenInAppGuard, createRemoteConnectionGuard, responseJson, sameOriginPost } from './http.js'
 import { isPlainObject } from './plain-object.js'
 import { collectStoredResourcePaths, readWorkspaceSnapshot } from './relay-workspace.js'
 import { createRemoteFsLimiter } from './remote-fs.js'
@@ -1293,6 +1293,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     },
     refreshGatewayDevices: () => servingGatewayDevices?.() ?? Promise.resolve(undefined),
   })
+  let guardAdmit: ((req: IncomingMessage) => AdminAdmission) | undefined
+  ctx.inject(['connection'], (connCtx) => {
+    const admitFn = createAdmitFn(connCtx)
+    guardAdmit = admitFn
+    connCtx.effect(() => () => { guardAdmit = undefined }, 'dsh-zen-remote: request guard admit')
+  })
   if (servesRole(effective.values.role)) {
     const remoteFsLimiter = createRemoteFsLimiter(4)
     const getWorkspaceManagePolicy = () => {
@@ -1333,12 +1339,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         return false
       }
     }
-    let guardAdmit: ((req: IncomingMessage) => AdminAdmission) | undefined
-    ctx.inject(['connection'], (connCtx) => {
-      const admitFn = createAdmitFn(connCtx)
-      guardAdmit = admitFn
-      connCtx.effect(() => () => { guardAdmit = undefined }, 'dsh-zen-remote: workspace guard admit')
-    })
     const workspaceGuardPeerSource = createOwnerPeerSource(() => reflectNow()?.get('connection'))
     const getExistingWorkspacePaths = async (args: Record<string, unknown>): Promise<ReadonlySet<string> | null> => {
       const request = isPlainObject(args.request) ? args.request : args
@@ -2801,6 +2801,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // or not at all); the declaration just moved up so the wiring reads
     // top-down.
     let interceptHandle: InterceptHandle | undefined
+    ctx.on('webserver/request', createDesktopOpenInAppGuard({
+      admit: (req) => guardAdmit !== undefined && !('rejection' in guardAdmit(req)),
+      isDisjointRemotePath: (p) => interceptHandle?.isDisjointRemotePath(p) === true,
+      lang: resolveActiveLang,
+    }), { prepend: true })
     const legacyCredentials = (): { serverUrl?: string; deviceToken?: string } | undefined => {
       const url = unwrapVolatile(row.serverUrl)
       const token = unwrapVolatile(row.deviceToken)
@@ -3623,6 +3628,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getServiceProbe: uploadServiceProbe(probeCtx),
       getPluginRouteIntercept: pluginRouteDiagnostics,
       onCurrentSession,
+      onLocalSavedPath: (savedPath: string) => { interceptHandle?.noteLocalSavedPath(savedPath) },
       getLogSnapshot: () => ring.snapshot(),
       ...(servingGatewaySummary === undefined ? {} : { getGatewaySummary: servingGatewaySummary }),
       ...(hostedManager === undefined && selfHostedManager === undefined && hostedDirectBridge === undefined && hostedSplice === undefined ? {} : {

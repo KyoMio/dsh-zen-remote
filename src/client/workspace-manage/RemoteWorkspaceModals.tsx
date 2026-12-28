@@ -205,7 +205,11 @@ export function RemoteWorkspaceModals({
   const [createTitle, setCreateTitle] = useState('')
   const [editDraft, setEditDraft] = useState<WorkspaceEditDraft | null>(null)
   const [foldersDirty, setFoldersDirty] = useState(false)
-  const [checkingFolders, setCheckingFolders] = useState(false)
+  const [pendingCheckPaths, setPendingCheckPaths] = useState<readonly string[]>([])
+  const [initialPrimaryCheckSettled, setInitialPrimaryCheckSettled] = useState(false)
+  const initialPrimaryCheckSettledRef = useRef(initialPrimaryCheckSettled)
+  initialPrimaryCheckSettledRef.current = initialPrimaryCheckSettled
+  const checkingFolders = pendingCheckPaths.length > 0
   const [dirBrowserOpen, setDirBrowserOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -320,7 +324,9 @@ export function RemoteWorkspaceModals({
     setLocalHostHome(undefined)
     setDirBrowserOpen(false)
     setSubmitting(false)
-    setCheckingFolders(false)
+    setPendingCheckPaths([])
+    initialPrimaryCheckSettledRef.current = false
+    setInitialPrimaryCheckSettled(false)
     setErrorMessage(null)
     setDeletePhase('confirm')
     setActiveSessions([])
@@ -368,7 +374,9 @@ export function RemoteWorkspaceModals({
     setCreateTitle('')
     setEditDraft(null)
     setFoldersDirty(false)
-    setCheckingFolders(false)
+    setPendingCheckPaths([])
+    initialPrimaryCheckSettledRef.current = false
+    setInitialPrimaryCheckSettled(false)
     setDirBrowserOpen(false)
     setSubmitting(false)
     setErrorMessage(null)
@@ -598,6 +606,7 @@ export function RemoteWorkspaceModals({
     workspaceId: string,
     resources: readonly DirResource[],
     expectedRequestSeq: number,
+    preserveUnavailablePaths?: readonly string[],
   ): void => {
     if (resources.length === 0) return
     if (target === 'local' && localApiRef.current === undefined) return
@@ -605,7 +614,20 @@ export function RemoteWorkspaceModals({
     checkAbortRef.current?.abort()
     const controller = typeof AbortController === 'function' ? new AbortController() : null
     checkAbortRef.current = controller
-    setCheckingFolders(true)
+    setPendingCheckPaths(resources.map((resource) => resource.path))
+    const settleInitialPrimary = (): void => {
+      const currentDraft = editDraftRef.current
+      if (currentDraft === null) return
+      const baselinePrimary = currentDraft.baselineFolders[0]?.path
+      const currentPrimary = currentDraft.folders[0]?.path
+      const baselineChecked = baselinePrimary !== undefined && resources.some((resource) => resource.path === baselinePrimary)
+      const currentDraftChecked = currentPrimary !== undefined
+        && currentDraft.folders.every((folder) => resources.some((resource) => resource.path === folder.path))
+      if (baselineChecked || currentDraftChecked) {
+        initialPrimaryCheckSettledRef.current = true
+        setInitialPrimaryCheckSettled(true)
+      }
+    }
     const pending = target === 'local'
       ? localApiRef.current!.workspaceCheckResources(resources, controller?.signal)
       : getApi().workspaceCheckResources(serverId, workspaceId, resources, controller?.signal)
@@ -618,13 +640,20 @@ export function RemoteWorkspaceModals({
         ) {
           return
         }
-        setCheckingFolders(false)
+        setPendingCheckPaths([])
+        settleInitialPrimary()
         if (!res.ok) return
         const nextUnavailable = res.unavailable
+        const preserveSet = preserveUnavailablePaths !== undefined && preserveUnavailablePaths.length > 0
+          ? new Set(preserveUnavailablePaths)
+          : null
         setEditDraft((prev) => {
           if (prev === null) return prev
           const merged = new Set(prev.unavailablePaths)
-          for (const path of resources) merged.delete(path.path)
+          for (const path of resources) {
+            if (preserveSet?.has(path.path)) continue
+            merged.delete(path.path)
+          }
           for (const path of nextUnavailable) merged.add(path)
           return {
             ...prev,
@@ -640,7 +669,8 @@ export function RemoteWorkspaceModals({
         ) {
           return
         }
-        setCheckingFolders(false)
+        setPendingCheckPaths([])
+        settleInitialPrimary()
       },
     )
   }, [getApi])
@@ -761,7 +791,10 @@ export function RemoteWorkspaceModals({
       abortInFlightNetwork()
       setDeletePhase((prev) => (prev === 'deleting' ? 'confirm' : prev))
       setSubmitting(false)
-      setCheckingFolders(false)
+      setPendingCheckPaths([])
+      if (!initialPrimaryCheckSettledRef.current) {
+        initialCheckDoneSeqRef.current = -1
+      }
       setDirBrowserOpen(false)
       setCapabilityDropped(true)
     }
@@ -772,6 +805,7 @@ export function RemoteWorkspaceModals({
     const reqSeq = requestSeqRef.current
     if (workspace !== undefined) {
       sawWorkspaceSeqRef.current = reqSeq
+      let justSeededOrHydrated = false
       if (editSeededSeqRef.current !== reqSeq) {
         editSeededSeqRef.current = reqSeq
         const cleanTitle = isLocalSelected
@@ -781,9 +815,11 @@ export function RemoteWorkspaceModals({
         setEditDraft(createWorkspaceEditDraft(cleanTitle, initialDirs))
         if (envDirs !== null) {
           foldersHydratedSeqRef.current = reqSeq
+          justSeededOrHydrated = true
         }
       } else if (envDirs !== null && foldersHydratedSeqRef.current !== reqSeq && !foldersDirty) {
         foldersHydratedSeqRef.current = reqSeq
+        justSeededOrHydrated = true
         const hydrated = envDirs.map((folder) => ({ kind: 'dir' as const, path: folder.path }))
         setEditDraft((prev) => (prev === null ? prev : {
           ...prev,
@@ -796,10 +832,19 @@ export function RemoteWorkspaceModals({
         && envDirs !== null
         && foldersHydratedSeqRef.current === reqSeq
         && initialCheckDoneSeqRef.current !== reqSeq
-        && envDirs.length > 0
       ) {
-        initialCheckDoneSeqRef.current = reqSeq
-        runCheckResources(isLocalSelected ? 'local' : 'remote', request.serverId ?? '', request.workspaceId, envDirs, reqSeq)
+        const dirsToCheck = !justSeededOrHydrated && editDraftRef.current !== null && editDraftRef.current.folders.length > 0
+          ? editDraftRef.current.folders
+          : envDirs
+        if (dirsToCheck.length > 0) {
+          initialCheckDoneSeqRef.current = reqSeq
+          if (isLocalSelected && localApiRef.current === undefined) {
+            initialPrimaryCheckSettledRef.current = true
+            setInitialPrimaryCheckSettled(true)
+          } else {
+            runCheckResources(isLocalSelected ? 'local' : 'remote', request.serverId ?? '', request.workspaceId, dirsToCheck, reqSeq)
+          }
+        }
       }
       return
     }
@@ -1085,7 +1130,7 @@ export function RemoteWorkspaceModals({
   const handleEditSubmit = (event: FormEvent): void => {
     event.preventDefault()
     if (request.mode !== 'edit' || editDraft === null || !canInteractWithServer || controlsLocked) return
-    const diff = computeEditDiff(editDraft)
+    const diff = computeEditDiff(editDraft, { pendingCheckPaths, initialCheckPending: !initialPrimaryCheckSettled })
     const sendFolders = hasCompleteEnvironmentFolders && diff.foldersChanged
     const canSubmit = hasCompleteEnvironmentFolders
       ? diff.canSubmit
@@ -1094,7 +1139,10 @@ export function RemoteWorkspaceModals({
     checkSeqRef.current += 1
     checkAbortRef.current?.abort()
     checkAbortRef.current = null
-    setCheckingFolders(false)
+    setPendingCheckPaths([])
+    if (!initialPrimaryCheckSettledRef.current) {
+      initialCheckDoneSeqRef.current = -1
+    }
     const reqSeq = requestSeqRef.current
     const actionSeq = ++actionSeqRef.current
     actionAbortRef.current?.abort()
@@ -1102,6 +1150,25 @@ export function RemoteWorkspaceModals({
     actionAbortRef.current = controller
     setSubmitting(true)
     setErrorMessage(null)
+    const restartUnsettledInitialCheck = (preserveUnavailablePaths?: readonly string[]): void => {
+      if (
+        !initialPrimaryCheckSettledRef.current
+        && canInteractWithServerRef.current
+        && hasCompleteEnvironmentFoldersRef.current
+        && editDraftRef.current !== null
+        && editDraftRef.current.folders.length > 0
+      ) {
+        initialCheckDoneSeqRef.current = reqSeq
+        runCheckResources(
+          isLocalSelected ? 'local' : 'remote',
+          request.serverId ?? '',
+          request.workspaceId,
+          editDraftRef.current.folders,
+          reqSeq,
+          preserveUnavailablePaths,
+        )
+      }
+    }
     const payload = {
       workspaceId: request.workspaceId,
       ...(isLocalSelected && workspace?.defaultEnvironmentId ? { defaultEnvironmentId: workspace.defaultEnvironmentId } : {}),
@@ -1122,6 +1189,7 @@ export function RemoteWorkspaceModals({
           return
         }
         setEditDraft((prev) => (prev === null ? prev : applyWorkspaceEditFailure(prev, res)))
+        restartUnsettledInitialCheck(res.error.invalidPaths)
       },
       (err: unknown) => {
         if (actionSeq !== actionSeqRef.current || reqSeq !== requestSeqRef.current || controller?.signal.aborted) {
@@ -1129,6 +1197,7 @@ export function RemoteWorkspaceModals({
         }
         setSubmitting(false)
         setErrorMessage(readErrorText(err, t('wsManage.genericError')))
+        restartUnsettledInitialCheck()
       },
     )
   }
@@ -1210,7 +1279,9 @@ export function RemoteWorkspaceModals({
     : ''
   const displayHome = isLocalSelected ? (statusSnap.view?.hostHome ?? localHostHome) : activeServer?.hostHome
   const displayPlatform = isLocalSelected ? statusSnap.view?.hostPlatform : activeServer?.hostPlatform
-  const editDiff = editDraft !== null ? computeEditDiff(editDraft) : null
+  const editDiff = editDraft !== null
+    ? computeEditDiff(editDraft, { pendingCheckPaths, initialCheckPending: !initialPrimaryCheckSettled })
+    : null
   const canSubmitEdit = editDiff !== null && (
     hasCompleteEnvironmentFolders
       ? editDiff.canSubmit
@@ -1466,8 +1537,10 @@ export function RemoteWorkspaceModals({
                               <button
                                 type="button"
                                 className="zr-ws-btn"
-                                disabled={!canInteractWithServer || controlsLocked || !hasCompleteEnvironmentFolders}
+                                disabled={!canInteractWithServer || controlsLocked || !hasCompleteEnvironmentFolders || isUnavailable || pendingCheckPaths.includes(folder.path) || !initialPrimaryCheckSettled}
+                                title={isUnavailable ? t('wsManage.makePrimaryUnavailableHint') : undefined}
                                 onClick={() => {
+                                  if (isUnavailable || pendingCheckPaths.includes(folder.path) || !initialPrimaryCheckSettledRef.current) return
                                   setFoldersDirty(true)
                                   setEditDraft((prev) => (prev === null ? prev : makePrimaryFolderInDraft(prev, folder.path)))
                                 }}
@@ -1491,6 +1564,15 @@ export function RemoteWorkspaceModals({
                       )
                     })}
                   </ul>
+                  {editDiff !== null && editDiff.foldersChanged && editDiff.primaryUnavailable ? (
+                    <p className="zr-ws-notice" data-tone="error" role="alert">
+                      {t('wsManage.primaryUnavailableNotice')}
+                    </p>
+                  ) : editDiff !== null && editDiff.hasSecondaryUnavailable ? (
+                    <p className="zr-ws-notice" data-tone="warn" role="status">
+                      {t('wsManage.secondaryUnavailableNotice')}
+                    </p>
+                  ) : null}
                 </div>
 
                 {editDraft.partialFailure ? (

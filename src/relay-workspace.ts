@@ -959,6 +959,7 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
             }
             let invalidPaths: string[]
             let duplicatePaths: string[]
+            let primaryUnavailablePath: string | undefined
             let normalizedEntries: Array<{ readonly resource: { readonly kind: 'dir'; readonly path: string }; readonly rawPath: string }>
             try {
               const validated = await runWithFsLimiter(options.fsLimiter, async () => {
@@ -997,10 +998,23 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
                     platform,
                   )
                   : []
-                return { invalidPaths: bad, duplicatePaths: dupes, normalizedEntries: entries }
+                let unreadablePrimary: string | undefined
+                if (bad.length === 0 && dupes.length === 0) {
+                  const primary = entries[0]
+                  if (primary !== undefined && !(await isReadableDirectory(primary.resource.path, platform))) {
+                    unreadablePrimary = primary.rawPath
+                  }
+                }
+                return {
+                  invalidPaths: bad,
+                  duplicatePaths: dupes,
+                  primaryUnavailablePath: unreadablePrimary,
+                  normalizedEntries: entries,
+                }
               })
               invalidPaths = validated.invalidPaths
               duplicatePaths = validated.duplicatePaths
+              primaryUnavailablePath = validated.primaryUnavailablePath
               normalizedEntries = validated.normalizedEntries
             } catch (error) {
               if (error instanceof RemoteFsError && error.code === 'too-many-invokes') {
@@ -1042,6 +1056,19 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
                   code: 'workspace/environment-resources-invalid',
                   message: 'Duplicate directory paths are not allowed',
                   invalidPaths: duplicatePaths,
+                },
+              })
+              return true
+            }
+            if (primaryUnavailablePath !== undefined) {
+              sendSafe(res, 400, {
+                ok: false,
+                renamed,
+                foldersUpdated: false,
+                error: {
+                  code: 'workspace/environment-resources-invalid',
+                  message: 'Primary directory is unavailable',
+                  invalidPaths: [primaryUnavailablePath],
                 },
               })
               return true

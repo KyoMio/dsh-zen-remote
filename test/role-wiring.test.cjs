@@ -694,10 +694,11 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
   assert.deepEqual(
     client.listeners.map((l) => l.event),
     // app-boot/config-reload reconciles plugin adapters before role wiring;
+    // webserver/request guards desktop sub-client /open-in-app/open on disjoint remote paths;
     // T43 adds a second volatile-update listener: the relay credentials
     // watcher (registered in the client half, before the restart watcher's).
-    ['app-boot/config-reload', 'loader/volatile-update', 'loader/volatile-update'],
-    'the client role reconciles adapters on config reload, never subscribes the session feeds, and watches volatile updates twice (restart watcher + relay credentials)',
+    ['app-boot/config-reload', 'webserver/request', 'loader/volatile-update', 'loader/volatile-update'],
+    'the client role reconciles adapters on config reload, guards desktop open-in-app on disjoint remote paths, never subscribes the session feeds, and watches volatile updates twice (restart watcher + relay credentials)',
   )
   assert.equal(typeof client.listeners[0].listener, 'function')
   // The client role has six effects: the PB-1 bridge registry disposal

@@ -2010,8 +2010,8 @@ test('MF-03: newly added [realDir, aliasDir] reports aliasDir, and failure re-ch
     body: {
       workspaceId: 'ws-new-dup',
       resources: [
-        { kind: 'dir', path: offlineLegacy },
         { kind: 'dir', path: realDir },
+        { kind: 'dir', path: offlineLegacy },
         { kind: 'dir', path: toctouDir },
       ],
     },
@@ -2073,4 +2073,168 @@ test('MF-04: edit failure re-check preserves 429 too-many-invokes when fsLimiter
     releaseHold?.()
     await heldPromise
   }
+})
+
+test('KMN-71 A2: /relay/v1/workspaces/edit rejects unreadable primary on folder update while allowing non-primary unavailable, primary removal, and rename-only', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-kmn71-a2-')
+  const readableA = path.join(base, 'readable-a')
+  const readableB = path.join(base, 'readable-b')
+  const primaryMissing = path.join(base, 'primary-missing')
+  const secondaryMissing = path.join(base, 'secondary-missing')
+  const toctouPrimary = path.join(base, 'toctou-primary')
+  fs.mkdirSync(readableA, { recursive: true })
+  fs.mkdirSync(readableB, { recursive: true })
+  fs.mkdirSync(toctouPrimary, { recursive: true })
+
+  const { srv, state } = await makeRelayHarness(cleanup, base)
+  state.workspaces.set('ws-sec', {
+    workspaceId: 'ws-sec',
+    path: readableA,
+    title: 'Sec WS',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-sec',
+  })
+  state.environments.set('env-sec', {
+    environmentId: 'env-sec',
+    resources: [{ kind: 'dir', path: readableA }, { kind: 'dir', path: secondaryMissing }],
+  })
+
+  state.workspaces.set('ws-prim', {
+    workspaceId: 'ws-prim',
+    path: primaryMissing,
+    title: 'Prim WS',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-prim',
+  })
+  state.environments.set('env-prim', {
+    environmentId: 'env-prim',
+    resources: [{ kind: 'dir', path: primaryMissing }, { kind: 'dir', path: readableA }],
+  })
+
+  state.workspaces.set('ws-toctou', {
+    workspaceId: 'ws-toctou',
+    path: toctouPrimary,
+    title: 'Toctou WS',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-toctou',
+  })
+  state.environments.set('env-toctou', {
+    environmentId: 'env-toctou',
+    resources: [{ kind: 'dir', path: toctouPrimary }, { kind: 'dir', path: readableA }],
+  })
+
+  const promoteBad = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-sec',
+      resources: [
+        { kind: 'dir', path: secondaryMissing },
+        { kind: 'dir', path: readableA },
+      ],
+    },
+  })
+  assert.equal(promoteBad.status, 400)
+  assert.equal(promoteBad.json.ok, false)
+  assert.equal(promoteBad.json.renamed, false)
+  assert.equal(promoteBad.json.foldersUpdated, false)
+  assert.equal(promoteBad.json.error.code, 'workspace/environment-resources-invalid')
+  assert.equal(promoteBad.json.error.message, 'Primary directory is unavailable')
+  assert.deepEqual(promoteBad.json.error.invalidPaths, [secondaryMissing])
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment'), false)
+
+  const keepNonPrimary = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-sec',
+      resources: [
+        { kind: 'dir', path: readableA },
+        { kind: 'dir', path: secondaryMissing },
+        { kind: 'dir', path: readableB },
+      ],
+    },
+  })
+  assert.equal(keepNonPrimary.status, 200)
+  assert.equal(keepNonPrimary.json.ok, true)
+  assert.equal(keepNonPrimary.json.foldersUpdated, true)
+  assert.deepEqual(
+    state.environments.get('env-sec').resources.map((r) => r.path),
+    [readableA, secondaryMissing, readableB],
+  )
+
+  const renameOnly = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-prim',
+      title: 'Renamed Dead Primary',
+    },
+  })
+  assert.equal(renameOnly.status, 200)
+  assert.equal(renameOnly.json.ok, true)
+  assert.equal(renameOnly.json.renamed, true)
+  assert.equal(renameOnly.json.foldersUpdated, false)
+  assert.equal(state.workspaces.get('ws-prim').title, 'Renamed Dead Primary')
+
+  const updateCountBeforeKeepDead = state.calls.filter((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment').length
+  const keepDeadPrimary = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-prim',
+      title: 'Renamed Before Reject',
+      resources: [
+        { kind: 'dir', path: primaryMissing },
+        { kind: 'dir', path: readableA },
+        { kind: 'dir', path: readableB },
+      ],
+    },
+  })
+  assert.equal(keepDeadPrimary.status, 400)
+  assert.equal(keepDeadPrimary.json.ok, false)
+  assert.equal(keepDeadPrimary.json.renamed, true)
+  assert.equal(keepDeadPrimary.json.foldersUpdated, false)
+  assert.equal(keepDeadPrimary.json.error.code, 'workspace/environment-resources-invalid')
+  assert.equal(keepDeadPrimary.json.error.message, 'Primary directory is unavailable')
+  assert.deepEqual(keepDeadPrimary.json.error.invalidPaths, [primaryMissing])
+  assert.equal(
+    state.calls.filter((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment').length,
+    updateCountBeforeKeepDead,
+  )
+
+  const removeDeadPrimary = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-prim',
+      resources: [{ kind: 'dir', path: readableA }],
+    },
+  })
+  assert.equal(removeDeadPrimary.status, 200)
+  assert.equal(removeDeadPrimary.json.ok, true)
+  assert.equal(removeDeadPrimary.json.foldersUpdated, true)
+  assert.deepEqual(
+    state.environments.get('env-prim').resources.map((r) => r.path),
+    [readableA],
+  )
+  assert.equal(removeDeadPrimary.json.workspace.path, readableA)
+
+  fs.rmdirSync(toctouPrimary)
+  const updateCountBeforeToctou = state.calls.filter((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment').length
+  const toctouRes = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-toctou',
+      resources: [
+        { kind: 'dir', path: toctouPrimary },
+        { kind: 'dir', path: readableB },
+      ],
+    },
+  })
+  assert.equal(toctouRes.status, 400)
+  assert.equal(toctouRes.json.ok, false)
+  assert.equal(toctouRes.json.error.code, 'workspace/environment-resources-invalid')
+  assert.equal(toctouRes.json.error.message, 'Primary directory is unavailable')
+  assert.deepEqual(toctouRes.json.error.invalidPaths, [toctouPrimary])
+  assert.equal(
+    state.calls.filter((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment').length,
+    updateCountBeforeToctou,
+  )
 })

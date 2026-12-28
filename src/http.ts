@@ -537,6 +537,68 @@ export function createRemoteConnectionGuard(
   }
 }
 
+export interface DesktopOpenInAppGuardOptions {
+  admit?: (req: IncomingMessage) => boolean | { readonly ok: boolean } | Promise<boolean | { readonly ok: boolean }>
+  isDisjointRemotePath: (candidatePath: string) => boolean
+  lang?: () => 'zh' | 'en'
+}
+
+export function createDesktopOpenInAppGuard(
+  options: DesktopOpenInAppGuardOptions,
+): (req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) => Promise<void> {
+  return async function desktopOpenInAppGuard(
+    req: IncomingMessage,
+    res: ServerResponse,
+    next: () => Promise<void>,
+  ): Promise<void> {
+    if (req.headers['x-zen-remote-via'] !== undefined) return next()
+    if (req.method !== 'POST') return next()
+    let url: URL
+    try {
+      url = new URL(req.url ?? '/', 'http://dsh.internal')
+    } catch {
+      return next()
+    }
+    if (url.pathname !== '/open-in-app/open') return next()
+    if (options.admit !== undefined) {
+      let admitted = false
+      try {
+        const result = await options.admit(req)
+        admitted = result === true || (isPlainObject(result) && result.ok === true)
+      } catch {
+        admitted = false
+      }
+      if (!admitted) return next()
+    }
+    const raw = await readBoundedBuffer(req, MAX_GUARD_RPC_BODY_BYTES)
+    if (raw === null) {
+      if (!res.writableEnded && !res.destroyed && !res.headersSent) {
+        responseJson(res, 413, { ok: false, error: { code: 'payload-too-large' } })
+      }
+      return
+    }
+    let candidatePath: string | undefined
+    try {
+      const parsed: unknown = JSON.parse(raw.toString('utf8'))
+      if (isPlainObject(parsed) && typeof parsed.path === 'string') {
+        candidatePath = parsed.path
+      }
+    } catch {
+      candidatePath = undefined
+    }
+    if (candidatePath !== undefined && options.isDisjointRemotePath(candidatePath)) {
+      const lang = options.lang?.() === 'en' ? 'en' : 'zh'
+      const message = lang === 'en'
+        ? 'Files inside a remote workspace cannot be opened on this device — download them first'
+        : '远程工作区的文件无法在本机打开，请先下载到本地'
+      responseJson(res, 403, { ok: false, error: { code: 'remote-unsupported', message } })
+      return
+    }
+    replayRequestBody(req, raw)
+    return next()
+  }
+}
+
 const defaultRemoteConnectionGuard = createRemoteConnectionGuard()
 
 /**

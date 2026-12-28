@@ -440,6 +440,8 @@ test('two-phase edit statechart advances baselineTitle after partial failure and
     titleChanged: true,
     foldersChanged: true,
     trimmedTitle: 'New Name',
+    primaryUnavailable: false,
+    hasSecondaryUnavailable: false,
     canSubmit: true,
   })
 
@@ -456,7 +458,9 @@ test('two-phase edit statechart advances baselineTitle after partial failure and
     titleChanged: false,
     foldersChanged: true,
     trimmedTitle: 'New Name',
-    canSubmit: true,
+    primaryUnavailable: true,
+    hasSecondaryUnavailable: false,
+    canSubmit: false,
   })
 
   const unrenamed = wsManage.applyWorkspaceEditFailure(draft, {
@@ -1257,9 +1261,12 @@ test('MF-02: Edit mode locks folder controls when environment is missing and hyd
   const folderRows = findNodes(tree2, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
   assert.deepEqual(folderRows.map((row) => findNodes(row, (n) => n.props?.className === 'zr-ws-folderPath')[0].props.title), ['/home/dev/site', '/shared'])
   assert.equal(findNodes(tree2, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0].props.disabled, false)
-  assert.equal(findNodes(tree2, (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0].props.disabled, false)
+  assert.equal(findNodes(tree2, (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0].props.disabled, true)
   assert.equal(checkCalls.length, 1)
   assert.deepEqual(checkCalls[0], [{ kind: 'dir', path: '/home/dev/site' }, { kind: 'dir', path: '/shared' }])
+  await flushAsync()
+  tree2 = harness.settle('mf02-late', render)
+  assert.equal(findNodes(tree2, (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0].props.disabled, false)
   harness.unmount('mf02-late')
 })
 
@@ -4932,4 +4939,1133 @@ test('CompactRemoteDirectoryBrowser path edit shows visible Cancel button and ex
   mounted.settle()
   assert.equal(byClass('zr-dir-pathForm').length, 1, 'failed subdirectory navigation must keep editingPath open')
   assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/keep/my/draft', 'failed subdirectory navigation must preserve user draft')
+})
+
+test('KMN-71 A2: makePrimaryFolderInDraft and computeEditDiff block unavailable primary while allowing rename-only and secondary unavailable', () => {
+  const baseWithSecondary = {
+    ...wsManage.createWorkspaceEditDraft('Workspace', [
+      { kind: 'dir', path: '/ok' },
+      { kind: 'dir', path: '/missing' },
+      { kind: 'dir', path: '/ok-2' },
+    ]),
+    unavailablePaths: ['/missing'],
+  }
+
+  const refusedPromote = wsManage.makePrimaryFolderInDraft(baseWithSecondary, '/missing')
+  assert.equal(refusedPromote, baseWithSecondary)
+  assert.deepEqual(refusedPromote.folders.map((f) => f.path), ['/ok', '/missing', '/ok-2'])
+
+  const allowedPromote = wsManage.makePrimaryFolderInDraft(baseWithSecondary, '/ok-2')
+  assert.deepEqual(allowedPromote.folders.map((f) => f.path), ['/ok-2', '/ok', '/missing'])
+  assert.deepEqual(wsManage.computeEditDiff(allowedPromote), {
+    titleChanged: false,
+    foldersChanged: true,
+    trimmedTitle: 'Workspace',
+    primaryUnavailable: false,
+    hasSecondaryUnavailable: true,
+    canSubmit: true,
+  })
+
+  const unavailablePrimary = {
+    ...wsManage.createWorkspaceEditDraft('Original', [
+      { kind: 'dir', path: '/missing-primary' },
+      { kind: 'dir', path: '/ok' },
+    ]),
+    unavailablePaths: ['/missing-primary'],
+  }
+
+  const renameOnly = { ...unavailablePrimary, title: 'Renamed' }
+  assert.deepEqual(wsManage.computeEditDiff(renameOnly), {
+    titleChanged: true,
+    foldersChanged: false,
+    trimmedTitle: 'Renamed',
+    primaryUnavailable: true,
+    hasSecondaryUnavailable: false,
+    canSubmit: true,
+  })
+
+  const foldersModifiedWithDeadPrimary = wsManage.addFolderToDraft(unavailablePrimary, '/extra')
+  assert.deepEqual(wsManage.computeEditDiff(foldersModifiedWithDeadPrimary), {
+    titleChanged: false,
+    foldersChanged: true,
+    trimmedTitle: 'Original',
+    primaryUnavailable: true,
+    hasSecondaryUnavailable: false,
+    canSubmit: false,
+  })
+
+  const bothModifiedWithDeadPrimary = { ...foldersModifiedWithDeadPrimary, title: 'Renamed' }
+  assert.equal(wsManage.computeEditDiff(bothModifiedWithDeadPrimary).canSubmit, false)
+
+  const afterPromotingOk = wsManage.makePrimaryFolderInDraft(foldersModifiedWithDeadPrimary, '/ok')
+  assert.deepEqual(wsManage.computeEditDiff(afterPromotingOk), {
+    titleChanged: false,
+    foldersChanged: true,
+    trimmedTitle: 'Original',
+    primaryUnavailable: false,
+    hasSecondaryUnavailable: true,
+    canSubmit: true,
+  })
+
+  const afterRemovingDeadPrimary = wsManage.removeFolderFromDraft(unavailablePrimary, '/missing-primary')
+  assert.deepEqual(wsManage.computeEditDiff(afterRemovingDeadPrimary), {
+    titleChanged: false,
+    foldersChanged: true,
+    trimmedTitle: 'Original',
+    primaryUnavailable: false,
+    hasSecondaryUnavailable: false,
+    canSubmit: true,
+  })
+})
+
+test('KMN-71 A2: RemoteWorkspaceModals disables makePrimary for unavailable row, keeps remove enabled, renders error/warn notices, and enforces primary guard', async () => {
+  const remoteWord = /远端|远程|remote/i
+  for (const key of [
+    'wsManage.makePrimaryUnavailableHint',
+    'wsManage.primaryUnavailableNotice',
+    'wsManage.secondaryUnavailableNotice',
+  ]) {
+    assert.equal(typeof locales.zh[key], 'string', `missing zh key ${key}`)
+    assert.equal(typeof locales.en[key], 'string', `missing en key ${key}`)
+    assert.ok(locales.zh[key].trim().length > 0, `empty zh key ${key}`)
+    assert.ok(locales.en[key].trim().length > 0, `empty en key ${key}`)
+    assert.equal(remoteWord.test(locales.zh[key]), false, `zh ${key} must stay neutral for local modals`)
+    assert.equal(remoteWord.test(locales.en[key]), false, `en ${key} must stay neutral for local modals`)
+  }
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+
+  const onlineStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage', 'directory-picker/browse'],
+          hostPlatform: 'darwin',
+          hostHome: '/Users/dev',
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  const case1Edits = []
+  const case1Ws = {
+    workspaceId: 'zr~a1b2c3d4~ws-sec',
+    title: 'Studio · Sec App',
+    path: '/Users/dev/ok',
+    defaultEnvironmentId: 'zr~a1b2c3d4~env-sec',
+  }
+  const case1Env = {
+    environmentId: 'zr~a1b2c3d4~env-sec',
+    resources: [
+      { kind: 'dir', path: '/Users/dev/ok' },
+      { kind: 'dir', path: '/Users/dev/missing' },
+    ],
+  }
+  const case1Api = {
+    fsList: async () => ({ path: '/Users/dev', home: '/Users/dev', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/Users/dev/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async (_s, _w, resources) => ({
+      ok: true,
+      unavailable: resources.filter((r) => r.path.includes('missing')).map((r) => r.path),
+    }),
+    workspaceEdit: async (_s, input) => {
+      case1Edits.push(input)
+      return { ok: true, renamed: false, foldersUpdated: true }
+    },
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+  let case1Factory = null
+  const renderCase1 = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [case1Ws] }),
+    useEnvironments: (sel) => sel([case1Env]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api: case1Api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: case1Ws.workspaceId, serverId: 'a1b2c3d4' },
+    renderFactorySlot: (_name, props) => {
+      case1Factory = props
+      return { type: 'factory-browser', props }
+    },
+  })
+
+  let tree1 = harness.settle('kmn71-sec', renderCase1)
+  await flushAsync()
+  tree1 = harness.settle('kmn71-sec', renderCase1)
+
+  const secRows = findNodes(tree1, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  assert.equal(secRows.length, 2)
+  const missingRow = secRows[1]
+  assert.equal(missingRow.props['data-unavailable'], 'true')
+  const makePrimaryBtn = findNodes(missingRow, (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0]
+  assert.equal(makePrimaryBtn.props.disabled, true)
+  assert.equal(makePrimaryBtn.props.title, tFn('wsManage.makePrimaryUnavailableHint'))
+  const removeMissingBtn = findNodes(missingRow, (n) => n.type === 'button' && textOf(n) === 'Remove')[0]
+  assert.equal(removeMissingBtn.props.disabled, false)
+
+  makePrimaryBtn.props.onClick()
+  tree1 = harness.settle('kmn71-sec', renderCase1)
+  assert.deepEqual(
+    findNodes(tree1, (n) => n.props?.className === 'zr-ws-folderPath').map((n) => n.props.title),
+    ['/Users/dev/ok', '/Users/dev/missing'],
+  )
+
+  const warnNotice = findNodes(
+    tree1,
+    (n) => n.type === 'p' && n.props.className === 'zr-ws-notice' && n.props['data-tone'] === 'warn' && n.props.role === 'status',
+  )
+  assert.equal(warnNotice.length, 1)
+  assert.equal(textOf(warnNotice[0]), tFn('wsManage.secondaryUnavailableNotice'))
+  assert.equal(
+    findNodes(tree1, (n) => n.type === 'p' && n.props.className === 'zr-ws-notice' && n.props['data-tone'] === 'error').length,
+    0,
+  )
+
+  findNodes(tree1, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0].props.onClick()
+  tree1 = harness.settle('kmn71-sec', renderCase1)
+  case1Factory.onOpen('/Users/dev/extra')
+  await flushAsync()
+  tree1 = harness.settle('kmn71-sec', renderCase1)
+  const saveBtn1 = findNodes(tree1, (n) => n.type === 'button' && n.props.type === 'submit')[0]
+  assert.equal(saveBtn1.props.disabled, false)
+  findNodes(tree1, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(case1Edits.length, 1)
+  assert.deepEqual(case1Edits[0].resources, [
+    { kind: 'dir', path: '/Users/dev/ok' },
+    { kind: 'dir', path: '/Users/dev/missing' },
+    { kind: 'dir', path: '/Users/dev/extra' },
+  ])
+  harness.unmount('kmn71-sec')
+
+  const case2Edits = []
+  const case2Ws = {
+    workspaceId: 'zr~a1b2c3d4~ws-prim',
+    title: 'Studio · Prim App',
+    path: '/Users/dev/missing-primary',
+    defaultEnvironmentId: 'zr~a1b2c3d4~env-prim',
+  }
+  const case2Env = {
+    environmentId: 'zr~a1b2c3d4~env-prim',
+    resources: [
+      { kind: 'dir', path: '/Users/dev/missing-primary' },
+      { kind: 'dir', path: '/Users/dev/ok-secondary' },
+    ],
+  }
+  const case2Api = {
+    ...case1Api,
+    workspaceEdit: async (_s, input) => {
+      case2Edits.push(input)
+      return { ok: true, renamed: Boolean(input.title), foldersUpdated: Boolean(input.resources) }
+    },
+  }
+
+  const renderCase2Rename = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [case2Ws] }),
+    useEnvironments: (sel) => sel([case2Env]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api: case2Api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: case2Ws.workspaceId, serverId: 'a1b2c3d4' },
+  })
+  let tree2Rename = harness.settle('kmn71-prim-rename', renderCase2Rename)
+  await flushAsync()
+  tree2Rename = harness.settle('kmn71-prim-rename', renderCase2Rename)
+
+  assert.equal(
+    findNodes(tree2Rename, (n) => n.type === 'p' && n.props.className === 'zr-ws-notice' && n.props['data-tone'] === 'error').length,
+    0,
+  )
+  findNodes(tree2Rename, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0].props.onChange({
+    target: { value: 'Renamed Only' },
+  })
+  tree2Rename = harness.settle('kmn71-prim-rename', renderCase2Rename)
+  assert.equal(findNodes(tree2Rename, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, false)
+  findNodes(tree2Rename, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(case2Edits.length, 1)
+  assert.equal(case2Edits[0].title, 'Renamed Only')
+  assert.equal('resources' in case2Edits[0], false)
+  harness.unmount('kmn71-prim-rename')
+
+  case2Edits.length = 0
+  let case2Factory = null
+  const renderCase2Folders = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [case2Ws] }),
+    useEnvironments: (sel) => sel([case2Env]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api: case2Api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: case2Ws.workspaceId, serverId: 'a1b2c3d4' },
+    renderFactorySlot: (_name, props) => {
+      case2Factory = props
+      return { type: 'factory-browser', props }
+    },
+  })
+  let tree2 = harness.settle('kmn71-prim-block', renderCase2Folders)
+  await flushAsync()
+  tree2 = harness.settle('kmn71-prim-block', renderCase2Folders)
+
+  const primRows = findNodes(tree2, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  assert.equal(primRows[0].props['data-unavailable'], 'true')
+  assert.equal(findNodes(primRows[0], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.disabled, false)
+  const okMakePrimary = findNodes(primRows[1], (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0]
+  assert.equal(okMakePrimary.props.disabled, false)
+  assert.equal(okMakePrimary.props.title, undefined)
+
+  findNodes(tree2, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0].props.onClick()
+  tree2 = harness.settle('kmn71-prim-block', renderCase2Folders)
+  case2Factory.onOpen('/Users/dev/extra')
+  await flushAsync()
+  tree2 = harness.settle('kmn71-prim-block', renderCase2Folders)
+
+  const errNotice = findNodes(
+    tree2,
+    (n) => n.type === 'p' && n.props.className === 'zr-ws-notice' && n.props['data-tone'] === 'error' && n.props.role === 'alert',
+  )
+  assert.equal(errNotice.length, 1)
+  assert.equal(textOf(errNotice[0]), tFn('wsManage.primaryUnavailableNotice'))
+  assert.equal(
+    findNodes(tree2, (n) => n.type === 'p' && n.props.className === 'zr-ws-notice' && n.props['data-tone'] === 'warn').length,
+    0,
+  )
+  assert.equal(findNodes(tree2, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true)
+
+  findNodes(tree2, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(case2Edits.length, 0)
+
+  const rowsAfterAdd = findNodes(tree2, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  findNodes(rowsAfterAdd[1], (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0].props.onClick()
+  tree2 = harness.settle('kmn71-prim-block', renderCase2Folders)
+
+  assert.equal(
+    findNodes(tree2, (n) => n.type === 'p' && n.props.className === 'zr-ws-notice' && n.props['data-tone'] === 'error').length,
+    0,
+  )
+  const warnAfterPromote = findNodes(
+    tree2,
+    (n) => n.type === 'p' && n.props.className === 'zr-ws-notice' && n.props['data-tone'] === 'warn' && n.props.role === 'status',
+  )
+  assert.equal(warnAfterPromote.length, 1)
+  assert.equal(textOf(warnAfterPromote[0]), tFn('wsManage.secondaryUnavailableNotice'))
+  assert.equal(findNodes(tree2, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, false)
+
+  findNodes(tree2, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(case2Edits.length, 1)
+  assert.deepEqual(case2Edits[0].resources, [
+    { kind: 'dir', path: '/Users/dev/ok-secondary' },
+    { kind: 'dir', path: '/Users/dev/missing-primary' },
+    { kind: 'dir', path: '/Users/dev/extra' },
+  ])
+  harness.unmount('kmn71-prim-block')
+
+  case2Edits.length = 0
+  let tree2Remove = harness.settle('kmn71-prim-remove', renderCase2Rename)
+  await flushAsync()
+  tree2Remove = harness.settle('kmn71-prim-remove', renderCase2Rename)
+  const rowsForRemove = findNodes(tree2Remove, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  findNodes(rowsForRemove[0], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+  tree2Remove = harness.settle('kmn71-prim-remove', renderCase2Rename)
+  assert.equal(
+    findNodes(tree2Remove, (n) => n.type === 'p' && n.props.className === 'zr-ws-notice').length,
+    0,
+  )
+  assert.equal(findNodes(tree2Remove, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, false)
+  findNodes(tree2Remove, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(case2Edits.length, 1)
+  assert.deepEqual(case2Edits[0].resources, [{ kind: 'dir', path: '/Users/dev/ok-secondary' }])
+  harness.unmount('kmn71-prim-remove')
+})
+
+test('MF-06: computeEditDiff and RemoteWorkspaceModals hold makePrimary and folder-change submit while workspaceCheckResources is pending', async () => {
+  const baseDraft = wsManage.createWorkspaceEditDraft('Workspace', [
+    { kind: 'dir', path: '/Users/dev/ok' },
+    { kind: 'dir', path: '/Users/dev/missing' },
+  ])
+  const renamedPending = { ...baseDraft, title: 'Renamed' }
+  assert.equal(wsManage.computeEditDiff(renamedPending, { foldersCheckPending: true }).canSubmit, true)
+  const reorderedPending = wsManage.makePrimaryFolderInDraft(baseDraft, '/Users/dev/missing')
+  assert.equal(wsManage.computeEditDiff(reorderedPending, { foldersCheckPending: true }).canSubmit, false)
+  assert.equal(wsManage.computeEditDiff(reorderedPending, { foldersCheckPending: false }).canSubmit, true)
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+  const onlineStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage', 'directory-picker/browse'],
+          hostPlatform: 'darwin',
+          hostHome: '/Users/dev',
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  const checkDeferred = createDeferred()
+  let capturedSignal = null
+  const editCalls = []
+  const ws = {
+    workspaceId: 'zr~a1b2c3d4~ws-race',
+    title: 'Studio · Race App',
+    path: '/Users/dev/ok',
+    defaultEnvironmentId: 'zr~a1b2c3d4~env-race',
+  }
+  const env = {
+    environmentId: 'zr~a1b2c3d4~env-race',
+    resources: [
+      { kind: 'dir', path: '/Users/dev/ok' },
+      { kind: 'dir', path: '/Users/dev/missing' },
+    ],
+  }
+  const api = {
+    fsList: async () => ({ path: '/Users/dev', home: '/Users/dev', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/Users/dev/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async (_s, _w, _r, signal) => {
+      capturedSignal = signal
+      return checkDeferred.promise
+    },
+    workspaceEdit: async (_s, input) => {
+      editCalls.push(input)
+      return { ok: true, renamed: Boolean(input.title), foldersUpdated: Boolean(input.resources) }
+    },
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+
+  const renderModal = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [ws] }),
+    useEnvironments: (sel) => sel([env]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: ws.workspaceId, serverId: 'a1b2c3d4' },
+  })
+
+  let tree = harness.settle('mf06-pending', renderModal)
+  const rowsPending = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  assert.equal(rowsPending.length, 2)
+  const secondaryMakePrimary = findNodes(rowsPending[1], (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0]
+  assert.equal(secondaryMakePrimary.props.disabled, true, 'makePrimary must be disabled while check is pending')
+  secondaryMakePrimary.props.onClick()
+  tree = harness.settle('mf06-pending', renderModal)
+  assert.deepEqual(
+    findNodes(tree, (n) => n.props?.className === 'zr-ws-folderPath').map((n) => n.props.title),
+    ['/Users/dev/ok', '/Users/dev/missing'],
+    'onClick guard must prevent promoting secondary folder while check is pending',
+  )
+  const secondaryRemove = findNodes(rowsPending[1], (n) => n.type === 'button' && textOf(n) === 'Remove')[0]
+  assert.equal(secondaryRemove.props.disabled, false, 'removeFolder must stay enabled while check is pending')
+
+  const nameInput = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0]
+  nameInput.props.onChange({ target: { value: 'Renamed While Checking' } })
+  tree = harness.settle('mf06-pending', renderModal)
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    false,
+    'rename-only save must stay enabled while check is pending',
+  )
+
+  nameInput.props.onChange({ target: { value: 'Race App' } })
+  const rowsBeforeRemove = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  findNodes(rowsBeforeRemove[0], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+  tree = harness.settle('mf06-pending', renderModal)
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    true,
+    'submit must stay disabled when an unchecked folder becomes primary while check is pending',
+  )
+  findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(editCalls.length, 0)
+  assert.equal(capturedSignal?.aborted ?? false, false, 'blocked folder-change submit must not abort in-flight check')
+  harness.unmount('mf06-pending')
+
+  const resolveCheckDeferred = createDeferred()
+  const api2 = {
+    ...api,
+    workspaceCheckResources: async () => resolveCheckDeferred.promise,
+  }
+  const renderModal2 = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [ws] }),
+    useEnvironments: (sel) => sel([env]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api: api2,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: ws.workspaceId, serverId: 'a1b2c3d4' },
+  })
+  let tree2 = harness.settle('mf06-resolve', renderModal2)
+  assert.equal(
+    findNodes(findNodes(tree2, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')[1], (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0].props.disabled,
+    true,
+  )
+  resolveCheckDeferred.resolve({ ok: true, unavailable: ['/Users/dev/missing'] })
+  await flushAsync()
+  tree2 = harness.settle('mf06-resolve', renderModal2)
+  const resolvedMissingBtn = findNodes(
+    findNodes(tree2, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')[1],
+    (n) => n.type === 'button' && textOf(n) === 'Set as primary',
+  )[0]
+  assert.equal(resolvedMissingBtn.props.disabled, true, 'makePrimary must stay disabled after resolving unavailable')
+  assert.equal(resolvedMissingBtn.props.title, tFn('wsManage.makePrimaryUnavailableHint'))
+  harness.unmount('mf06-resolve')
+})
+
+test('R2-05: initial check pending on [missing, ok] blocks rename+remove secondary while keeping rename-only enabled', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+
+  const onlineStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage', 'directory-picker/browse'],
+          hostPlatform: 'darwin',
+          hostHome: '/Users/dev',
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  const checkDeferred = createDeferred()
+  let capturedSignal = null
+  const editCalls = []
+  const ws = {
+    workspaceId: 'zr~a1b2c3d4~ws-r205',
+    title: 'Studio · R205 App',
+    path: '/Users/dev/missing',
+    defaultEnvironmentId: 'zr~a1b2c3d4~env-r205',
+  }
+  const env = {
+    environmentId: 'zr~a1b2c3d4~env-r205',
+    resources: [
+      { kind: 'dir', path: '/Users/dev/missing' },
+      { kind: 'dir', path: '/Users/dev/ok' },
+    ],
+  }
+  const api = {
+    fsList: async () => ({ path: '/Users/dev', home: '/Users/dev', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/Users/dev/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async (_s, _w, _r, signal) => {
+      capturedSignal = signal
+      return checkDeferred.promise
+    },
+    workspaceEdit: async (_s, input) => {
+      editCalls.push(input)
+      return { ok: true, renamed: Boolean(input.title), foldersUpdated: Boolean(input.resources) }
+    },
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+
+  const renderModal = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [ws] }),
+    useEnvironments: (sel) => sel([env]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: ws.workspaceId, serverId: 'a1b2c3d4' },
+  })
+
+  let tree = harness.settle('r205', renderModal)
+  assert.equal(capturedSignal?.aborted, false)
+
+  // Rename-only during initial pending check stays enabled
+  const nameInput = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0]
+  nameInput.props.onChange({ target: { value: 'Renamed R205' } })
+  tree = harness.settle('r205', renderModal)
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    false,
+    'rename-only save must stay enabled during initial check',
+  )
+
+  // Rename + remove secondary /ok -> [/missing] while initial check pending must stay disabled
+  const rows = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  assert.equal(rows.length, 2)
+  assert.equal(
+    findNodes(rows[1], (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0].props.disabled,
+    true,
+    'makePrimary must stay disabled during initial check',
+  )
+  findNodes(rows[1], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+  tree = harness.settle('r205', renderModal)
+  assert.deepEqual(
+    findNodes(tree, (n) => n.props?.className === 'zr-ws-folderPath').map((n) => n.props.title),
+    ['/Users/dev/missing'],
+  )
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    true,
+    'save must be disabled when renaming and removing secondary while initial primary check is pending',
+  )
+  findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(editCalls.length, 0, 'blocked submit must not call workspaceEdit')
+  assert.equal(capturedSignal?.aborted, false, 'blocked submit must not abort initial check')
+
+  // Resolving initial check updates /missing to unavailable and keeps folder-change submit disabled
+  checkDeferred.resolve({ ok: true, unavailable: ['/Users/dev/missing'] })
+  await flushAsync()
+  tree = harness.settle('r205', renderModal)
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    true,
+    'save must remain disabled after /missing resolves unavailable',
+  )
+  harness.unmount('r205')
+})
+
+test('R3-04: adding then removing a folder during unsettled initial check keeps primary pending guard active', async () => {
+  const pureBase = wsManage.createWorkspaceEditDraft('App', [
+    { kind: 'dir', path: '/missing' },
+    { kind: 'dir', path: '/ok' },
+  ])
+  const pureAddedSecondary = wsManage.addFolderToDraft(pureBase, '/bad')
+  assert.equal(
+    wsManage.computeEditDiff(pureAddedSecondary, {
+      pendingCheckPaths: ['/missing', '/ok', '/bad'],
+      initialCheckPending: true,
+    }).canSubmit,
+    true,
+    'pure secondary addition on top of untouched baseline must remain submittable (MF-07)',
+  )
+  const pureRemovedOkAddedNew = wsManage.addFolderToDraft(wsManage.removeFolderFromDraft(pureBase, '/ok'), '/new')
+  assert.equal(
+    wsManage.computeEditDiff(pureRemovedOkAddedNew, {
+      pendingCheckPaths: ['/missing', '/new'],
+      initialCheckPending: true,
+    }).canSubmit,
+    false,
+    'replacing baseline secondary folder during unsettled initial check must stay blocked',
+  )
+  const pureRemovedBackToPrimary = wsManage.removeFolderFromDraft(pureRemovedOkAddedNew, '/new')
+  assert.equal(
+    wsManage.computeEditDiff(pureRemovedBackToPrimary, {
+      pendingCheckPaths: ['/missing', '/new'],
+      initialCheckPending: true,
+    }).canSubmit,
+    false,
+    'adding then removing a folder during unsettled initial check must stay blocked',
+  )
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+
+  const onlineStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage', 'directory-picker/browse'],
+          hostPlatform: 'darwin',
+          hostHome: '/Users/dev',
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  const checkDeferreds = []
+  const checkSignals = []
+  const editCalls = []
+  const ws = {
+    workspaceId: 'zr~a1b2c3d4~ws-r304',
+    title: 'Studio · R304 App',
+    path: '/Users/dev/missing',
+    defaultEnvironmentId: 'zr~a1b2c3d4~env-r304',
+  }
+  const env = {
+    environmentId: 'zr~a1b2c3d4~env-r304',
+    resources: [
+      { kind: 'dir', path: '/Users/dev/missing' },
+      { kind: 'dir', path: '/Users/dev/ok' },
+    ],
+  }
+  const api = {
+    fsList: async () => ({ path: '/Users/dev', home: '/Users/dev', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/Users/dev/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async (_s, _w, _r, signal) => {
+      const def = createDeferred()
+      checkDeferreds.push(def)
+      checkSignals.push(signal)
+      return def.promise
+    },
+    workspaceEdit: async (_s, input) => {
+      editCalls.push(input)
+      return { ok: true, renamed: Boolean(input.title), foldersUpdated: Boolean(input.resources) }
+    },
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+
+  let factoryProps = null
+  const renderModal = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [ws] }),
+    useEnvironments: (sel) => sel([env]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: ws.workspaceId, serverId: 'a1b2c3d4' },
+    renderFactorySlot: (_name, props) => {
+      factoryProps = props
+      return { type: 'factory-browser', props }
+    },
+  })
+
+  let tree = harness.settle('r304', renderModal)
+  assert.equal(checkSignals.length, 1)
+  assert.equal(checkSignals[0].aborted, false)
+
+  const nameInput = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0]
+  nameInput.props.onChange({ target: { value: 'Renamed R304' } })
+  const initialRows = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  findNodes(initialRows[1], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+  tree = harness.settle('r304', renderModal)
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    true,
+    'save must be disabled after removing /ok while initial check is pending',
+  )
+
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0].props.onClick()
+  tree = harness.settle('r304', renderModal)
+  factoryProps.onOpen('/Users/dev/new')
+  tree = harness.settle('r304', renderModal)
+  assert.equal(checkSignals.length, 2)
+  assert.equal(checkSignals[0].aborted, true, 'adding a folder must abort the previous check')
+  assert.equal(checkSignals[1].aborted, false)
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    true,
+    'save must stay disabled for [missing, new] when baseline /ok was removed',
+  )
+
+  const rowsWithNew = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  findNodes(rowsWithNew[1], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+  tree = harness.settle('r304', renderModal)
+  assert.deepEqual(
+    findNodes(tree, (n) => n.props?.className === 'zr-ws-folderPath').map((n) => n.props.title),
+    ['/Users/dev/missing'],
+  )
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    true,
+    'save must stay disabled after adding then removing /new while initial primary check has never settled',
+  )
+
+  findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(editCalls.length, 0, 'blocked submit must not call workspaceEdit')
+  assert.equal(checkSignals[1].aborted, false, 'blocked submit must not abort in-flight check')
+
+  checkDeferreds[0].resolve({ ok: true, unavailable: [] })
+  await flushAsync()
+  tree = harness.settle('r304', renderModal)
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    true,
+    'aborted initial check resolving late must not settle primary check or enable save',
+  )
+
+  checkDeferreds[1].resolve({ ok: true, unavailable: ['/Users/dev/missing'] })
+  await flushAsync()
+  tree = harness.settle('r304', renderModal)
+  assert.equal(
+    findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+    true,
+    'save must remain disabled once /missing resolves unavailable',
+  )
+  harness.unmount('r304')
+})
+
+test('R4-04: offline->online reconnect and failed rename-only submit restart unsettled initial check and keep guards active', async () => {
+  const baseDraft = wsManage.createWorkspaceEditDraft('R404 App', [
+    { kind: 'dir', path: '/Users/dev/missing' },
+    { kind: 'dir', path: '/Users/dev/ok' },
+  ])
+  const removedOkDraft = wsManage.removeFolderFromDraft(baseDraft, '/Users/dev/ok')
+  assert.equal(
+    wsManage.computeEditDiff(removedOkDraft, { pendingCheckPaths: [], initialCheckPending: true }).canSubmit,
+    false,
+    'initialCheckPending must block folder-change submit even when pendingCheckPaths is momentarily empty',
+  )
+  assert.equal(
+    wsManage.computeEditDiff({ ...baseDraft, title: 'Renamed' }, { pendingCheckPaths: [], initialCheckPending: true }).canSubmit,
+    true,
+    'rename-only submit must remain enabled when initialCheckPending is true and pendingCheckPaths is empty',
+  )
+  assert.equal(
+    wsManage.computeEditDiff(wsManage.addFolderToDraft(baseDraft, '/Users/dev/extra'), { pendingCheckPaths: [], initialCheckPending: true }).canSubmit,
+    true,
+    'pure secondary addition must remain enabled when initialCheckPending is true and pendingCheckPaths is empty',
+  )
+
+  const makeStatusView = (state) => ({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state,
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage', 'directory-picker/browse'],
+          hostPlatform: 'darwin',
+          hostHome: '/Users/dev',
+        },
+      },
+      hasServersMap: true,
+      asOf: state === 'online' ? 1 : 2,
+    },
+  })
+
+  const createHarnessEnv = (editImpl) => {
+    const harness = createReactHarness()
+    const load = createTsLoader({
+      react: harness.fakeReact,
+      'react/jsx-runtime': harness.fakeJsxRuntime,
+    })
+    const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+    const tFn = makeTranslator('en')
+    const store = createFakeStatusStore(makeStatusView('online'))
+    const checkCalls = []
+    const editCalls = []
+    const ws = {
+      workspaceId: 'zr~a1b2c3d4~ws-r404',
+      title: 'Studio · R404 App',
+      path: '/Users/dev/missing',
+      defaultEnvironmentId: 'zr~a1b2c3d4~env-r404',
+    }
+    const env = {
+      environmentId: 'zr~a1b2c3d4~env-r404',
+      resources: [
+        { kind: 'dir', path: '/Users/dev/missing' },
+        { kind: 'dir', path: '/Users/dev/ok' },
+      ],
+    }
+    const api = {
+      fsList: async () => ({ path: '/Users/dev', home: '/Users/dev', crumbs: [], entries: [], truncated: false }),
+      fsMkdir: async () => '/Users/dev/new',
+      workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+      workspaceCheckResources: async (_s, _w, resources, signal) => {
+        const deferred = createDeferred()
+        checkCalls.push({ resources, signal, deferred })
+        return deferred.promise
+      },
+      workspaceEdit: async (_s, input) => {
+        editCalls.push(input)
+        return editImpl(input, editCalls.length)
+      },
+      workspaceDelete: async () => ({ ok: true, deleted: true }),
+    }
+    const render = () => RemoteWorkspaceModals({
+      useWorkspaces: (sel) => sel({ items: [ws] }),
+      useEnvironments: (sel) => sel([env]),
+      openSession: () => {},
+      statusStore: store,
+      api,
+      t: tFn,
+      initialRequest: { mode: 'edit', workspaceId: ws.workspaceId, serverId: 'a1b2c3d4' },
+    })
+    return { harness, tFn, store, checkCalls, editCalls, render }
+  }
+
+  // Flow 1: offline -> online reconnect restarts unsettled initial check
+  {
+    const { harness, tFn, store, checkCalls, editCalls, render } = createHarnessEnv(
+      async (input) => ({ ok: true, renamed: Boolean(input.title), foldersUpdated: Boolean(input.resources) }),
+    )
+    let tree = harness.settle('r404-reconnect', render)
+    assert.equal(checkCalls.length, 1)
+    assert.equal(checkCalls[0].signal.aborted, false)
+
+    store.setSnapshot(makeStatusView('offline'))
+    tree = harness.settle('r404-reconnect', render)
+    assert.equal(checkCalls[0].signal.aborted, true, 'offline drop must abort initial check')
+
+    store.setSnapshot(makeStatusView('online'))
+    tree = harness.settle('r404-reconnect', render)
+    assert.equal(checkCalls.length, 2, 'reconnect must restart unsettled initial check')
+    assert.equal(checkCalls[1].signal.aborted, false)
+    assert.deepEqual(
+      checkCalls[1].resources,
+      [{ kind: 'dir', path: '/Users/dev/missing' }, { kind: 'dir', path: '/Users/dev/ok' }],
+    )
+
+    const rows = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+    const makePrimaryBtn = findNodes(rows[1], (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0]
+    assert.equal(makePrimaryBtn.props.disabled, true, 'makePrimary must stay disabled while restarted check is pending')
+    makePrimaryBtn.props.onClick()
+    tree = harness.settle('r404-reconnect', render)
+    assert.deepEqual(
+      findNodes(tree, (n) => n.props?.className === 'zr-ws-folderPath').map((n) => n.props.title),
+      ['/Users/dev/missing', '/Users/dev/ok'],
+    )
+
+    const currentRows = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+    findNodes(currentRows[1], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+    tree = harness.settle('r404-reconnect', render)
+    assert.equal(
+      findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+      true,
+      'removing /ok while restarted initial check is pending must keep Save disabled',
+    )
+    findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+    assert.equal(editCalls.length, 0, 'blocked submit must not call workspaceEdit')
+    assert.equal(checkCalls[1].signal.aborted, false)
+
+    checkCalls[1].deferred.resolve({ ok: true, unavailable: ['/Users/dev/missing'] })
+    await flushAsync()
+    tree = harness.settle('r404-reconnect', render)
+    assert.equal(
+      findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+      true,
+      'Save must stay disabled once restarted check marks /missing unavailable',
+    )
+    assert.match(textOf(tree), new RegExp(tFn('wsManage.primaryUnavailableNotice').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+
+    findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0].props.onChange({
+      target: { value: 'R404 Renamed' },
+    })
+    tree = harness.settle('r404-reconnect', render)
+    assert.equal(
+      findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+      true,
+      'rename combined with unavailable primary folder change must stay disabled',
+    )
+    harness.unmount('r404-reconnect')
+  }
+
+  // Flow 1b: after reconnect check resolves /missing unavailable on untouched folders, rename-only stays allowed
+  {
+    const { harness, store, checkCalls, render } = createHarnessEnv(
+      async (input) => ({ ok: true, renamed: Boolean(input.title), foldersUpdated: Boolean(input.resources) }),
+    )
+    let tree = harness.settle('r404-reconnect-rename', render)
+    store.setSnapshot(makeStatusView('offline'))
+    harness.settle('r404-reconnect-rename', render)
+    store.setSnapshot(makeStatusView('online'))
+    harness.settle('r404-reconnect-rename', render)
+    assert.equal(checkCalls.length, 2)
+    checkCalls[1].deferred.resolve({ ok: true, unavailable: ['/Users/dev/missing'] })
+    await flushAsync()
+    tree = harness.settle('r404-reconnect-rename', render)
+    findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0].props.onChange({
+      target: { value: 'R404 Rename Only' },
+    })
+    tree = harness.settle('r404-reconnect-rename', render)
+    assert.equal(
+      findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+      false,
+      'rename-only must remain allowed after restarted check marks /missing unavailable',
+    )
+    harness.unmount('r404-reconnect-rename')
+  }
+
+  // Flow 2a: rename-only submit returns ok:false while initial check is pending
+  {
+    const { harness, tFn, checkCalls, editCalls, render } = createHarnessEnv(async () => ({
+      ok: false,
+      renamed: false,
+      foldersUpdated: false,
+      error: { code: 'internal', message: 'Rename failed' },
+    }))
+    let tree = harness.settle('r404-fail-result', render)
+    assert.equal(checkCalls.length, 1)
+
+    const nameInput = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0]
+    nameInput.props.onChange({ target: { value: 'Attempted Rename' } })
+    tree = harness.settle('r404-fail-result', render)
+    assert.equal(findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, false)
+
+    findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+    assert.equal(checkCalls[0].signal.aborted, true, 'rename-only submit must abort initial check')
+    await flushAsync()
+    tree = harness.settle('r404-fail-result', render)
+
+    assert.equal(editCalls.length, 1)
+    assert.equal(checkCalls.length, 2, 'failed rename-only submit must restart unsettled initial check')
+    assert.equal(checkCalls[1].signal.aborted, false)
+    assert.deepEqual(
+      checkCalls[1].resources,
+      [{ kind: 'dir', path: '/Users/dev/missing' }, { kind: 'dir', path: '/Users/dev/ok' }],
+    )
+    assert.match(textOf(tree), /Rename failed/)
+
+    const rows = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+    const makePrimaryBtn = findNodes(rows[1], (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0]
+    assert.equal(makePrimaryBtn.props.disabled, true, 'makePrimary must stay disabled after restarted check starts')
+    findNodes(rows[1], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+    tree = harness.settle('r404-fail-result', render)
+    assert.equal(
+      findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+      true,
+      'removing /ok after failed rename-only submit must keep Save disabled while check is pending',
+    )
+    findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+    assert.equal(editCalls.length, 1, 'blocked submit must not call workspaceEdit again')
+    assert.equal(checkCalls[1].signal.aborted, false)
+
+    checkCalls[1].deferred.resolve({ ok: true, unavailable: ['/Users/dev/missing'] })
+    await flushAsync()
+    tree = harness.settle('r404-fail-result', render)
+    assert.equal(findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true)
+    assert.match(textOf(tree), new RegExp(tFn('wsManage.primaryUnavailableNotice').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    harness.unmount('r404-fail-result')
+  }
+
+  // Flow 2b: rename-only submit rejects while initial check is pending
+  {
+    const { harness, checkCalls, editCalls, render } = createHarnessEnv(async () => {
+      throw new Error('Network down')
+    })
+    let tree = harness.settle('r404-reject', render)
+    assert.equal(checkCalls.length, 1)
+
+    findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0].props.onChange({
+      target: { value: 'Attempted Rename 2' },
+    })
+    tree = harness.settle('r404-reject', render)
+    findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+    assert.equal(checkCalls[0].signal.aborted, true)
+    await flushAsync()
+    tree = harness.settle('r404-reject', render)
+
+    assert.equal(editCalls.length, 1)
+    assert.equal(checkCalls.length, 2, 'rejected rename-only submit must restart unsettled initial check')
+    assert.equal(checkCalls[1].signal.aborted, false)
+    assert.match(textOf(tree), /Network down/)
+
+    const rows = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+    assert.equal(
+      findNodes(rows[1], (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0].props.disabled,
+      true,
+    )
+    findNodes(rows[1], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+    tree = harness.settle('r404-reject', render)
+    assert.equal(findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true)
+    findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+    await flushAsync()
+    assert.equal(editCalls.length, 1, 'blocked submit must not call workspaceEdit again')
+    harness.unmount('r404-reject')
+  }
+
+  // Flow 3: removing baseline primary before offline->online reconnect still settles when restarted check covers current draft
+  {
+    const { harness, store, checkCalls, render } = createHarnessEnv(
+      async (input) => ({ ok: true, renamed: Boolean(input.title), foldersUpdated: Boolean(input.resources) }),
+    )
+    let tree = harness.settle('r404-remove-primary-reconnect', render)
+    assert.equal(checkCalls.length, 1)
+
+    const rows = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+    findNodes(rows[0], (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.onClick()
+    tree = harness.settle('r404-remove-primary-reconnect', render)
+    assert.equal(findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true)
+
+    store.setSnapshot(makeStatusView('offline'))
+    harness.settle('r404-remove-primary-reconnect', render)
+    assert.equal(checkCalls[0].signal.aborted, true)
+
+    store.setSnapshot(makeStatusView('online'))
+    tree = harness.settle('r404-remove-primary-reconnect', render)
+    assert.equal(checkCalls.length, 2)
+    assert.deepEqual(checkCalls[1].resources, [{ kind: 'dir', path: '/Users/dev/ok' }])
+    assert.equal(findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true)
+
+    checkCalls[1].deferred.resolve({ ok: true, unavailable: [] })
+    await flushAsync()
+    tree = harness.settle('r404-remove-primary-reconnect', render)
+    assert.equal(
+      findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled,
+      false,
+      'Save must unlock once restarted check confirms surviving primary /ok is available',
+    )
+    harness.unmount('r404-remove-primary-reconnect')
+  }
 })

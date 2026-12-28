@@ -95,7 +95,8 @@
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
 | `src/client/effects/remote-workspace-sidebar.ts` | 桌面侧栏远程工作区增强：状态徽标/标题槽、隐藏与折叠策略，仅在存在远程工作区行时注入样式 |
-| `src/client/effects/remote-workspace-guard.ts` | 远程工作区管理入口守卫（桌面门前挂载，`host` 角色静默且不订阅状态轮询）：`reveal` 类本地文件管理器操作始终拦截提示；`viaGateway` 下额外校验 `snap?.view?.workspaceManage === true`，所属主机在线且具备 `workspace/manage` 时接管 `edit`/`rename`/`delete` 打开远程弹窗，否则平滑退化至只读提示 |
+| `src/client/effects/remote-workspace-guard.ts` | 远程工作区/目录/文件上下文菜单与编辑入口守卫（桌面门前挂载，`host` 角色静默且不订阅状态轮询）：通过 `contextMenus.active` 与插件/图标契约按目标类型裁决，跨机 OS 动作（Finder/用本机应用打开）同步打 `data-zr-remote-hide-item="1"` 隐藏，远端目录复制路径保留并轻提示，接管 `uiWorkspace.editProject`（环境卡齿轮）与工作区编辑/删除进入远程弹窗，`archiveAllSessions` 与无管理权限时弹窗提示；旧版无 `contextMenus` 宿主回退文案守卫 |
+| `src/client/effects/remote-check-resources.ts` | 桌面子客户端 `workspace/checkResources` 归属消歧守卫（桌面门前挂载，`host` 角色与 `viaGateway` 静默）：包装 `workspaces.model.remote.checkResources`，本机原生 `EditProjectDialog` 打开或本机会话时直通本机；远程会话下非同名远端路径转发至对应服务端 `check-resources`，双端同名（Evil Twin）或无管理权限时中和防污染全局 `unavailableDirectories` |
 | `src/client/workspace-manage/CompactRemoteDirectoryBrowser.tsx` | DSH `0.3.x` 回退远端目录浏览器弹窗（实现 `DirectoryBrowserDialogProps`：面包屑、路径直输、隐藏文件切换、受控新建子目录、序列号防竞态、语义列表 `ul[role="list"]` / `aria-pressed` / roving `tabIndex`、`ArrowUp`/`ArrowDown`/`Home`/`End`/`ArrowRight` 键盘导航、IME 安全的 `Escape` 处理、焦点陷阱与焦点恢复） |
 | `src/client/workspace-manage/RemoteWorkspaceHeaderAction.tsx` | 侧栏工作区头部 `sidebar.workspaces.header.action` 远端新建分体下拉按钮（`data-split="chevron"`、`aria-controls="zr-remote-ws-add-menu"`；`host` 角色不订阅状态轮询并返回空） |
 | `src/client/workspace-manage/RemoteWorkspaceModals.tsx` | `shell.overlay` 统一工作区管理弹窗与 `#zr-remote-ws-add-menu` 头部新建菜单（同时支持远程与本机 PWA `target: 'local'`、新建/编辑/删除与编辑→删除跳转、复用 `renderFactorySlot('directory.browser.dialog')` 与 `CompactRemoteDirectoryBrowser` 回退、两阶段编辑重试、删除活跃会话拒绝与 `awaiting-follow-remove`、能力热撤锁控） |
@@ -117,9 +118,10 @@
 | `src/client-data/qr.ts` | 纯函数二维码编码器（字节模式 v1–v8、ECC L、固定掩码，返回模块矩阵或 null） |
 | `src/client-data/remote-drop.ts` | 远程会话拖拽决策纯函数（识别虚拟会话并重包 File，去掉本机快路径路径避免远端坏附件） |
 | `src/client-data/remote-path.ts` | 零 Node 依赖跨平台路径纯函数（host 与 client 共用）：`isFullyQualifiedPath`（POSIX 与 Win32 盘符/UNC，拒设备命名空间与相对路径）、`validateDirectorySegment`（控制符/UTF-8 255B/Win32 保留名与尾点空格）、`isPathContained`（严格段边界与大小写折叠）、`abbreviateRemotePath` 与 `buildPathCrumbs` |
+| `src/client-data/remote-path-guard.ts` | 零 Node/DOM 依赖的远端路径归属与 Evil-Twin 同名路径判定纯函数（host 与 client 共用）：`collectWorkspaceDirectoryPaths`、`isPathInAnyRoot`、`isDisjointRemotePath` 与 `partitionRemoteCheckResources` |
 | `src/client-data/remote-status.ts` | 子客户端连接状态轮询存储与解析（多服务端映射、按会话解析各自服务端状态，内置页面可见性停表/回前台补拉与 `remoteStatusViewEquals` 结构相等去重，避免无变化快照触发无效重渲染） |
 | `src/client-data/remote-workspace-sidebar.ts` | 远程工作区侧栏/手机列表共享的标题解析、状态描述与折叠存储纯函数 |
-| `src/client-data/remote-workspace-guard.ts` | 远程工作区上下文菜单操作分类（含 `edit`/`rename`/`delete`/`reveal`）与中英双语提示文案纯函数 |
+| `src/client-data/remote-workspace-guard.ts` | 远程上下文菜单结构化分类器（`classifyStructuredMenuItem`）、传统文案回退分类（含 `edit`/`rename`/`delete`/`reveal`/`archive-all`）、远端复制路径轻提示与中英双语提示文案纯函数 |
 | `src/client-data/workspace-manage.ts` | 远程与本机工作区管理纯客户端数据层、事件总线、能力/主机发现、两阶段编辑状态机（`I-EDIT-1`..`I-EDIT-3`）、强类型远程 HTTP 客户端与本机 Typert 目录/工作区封装（`createLocalTypertDirectoryApi` / `createLocalWorkspaceApi`） |
 | `src/client-data/remote-workspace-visibility.ts` | 侧栏隐藏远程工作区行判定与 DOM 标记属性（`data-zr-hidden-ws`） |
 | `src/client-data/settings-form.ts` | 设置页表单与状态投影纯逻辑（配置来源、设备、宿主 PWA 引导视图） |
