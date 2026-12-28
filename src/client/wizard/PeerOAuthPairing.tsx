@@ -11,6 +11,7 @@ import {
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
 import { WIZARD_RELAY_PROBE_ROUTE } from '../../client-data/wizard.ts'
+import { copyTextToClipboard } from '../clipboard.ts'
 import type { NS } from '../locales.ts'
 import { useAnnouncer } from '../LiveRegion.tsx'
 import { PeerSuccess, RelayProbeChips, type HostedSuccessTicket } from './PeerSuccess.tsx'
@@ -261,6 +262,7 @@ export function PeerOAuthPairing({
   const [authorizationUrl, setAuthorizationUrl] = useState('')
   const [userCode, setUserCode] = useState('')
   const [copiedCode, setCopiedCode] = useState(false)
+  const [copyCodeFailed, setCopyCodeFailed] = useState(false)
   const { announce, announcer } = useAnnouncer()
   const [account, setAccount] = useState('')
   const [networks, setNetworks] = useState<Network[]>([])
@@ -290,6 +292,23 @@ export function PeerOAuthPairing({
   initialPreferredRelayIdRef.current = initialPreferredRelayId
   const flow = useRef<AbortController | null>(null)
   const probeCache = useRef<{ key: string; retest: number; probes: RelayProbe[] } | null>(null)
+  const copyCodeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copyAttemptRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  const clearCopyCodeTimer = useCallback(() => {
+    if (copyCodeTimerRef.current !== null) {
+      clearTimeout(copyCodeTimerRef.current)
+      copyCodeTimerRef.current = null
+    }
+  }, [])
+
+  const resetCopyCodeState = useCallback(() => {
+    copyAttemptRef.current += 1
+    clearCopyCodeTimer()
+    setCopiedCode(false)
+    setCopyCodeFailed(false)
+  }, [clearCopyCodeTimer])
 
   const officialHost = hostFromOrigin(OFFICIAL_GATEWAY)
 
@@ -316,9 +335,19 @@ export function PeerOAuthPairing({
   }
 
   useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      copyAttemptRef.current += 1
+      clearCopyCodeTimer()
+    }
+  }, [clearCopyCodeTimer])
+
+  useEffect(() => {
     if (!active || !selectedRole) return
     return () => {
       flow.current?.abort()
+      resetCopyCodeState()
       // Only cancel/revoke on unmount if an interactive authorization handshake
       // was still in progress; once ready/authorized, preserve the OAuth session
       // so reopening "Change network / rejoin" jumps straight to Step 2.
@@ -408,7 +437,8 @@ export function PeerOAuthPairing({
 
   useEffect(() => {
     if (stage === 'select' || stage === 'online') handshakeNeedsCleanupRef.current = false
-  }, [stage])
+    if (stage !== 'authorize') resetCopyCodeState()
+  }, [stage, resetCopyCodeState])
 
   useEffect(() => {
     if (!active || !selectedRole || stage !== 'select' || selected === '') {
@@ -600,13 +630,13 @@ export function PeerOAuthPairing({
         handshakeNeedsCleanupRef.current = true
         setAuthorizationUrl('')
         setUserCode('')
-        setCopiedCode(false)
+        resetCopyCodeState()
         const result = await pairing<{ authorizationUrl: string; userCode?: string }>('start', { mode }, abort.signal)
         if (abort.signal.aborted) return
         if (browser !== null && !browser.closed) browser.location.replace(result.authorizationUrl)
         setAuthorizationUrl(result.authorizationUrl)
         setUserCode(result.userCode ?? '')
-        setCopiedCode(false)
+        resetCopyCodeState()
         setStage('authorize')
         detachClose()
       } catch (err) {
@@ -632,13 +662,13 @@ export function PeerOAuthPairing({
     handshakeNeedsCleanupRef.current = false
     setAuthorizationUrl('')
     setUserCode('')
-    setCopiedCode(false)
+    resetCopyCodeState()
     started.current = false
     setCreating(false)
     setRenaming('')
     setPreferredRelayId(null)
     setStage('input')
-  }), [run, stage])
+  }), [resetCopyCodeState, run, stage])
 
   const joinSelected = useCallback(() => {
     if (stage !== 'select' || selected === '') return
@@ -691,6 +721,28 @@ export function PeerOAuthPairing({
       setSelected(network.id)
       setName('')
       setCreating(false)
+    })
+  }
+
+  const handleCopyCode = () => {
+    const attempt = ++copyAttemptRef.current
+    clearCopyCodeTimer()
+    void copyTextToClipboard(userCode).then((ok) => {
+      if (!mountedRef.current || copyAttemptRef.current !== attempt) return
+      if (ok) {
+        setCopyCodeFailed(false)
+        setCopiedCode(true)
+        announce(t('wizard.peer.pairing.copiedCode'))
+        clearCopyCodeTimer()
+        copyCodeTimerRef.current = setTimeout(() => {
+          copyCodeTimerRef.current = null
+          if (!mountedRef.current) return
+          setCopiedCode(false)
+        }, 1500)
+      } else {
+        setCopiedCode(false)
+        setCopyCodeFailed(true)
+      }
     })
   }
 
@@ -778,22 +830,23 @@ export function PeerOAuthPairing({
             ? (t('wizard.peer.pairing.deviceInstructions'))
             : (t('wizard.peer.pairing.browserInstructions'))}</p>
           {userCode !== '' && (
-            <div className="zr-wizard-codeBlock">
-              <code className="zr-wizard-code">{userCode}</code>
-              <button
-                type="button"
-                className="zr-wizard-linkBtn"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(userCode).then(() => {
-                    setCopiedCode(true)
-                    announce(t('wizard.peer.pairing.copiedCode'))
-                    setTimeout(() => setCopiedCode(false), 1500)
-                  }).catch(() => {})
-                }}
-              >
-                {copiedCode ? t('wizard.peer.pairing.copiedCode') : t('wizard.peer.pairing.copyCode')}
-              </button>
-            </div>
+            <>
+              <div className="zr-wizard-codeBlock">
+                <code className="zr-wizard-code">{userCode}</code>
+                <button
+                  type="button"
+                  className="zr-wizard-linkBtn"
+                  onClick={handleCopyCode}
+                >
+                  {copiedCode ? t('wizard.peer.pairing.copiedCode') : t('wizard.peer.pairing.copyCode')}
+                </button>
+              </div>
+              {copyCodeFailed && (
+                <p className="zr-wizard-notice" data-tone="error" role="alert">
+                  {t('wizard.peer.pairing.copyCodeFailed')}
+                </p>
+              )}
+            </>
           )}
           <div className="zr-wizard-row">
             <a className="zr-wizard-btn zr-wizard-btnPrimary" href={authorizationUrl} target="_blank" rel="noopener noreferrer">
