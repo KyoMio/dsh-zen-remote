@@ -456,6 +456,26 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   assert.doesNotMatch(MISC_CSS.slice(desktopStart), /\.md-table-wide/)
 })
 
+test('phone hero worktree toggle stays horizontal and left-aligned inside wrapped heroOptions', () => {
+  const phoneStart = MISC_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = MISC_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  assert.ok(phoneStart > 0 && tabletStart > phoneStart)
+  const phoneMiscBlock = MISC_CSS.slice(phoneStart, tabletStart)
+  const outsidePhone = MISC_CSS.slice(0, phoneStart) + MISC_CSS.slice(tabletStart)
+
+  const worktree = ruleBody(phoneMiscBlock, '[data-phase="hero"] [data-forge-worktree]', 'MISC_CSS phone hero worktree')
+  assert.match(worktree, /flex-direction:\s*row\s*!important;/)
+  assert.match(worktree, /flex-wrap:\s*wrap\s*!important;/)
+  assert.match(worktree, /align-items:\s*center\s*!important;/)
+  assert.match(worktree, /justify-content:\s*flex-start\s*!important;/)
+
+  const branchBtn = /\[data-phase="hero"\] \[data-forge-worktree\] \[data-forge-current-branch\],\s*\[data-phase="hero"\] \[data-forge-worktree\] \[data-forge-base-branch\]\s*\{([^}]*)\}/.exec(phoneMiscBlock)
+  assert.ok(branchBtn, 'MISC_CSS phone hero worktree branch button max-width rule is missing')
+  assert.match(branchBtn[1], /box-sizing:\s*border-box\s*!important;/)
+  assert.match(branchBtn[1], /max-width:\s*min\(200px,\s*100%\)\s*!important;/)
+  assert.doesNotMatch(outsidePhone, /data-forge-worktree|data-forge-current-branch|data-forge-base-branch/)
+})
+
 test('settings wrap the label without stretching switches, action buttons or device grids', () => {
   // RC.1 puts the 36px switch directly in the last slot. Its thumb only travels 16px.
   assert.doesNotMatch(COMPAT_CSS, /\[class\$="_row"\]\s*>\s*:last-child[^{]*\{[^}]*\swidth:\s*100%/)
