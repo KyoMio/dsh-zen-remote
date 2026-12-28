@@ -332,24 +332,39 @@ test('runTestFiles kills surviving grandchildren when a file times out', async (
   writeFixture(dir, 'grandchild.cjs', `
 process.on('SIGTERM', () => {})
 setInterval(() => {}, 1000)
+if (typeof process.send === 'function') process.send('ready')
 `)
   writeFixture(dir, 'tree.test.cjs', `
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 const { test } = require('node:test')
-const grandchild = spawn(process.execPath, [path.join(__dirname, 'grandchild.cjs')], { stdio: 'ignore' })
-fs.writeFileSync(path.join(__dirname, 'grandchild.pid'), String(grandchild.pid))
-test('leaves grandchild running', () => {})
+const grandchild = spawn(process.execPath, [path.join(__dirname, 'grandchild.cjs')], {
+  stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+})
+const ready = new Promise((resolve, reject) => {
+  grandchild.once('message', (msg) => {
+    if (msg === 'ready') resolve()
+  })
+  grandchild.once('error', reject)
+  grandchild.once('exit', (code, signal) => reject(new Error(\`grandchild exited early: \${code}/\${signal}\`)))
+})
+test('leaves grandchild running', async () => {
+  await ready
+  const pidFile = path.join(__dirname, 'grandchild.pid')
+  const tmpFile = \`\${pidFile}.tmp\`
+  fs.writeFileSync(tmpFile, String(grandchild.pid))
+  fs.renameSync(tmpFile, pidFile)
+})
 `)
 
   const summary = await runTestFiles({
     files: ['tree.test.cjs'],
     concurrency: 1,
-    timeoutMs: 400,
+    timeoutMs: 3000,
     extraArgs: [],
     cwd: dir,
-    killGraceMs: 200,
+    killGraceMs: 500,
   })
 
   const pid = Number(readFileSync(join(dir, 'grandchild.pid'), 'utf8'))

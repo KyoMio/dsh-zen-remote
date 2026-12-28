@@ -3409,10 +3409,22 @@ test('peer join 官方设备码 OAuth：SSH 默认设备码 + 二维码 + 建网
     oauthState = 'pending'
     pairingActions.length = 0
     const ac = new AbortController()
-    setTimeout(() => ac.abort(), 40)
+    let startCompleted = false
+    const ipcC = {
+      ...ipc,
+      async request(method, path, body, timeoutMs, signal) {
+        const res = await ipc.request(method, path, body, timeoutMs, signal)
+        if (path === ROUTES.peerPairing && body?.action === 'start' && res.status >= 200 && res.status < 300) {
+          startCompleted = true
+        } else if (startCompleted && path === ROUTES.peerPairing && body?.action === 'status' && !ac.signal.aborted) {
+          ac.abort()
+        }
+        return res
+      },
+    }
     const ctxC = makeCtx(mods, {
       argv: ['peer', 'join', '--oauth-device'],
-      ipc,
+      ipc: ipcC,
       lang: 'zh',
       interactive: false,
       pollIntervalMs: 10,

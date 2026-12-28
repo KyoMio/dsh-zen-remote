@@ -2916,7 +2916,10 @@ test('networkRestored: the anti-storm gap refuses an immediate second hint', asy
     assert.equal(client.state, 'offline')
 
     assert.equal(client.networkRestored(), true, 'the first hint is honoured')
-    await waitFor(() => relay.state.handshakeCalls >= 2, 2000)
+    await waitForCondition(
+      () => relay.state.handshakeCalls >= 2 && client.state === 'offline',
+      { timeoutMs: 2000, label: 'second rejected handshake to settle offline' },
+    )
     assert.equal(client.state, 'offline')
     assert.equal(client.networkRestored(), false, 'a second hint inside the gap is refused')
   } finally {
