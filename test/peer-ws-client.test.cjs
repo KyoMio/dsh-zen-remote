@@ -179,6 +179,32 @@ test('upgrade wait expires and closes a silent HTTP connection', async t => {
   assert.equal(socket.destroyed, true);
 });
 
+test('handshake timeout carries a machine-readable timeout code', async t => {
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
+  const pending = once(server, 'upgrade');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = dial(cleanup, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
+  const errorCode = new Promise(resolve => client.once('error', error => resolve(error.code)));
+  const [, socket] = await pending;
+  socket.on('end', () => socket.end());
+  t.mock.timers.tick(1001);
+  assert.equal(await errorCode, 'WS_HANDSHAKE_TIMEOUT');
+});
+
+test('upgrade refusal preserves HTTP status for telemetry classification', async t => {
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
+  server.on('upgrade', (_req, socket) => {
+    socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    socket.end();
+  });
+  const client = dial(cleanup, server);
+  const error = await new Promise(resolve => client.once('error', resolve));
+  assert.equal(error.code, 'WS_UPGRADE_REFUSED');
+  assert.equal(error.httpStatus, 401);
+});
+
 test('keepalive options reject invalid bounds before dialing and accept zero to disable', async t => {
   for (const pingIntervalMs of [-1, NaN, Infinity, 0.5, 2_147_483_648]) {
     assert.throws(() => new WsClient('ws://localhost:1', {}, { pingIntervalMs }), /invalid pingIntervalMs/);
@@ -728,4 +754,45 @@ test('WsClient stops parsing trailing frames in the same TCP chunk after close f
     await closed;
     assert.deepEqual(msgs, ['first']);
   }
+});
+
+
+test('peer engine classifies ws handshake failures instead of reporting generic ws_handshake_failed', async t => {
+  const home = mkdtempSync(path.join(tmpdir(), 'zr-ws-classify-'));
+  const stateFile = path.join(home, 'state.json');
+  const server = http.createServer();
+  server.on('upgrade', (_req, socket) => {
+    socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    socket.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `127.0.0.1:${server.address().port}`;
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://${origin}`,
+    gatewayHttpOrigin: `http://${origin}`,
+    networkId: '0123456789abcdef',
+    joinedAt: 1,
+  });
+  const events = [];
+  const engine = createPeerEngine({
+    stateFile,
+    identity: ensurePeerIdentity(stateFile),
+    relayPool: { maxServers: () => 8 },
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'test',
+    udpProbe: null,
+    onTelemetryError: ev => events.push(ev.errorCode),
+  });
+  t.after(async () => {
+    engine.stop();
+    await new Promise(resolve => server.close(resolve));
+    assert.equal(path.dirname(home), path.resolve(tmpdir()));
+    assert.ok(path.basename(home).startsWith('zr-ws-classify-'));
+    rmSync(home, { recursive: true, force: true });
+  });
+  engine.resumeFromState();
+  await authEventually(() => events.includes('ws_handshake_auth_failed'));
+  assert.ok(events.includes('ws_handshake_auth_failed'));
+  assert.ok(!events.includes('ws_handshake_failed'), `generic code must not be emitted: ${JSON.stringify(events)}`);
 });
