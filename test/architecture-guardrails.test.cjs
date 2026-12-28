@@ -5701,7 +5701,12 @@ function scanCompatSunsetGuardrail({
       offenders.push('package.json#files must include "compat-window.json"')
     }
     const manifestDsh = compatWindow?.dsh
-    const manifestBs = compatWindow?.adapters?.['dsh-better-sidebar']
+    const manifestAdapters = compatWindow?.adapters && typeof compatWindow.adapters === 'object' && !Array.isArray(compatWindow.adapters)
+      ? compatWindow.adapters
+      : {}
+    const defaultAdapters = defaultPolicy.adapters && typeof defaultPolicy.adapters === 'object'
+      ? defaultPolicy.adapters
+      : {}
     const fields = ['minSupported', 'sunsetBefore', 'nextMinSupported', 'nextMinTrigger']
     for (const field of fields) {
       if (manifestDsh?.[field] !== defaultPolicy.dsh?.[field]) {
@@ -5709,14 +5714,27 @@ function scanCompatSunsetGuardrail({
           `compat-window.json#dsh.${field} (${JSON.stringify(manifestDsh?.[field])}) diverges from DEFAULT_COMPAT_POLICY.dsh.${field} (${JSON.stringify(defaultPolicy.dsh?.[field])}); run node scripts/sync-doc-version.mjs`,
         )
       }
-      if (manifestBs?.[field] !== defaultPolicy.betterSidebar?.[field]) {
-        offenders.push(
-          `compat-window.json#adapters["dsh-better-sidebar"].${field} (${JSON.stringify(manifestBs?.[field])}) diverges from DEFAULT_COMPAT_POLICY.betterSidebar.${field} (${JSON.stringify(defaultPolicy.betterSidebar?.[field])}); run node scripts/sync-doc-version.mjs`,
-        )
-      }
     }
-    if (defaultPolicy.betterSidebar?.plugin !== 'dsh-better-sidebar') {
-      offenders.push(`DEFAULT_COMPAT_POLICY.betterSidebar.plugin must be "dsh-better-sidebar"`)
+    const allAdapterPlugins = new Set([...Object.keys(manifestAdapters), ...Object.keys(defaultAdapters)])
+    for (const plugin of allAdapterPlugins) {
+      const manifestAdapter = manifestAdapters[plugin]
+      const defaultAdapter = defaultAdapters[plugin]
+      if (!manifestAdapter || !defaultAdapter) {
+        offenders.push(
+          `compat-window.json#adapters[${JSON.stringify(plugin)}] diverges from DEFAULT_COMPAT_POLICY.adapters; run node scripts/sync-doc-version.mjs`,
+        )
+        continue
+      }
+      if (defaultAdapter.plugin !== plugin) {
+        offenders.push(`DEFAULT_COMPAT_POLICY.adapters[${JSON.stringify(plugin)}].plugin must be ${JSON.stringify(plugin)}`)
+      }
+      for (const field of fields) {
+        if (manifestAdapter[field] !== defaultAdapter[field]) {
+          offenders.push(
+            `compat-window.json#adapters[${JSON.stringify(plugin)}].${field} (${JSON.stringify(manifestAdapter[field])}) diverges from DEFAULT_COMPAT_POLICY.adapters[${JSON.stringify(plugin)}].${field} (${JSON.stringify(defaultAdapter[field])}); run node scripts/sync-doc-version.mjs`,
+          )
+        }
+      }
     }
   }
 
@@ -5779,7 +5797,6 @@ test('㉒ compat-window.json, DEFAULT_COMPAT_POLICY, engines/peerDependencies fl
   const {
     DEFAULT_COMPAT_POLICY,
     DSH_COMPAT_POLICY,
-    BETTER_SIDEBAR_COMPAT_POLICY,
     compareSemver,
     parseSemver,
   } = await import(pathToFileURL(path.join(root, 'lib', 'compat-policy.js')).href)
@@ -5790,11 +5807,10 @@ test('㉒ compat-window.json, DEFAULT_COMPAT_POLICY, engines/peerDependencies fl
   assert.ok(Array.isArray(pkg.files) && pkg.files.includes('compat-window.json'), 'package.json#files must publish compat-window.json')
   assert.deepEqual(compatWindow.dsh, DEFAULT_COMPAT_POLICY.dsh)
   assert.deepEqual(compatWindow.dsh, DSH_COMPAT_POLICY)
-  assert.deepEqual(
-    { plugin: 'dsh-better-sidebar', ...compatWindow.adapters['dsh-better-sidebar'] },
-    DEFAULT_COMPAT_POLICY.betterSidebar,
+  const expectedAdapters = Object.fromEntries(
+    Object.entries(compatWindow.adapters).map(([plugin, entry]) => [plugin, { plugin, ...entry }]),
   )
-  assert.deepEqual(DEFAULT_COMPAT_POLICY.betterSidebar, BETTER_SIDEBAR_COMPAT_POLICY)
+  assert.deepEqual(expectedAdapters, DEFAULT_COMPAT_POLICY.adapters)
 
   const expiredOffenders = scanCompatSunsetGuardrail({
     pkg,

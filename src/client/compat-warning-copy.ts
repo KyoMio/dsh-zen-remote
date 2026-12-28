@@ -1,5 +1,5 @@
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
-import { BETTER_SIDEBAR_COMPAT_POLICY, DSH_COMPAT_POLICY } from '../compat-policy.ts'
+import { DEFAULT_COMPAT_POLICY, DSH_COMPAT_POLICY, getAdapterCompatPolicy } from '../compat-policy.ts'
 import type { CompatWarningItem } from '../client-data/compat-warnings.ts'
 import type { MobileNavKey } from './locales.ts'
 
@@ -17,7 +17,8 @@ export function formatCompatWarningCopy(
     : item.serverId && item.serverId !== ''
       ? item.serverId
       : t('compat.remoteFallback')
-  const plugin = item.plugin ?? BETTER_SIDEBAR_COMPAT_POLICY.plugin
+  const plugin = item.plugin && item.plugin !== '' ? item.plugin : t('compat.pluginFallback')
+  const fallbackAdapterPolicy = getAdapterCompatPolicy(DEFAULT_COMPAT_POLICY, item.plugin)
   const local = item.localVersion ?? '?'
   const remote = item.serverVersion ?? '?'
 
@@ -58,7 +59,7 @@ export function formatCompatWarningCopy(
           title: t('compat.item.pluginUnsupportedTitle', { plugin, version: local }),
           detail: t('compat.item.pluginUnsupportedDetail', {
             plugin,
-            min: item.nextMinSupported ?? BETTER_SIDEBAR_COMPAT_POLICY.minSupported,
+            min: item.nextMinSupported ?? fallbackAdapterPolicy?.minSupported ?? '?',
           }),
         }
       }
@@ -66,8 +67,8 @@ export function formatCompatWarningCopy(
         title: t('compat.item.pluginDeprecatedTitle', { plugin, version: local }),
         detail: t('compat.item.pluginDeprecatedDetail', {
           plugin,
-          nextMin: item.nextMinSupported ?? BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
-          trigger: item.nextMinTrigger ?? BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+          nextMin: item.nextMinSupported ?? fallbackAdapterPolicy?.nextMinSupported ?? '?',
+          trigger: item.nextMinTrigger ?? fallbackAdapterPolicy?.nextMinTrigger ?? '?',
         }),
       }
     case 'remote_plugin_deprecated':
@@ -76,7 +77,7 @@ export function formatCompatWarningCopy(
           title: t('compat.item.remotePluginUnsupportedTitle', { server, plugin, version: remote }),
           detail: t('compat.item.remotePluginUnsupportedDetail', {
             plugin,
-            min: item.nextMinSupported ?? BETTER_SIDEBAR_COMPAT_POLICY.minSupported,
+            min: item.nextMinSupported ?? fallbackAdapterPolicy?.minSupported ?? '?',
           }),
         }
       }
@@ -84,8 +85,8 @@ export function formatCompatWarningCopy(
         title: t('compat.item.remotePluginDeprecatedTitle', { server, plugin, version: remote }),
         detail: t('compat.item.remotePluginDeprecatedDetail', {
           plugin,
-          nextMin: item.nextMinSupported ?? BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
-          trigger: item.nextMinTrigger ?? BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+          nextMin: item.nextMinSupported ?? fallbackAdapterPolicy?.nextMinSupported ?? '?',
+          trigger: item.nextMinTrigger ?? fallbackAdapterPolicy?.nextMinTrigger ?? '?',
         }),
       }
     case 'plugin_bridge_blocked': {

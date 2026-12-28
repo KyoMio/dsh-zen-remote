@@ -962,7 +962,9 @@ test('parseRemoteStatusBody parses compatPolicy, evaluates bridge support agains
 
   const customPolicy = {
     dsh: { minSupported: '0.3.0', sunsetBefore: '0.4.0', nextMinSupported: '0.4.0', nextMinTrigger: '0.6.0-rc' },
-    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+    adapters: {
+      'dsh-better-sidebar': { plugin: 'dsh-better-sidebar', minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+    },
   }
   let payload = {
     state: 'online',

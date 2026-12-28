@@ -274,6 +274,12 @@ test('sync-doc-version syncs compat-window.json to src/compat-window-defaults.ts
         nextMinTrigger: '0.6.0-rc',
       },
       adapters: {
+        'z-second-adapter': {
+          minSupported: '1.0.0',
+          sunsetBefore: '1.2.0',
+          nextMinSupported: '1.2.0',
+          nextMinTrigger: '0.6.0-rc',
+        },
         'dsh-better-sidebar': {
           minSupported: '0.25.0',
           sunsetBefore: '0.34.0',
@@ -299,8 +305,16 @@ test('sync-doc-version syncs compat-window.json to src/compat-window-defaults.ts
     assert.equal(syncRun.status, 0, syncRun.stderr || syncRun.stdout)
 
     const generated = readFileSync(join(dir, 'src', 'compat-window-defaults.ts'), 'utf8')
+    assert.match(generated, /Auto-generated from compat-window\.json/)
+    assert.match(generated, /adapters:\s*\{/)
+    assert.doesNotMatch(generated, /\bbetterSidebar\b/)
     assert.match(generated, /nextMinTrigger: '0\.6\.0-rc'/)
-    assert.match(generated, /plugin: 'dsh-better-sidebar'/)
+    assert.match(generated, /'dsh-better-sidebar':\s*\{\s*plugin: 'dsh-better-sidebar'/)
+    assert.match(generated, /'z-second-adapter':\s*\{\s*plugin: 'z-second-adapter'/)
+    assert.ok(
+      generated.indexOf("'dsh-better-sidebar':") < generated.indexOf("'z-second-adapter':"),
+      'adapters in src/compat-window-defaults.ts must be lexicographically sorted',
+    )
 
     const checkClean = spawnSync(process.execPath, [scriptPath, '--check'], {
       env: { ...process.env, ZR_SYNC_ROOT: dir },
@@ -314,6 +328,28 @@ test('sync-doc-version syncs compat-window.json to src/compat-window-defaults.ts
       encoding: 'utf8',
     })
     assert.notEqual(checkMalformed.status, 0, 'malformed compat-window.json must fail sync-doc-version')
+
+    writeFileSync(join(dir, 'compat-window.json'), JSON.stringify({
+      dsh: {
+        minSupported: '0.2.1-alpha.2',
+        sunsetBefore: '0.3.0',
+        nextMinSupported: '0.3.0',
+        nextMinTrigger: '0.6.0-rc',
+      },
+      adapters: {
+        ' ': {
+          minSupported: '1.0.0',
+          sunsetBefore: '1.2.0',
+          nextMinSupported: '1.2.0',
+          nextMinTrigger: '0.6.0-rc',
+        },
+      },
+    }))
+    const checkBadAdapterKey = spawnSync(process.execPath, [scriptPath, '--check'], {
+      env: { ...process.env, ZR_SYNC_ROOT: dir },
+      encoding: 'utf8',
+    })
+    assert.notEqual(checkBadAdapterKey.status, 0, 'blank adapter key must fail sync-doc-version')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

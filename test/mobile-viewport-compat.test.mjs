@@ -365,7 +365,9 @@ test('keyboard-avoid geometry, safetyPad, composerLift, CSS _root transform targ
     parseClientConfig({
       compatPolicy: {
         dsh: { minSupported: '0.3.0', sunsetBefore: 'bad', nextMinTrigger: '0.6.0-rc' },
-        betterSidebar: { minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+        adapters: {
+          'dsh-better-sidebar': { minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+        },
       },
     }).compatPolicy,
     {
@@ -375,12 +377,14 @@ test('keyboard-avoid geometry, safetyPad, composerLift, CSS _root transform targ
         nextMinSupported: '0.3.0',
         nextMinTrigger: '0.6.0-rc',
       },
-      betterSidebar: {
-        plugin: 'dsh-better-sidebar',
-        minSupported: '0.34.0',
-        sunsetBefore: '0.36.0',
-        nextMinSupported: '0.36.0',
-        nextMinTrigger: '0.6.0-rc',
+      adapters: {
+        'dsh-better-sidebar': {
+          plugin: 'dsh-better-sidebar',
+          minSupported: '0.34.0',
+          sunsetBefore: '0.36.0',
+          nextMinSupported: '0.36.0',
+          nextMinTrigger: '0.6.0-rc',
+        },
       },
     },
   )

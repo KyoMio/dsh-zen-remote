@@ -52,7 +52,8 @@ import {
 } from '../../client-data/settings-form.ts'
 import {
   DEFAULT_COMPAT_POLICY,
-  evaluateBetterSidebarSupport,
+  evaluateAdapterSupport,
+  getAdapterCompatPolicy,
   type AdapterCompatWindowPolicy,
 } from '../../compat-policy.ts'
 import { deriveCompatWarnings } from '../../client-data/compat-warnings.ts'
@@ -89,12 +90,12 @@ import type { ShareEntryView, SharesStore } from '../../client-data/shares.ts'
 function BridgeDiagnosticRow({
   row,
   withPrefix,
-  policy = DEFAULT_COMPAT_POLICY.betterSidebar,
+  policy,
   t,
 }: {
   row: PluginBridgeStatusView
   withPrefix: boolean
-  policy?: AdapterCompatWindowPolicy
+  policy?: AdapterCompatWindowPolicy | undefined
   t: PropsLocale<typeof NS>['t']
 }) {
   const isDriftedBridge = row.stateKey === 'settings.bridge.stateBridged' && row.compatibility !== undefined
@@ -119,48 +120,52 @@ function BridgeDiagnosticRow({
       : hintKey !== undefined
         ? t(hintKey)
         : undefined
-  const isTargetPlugin = row.plugin === policy.plugin
-  const localSupport = isTargetPlugin && row.localVersion !== ''
-    ? evaluateBetterSidebarSupport(row.localVersion, policy)
+  const hasPolicy = policy !== undefined && row.plugin === policy.plugin
+  const localSupport = hasPolicy && row.localVersion !== ''
+    ? evaluateAdapterSupport(row.localVersion, policy)
     : row.localSupport
-  const serverSupport = isTargetPlugin && row.serverVersion !== undefined && row.serverVersion !== ''
-    ? evaluateBetterSidebarSupport(row.serverVersion, policy)
+  const serverSupport = hasPolicy && row.serverVersion !== undefined && row.serverVersion !== ''
+    ? evaluateAdapterSupport(row.serverVersion, policy)
     : row.serverSupport
   const localUnsupported = localSupport === 'unsupported'
   const serverUnsupported = serverSupport === 'unsupported'
-  const unsupportedText = localUnsupported && serverUnsupported
-    ? t('settings.bridge.unsupportedBoth', { min: policy.minSupported })
-    : localUnsupported
-      ? t('settings.bridge.unsupportedLocal', {
-        version: row.localVersion !== '' ? row.localVersion : '?',
-        min: policy.minSupported,
-      })
-      : serverUnsupported
-        ? t('settings.bridge.unsupportedServer', {
-          version: row.serverVersion ?? '?',
+  const unsupportedText = policy === undefined
+    ? undefined
+    : localUnsupported && serverUnsupported
+      ? t('settings.bridge.unsupportedBoth', { min: policy.minSupported })
+      : localUnsupported
+        ? t('settings.bridge.unsupportedLocal', {
+          version: row.localVersion !== '' ? row.localVersion : '?',
           min: policy.minSupported,
         })
-        : undefined
+        : serverUnsupported
+          ? t('settings.bridge.unsupportedServer', {
+            version: row.serverVersion ?? '?',
+            min: policy.minSupported,
+          })
+          : undefined
   const localDeprecated = localSupport === 'deprecated'
   const serverDeprecated = serverSupport === 'deprecated'
-  const sunsetText = localDeprecated && serverDeprecated
-    ? t('settings.bridge.sunsetBoth', {
-      nextMin: policy.nextMinSupported,
-      trigger: policy.nextMinTrigger,
-    })
-    : localDeprecated
-      ? t('settings.bridge.sunsetLocal', {
-        version: row.localVersion !== '' ? row.localVersion : '?',
+  const sunsetText = policy === undefined
+    ? undefined
+    : localDeprecated && serverDeprecated
+      ? t('settings.bridge.sunsetBoth', {
         nextMin: policy.nextMinSupported,
         trigger: policy.nextMinTrigger,
       })
-      : serverDeprecated
-        ? t('settings.bridge.sunsetServer', {
-          version: row.serverVersion ?? '?',
+      : localDeprecated
+        ? t('settings.bridge.sunsetLocal', {
+          version: row.localVersion !== '' ? row.localVersion : '?',
           nextMin: policy.nextMinSupported,
           trigger: policy.nextMinTrigger,
         })
-        : undefined
+        : serverDeprecated
+          ? t('settings.bridge.sunsetServer', {
+            version: row.serverVersion ?? '?',
+            nextMin: policy.nextMinSupported,
+            trigger: policy.nextMinTrigger,
+          })
+          : undefined
   return (
     <div>
       <p className="zr-settings-hint" data-invalid={hintKey !== undefined ? 'true' : undefined}>
@@ -2819,7 +2824,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     <label>{t('settings.bridge.title')}</label>
                   </div>
                   {clientView.pluginBridge.map((row: PluginBridgeStatusView) => (
-                    <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix={false} policy={compatPolicy.betterSidebar} t={t} />
+                    <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix={false} policy={getAdapterCompatPolicy(compatPolicy, row.plugin)} t={t} />
                   ))}
                 </div>
               )}
@@ -2852,7 +2857,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         </p>
                       ))}
                       {server.pluginBridge.map((row: PluginBridgeStatusView) => (
-                        <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix policy={compatPolicy.betterSidebar} t={t} />
+                        <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix policy={getAdapterCompatPolicy(compatPolicy, row.plugin)} t={t} />
                       ))}
                     </div>
                   ))}

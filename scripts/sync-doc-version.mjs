@@ -161,8 +161,9 @@ function readCompatWindowSection(section, label) {
   return ok ? out : null
 }
 
-function renderCompatWindowDefaults(dsh, betterSidebar) {
-  return [
+function renderCompatWindowDefaults(dsh, adapters) {
+  const lines = [
+    '// Auto-generated from compat-window.json by scripts/sync-doc-version.mjs. Do not edit manually.',
     'export const COMPAT_WINDOW_DEFAULTS = {',
     '  dsh: {',
     `    minSupported: ${tsSingleQuote(dsh.minSupported)},`,
@@ -170,16 +171,26 @@ function renderCompatWindowDefaults(dsh, betterSidebar) {
     `    nextMinSupported: ${tsSingleQuote(dsh.nextMinSupported)},`,
     `    nextMinTrigger: ${tsSingleQuote(dsh.nextMinTrigger)},`,
     '  },',
-    '  betterSidebar: {',
-    `    plugin: ${tsSingleQuote('dsh-better-sidebar')},`,
-    `    minSupported: ${tsSingleQuote(betterSidebar.minSupported)},`,
-    `    sunsetBefore: ${tsSingleQuote(betterSidebar.sunsetBefore)},`,
-    `    nextMinSupported: ${tsSingleQuote(betterSidebar.nextMinSupported)},`,
-    `    nextMinTrigger: ${tsSingleQuote(betterSidebar.nextMinTrigger)},`,
-    '  },',
-    '} as const',
-    '',
-  ].join('\n')
+  ]
+  if (adapters.length === 0) {
+    lines.push('  adapters: {},')
+  } else {
+    lines.push('  adapters: {')
+    for (const [plugin, windowPolicy] of adapters) {
+      lines.push(
+        `    ${tsSingleQuote(plugin)}: {`,
+        `      plugin: ${tsSingleQuote(plugin)},`,
+        `      minSupported: ${tsSingleQuote(windowPolicy.minSupported)},`,
+        `      sunsetBefore: ${tsSingleQuote(windowPolicy.sunsetBefore)},`,
+        `      nextMinSupported: ${tsSingleQuote(windowPolicy.nextMinSupported)},`,
+        `      nextMinTrigger: ${tsSingleQuote(windowPolicy.nextMinTrigger)},`,
+        '    },',
+      )
+    }
+    lines.push('  },')
+  }
+  lines.push('} as const', '')
+  return lines.join('\n')
 }
 
 const compatWindowPath = join(root, 'compat-window.json')
@@ -194,12 +205,34 @@ if (existsSync(compatWindowPath)) {
   }
   if (compatManifest !== null) {
     const dshWindow = readCompatWindowSection(compatManifest?.dsh, 'dsh')
-    const bsWindow = readCompatWindowSection(
-      compatManifest?.adapters?.['dsh-better-sidebar'],
-      'adapters["dsh-better-sidebar"]',
-    )
-    if (dshWindow && bsWindow) {
-      const rendered = renderCompatWindowDefaults(dshWindow, bsWindow)
+    const rawAdapters = compatManifest?.adapters
+    let adapterEntries = null
+    if (!rawAdapters || typeof rawAdapters !== 'object' || Array.isArray(rawAdapters)) {
+      missing.push('compat-window.json: adapters must be an object')
+    } else {
+      const sortedPlugins = Object.keys(rawAdapters).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      const parsed = []
+      let adaptersOk = true
+      for (const plugin of sortedPlugins) {
+        const trimmedPlugin = plugin.trim()
+        if (trimmedPlugin === '' || trimmedPlugin !== plugin) {
+          missing.push(`compat-window.json: adapters key ${JSON.stringify(plugin)} must be a non-empty trimmed plugin id`)
+          adaptersOk = false
+          continue
+        }
+        const section = readCompatWindowSection(rawAdapters[plugin], `adapters[${JSON.stringify(plugin)}]`)
+        if (section === null) {
+          adaptersOk = false
+          continue
+        }
+        parsed.push([plugin, section])
+      }
+      if (adaptersOk) {
+        adapterEntries = parsed
+      }
+    }
+    if (dshWindow && adapterEntries !== null) {
+      const rendered = renderCompatWindowDefaults(dshWindow, adapterEntries)
       const defaultsPath = join(root, compatDefaultsRel)
       const before = existsSync(defaultsPath) ? readFileSync(defaultsPath, 'utf8') : ''
       if (before !== rendered) {

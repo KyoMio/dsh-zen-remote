@@ -406,7 +406,7 @@ test('T16: client routes register on the client role (the host mounts the prefix
       const cfgBody = JSON.parse(cfgRes.body)
       assert.equal(cfgBody.compatPolicy.dsh.minSupported, '0.3.0')
       assert.equal(cfgBody.compatPolicy.dsh.nextMinTrigger, '0.6.0-rc')
-      assert.equal(cfgBody.compatPolicy.betterSidebar.nextMinTrigger, '0.6.0-rc')
+      assert.equal(cfgBody.compatPolicy.adapters['dsh-better-sidebar'].nextMinTrigger, '0.6.0-rc')
     } finally {
       if (prevDshMin === undefined) delete process.env.ZR_COMPAT_DSH_MIN
       else process.env.ZR_COMPAT_DSH_MIN = prevDshMin

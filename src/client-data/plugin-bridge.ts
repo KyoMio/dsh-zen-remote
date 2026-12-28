@@ -11,9 +11,9 @@
  */
 
 import {
-  BETTER_SIDEBAR_COMPAT_POLICY,
+  DEFAULT_COMPAT_POLICY,
   compareVersionDirection,
-  evaluateBetterSidebarSupport,
+  evaluateAdapterSupport,
   olderSideOfDirection,
   type AdapterCompatWindowPolicy,
   type SupportVerdict,
@@ -131,7 +131,7 @@ export function pluginBridgeHintKey(stateKey: PluginBridgeStateKey): PluginBridg
  * entry is skipped, never thrown into the settings page. */
 export function derivePluginBridgeStatuses(
   value: unknown,
-  policy: AdapterCompatWindowPolicy = BETTER_SIDEBAR_COMPAT_POLICY,
+  adapterPolicies: Readonly<Record<string, AdapterCompatWindowPolicy>> = DEFAULT_COMPAT_POLICY.adapters,
 ): PluginBridgeStatusView[] {
   if (!Array.isArray(value)) return []
   const rows: PluginBridgeStatusView[] = []
@@ -153,10 +153,12 @@ export function derivePluginBridgeStatuses(
     } else if (record.olderSide === 'local' || record.olderSide === 'server' || record.olderSide === 'unknown') {
       olderSide = record.olderSide
     }
-    const isTargetPlugin = record.plugin === policy.plugin
-    const localSupportRaw = isTargetPlugin ? evaluateBetterSidebarSupport(localVersion, policy) : 'unknown'
-    const serverSupportRaw = isTargetPlugin && serverVersion !== undefined
-      ? evaluateBetterSidebarSupport(serverVersion, policy)
+    const adapterPolicy = Object.prototype.hasOwnProperty.call(adapterPolicies, record.plugin)
+      ? adapterPolicies[record.plugin]
+      : undefined
+    const localSupportRaw = adapterPolicy !== undefined ? evaluateAdapterSupport(localVersion, adapterPolicy) : 'unknown'
+    const serverSupportRaw = adapterPolicy !== undefined && serverVersion !== undefined
+      ? evaluateAdapterSupport(serverVersion, adapterPolicy)
       : 'unknown'
     rows.push({
       plugin: record.plugin,

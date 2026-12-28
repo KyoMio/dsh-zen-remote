@@ -25,7 +25,23 @@ export interface AdapterCompatWindowPolicy extends CompatWindowPolicy {
 
 export interface CompatPolicyBundle {
   readonly dsh: CompatWindowPolicy
-  readonly betterSidebar: AdapterCompatWindowPolicy
+  readonly adapters: Readonly<Record<string, AdapterCompatWindowPolicy>>
+}
+
+function freezeAdapterMap(
+  entries: Readonly<Record<string, AdapterCompatWindowPolicy>>,
+): Readonly<Record<string, AdapterCompatWindowPolicy>> {
+  const out: Record<string, AdapterCompatWindowPolicy> = {}
+  for (const [plugin, policy] of Object.entries(entries)) {
+    out[plugin] = Object.freeze({
+      plugin: policy.plugin,
+      minSupported: policy.minSupported,
+      sunsetBefore: policy.sunsetBefore,
+      nextMinSupported: policy.nextMinSupported,
+      nextMinTrigger: policy.nextMinTrigger,
+    })
+  }
+  return Object.freeze(out)
 }
 
 export const DEFAULT_COMPAT_POLICY: CompatPolicyBundle = Object.freeze({
@@ -35,18 +51,10 @@ export const DEFAULT_COMPAT_POLICY: CompatPolicyBundle = Object.freeze({
     nextMinSupported: COMPAT_WINDOW_DEFAULTS.dsh.nextMinSupported,
     nextMinTrigger: COMPAT_WINDOW_DEFAULTS.dsh.nextMinTrigger,
   }),
-  betterSidebar: Object.freeze({
-    plugin: COMPAT_WINDOW_DEFAULTS.betterSidebar.plugin,
-    minSupported: COMPAT_WINDOW_DEFAULTS.betterSidebar.minSupported,
-    sunsetBefore: COMPAT_WINDOW_DEFAULTS.betterSidebar.sunsetBefore,
-    nextMinSupported: COMPAT_WINDOW_DEFAULTS.betterSidebar.nextMinSupported,
-    nextMinTrigger: COMPAT_WINDOW_DEFAULTS.betterSidebar.nextMinTrigger,
-  }),
+  adapters: freezeAdapterMap(COMPAT_WINDOW_DEFAULTS.adapters),
 })
 
 export const DSH_COMPAT_POLICY: CompatWindowPolicy = DEFAULT_COMPAT_POLICY.dsh
-
-export const BETTER_SIDEBAR_COMPAT_POLICY: AdapterCompatWindowPolicy = DEFAULT_COMPAT_POLICY.betterSidebar
 
 export const COMPAT_WINDOW_ENV_KEYS = {
   dshMinSupported: 'ZR_COMPAT_DSH_MIN',
@@ -54,11 +62,60 @@ export const COMPAT_WINDOW_ENV_KEYS = {
   dshNextMinSupported: 'ZR_COMPAT_DSH_NEXT_MIN',
   nextMinTrigger: 'ZR_COMPAT_NEXT_TRIGGER',
   dshNextMinTrigger: 'ZR_COMPAT_DSH_NEXT_TRIGGER',
-  betterSidebarMinSupported: 'ZR_COMPAT_BETTER_SIDEBAR_MIN',
-  betterSidebarSunsetBefore: 'ZR_COMPAT_BETTER_SIDEBAR_SUNSET',
-  betterSidebarNextMinSupported: 'ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN',
-  betterSidebarNextMinTrigger: 'ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER',
 } as const
+
+function normalizeAdapterEnvSlug(plugin: string): string {
+  return plugin
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/gu, '_')
+    .replace(/^_+|_+$/gu, '')
+}
+
+export function adapterCompatEnvKeys(plugin: string): {
+  readonly minSupported: string
+  readonly sunsetBefore: string
+  readonly nextMinSupported: string
+  readonly nextMinTrigger: string
+} {
+  const slug = normalizeAdapterEnvSlug(plugin)
+  const prefix = `ZR_COMPAT_ADAPTER_${slug}`
+  return {
+    minSupported: `${prefix}_MIN`,
+    sunsetBefore: `${prefix}_SUNSET`,
+    nextMinSupported: `${prefix}_NEXT_MIN`,
+    nextMinTrigger: `${prefix}_NEXT_TRIGGER`,
+  }
+}
+
+function legacyDshPrefixAdapterEnvKeys(plugin: string): {
+  readonly minSupported: string
+  readonly sunsetBefore: string
+  readonly nextMinSupported: string
+  readonly nextMinTrigger: string
+} | undefined {
+  const trimmed = plugin.trim()
+  if (!/^dsh-/iu.test(trimmed)) return undefined
+  const slug = normalizeAdapterEnvSlug(trimmed)
+  if (!slug.startsWith('DSH_') || slug.length <= 4) return undefined
+  const shortPrefix = `ZR_COMPAT_${slug.slice(4)}`
+  return {
+    minSupported: `${shortPrefix}_MIN`,
+    sunsetBefore: `${shortPrefix}_SUNSET`,
+    nextMinSupported: `${shortPrefix}_NEXT_MIN`,
+    nextMinTrigger: `${shortPrefix}_NEXT_TRIGGER`,
+  }
+}
+
+export function getAdapterCompatPolicy(
+  bundle: CompatPolicyBundle | undefined,
+  plugin: string | undefined,
+): AdapterCompatWindowPolicy | undefined {
+  if (bundle === undefined || typeof plugin !== 'string' || plugin === '') return undefined
+  return Object.prototype.hasOwnProperty.call(bundle.adapters, plugin)
+    ? bundle.adapters[plugin]
+    : undefined
+}
 
 const SEMVER_RE =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
@@ -128,6 +185,32 @@ function normalizeWindowPolicy(policy: CompatWindowPolicy): CompatWindowPolicy {
   }
 }
 
+function validSemverFromCandidates(candidates: readonly unknown[], fallback: string): string {
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (parseSemver(trimmed) !== null) return trimmed
+  }
+  return fallback
+}
+
+function validTriggerFromCandidates(candidates: readonly unknown[], fallback: string): string {
+  for (const raw of candidates) {
+    const valid = validTriggerValue(raw)
+    if (valid !== undefined) return valid
+  }
+  return fallback
+}
+
+function isSafePluginKey(plugin: string): boolean {
+  return plugin.length > 0
+    && plugin.length <= 128
+    && plugin.trim() === plugin
+    && plugin !== '__proto__'
+    && plugin !== 'constructor'
+    && plugin !== 'prototype'
+}
+
 export function resolveCompatPolicy(
   env?: Readonly<Record<string, string | undefined>>,
   base: CompatPolicyBundle = DEFAULT_COMPAT_POLICY,
@@ -142,30 +225,36 @@ export function resolveCompatPolicy(
       ?? sharedTrigger
       ?? base.dsh.nextMinTrigger,
   })
-  const betterSidebarWindow = normalizeWindowPolicy({
-    minSupported: validSemverValue(
-      env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarMinSupported],
-      base.betterSidebar.minSupported,
-    ),
-    sunsetBefore: validSemverValue(
-      env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarSunsetBefore],
-      base.betterSidebar.sunsetBefore,
-    ),
-    nextMinSupported: validSemverValue(
-      env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarNextMinSupported],
-      base.betterSidebar.nextMinSupported,
-    ),
-    nextMinTrigger:
-      validTriggerValue(env?.[COMPAT_WINDOW_ENV_KEYS.betterSidebarNextMinTrigger])
-      ?? sharedTrigger
-      ?? base.betterSidebar.nextMinTrigger,
-  })
+  const adapters: Record<string, AdapterCompatWindowPolicy> = {}
+  for (const [plugin, basePolicy] of Object.entries(base.adapters)) {
+    const keys = adapterCompatEnvKeys(plugin)
+    const legacyKeys = legacyDshPrefixAdapterEnvKeys(plugin)
+    const adapterWindow = normalizeWindowPolicy({
+      minSupported: validSemverFromCandidates(
+        [env?.[keys.minSupported], legacyKeys ? env?.[legacyKeys.minSupported] : undefined],
+        basePolicy.minSupported,
+      ),
+      sunsetBefore: validSemverFromCandidates(
+        [env?.[keys.sunsetBefore], legacyKeys ? env?.[legacyKeys.sunsetBefore] : undefined],
+        basePolicy.sunsetBefore,
+      ),
+      nextMinSupported: validSemverFromCandidates(
+        [env?.[keys.nextMinSupported], legacyKeys ? env?.[legacyKeys.nextMinSupported] : undefined],
+        basePolicy.nextMinSupported,
+      ),
+      nextMinTrigger: validTriggerFromCandidates(
+        [env?.[keys.nextMinTrigger], legacyKeys ? env?.[legacyKeys.nextMinTrigger] : undefined, sharedTrigger],
+        basePolicy.nextMinTrigger,
+      ),
+    })
+    adapters[plugin] = {
+      plugin,
+      ...adapterWindow,
+    }
+  }
   return {
     dsh,
-    betterSidebar: {
-      plugin: base.betterSidebar.plugin,
-      ...betterSidebarWindow,
-    },
+    adapters,
   }
 }
 
@@ -173,35 +262,73 @@ export function parseCompatPolicyBundle(
   raw: unknown,
   fallback: CompatPolicyBundle = DEFAULT_COMPAT_POLICY,
 ): CompatPolicyBundle {
+  const normalizeFallbackAdapters = (): Record<string, AdapterCompatWindowPolicy> => {
+    const out: Record<string, AdapterCompatWindowPolicy> = {}
+    for (const [plugin, fallbackPolicy] of Object.entries(fallback.adapters)) {
+      out[plugin] = {
+        plugin,
+        ...normalizeWindowPolicy(fallbackPolicy),
+      }
+    }
+    return out
+  }
   if (!isPlainObject(raw)) {
     return {
       dsh: normalizeWindowPolicy(fallback.dsh),
-      betterSidebar: {
-        plugin: fallback.betterSidebar.plugin,
-        ...normalizeWindowPolicy(fallback.betterSidebar),
-      },
+      adapters: normalizeFallbackAdapters(),
     }
   }
   const rawDsh = isPlainObject(raw.dsh) ? raw.dsh : undefined
-  const rawBs = isPlainObject(raw.betterSidebar) ? raw.betterSidebar : undefined
+  const rawAdapters = isPlainObject(raw.adapters) ? raw.adapters : undefined
   const dsh = normalizeWindowPolicy({
     minSupported: validSemverValue(rawDsh?.minSupported, fallback.dsh.minSupported),
     sunsetBefore: validSemverValue(rawDsh?.sunsetBefore, fallback.dsh.sunsetBefore),
     nextMinSupported: validSemverValue(rawDsh?.nextMinSupported, fallback.dsh.nextMinSupported),
     nextMinTrigger: validTriggerValue(rawDsh?.nextMinTrigger) ?? fallback.dsh.nextMinTrigger,
   })
-  const betterSidebarWindow = normalizeWindowPolicy({
-    minSupported: validSemverValue(rawBs?.minSupported, fallback.betterSidebar.minSupported),
-    sunsetBefore: validSemverValue(rawBs?.sunsetBefore, fallback.betterSidebar.sunsetBefore),
-    nextMinSupported: validSemverValue(rawBs?.nextMinSupported, fallback.betterSidebar.nextMinSupported),
-    nextMinTrigger: validTriggerValue(rawBs?.nextMinTrigger) ?? fallback.betterSidebar.nextMinTrigger,
-  })
+  const adapters: Record<string, AdapterCompatWindowPolicy> = {}
+  for (const [plugin, fallbackPolicy] of Object.entries(fallback.adapters)) {
+    const rawEntry = rawAdapters !== undefined
+      && Object.prototype.hasOwnProperty.call(rawAdapters, plugin)
+      && isPlainObject(rawAdapters[plugin])
+      ? rawAdapters[plugin]
+      : undefined
+    const adapterWindow = normalizeWindowPolicy({
+      minSupported: validSemverValue(rawEntry?.minSupported, fallbackPolicy.minSupported),
+      sunsetBefore: validSemverValue(rawEntry?.sunsetBefore, fallbackPolicy.sunsetBefore),
+      nextMinSupported: validSemverValue(rawEntry?.nextMinSupported, fallbackPolicy.nextMinSupported),
+      nextMinTrigger: validTriggerValue(rawEntry?.nextMinTrigger) ?? fallbackPolicy.nextMinTrigger,
+    })
+    adapters[plugin] = {
+      plugin,
+      ...adapterWindow,
+    }
+  }
+  if (rawAdapters !== undefined) {
+    for (const [plugin, rawValue] of Object.entries(rawAdapters)) {
+      if (Object.prototype.hasOwnProperty.call(adapters, plugin)) continue
+      if (!isSafePluginKey(plugin) || !isPlainObject(rawValue)) continue
+      const minRaw = typeof rawValue.minSupported === 'string' ? rawValue.minSupported.trim() : ''
+      const sunsetRaw = typeof rawValue.sunsetBefore === 'string' ? rawValue.sunsetBefore.trim() : ''
+      const nextMinRaw = typeof rawValue.nextMinSupported === 'string' ? rawValue.nextMinSupported.trim() : ''
+      if (parseSemver(minRaw) === null || parseSemver(sunsetRaw) === null || parseSemver(nextMinRaw) === null) {
+        continue
+      }
+      const adapterWindow = normalizeWindowPolicy({
+        minSupported: minRaw,
+        sunsetBefore: sunsetRaw,
+        nextMinSupported: nextMinRaw,
+        nextMinTrigger: validTriggerValue(rawValue.nextMinTrigger) ?? dsh.nextMinTrigger,
+      })
+      adapters[plugin] = {
+        plugin,
+        ...adapterWindow,
+      }
+    }
+  }
   return {
     dsh,
-    betterSidebar: {
-      plugin: fallback.betterSidebar.plugin,
-      ...betterSidebarWindow,
-    },
+    adapters,
   }
 }
 
@@ -218,9 +345,17 @@ export function compatPolicyEquals(
 ): boolean {
   if (a === b) return true
   if (a === undefined || b === undefined) return false
-  return windowPolicyEquals(a.dsh, b.dsh)
-    && a.betterSidebar.plugin === b.betterSidebar.plugin
-    && windowPolicyEquals(a.betterSidebar, b.betterSidebar)
+  if (!windowPolicyEquals(a.dsh, b.dsh)) return false
+  const aKeys = Object.keys(a.adapters)
+  const bKeys = Object.keys(b.adapters)
+  if (aKeys.length !== bKeys.length) return false
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b.adapters, key)) return false
+    const ap = a.adapters[key]!
+    const bp = b.adapters[key]!
+    if (ap.plugin !== bp.plugin || !windowPolicyEquals(ap, bp)) return false
+  }
+  return true
 }
 
 export function compareSemver(a: string | undefined, b: string | undefined): -1 | 0 | 1 | null {
@@ -282,9 +417,9 @@ export function evaluateDshSupport(
   return evaluateSupport(version, policy)
 }
 
-export function evaluateBetterSidebarSupport(
+export function evaluateAdapterSupport(
   version: string | undefined,
-  policy: Pick<CompatWindowPolicy, 'minSupported' | 'sunsetBefore'> = BETTER_SIDEBAR_COMPAT_POLICY,
+  policy: Pick<CompatWindowPolicy, 'minSupported' | 'sunsetBefore'>,
 ): SupportVerdict {
   return evaluateSupport(version, policy)
 }

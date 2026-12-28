@@ -1062,12 +1062,14 @@ test('DesktopOnboardingPill propagates custom compatPolicy from admin/status, cl
       nextMinSupported: '0.4.0',
       nextMinTrigger: '0.6.0-rc',
     },
-    betterSidebar: {
-      plugin: 'dsh-better-sidebar',
-      minSupported: '0.34.0',
-      sunsetBefore: '0.36.0',
-      nextMinSupported: '0.36.0',
-      nextMinTrigger: '0.6.5-rc',
+    adapters: {
+      'dsh-better-sidebar': {
+        plugin: 'dsh-better-sidebar',
+        minSupported: '0.34.0',
+        sunsetBefore: '0.36.0',
+        nextMinSupported: '0.36.0',
+        nextMinTrigger: '0.6.5-rc',
+      },
     },
   }
 
