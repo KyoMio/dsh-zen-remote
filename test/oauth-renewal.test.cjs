@@ -72,8 +72,29 @@ function readJsonBody(req) {
 
 function sendGatewayJson(res, status, body) {
   const bytes = Buffer.from(JSON.stringify(body))
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(bytes.length) })
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': String(bytes.length),
+    connection: 'close',
+  })
   res.end(bytes)
+}
+
+function closeServerGracefully(server, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      globalThis.clearTimeout(timer)
+      resolve()
+    }
+    const timer = globalThis.setTimeout(() => {
+      server.closeAllConnections?.()
+    }, timeoutMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    server.close(finish)
+  })
 }
 
 function createManualTimers(clock) {
@@ -385,9 +406,8 @@ async function startMockGateway(options = {}) {
         refreshWaiters.push(waiter)
       })
     },
-    async close() {
-      server.closeAllConnections?.()
-      await new Promise((resolve) => server.close(() => resolve()))
+    close() {
+      return closeServerGracefully(server)
     },
   }
 }
@@ -798,7 +818,10 @@ test('shared pairingClient across web and CLI handler instances coalesces status
   }
   const startHandlerServer = async () => {
     const handler = mods.createClientHandler(options)
-    const server = http.createServer((req, res) => { void handler(req, res) })
+    const server = http.createServer((req, res) => {
+      res.setHeader('connection', 'close')
+      void handler(req, res)
+    })
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
     return server
   }
@@ -806,8 +829,7 @@ test('shared pairingClient across web and CLI handler instances coalesces status
   const cli = await startHandlerServer()
   cleanup.add(async () => {
     for (const server of [web, cli]) {
-      server.closeAllConnections?.()
-      await new Promise((resolve) => server.close(() => resolve()))
+      await closeServerGracefully(server)
     }
   })
   const postStatus = (port) => fetch(`http://127.0.0.1:${port}${mods.CLIENT_PEER_PAIRING_ROUTE}`, {
@@ -1521,12 +1543,12 @@ test('R2-03: clear I/O failure suppresses credential revival and explicit cancel
     getPeerEngine: () => ({ pairingIdentity: () => ({ publicKeyHex: 'a'.repeat(64), deviceName: 'dev' }) }),
     pairingClient: routeClient,
   })
-  const server = http.createServer((req, res) => { void handler(req, res) })
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  cleanup.add(async () => {
-    server.closeAllConnections?.()
-    await new Promise((resolve) => server.close(() => resolve()))
+  const server = http.createServer((req, res) => {
+    res.setHeader('connection', 'close')
+    void handler(req, res)
   })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  cleanup.add(() => closeServerGracefully(server))
   const cancelResponse = await fetch(`http://127.0.0.1:${server.address().port}${mods.CLIENT_PEER_PAIRING_ROUTE}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
