@@ -653,6 +653,16 @@ function mutateRealClientFile(root, relPath, mutator) {
 
 test('L1: real client source mutations each fail on their exact seamId', async (t) => {
   const surface = extractDshHostSurface({ repoRoot });
+  const make040Surface = () => {
+    const clean040 = makeCleanSurface();
+    const copy = structuredClone(surface);
+    copy.dshVersion = '0.4.0-rc.1';
+    copy.signals.sessionPanel = { ...copy.signals.sessionPanel, ...clean040.signals.sessionPanel };
+    copy.signals.contextMenu = { ...copy.signals.contextMenu, ...clean040.signals.contextMenu };
+    copy.signals.openInApp = { ...copy.signals.openInApp, ...clean040.signals.openInApp };
+    copy.signals.workspace = { ...copy.signals.workspace, ...clean040.signals.workspace };
+    return copy;
+  };
   const cleanRoot = copyRealClientSource(t);
   const cleanResult = evaluateClientHostContracts(surface, cleanRoot);
   assert.equal(
@@ -829,8 +839,7 @@ test('L1: real client source mutations each fail on their exact seamId', async (
     const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-context-menu'], 'app.asar', '0.4.0-rc.1');
     assert.equal(driftedScan.signals.contextMenu.hasActiveTargetStore, false);
 
-    const surfaceCopy = structuredClone(surface);
-    surfaceCopy.dshVersion = '0.4.0-rc.1';
+    const surfaceCopy = make040Surface();
     surfaceCopy.signals.contextMenu.hasActiveTargetStore = driftedScan.signals.contextMenu.hasActiveTargetStore;
     const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
     assert.equal(result.ok, false);
@@ -881,8 +890,7 @@ test('L1: real client source mutations each fail on their exact seamId', async (
     const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-open-in-app'], 'app.asar', '0.4.0-rc.1');
     assert.equal(driftedScan.signals.openInApp.hasFloatIcon, false);
 
-    const surfaceCopy = structuredClone(surface);
-    surfaceCopy.dshVersion = '0.4.0-rc.1';
+    const surfaceCopy = make040Surface();
     surfaceCopy.signals.openInApp = driftedScan.signals.openInApp;
     const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
     assert.equal(result.ok, false);
@@ -913,8 +921,7 @@ test('L1: real client source mutations each fail on their exact seamId', async (
     const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-primitives'], 'app.asar', '0.4.0-rc.1');
     assert.equal(driftedScan.signals.contextMenu.hasSubmenuLayoutAttr, false);
 
-    const surfaceCopy = structuredClone(surface);
-    surfaceCopy.dshVersion = '0.4.0-rc.1';
+    const surfaceCopy = make040Surface();
     surfaceCopy.signals.contextMenu.hasSubmenuLayoutAttr = driftedScan.signals.contextMenu.hasSubmenuLayoutAttr;
     const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
     assert.equal(result.ok, false);
@@ -959,8 +966,7 @@ test('L1: real client source mutations each fail on their exact seamId', async (
         `${item.label} in compiled JS must not satisfy hasSubmenuLayoutAttr`,
       );
 
-      const surfaceCopy = structuredClone(surface);
-      surfaceCopy.dshVersion = '0.4.0-rc.1';
+      const surfaceCopy = make040Surface();
       surfaceCopy.signals.contextMenu.hasSubmenuLayoutAttr = scanned.signals.contextMenu.hasSubmenuLayoutAttr;
       const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
       assert.equal(result.ok, false, `${item.label} must fail contract check`);
