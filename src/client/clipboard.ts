@@ -5,8 +5,19 @@
  * browsers; falling back to an offscreen read-only `<textarea>` +
  * `document.execCommand('copy')` keeps copy buttons working without throwing.
  */
-export async function copyTextToClipboard(text: string): Promise<boolean> {
+export async function copyTextToClipboard(
+  text: string,
+  options?: {
+    /**
+     * Optional validity check invoked before attempting clipboard writes or the
+     * `execCommand('copy')` fallback after an async `navigator.clipboard.writeText`
+     * rejection. Returning `false` aborts without touching the DOM or clipboard.
+     */
+    shouldContinue?: () => boolean
+  },
+): Promise<boolean> {
   if (!text) return false
+  if (options?.shouldContinue && !options.shouldContinue()) return false
 
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try {
@@ -16,6 +27,8 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
       // Fall through to execCommand('copy') fallback.
     }
   }
+
+  if (options?.shouldContinue && !options.shouldContinue()) return false
 
   if (typeof document === 'undefined' || !document.body || typeof document.execCommand !== 'function') {
     return false
