@@ -3463,7 +3463,6 @@ registerStoreContractSuite(
       },
     };
   },
-  { emptyMemberTextAsNull: false },
 );
 
 describe('SqliteStore flushMemberTelemetry statement preparation bounds', () => {
