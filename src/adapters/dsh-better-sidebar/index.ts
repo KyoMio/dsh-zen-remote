@@ -2,7 +2,7 @@
  * The dsh-better-sidebar adapter (PB-12), written against EXACTLY
  * versions 0.25.0, 0.26.0, 0.26.1, 0.28.0-alpha.0, 0.28.0, 0.28.1, 0.28.2,
  * 0.30.0, 0.30.1, 0.33.0, 0.34.0-alpha.0, 0.34.0-alpha.4, 0.34.0, 0.34.1,
- * 0.35.0, 0.35.1 and 0.36.0 (PB-15 widened the list; 0.26.1 is a
+ * 0.35.0, 0.35.1, 0.36.0 and 0.37.0 (PB-15 widened the list; 0.26.1 is a
  * perf-only patch with the same wire surface as 0.26.0; 0.26.0 is a JSON-api
  * superset of 0.25.0 — it grows fs.readPage and the sidechat dequeue/model/
  * models methods, and moves fs.write's content onto the new raw-text
@@ -162,7 +162,7 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
   // and `SIDEBAR_METHODS` entries remain registered so `0.25.0`–`0.34.0-alpha.0`
   // keep their identical route tables and digests while `0.34.0-alpha.4` stops
   // hitting them; `/sidebar/clues/share/*` stays gated on both 0.34 digests.
-  versions: ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0'],
+  versions: ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0', '0.37.0'],
   // PB-19 (ADR-0003): the wire-surface whitelist. Keys are digest16 over the
   // PB-18 extractor's reduction (`surface.ts` beside this file) of the npm
   // builds' lib/index.js, computed off /tmp/bs-versions/{version}/lib/index.js:
@@ -197,11 +197,14 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
     // host surface. Both additions are session-scoped git methods forwarded
     // through the same `/sidebar/api` route as every other git call.
     '7614a30a431915da': 'the 0.34.0-rc generation (0.34.0–0.35.1 identical, + git.init/git.commit-info)',
-    // 0.36.0: adds five session-scoped /sidebar/api/* methods (`media.list`,
+    // 0.36.0 / 0.37.0: adds five session-scoped /sidebar/api/* methods (`media.list`,
     // `fs.realpath`, `git.repositories`, `git.publish`, `selection.rewrite`)
     // and the `media` namespace in surface.ts; no new HTTP routes or
-    // WebSocket upgrades. The four `/sidebar/clues/share/*` routes remain.
-    '2a00a0507b8e4e25': 'the 0.36.0 generation (+ media.list/fs.realpath/git.repositories/git.publish/selection.rewrite)',
+    // WebSocket upgrades. 0.37.0 targets DSH >=0.4.0-rc.1 (colon service keys
+    // and client-only viewer recommendation / standalone share-download / rect
+    // measure work) with an identical wire surface. The four
+    // `/sidebar/clues/share/*` routes remain.
+    '2a00a0507b8e4e25': 'the 0.36.0 generation (0.36.0–0.37.0 identical, + media.list/fs.realpath/git.repositories/git.publish/selection.rewrite)',
   },
   surfaceExtractor: {
     entryFile: 'lib/index.js',

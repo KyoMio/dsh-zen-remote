@@ -8,6 +8,8 @@ import https from 'node:https';
 import { createRequire, Module } from 'node:module';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Duplex } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 
 import ts from 'typescript';
 import WebSocket, { WebSocketServer } from 'ws';
@@ -32,7 +34,9 @@ import {
   validateDeviceSubdomain,
 } from '../dist/pwa-tunnel/domain.js';
 import {
+  HOSTED_CREDIT_THRESHOLD_RATIO,
   HOSTED_DEFAULT_WINDOW_BYTES,
+  HOSTED_MAX_PAYLOAD_BYTES,
   HostedFrameType,
   decodeHostedFrame,
   encodeHostedFrame,
@@ -46,6 +50,7 @@ import {
   resolveIncomingPwaTarget,
 } from '../dist/pwa-tunnel/routes.js';
 import {
+  SelfHostedPwaTunnel,
   isCrossOriginTunnelRequest,
   renderTunnelErrorHtml,
   sanitizeTunnelRequestHeaders,
@@ -2492,6 +2497,477 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
     assert.equal(fallbackHints.length, 1);
   });
 
+  test('PwaMobileCard copy login link waits for clipboard result and discards stale device copy', async (t) => {
+    const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const localReq = createRequire(path.join(gatewayRoot, 'package.json'));
+    const cache = new Map();
+
+    let hookStates = [];
+    let hookIndex = 0;
+    let pendingEffects = [];
+    const mountedEffects = [];
+    let isUnmounted = false;
+    let setStateCallsAfterUnmount = 0;
+    let forceRender = () => {};
+
+    const createElement = (type, props, ...children) => ({
+      type,
+      props: { ...(props ?? {}), children: children.length <= 1 ? children[0] : children },
+      key: props?.key ?? null,
+    });
+    const fakeReact = {
+      createElement,
+      Fragment: ({ children }) => children,
+      useId: () => `id-${hookIndex++}`,
+      useCallback: (fn) => fn,
+      useRef: (init) => {
+        const idx = hookIndex++;
+        if (hookStates[idx] === undefined) hookStates[idx] = { current: init };
+        return hookStates[idx];
+      },
+      useState: (init) => {
+        const idx = hookIndex++;
+        if (hookStates[idx] === undefined) {
+          hookStates[idx] = typeof init === 'function' ? init() : init;
+        }
+        const set = (updater) => {
+          if (isUnmounted) {
+            setStateCallsAfterUnmount += 1;
+            return;
+          }
+          hookStates[idx] = typeof updater === 'function' ? updater(hookStates[idx]) : updater;
+          forceRender();
+        };
+        return [hookStates[idx], set];
+      },
+      useMemo: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = hookStates[idx];
+        const changed =
+          prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          const value = fn();
+          hookStates[idx] = { value, deps };
+          return value;
+        }
+        return prev.value;
+      },
+      useEffect: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = mountedEffects[idx];
+        const changed = prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          pendingEffects.push({ idx, fn, deps });
+        }
+      },
+    };
+
+    const loadTsx = (absPath) => {
+      if (cache.has(absPath)) return cache.get(absPath).exports;
+      const mod = new Module(absPath);
+      cache.set(absPath, mod);
+      mod.require = (id) => {
+        if (id === 'react') return fakeReact;
+        if (id === 'react/jsx-runtime') {
+          const jsx = (type, props, key) => ({ type, props: props ?? {}, key: key ?? null });
+          return { Fragment: fakeReact.Fragment, jsx, jsxs: jsx };
+        }
+        if (id.startsWith('.')) {
+          const resolved = path.resolve(path.dirname(absPath), id);
+          for (const ext of ['.tsx', '.ts', '.js']) {
+            if (fs.existsSync(resolved + ext)) return loadTsx(resolved + ext);
+          }
+        }
+        return localReq(id);
+      };
+      const source = fs.readFileSync(absPath, 'utf8');
+      const transpiled = ts.transpileModule(source, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+          esModuleInterop: true,
+        },
+        fileName: absPath,
+      }).outputText;
+      mod._compile(transpiled, absPath);
+      return mod.exports;
+    };
+
+    const { PwaMobileCard } = loadTsx(path.join(gatewayRoot, 'src/web/components/PwaMobileCard.tsx'));
+    const { AdminView } = loadTsx(path.join(gatewayRoot, 'src/web/components/AdminView.tsx'));
+
+    let nextTimerId = 1;
+    const activeTimers = new Map();
+    let timersScheduledAfterUnmount = 0;
+    const hadWindow = Object.hasOwn(globalThis, 'window');
+    const prevWindow = globalThis.window;
+    globalThis.window = {
+      setTimeout: (fn, delay) => {
+        if (isUnmounted) {
+          timersScheduledAfterUnmount += 1;
+        }
+        const id = nextTimerId++;
+        activeTimers.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout: (id) => {
+        activeTimers.delete(id);
+      },
+    };
+    t.after(() => {
+      activeTimers.clear();
+      if (hadWindow) {
+        globalThis.window = prevWindow;
+      } else {
+        delete globalThis.window;
+      }
+    });
+
+    const createDeferred = () => {
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const flushAsync = async (settledPromise) => {
+      if (settledPromise !== undefined) {
+        await settledPromise.catch(() => {});
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    const findNodes = (node, pred, acc = []) => {
+      if (node === null || node === undefined || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) {
+        for (const item of node) findNodes(item, pred, acc);
+        return acc;
+      }
+      if (pred(node)) acc.push(node);
+      if (node.props?.children !== undefined) findNodes(node.props.children, pred, acc);
+      return acc;
+    };
+
+    const unmountHarness = () => {
+      isUnmounted = true;
+      for (const eff of mountedEffects) {
+        eff?.cleanup?.();
+      }
+      mountedEffects.length = 0;
+      pendingEffects = [];
+    };
+
+    const resetHarness = () => {
+      unmountHarness();
+      hookStates = [];
+      hookIndex = 0;
+      isUnmounted = false;
+      setStateCallsAfterUnmount = 0;
+      timersScheduledAfterUnmount = 0;
+      activeTimers.clear();
+    };
+    t.after(resetHarness);
+
+    let currentProps = null;
+    let lastTree = null;
+    const renderComponent = (Component, nextProps) => {
+      isUnmounted = false;
+      currentProps = nextProps;
+      hookIndex = 0;
+      pendingEffects = [];
+      lastTree = Component(currentProps);
+      for (const eff of pendingEffects) {
+        mountedEffects[eff.idx]?.cleanup?.();
+        const cleanup = eff.fn();
+        mountedEffects[eff.idx] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+      }
+      return lastTree;
+    };
+
+    const makeDev = (id, url) => ({
+      networkId: 'net-1',
+      nodeId: id,
+      name: id.toUpperCase(),
+      note: null,
+      online: true,
+      status: 'authorized',
+      cumulativeRelayBytes: 0,
+      pluginVersion: '1.0.0',
+      natType: 'unknown',
+      pwaSubdomain: null,
+      pwaUrl: url,
+    });
+    const makeGrant = (id, url) => ({
+      grantId: `g-${id}`,
+      routeId: `r-${id}`,
+      fqdn: `${id}.example.test`,
+      publicUrl: url,
+      token: `tok-${id}`,
+      loginUrl: `${url}/redeem?grant=tok-${id}`,
+      autoApprove: true,
+      expiresAt: '2026-12-11T12:10:00Z',
+    });
+
+    const devA = makeDev('dev-a', 'https://dev-a.example.test');
+    const devB = makeDev('dev-b', 'https://dev-b.example.test');
+    const readyTunnel = {
+      status: 'ready',
+      reason: 'ok',
+      mode: 'gateway-tls',
+      tlsMode: 'native',
+      baseDomain: 'example.test',
+      suggestedBaseDomain: null,
+      consoleHost: null,
+      publicPort: null,
+      allowUserSubdomain: true,
+      tutorialUrl: 'https://example.test',
+    };
+
+    const findCopyLoginBtn = (tree) =>
+      findNodes(
+        tree,
+        (n) =>
+          n.type === 'button' &&
+          (n.props?.children === 'devices.pwaCopyLoginLink' || n.props?.children === 'common.copied'),
+      )[0];
+    const findGenerateBtn = (tree) =>
+      findNodes(
+        tree,
+        (n) =>
+          n.type === 'button' &&
+          (n.props?.children === 'devices.pwaGenerateQr' || n.props?.children === 'devices.pwaRegenerateQr'),
+      )[0];
+    const findGrantUrlText = (tree) =>
+      findNodes(tree, (n) => n.props?.className === 'mono pwa-mobile-url')[0]?.props?.children;
+
+    const mountCard = (props) => {
+      resetHarness();
+      forceRender = () => {
+        if (currentProps !== null && !isUnmounted) {
+          hookIndex = 0;
+          pendingEffects = [];
+          lastTree = PwaMobileCard(currentProps);
+        }
+      };
+      renderComponent(PwaMobileCard, props);
+    };
+
+    // 1) Pending state stays uncopied; resolving false keeps uncopied label and schedules no timer
+    let mintDeferred = createDeferred();
+    let copyDeferred = createDeferred();
+    const baseCardProps = {
+      t: (k) => k,
+      networkId: 'net-1',
+      pwaTunnel: readyTunnel,
+      member: devA,
+      onMintGrant: () => mintDeferred.promise,
+      onCopyField: () => copyDeferred.promise,
+    };
+    mountCard(baseCardProps);
+    findGenerateBtn(lastTree).props.onClick();
+    mintDeferred.resolve(makeGrant('a1', devA.pwaUrl));
+    await flushAsync(mintDeferred.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+
+    findCopyLoginBtn(lastTree).props.onClick();
+    await flushAsync();
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    assert.equal(activeTimers.size, 0);
+    copyDeferred.resolve(false);
+    await flushAsync(copyDeferred.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    assert.equal(activeTimers.size, 0);
+
+    // 2) onCopyField rejecting stays uncopied while pending and after rejection
+    copyDeferred = createDeferred();
+    renderComponent(PwaMobileCard, { ...baseCardProps, onCopyField: () => copyDeferred.promise });
+    findCopyLoginBtn(lastTree).props.onClick();
+    await flushAsync();
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    copyDeferred.reject(new Error('clipboard denied'));
+    await flushAsync(copyDeferred.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    assert.equal(activeTimers.size, 0);
+
+    // 3) onCopyField resolving true transitions to copied only after resolution and schedules 1800ms reset
+    copyDeferred = createDeferred();
+    renderComponent(PwaMobileCard, { ...baseCardProps, onCopyField: () => copyDeferred.promise });
+    findCopyLoginBtn(lastTree).props.onClick();
+    await flushAsync();
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    assert.equal(activeTimers.size, 0);
+    copyDeferred.resolve(true);
+    await flushAsync(copyDeferred.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'common.copied');
+    assert.equal(activeTimers.size, 1);
+    assert.equal([...activeTimers.values()][0].delay, 1800);
+
+    // 4) Second copy failing (false, then reject) within 1800ms clears copied state and cancels pending timer
+    const failWithinWindow = createDeferred();
+    renderComponent(PwaMobileCard, { ...baseCardProps, onCopyField: () => failWithinWindow.promise });
+    findCopyLoginBtn(lastTree).props.onClick();
+    await flushAsync();
+    failWithinWindow.resolve(false);
+    await flushAsync(failWithinWindow.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    assert.equal(activeTimers.size, 0);
+
+    const succeedAgain = createDeferred();
+    renderComponent(PwaMobileCard, { ...baseCardProps, onCopyField: () => succeedAgain.promise });
+    findCopyLoginBtn(lastTree).props.onClick();
+    succeedAgain.resolve(true);
+    await flushAsync(succeedAgain.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'common.copied');
+    assert.equal(activeTimers.size, 1);
+
+    const rejectWithinWindow = createDeferred();
+    renderComponent(PwaMobileCard, { ...baseCardProps, onCopyField: () => rejectWithinWindow.promise });
+    findCopyLoginBtn(lastTree).props.onClick();
+    await flushAsync();
+    rejectWithinWindow.reject(new Error('clipboard blocked on retry'));
+    await flushAsync(rejectWithinWindow.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    assert.equal(activeTimers.size, 0);
+
+    // 5) Same-device grant regeneration while copy is pending invalidates stale copy result
+    const mintG1 = createDeferred();
+    const mintG2 = createDeferred();
+    let mintCall = 0;
+    const copyG1 = createDeferred();
+    const regenProps = {
+      ...baseCardProps,
+      onMintGrant: () => (++mintCall === 1 ? mintG1.promise : mintG2.promise),
+      onCopyField: () => copyG1.promise,
+    };
+    mountCard(regenProps);
+    findGenerateBtn(lastTree).props.onClick();
+    mintG1.resolve(makeGrant('a-g1', devA.pwaUrl));
+    await flushAsync(mintG1.promise);
+    assert.equal(findGrantUrlText(lastTree), `${devA.pwaUrl}/redeem?grant=tok-a-g1`);
+
+    findCopyLoginBtn(lastTree).props.onClick();
+    await flushAsync();
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+
+    findGenerateBtn(lastTree).props.onClick();
+    mintG2.resolve(makeGrant('a-g2', devA.pwaUrl));
+    await flushAsync(mintG2.promise);
+    assert.equal(findGrantUrlText(lastTree), `${devA.pwaUrl}/redeem?grant=tok-a-g2`);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+
+    copyG1.resolve(Promise.resolve().then(() => Promise.resolve(true)));
+    await flushAsync(copyG1.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    assert.equal(activeTimers.size, 0);
+
+    // 6) Switching device while onCopyField is pending discards delayed stale copy result
+    const mintDevA = createDeferred();
+    const mintDevB = createDeferred();
+    const copyDevA = createDeferred();
+    const switchProps = {
+      ...baseCardProps,
+      onMintGrant: (nodeId) => (nodeId === 'dev-a' ? mintDevA.promise : mintDevB.promise),
+      onCopyField: () => copyDevA.promise,
+    };
+    mountCard(switchProps);
+    findGenerateBtn(lastTree).props.onClick();
+    mintDevA.resolve(makeGrant('dev-a', devA.pwaUrl));
+    await flushAsync(mintDevA.promise);
+    findCopyLoginBtn(lastTree).props.onClick();
+    await flushAsync();
+
+    renderComponent(PwaMobileCard, { ...switchProps, member: devB });
+    findGenerateBtn(lastTree).props.onClick();
+    mintDevB.resolve(makeGrant('dev-b', devB.pwaUrl));
+    await flushAsync(mintDevB.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+
+    copyDevA.resolve(Promise.resolve().then(() => Promise.resolve(true)));
+    await flushAsync(copyDevA.promise);
+    assert.equal(findCopyLoginBtn(lastTree).props.children, 'devices.pwaCopyLoginLink');
+    assert.equal(activeTimers.size, 0);
+
+    // 7) Unmounting while onCopyField is pending triggers no state update or timer after unmount
+    const mintUnmount = createDeferred();
+    const copyUnmount = createDeferred();
+    mountCard({
+      ...baseCardProps,
+      onMintGrant: () => mintUnmount.promise,
+      onCopyField: () => copyUnmount.promise,
+    });
+    findGenerateBtn(lastTree).props.onClick();
+    mintUnmount.resolve(makeGrant('a-unmount', devA.pwaUrl));
+    await flushAsync(mintUnmount.promise);
+    findCopyLoginBtn(lastTree).props.onClick();
+    await flushAsync();
+
+    unmountHarness();
+    copyUnmount.resolve(true);
+    await flushAsync(copyUnmount.promise);
+    assert.equal(setStateCallsAfterUnmount, 0);
+    assert.equal(timersScheduledAfterUnmount, 0);
+    assert.equal(activeTimers.size, 0);
+
+    // 8) AdminView honors omitted initialTab ('users') and initialTab="gateway", and syncs on prop change
+    resetHarness();
+    forceRender = () => {
+      if (currentProps !== null) {
+        hookIndex = 0;
+        pendingEffects = [];
+        lastTree = AdminView(currentProps);
+      }
+    };
+    const baseAdminProps = {
+      t: (k) => k,
+      client: { getAdminUpdate: () => Promise.resolve(null), getAdminRuntime: () => Promise.resolve(null) },
+      runtime: null,
+      settings: null,
+      groups: [],
+      users: [],
+      tls: null,
+      adminLoad: { runtime: 'idle', settings: 'idle', groups: 'idle', users: 'idle', tls: 'idle' },
+      adminError: { runtime: null, settings: null, groups: null, users: null, tls: null },
+      currentUserId: 'admin-1',
+      ui: { dialog: null, confirmTarget: null },
+      onUi: () => {},
+      onPatchSettings: () => {},
+      onSetUserActive: () => {},
+      onRefreshUsers: async () => {},
+      onRefreshGroups: async () => {},
+      onRefreshRuntime: async () => {},
+      onSettingsChanged: () => {},
+      onTlsChanged: () => {},
+    };
+
+    const getTabSelected = (tree, id) =>
+      findNodes(tree, (n) => n.type === 'button' && n.props?.id === `admin-tab-${id}`)[0]?.props?.['aria-selected'];
+    const getPanelHidden = (tree, id) =>
+      findNodes(tree, (n) => n.type === 'div' && n.props?.id === `admin-panel-${id}`)[0]?.props?.hidden;
+
+    renderComponent(AdminView, baseAdminProps);
+    assert.equal(getTabSelected(lastTree, 'users'), true);
+    assert.equal(getTabSelected(lastTree, 'gateway'), false);
+    assert.equal(getPanelHidden(lastTree, 'users'), false);
+    assert.equal(getPanelHidden(lastTree, 'gateway'), true);
+
+    resetHarness();
+    renderComponent(AdminView, { ...baseAdminProps, initialTab: 'gateway' });
+    assert.equal(getTabSelected(lastTree, 'gateway'), true);
+    assert.equal(getTabSelected(lastTree, 'users'), false);
+    assert.equal(getPanelHidden(lastTree, 'gateway'), false);
+    assert.equal(getPanelHidden(lastTree, 'users'), true);
+
+    renderComponent(AdminView, { ...baseAdminProps, initialTab: 'users' });
+    assert.equal(getTabSelected(lastTree, 'users'), true);
+    assert.equal(getTabSelected(lastTree, 'gateway'), false);
+    assert.equal(getPanelHidden(lastTree, 'users'), false);
+    assert.equal(getPanelHidden(lastTree, 'gateway'), true);
+  });
+
   test('R4 Blocker: console host reservation and custom subdomain suspension across unset/cleared/colliding publicUrl', async () => {
     const startMockUpstream = async (tag) => {
       const srv = http.createServer((_req, res) => {
@@ -4260,6 +4736,340 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
         () => resolveGatewayConfig({ ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS: bad }),
         /ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS/,
       );
+    }
+  });
+});
+
+describe('TunnelDuplex Bidirectional Rate-Limit Retry Timers', () => {
+  async function createRateLimitedUpgradeHarness() {
+    const networkId = 'net-timer-split';
+    const nodeId = 'aabbccdd';
+    const routeId = deriveHostedRouteId(networkId, nodeId);
+    let rateLimited = false;
+    let rateLimitHits = 0;
+    let connHash = 0;
+    const sentFrames = [];
+    const receivedInbound = [];
+
+    const hub = {
+      isPeerOnline: () => true,
+      sendHostedFrame(_net, _node, buf) {
+        const frame = decodeHostedFrame(buf);
+        assert.ok(frame !== null, 'expected valid hosted frame');
+        sentFrames.push(frame);
+        if (frame.type === HostedFrameType.OPEN) {
+          connHash = frame.connHash;
+          queueMicrotask(() => {
+            tunnel.handlePeerBinaryFrame(
+              networkId,
+              nodeId,
+              encodeHostedFrame(HostedFrameType.OPEN_OK, frame.connHash, HOSTED_DEFAULT_WINDOW_BYTES),
+            );
+          });
+        }
+        return true;
+      },
+      consumeTunnelTraffic() {
+        if (rateLimited) {
+          rateLimitHits += 1;
+          return { allowed: false, retryAfterMs: 50, reason: 'rate' };
+        }
+        return { allowed: true, retryAfterMs: 0 };
+      },
+    };
+
+    const tunnel = new SelfHostedPwaTunnel(hub);
+    tunnel.setRouteReady(routeId, networkId, nodeId, true, 1);
+
+    const clientSocket = new Duplex({
+      read() {},
+      write(chunk, _encoding, callback) {
+        receivedInbound.push(Buffer.from(chunk));
+        callback();
+      },
+    });
+
+    await tunnel.handleUpgradeRequest({
+      req: {
+        method: 'GET',
+        url: '/ws',
+        headers: {
+          host: 'studio.zr.example.com',
+          upgrade: 'websocket',
+          connection: 'Upgrade',
+        },
+      },
+      socket: clientSocket,
+      head: Buffer.alloc(0),
+      target: {
+        networkId,
+        nodeId,
+        status: 'authorized',
+        name: 'Test Desktop',
+        pwaSubdomain: 'studio',
+      },
+      routeId,
+      state: {
+        status: 'ready',
+        reason: 'ok',
+        tlsMode: 'native',
+        baseDomain: 'zr.example.com',
+        consoleHost: 'zr.example.com',
+        publicPort: 443,
+        consoleCoveredByCert: true,
+        allowUserSubdomain: true,
+        tutorialUrl: 'https://zen-remote.com/en/docs/gateway',
+      },
+      fqdn: 'studio.zr.example.com',
+      clientIp: '203.0.113.10',
+    });
+
+    await waitFor(() => sentFrames.some((f) => f.type === HostedFrameType.DATA), 1000);
+    sentFrames.length = 0;
+
+    return {
+      networkId,
+      nodeId,
+      get connHash() {
+        return connHash;
+      },
+      tunnel,
+      clientSocket,
+      sentFrames,
+      receivedInbound,
+      setRateLimited(value) {
+        rateLimited = value;
+      },
+      getRateLimitHits() {
+        return rateLimitHits;
+      },
+      sendInboundData(totalBytes) {
+        let remaining = totalBytes;
+        let seq = 0;
+        while (remaining > 0) {
+          const size = Math.min(remaining, HOSTED_MAX_PAYLOAD_BYTES);
+          tunnel.handlePeerBinaryFrame(
+            networkId,
+            nodeId,
+            encodeHostedFrame(HostedFrameType.DATA, connHash, seq++, Buffer.alloc(size, 0x61)),
+          );
+          remaining -= size;
+        }
+      },
+    };
+  }
+
+  test('Path A: inbound credit retry timer does not block concurrent outbound rate-limit retry', async () => {
+    const h = await createRateLimitedUpgradeHarness();
+    try {
+      const creditThreshold = Math.floor(HOSTED_DEFAULT_WINDOW_BYTES * HOSTED_CREDIT_THRESHOLD_RATIO);
+      h.setRateLimited(true);
+
+      // Inbound reaches 50% credit threshold under 50ms rate limit -> arms creditRetryTimer
+      h.sendInboundData(creditThreshold);
+      const hitsAfterInbound = h.getRateLimitHits();
+      assert.ok(hitsAfterInbound > 0, 'inbound should have hit rate limit');
+      assert.equal(h.sentFrames.length, 0, 'CREDIT must wait for retryAfterMs while rate limited');
+
+      // Within the 50ms window, client writes outbound data -> must arm independent outRetryTimer
+      const outboundPayload = Buffer.from('outbound-during-credit-retry-window');
+      h.clientSocket.push(outboundPayload);
+      await waitFor(() => h.getRateLimitHits() >= hitsAfterInbound + 1, 200);
+      assert.equal(h.sentFrames.length, 0);
+
+      // Lift rate limit before timers fire; both CREDIT and outbound DATA must be emitted
+      h.setRateLimited(false);
+      await waitFor(
+        () =>
+          h.sentFrames.some((f) => f.type === HostedFrameType.CREDIT) &&
+          h.sentFrames.some((f) => f.type === HostedFrameType.DATA),
+        1000,
+      );
+
+      const totalCredit = h.sentFrames
+        .filter((f) => f.type === HostedFrameType.CREDIT)
+        .reduce((sum, f) => sum + f.streamSeq, 0);
+      assert.equal(totalCredit, creditThreshold);
+
+      const outboundData = Buffer.concat(
+        h.sentFrames.filter((f) => f.type === HostedFrameType.DATA).map((f) => f.payload),
+      );
+      assert.equal(outboundData.toString('utf8'), outboundPayload.toString('utf8'));
+    } finally {
+      h.clientSocket.destroy();
+    }
+  });
+
+  test('Path B: outbound rate-limit retry timer does not drop concurrent inbound CREDIT replenishment', async () => {
+    const h = await createRateLimitedUpgradeHarness();
+    try {
+      h.setRateLimited(true);
+
+      // Outbound hits 50ms rate limit first -> arms outRetryTimer
+      const outboundPayload = Buffer.from('outbound-arms-out-retry-timer');
+      h.clientSocket.push(outboundPayload);
+      await waitFor(() => h.getRateLimitHits() >= 1, 200);
+      const hitsAfterOutbound = h.getRateLimitHits();
+      assert.equal(h.sentFrames.length, 0);
+
+      // Within the 50ms window, peer fills the entire 512 KiB initial window -> must arm independent creditRetryTimer
+      h.sendInboundData(HOSTED_DEFAULT_WINDOW_BYTES);
+      assert.ok(h.getRateLimitHits() > hitsAfterOutbound);
+      assert.equal(h.sentFrames.length, 0, 'neither DATA nor CREDIT should be sent while rate limited');
+
+      // Lift rate limit before timers fire; both outbound DATA and CREDIT for full 512 KiB must be emitted
+      h.setRateLimited(false);
+      await waitFor(
+        () =>
+          h.sentFrames.some((f) => f.type === HostedFrameType.DATA) &&
+          h.sentFrames.some((f) => f.type === HostedFrameType.CREDIT),
+        1000,
+      );
+
+      const outboundData = Buffer.concat(
+        h.sentFrames.filter((f) => f.type === HostedFrameType.DATA).map((f) => f.payload),
+      );
+      assert.equal(outboundData.toString('utf8'), outboundPayload.toString('utf8'));
+
+      const totalCredit = h.sentFrames
+        .filter((f) => f.type === HostedFrameType.CREDIT)
+        .reduce((sum, f) => sum + f.streamSeq, 0);
+      assert.equal(totalCredit, HOSTED_DEFAULT_WINDOW_BYTES);
+    } finally {
+      h.clientSocket.destroy();
+    }
+  });
+
+  test('early emitCredit clears pending creditRetryTimer and stream close clears both pending timers', async () => {
+    const h1 = await createRateLimitedUpgradeHarness();
+    try {
+      const creditThreshold = Math.floor(HOSTED_DEFAULT_WINDOW_BYTES * HOSTED_CREDIT_THRESHOLD_RATIO);
+      h1.setRateLimited(true);
+      h1.sendInboundData(creditThreshold);
+      assert.equal(h1.sentFrames.length, 0);
+
+      // Rate limit lifts and another inbound chunk triggers immediate emitCredit() before the 50ms timer fires
+      h1.setRateLimited(false);
+      h1.sendInboundData(HOSTED_MAX_PAYLOAD_BYTES);
+      const creditsImmediate = h1.sentFrames.filter((f) => f.type === HostedFrameType.CREDIT);
+      assert.equal(creditsImmediate.length, 1);
+      assert.equal(creditsImmediate[0].streamSeq, creditThreshold + HOSTED_MAX_PAYLOAD_BYTES);
+
+      // A small subsequent chunk must NOT be credited early by a stale creditRetryTimer
+      h1.sendInboundData(1024);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const creditsAfterWait = h1.sentFrames.filter((f) => f.type === HostedFrameType.CREDIT);
+      assert.equal(creditsAfterWait.length, 1, 'stale creditRetryTimer must not emit early credit for small chunk');
+    } finally {
+      h1.clientSocket.destroy();
+    }
+
+    const h2 = await createRateLimitedUpgradeHarness();
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalClearTimeout = globalThis.clearTimeout;
+    let fakeNow = 0;
+    let nextTimerId = 1;
+    const trackedTimers = new Map();
+    const retryTimers = () =>
+      [...trackedTimers.values()].filter((entry) => entry.delay === 50 && !entry.cleared && !entry.fired);
+    const advanceFakeTimers = (ms) => {
+      fakeNow += ms;
+      while (true) {
+        const due = [...trackedTimers.values()]
+          .filter((entry) => !entry.cleared && !entry.fired && entry.dueAt <= fakeNow)
+          .sort((a, b) => a.dueAt - b.dueAt || a.id - b.id);
+        if (due.length === 0) break;
+        const entry = due[0];
+        entry.fired = true;
+        entry.fn(...entry.args);
+      }
+    };
+    globalThis.setTimeout = (fn, delay = 0, ...args) => {
+      const id = nextTimerId++;
+      const handle = {
+        id,
+        unref() {
+          return handle;
+        },
+        ref() {
+          return handle;
+        },
+      };
+      trackedTimers.set(handle, {
+        id,
+        handle,
+        fn,
+        args,
+        delay: Number(delay) || 0,
+        dueAt: fakeNow + (Number(delay) || 0),
+        cleared: false,
+        fired: false,
+      });
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      const entry = trackedTimers.get(handle);
+      if (entry) {
+        entry.cleared = true;
+        return;
+      }
+      originalClearTimeout(handle);
+    };
+    try {
+      const creditThreshold = Math.floor(HOSTED_DEFAULT_WINDOW_BYTES * HOSTED_CREDIT_THRESHOLD_RATIO);
+      h2.setRateLimited(true);
+      h2.sendInboundData(creditThreshold);
+      const pendingAfterInbound = retryTimers();
+      assert.equal(pendingAfterInbound.length, 1, 'creditRetryTimer must be pending after inbound rate limit');
+      const creditTimer = pendingAfterInbound[0];
+
+      const hitsAfterInbound = h2.getRateLimitHits();
+      h2.clientSocket.push(Buffer.from('pending-before-rst'));
+      const deadline = Date.now() + 200;
+      while (h2.getRateLimitHits() < hitsAfterInbound + 1) {
+        if (Date.now() >= deadline) {
+          throw new Error('timed out waiting for outbound rate limit hit');
+        }
+        await new Promise((resolve) => originalSetTimeout(resolve, 1));
+      }
+
+      const pendingBeforeRst = retryTimers();
+      assert.equal(
+        pendingBeforeRst.length,
+        2,
+        'both creditRetryTimer and outRetryTimer must be pending before RST',
+      );
+      const outTimer = pendingBeforeRst.find((entry) => entry !== creditTimer);
+      assert.ok(outTimer, 'outRetryTimer must be distinct from creditRetryTimer');
+      assert.equal(creditTimer.cleared, false);
+      assert.equal(creditTimer.fired, false);
+      assert.equal(outTimer.cleared, false);
+      assert.equal(outTimer.fired, false);
+      assert.equal(h2.sentFrames.length, 0);
+
+      // Peer resets stream while both creditRetryTimer and outRetryTimer are pending
+      h2.tunnel.handlePeerBinaryFrame(
+        h2.networkId,
+        h2.nodeId,
+        encodeHostedFrame(HostedFrameType.RST, h2.connHash, 0),
+      );
+      assert.equal(creditTimer.cleared, true, 'creditRetryTimer must be cleared on RST');
+      assert.equal(outTimer.cleared, true, 'outRetryTimer must be cleared on RST');
+      assert.equal(retryTimers().length, 0, 'no retry timers may remain active after RST');
+
+      h2.setRateLimited(false);
+      advanceFakeTimers(100);
+      assert.equal(creditTimer.fired, false, 'creditRetryTimer callback must not fire after RST');
+      assert.equal(outTimer.fired, false, 'outRetryTimer callback must not fire after RST');
+      assert.equal(
+        h2.sentFrames.filter((f) => f.type === HostedFrameType.CREDIT || f.type === HostedFrameType.DATA).length,
+        0,
+        'no CREDIT or DATA frames may be emitted after stream close',
+      );
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+      globalThis.clearTimeout = originalClearTimeout;
+      h2.clientSocket.destroy();
     }
   });
 });

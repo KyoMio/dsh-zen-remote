@@ -9,6 +9,33 @@ function makeStore(value) {
   }
 }
 
+test('resolvePendingStatusSource reads ctx.get("uiSession:sessionStatus") on DSH >=0.4.0 without triggering uninjected Cordis proxy throw', () => {
+  const colonStore = makeStore({ pendingInteraction: { id: 'q-colon' } })
+  const dotStore = makeStore({ pendingInteraction: { id: 'q-dot' } })
+  const uiSessionProxy = new Proxy(
+    { pendingInteractions: makeStore('fallback') },
+    {
+      get(target, prop) {
+        if (prop === 'sessionStatus') {
+          throw new Error('cannot get property "uiSession:sessionStatus" without inject')
+        }
+        return Reflect.get(target, prop)
+      },
+    },
+  )
+  const ctx = {
+    get(name) {
+      if (name === 'uiSession:sessionStatus') return colonStore
+      if (name === 'uiSession.sessionStatus') return dotStore
+      if (name === 'uiSession') return uiSessionProxy
+      return undefined
+    },
+  }
+
+  const resolved = resolvePendingStatusSource(ctx)
+  assert.deepEqual(resolved, { kind: 'status', source: colonStore })
+})
+
 test('resolvePendingStatusSource reads ctx.get("uiSession.sessionStatus") without triggering uninjected Cordis proxy throw', () => {
   const statusStore = makeStore({ pendingInteraction: { id: 'q1' } })
   const uiSessionProxy = new Proxy(

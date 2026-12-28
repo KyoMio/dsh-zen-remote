@@ -3,6 +3,40 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 未发布
+
+### English
+
+#### Compatibility
+
+- Updated compatibility with `dsh-better-sidebar` `0.37.0` and completed DeepSeek Harness `0.4.0-rc.1` support for settings, file transfers, and mobile session status.
+
+#### Improved
+
+- Self-hosted gateway admin pages load faster with many accounts and devices.
+
+#### Fixed
+
+- Fixed occasional stalls on self-hosted gateway mobile connections under heavy traffic.
+- Fixed self-hosted gateway console links not opening the Gateway tab directly, and one-time login links showing "Copied" when copying fails.
+
+---
+
+### 中文
+
+#### 兼容
+
+- 适配 `dsh-better-sidebar` `0.37.0`，并补齐 DeepSeek Harness `0.4.0-rc.1` 下的设置接口、文件上传导出与手机顶栏会话状态显示。
+
+#### 优化
+
+- 加快自建网关管理后台在多账号、多设备下的页面加载速度。
+
+#### 修复
+
+- 修复自建网关手机访问在高负载下偶发卡顿的问题。
+- 修复自建网关控制台跳转未直达「网关」标签页，以及复制失败时一次性登录链接仍显示「已复制」的问题。
+
 ## 3.1.9（2026-12-27）
 
 ### English

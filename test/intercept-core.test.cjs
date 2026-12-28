@@ -1867,10 +1867,23 @@ test('both ends share ONE codec and ONE scan rule module (T41a-fix2)', () => {
   const command = { agentId: 's', line: `/plan ${enc('c1')}`, extra: { deep: [`d ${enc('c2')}`] } }
   assert.deepEqual(shared.collectReferenceTexts('commands', 'execute', command), ['s', `/plan ${enc('c1')}`, `d ${enc('c2')}`], 'every string, recursively — field names play no role')
   assert.deepEqual(shared.collectReferenceTexts('session', 'rename', { request: { sessionId: 's', title: `${enc('x')}` } }), [], 'other methods contribute nothing')
-  for (const file of ['src/intercept.ts', 'src/relay-server.ts']) {
+  for (const [file, expectedImport] of [
+    ['src/intercept.ts', "from './session-reference.js'"],
+    ['src/relay-server.ts', "from './session-reference.js'"],
+    ['src/relay/invoke-route.ts', "from '../session-reference.js'"],
+  ]) {
     const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
-    assert.ok(source.includes("from './session-reference.js'"), `${file} must import the shared codec/rule`)
+    assert.ok(source.includes(expectedImport), `${file} must import the shared codec/rule`)
     assert.ok(!/const SESSION_REFERENCE_URI|function decodeSessionReferenceUri/.test(source), `${file} must not re-define the codec`)
+  }
+  const relayDir = path.join(__dirname, '..', 'src', 'relay')
+  for (const entry of fs.readdirSync(relayDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.ts')) continue
+    const source = fs.readFileSync(path.join(relayDir, entry.name), 'utf8')
+    assert.ok(
+      !/const SESSION_REFERENCE_URI|function decodeSessionReferenceUri/.test(source),
+      `src/relay/${entry.name} must not re-define the codec`,
+    )
   }
 })
 

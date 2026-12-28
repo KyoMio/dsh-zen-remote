@@ -29,7 +29,7 @@ Thanks for your interest in contributing to `dsh-zen-remote`! This repository is
 ```sh
 pnpm install      # install workspace dependencies
 pnpm build        # clean and build lib/ (gitignored; generated on prepack for npm)
-pnpm verify       # typecheck (host + client) + orphan-lib check + comment governance
+pnpm verify       # typecheck (host + client) + orphan-lib check + comment governance + dead-code check
 pnpm test         # full test suite + doc-version check (set ZR_TEST_CONCURRENCY=2 if needed)
 pnpm test:pwa-ui  # Playwright PWA/mobile/desktop UI contract check (scripts/verify-pwa-ui.mjs)
 ```
@@ -93,7 +93,7 @@ By contributing to this repository, you agree that your contributions will be li
 ```sh
 pnpm install      # 安装依赖
 pnpm build        # 清理并编译 lib/（不入 Git，npm 发包时由 prepack 自动构建）
-pnpm verify       # 前后端类型检查 + 残留产物门禁 + 注释治理门禁
+pnpm verify       # 前后端类型检查 + 残留产物门禁 + 注释治理门禁 + 未引用导出/孤儿文件门禁
 pnpm test         # 全量测试 + 文档版本一致性检查（低配环境可加 ZR_TEST_CONCURRENCY=2）
 pnpm test:pwa-ui  # Playwright 移动端/PWA/桌面 UI 契约校验（scripts/verify-pwa-ui.mjs）
 ```

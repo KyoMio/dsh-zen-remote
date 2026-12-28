@@ -728,20 +728,27 @@ type WebRouteWithAuth = Parameters<Context['webServer']['register']>[0] & {
 }
 
 /**
- * Wrap `connection.admit(req)` in an optional `connection.authentication` sub-fiber
- * so Cordis 4.2 permits nested service reads on DSH >=0.2.2-rc.2 without blocking
- * route registration on DSH 0.2.1–0.2.2-rc.1 hosts, and enforce `owner` principal
- * when `peer.principal` is present.
+ * Wrap `connection.admit(req)` in optional `connection:authentication` (DSH >=0.4.0)
+ * and `connection.authentication` (DSH 0.2.2-rc.2–0.3.x) sub-fibers so Cordis permits
+ * associated service reads without blocking route registration on older hosts, and
+ * enforce `owner` principal when `peer.principal` is present.
  * @param routeCtx - inject context that already declared `connection`.
  * @returns admission wrapper relaying rejections and enforcing `owner` principal.
  */
 export function createAdmitFn(routeCtx: Context): (req: IncomingMessage) => AdminAdmission {
-  let subFiberAdmit: ((req: IncomingMessage) => AdminAdmission) | undefined
+  let colonSubFiberAdmit: ((req: IncomingMessage) => AdminAdmission) | undefined
+  let dotSubFiberAdmit: ((req: IncomingMessage) => AdminAdmission) | undefined
+  const injectDynamic = routeCtx.inject as (deps: readonly string[], callback: (ctx: Context) => void) => unknown
+  injectDynamic.call(routeCtx, ['connection:authentication'], (authCtx) => {
+    colonSubFiberAdmit = (req) => authCtx.connection.admit(req)
+    authCtx.effect(() => () => { colonSubFiberAdmit = undefined })
+  })
   routeCtx.inject(['connection.authentication'], (authCtx) => {
-    subFiberAdmit = (req) => authCtx.connection.admit(req)
-    authCtx.effect(() => () => { subFiberAdmit = undefined })
+    dotSubFiberAdmit = (req) => authCtx.connection.admit(req)
+    authCtx.effect(() => () => { dotSubFiberAdmit = undefined })
   })
   return (req) => {
+    const subFiberAdmit = colonSubFiberAdmit ?? dotSubFiberAdmit
     const admission = subFiberAdmit ? subFiberAdmit(req) : routeCtx.connection.admit(req)
     if ('rejection' in admission) return admission
     const principal = (admission.peer as { principal?: { kind?: unknown } } | null | undefined)?.principal

@@ -695,17 +695,24 @@ test('pluggable core: core server files contain no hardcoded sidebar literals', 
     .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
     .map((entry) => [`src/plugin-route-intercept/${entry.name}`, path.join(interceptDir, entry.name)])
     .sort(([a], [b]) => a.localeCompare(b))
+  const relayDir = path.join(SRC, 'relay')
+  const relayFiles = fs.readdirSync(relayDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
+    .map((entry) => [`src/relay/${entry.name}`, path.join(relayDir, entry.name)])
+    .sort(([a], [b]) => a.localeCompare(b))
   const codeCheckedFiles = [
     ['src/plugin-route-intercept.ts', path.join(SRC, 'plugin-route-intercept.ts')],
     ...interceptFiles,
     ['src/plugin-loopback.ts', path.join(SRC, 'plugin-loopback.ts')],
     ['src/relay-server.ts', path.join(SRC, 'relay-server.ts')],
+    ...relayFiles,
     ['src/plugin-tunnel.ts', path.join(SRC, 'plugin-tunnel.ts')],
     ['src/plugin-adapter-core.ts', path.join(SRC, 'plugin-adapter-core.ts')],
     ['src/plugin-bridge.ts', path.join(SRC, 'plugin-bridge.ts')],
     ['src/relay-client.ts', path.join(SRC, 'relay-client.ts')],
   ]
   assert.ok(interceptFiles.length > 0, 'src/plugin-route-intercept/ must contain .ts files to scan')
+  assert.ok(relayFiles.length > 0, 'src/relay/ must contain .ts files to scan')
   for (const [label, fullPath] of codeCheckedFiles) {
     const code = extractNonCommentCode(label, fs.readFileSync(fullPath, 'utf8'))
     for (const forbidden of forbiddenLiterals) {

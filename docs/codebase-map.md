@@ -6,10 +6,12 @@
 | 路径 | 作用与非显然注记 |
 | --- | --- |
 | `package.json` | 单包声明：`dsh.bundle.patch` → `cordis.patch.yml`，`dsh.client` → `exports["./client"]` |
+| `compat-window.json` | 随包分发（`package.json#files`）的 DSH 与内置适配器滑动支持窗口单一事实源，由 `scripts/sync-doc-version.mjs` 同步至 `src/compat-window-defaults.ts` |
 | `cordis.patch.yml` | 组合层，**一行** insert（`dsh-zen-remote`）；网关与推送由主入口按角色加载，不各占一行 |
 | `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：读 `role`，host 就 `ctx.plugin()` 加载网关与推送子插件，并挂 host 路由（附件上传 / 客户端配置 / 分享导出 / 管理 / 子客户端 / 中继，向中继注入 `resolveWorkspaceLocalRoot` 与 `getArchivedSessionIds` 回调）；监听 `workspace/session-deleted`（DSH `0.4.0-alpha.2`）清理已删会话的共享与手动停享状态；按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载）；也是 `src/adapters/` 的唯一接线点 |
 | `src/config.ts` | 配置模型：四层回退（env > 插件行 > `<DSH_HOME>/lan-gate.config.json` > 默认值）、loader 的 `Config` schema（全 volatile）、`resolveRole`（`host` / `client` / `peer`，非精确串降级 host）、`servesRole`（host+peer）/ `connectsRole`（client+peer）两个角色闸 |
 | `src/http.ts` | host 路由共用 JSON 响应封装、同源 POST 门（桌面端无 Origin 头的放行语义见 AGENTS.md 硬约束）与 `createRemoteConnectionGuard` 经网关拒止墙（消费适配器声明的 `viaGatewayRefusals` / `extraRefusals`） |
+| `src/http-json-body.ts` | 全仓服务端路由共享 JSON 对象请求体读取器 `readJsonObjectBody`：统一非负整数 `Content-Length` 预检、流式字节上限与流错误/提前关闭捕获，支持调用方显式选择空体判定（`zero-bytes` / `trimmed-whitespace`）与超限模式（`drain` / `abort`），供中继、客户端、管理、向导与 CLI IPC 五处路由复用 |
 | `src/mime-types.ts` | 纯模块零 Node 依赖：文件名 MIME 精确登记表（`mimeTypeForFileName`）、剥离 Bidi/控制符/路径分隔符与首尾点空白的 `sanitizeFileName`、RFC 6266 `buildAttachmentDisposition`（ASCII fallback + RFC 5987 `filename*`）；host 下载路由与浏览器保存/分享共用 |
 | `src/remote-fs.ts` | 共享 Host 文件系统内核（纯 `node:fs/promises`，零 DSH 依赖）：`resolveAllowedRoots`（失效全闭合拒 `directory-picker/unavailable`）、`validateRemoteDirectoryPath`（统一 `realpath` 与可选白名单包含校验、无存在性泄露）、`listRemoteDirectory`（流式 `maxEntries` 截断、符号链接越界过滤、多白名单根虚拟入口、超时 `raceAbort` 与中断非阻塞 `close`）与 `createRemoteDirectory`（单段围栏、`mkdir({ recursive: false })`、`EEXIST` 映射及创建后 `lstat`/`realpath` 复核，无 `rmdir`），内置并发信号量 `createRemoteFsLimiter` |
 | `src/relay-workspace.ts` | 宿主中继工作区与目录浏览路由（`/_dsh/zen-remote/relay/v1/{fs,workspaces}/*`）：复用 `src/remote-fs.ts`、实时开关与每设备/并发限流、新建自动创建并共享首个空会话、两阶段编辑（忽略线上 `environmentId`、保留既有白名单外目录豁免、返回 `renamed`/`foldersUpdated`/`invalidPaths`）与删除前原子活跃会话守卫及 `shareStore` 清理；导出 `readWorkspaceSnapshot` / `collectStoredResourcePaths` 供 `src/index.ts` 的 `via` 白名单豁免复用 |
@@ -22,10 +24,11 @@
 | `src/activity.ts` | 会话活动统计 + 闲置休眠扫描（`idleHours`，运行中/等待中不计时） |
 | `src/share-ops.ts` | `agent/created` 的自动共享 / 分叉跟随 / busy 恢复 |
 | `src/share-export.ts` | 分享图路由 `GET /_dsh/mobile-nav/share-export`（完整日志折叠人类转写） |
-| `src/relay-server.ts` | 服务端中继路由 `/_dsh/zen-remote/relay/*`：ping / handshake / invoke（含 DSH `0.4.0-alpha.1` / `0.4.0-alpha.2` 双兼容：`session/events` ↔ `session/page` 缺端点双向回退、`forgePanel/requestWorktree` → `worktreeUi/requestWorktree` 及 `FORGE_TO_WORKTREE_UI_METHODS` 单向回退与错误码回映、`workspaceFiles/*` `path` ↔ `location:{path}` 双向桥接、经 `resolveWorkspaceLocalRoot` 解析本地工作区根路径、`gatewayWorkspaceFilesStyle` `WeakMap` 线格式缓存且对显式 `location.hostId` 闭环不剥离、`session/search` → `session/searchStream` 缺端点回退并固定传 `archived: 'include'`）/ NDJSON stream（含 `knownCursor` 增量 `snapshot-sync`、`workspaceFiles/changes` 参数桥接、`session/searchStream` → `session/search` 零帧缺端点回退并在 `exclude`/`only` 模式下经 `getArchivedSessionIds` 过滤归档会话（`include` 跳过查询）与 `writeChain` 串行 gzip 封装）/ `v1/session-snapshot`（冷安全单帧快照与增量，每设备上限 2 / 跨设备全局上限 3）/ event-result / `v1/http`（plain-HTTP 直通，进程内交宿主 `/api` 共享 handler）/ `v1/upload`（附件字节转宿主暂存）/ unshare |
+| `src/relay-server.ts` | 服务端中继薄编排入口 `/_dsh/zen-remote/relay/*`：保留网关鉴权门控、`deviceNames` 记录、URL 解析、公开导出（`RELAY_PREFIX` / `MAX_UPLOAD_BYTES` / `UPLOAD_HTTP_PATH` / `MAX_STREAM_UPLINK_BYTES` / `loadServerId` / `canonicalHome` / `resolveDshVersion` / `createRelayHandler` 等）与 `viewerCount` / `closeAll` 生命周期门面，按序装配并委派 `src/relay/` 六大协议子处理器及 `src/relay-workspace.ts` |
+| `src/relay/` | 中继协议子域模块与显式运行时状态：`src/relay/runtime-state.ts`（`RelayRuntimeState` 跨子域状态与 `closeAll` 回收、`RelayUplinkQueue`、`invokesByDevice` 共享槽位器）、`src/relay/http-helpers.ts`（中继共享 HTTP/gzip/`knownCursor`/错误信封/排空辅助）、`src/relay/control-routes.ts`（`ping` / `v1/handshake` / `v1/unshare` / `v1/event-result` / `v1/http`）、`src/relay/invoke-route.ts`（`v1/invoke` 与跨版本兼容翻译、自动共享及辅助流程）、`src/relay/plugin-routes.ts`（`v1/plugin` 与 `v1/plugin-tunnel/{open,send,close}` 及私有并发计数）、`src/relay/upload-routes.ts`（`v1/upload` 与 `v1/stream-uplink` 及私有并发计数）、`src/relay/snapshot-route.ts`（`v1/session-snapshot` 及私有每设备/全局计数）、`src/relay/stream-route.ts`（`v1/stream` NDJSON 多路复用、`$events` 过滤、零帧回退与私有并发计数） |
 | `src/relay-access.ts` | 中继按方法登记访问控制表（服务端那张，含 DSH `0.4.0-alpha.1` 新增的 `session/events`、`session/resumeQueue`、`agentPresets/label` 与 `worktreeUi/*` 10 条工作树方法，以及 `0.4.0-alpha.2` 的 `session/searchStream` 流式搜索过滤登记，与 `forgePanel/*` 双兼容）；`v1/http` 按路由登记表也在这里 |
 | `src/upload-limits.ts` | 单一载荷上限真相源：`MAX_UPLOAD_BYTES`（500 MiB）、`DEFAULT_MAX_UPLOAD_BYTES`（20 MiB，手机端附件默认上限）、`MAX_INVOKE_BODY_BYTES`（72 MiB，容纳 50 MiB base64 内联图片）、`MAX_FILE_MEDIA_BYTES`（20 MiB，单次转发媒体上限） |
-| `src/relay-filter.ts` | 全局流与列表的输出过滤（`workspace/follow` / `session/control` / `session/list` / `session/searchStream`；`@` 引用候选行过滤在 `src/relay-server.ts`），对 DSH `0.4.0-alpha.1` 只读 `workspace/follow` `environments` 提供快照字段保留、`environment` / `environmentRemoved` 增量帧透传与状态跟踪，对 `0.4.0-alpha.2` `session/searchStream` 提供逐帧命中收敛与 `done` 透传 |
+| `src/relay-filter.ts` | 全局流与列表的输出过滤（`workspace/follow` / `session/control` / `session/list` / `session/searchStream`；`@` 引用候选行过滤在 `src/relay/invoke-route.ts`），对 DSH `0.4.0-alpha.1` 只读 `workspace/follow` `environments` 提供快照字段保留、`environment` / `environmentRemoved` 增量帧透传与状态跟踪，对 `0.4.0-alpha.2` `session/searchStream` 提供逐帧命中收敛与 `done` 透传 |
 | `src/session-reference.ts` | 两端共用 `dsh-session:` 引用编解码与「可注入文本」扫描规则（prompt content、排队 edit、`commands/execute` 字符串）：服务端照它校验、子客户端照它改写，同一份规则防漂移 |
 | `src/session-history-cache.ts` | 纯内存远程会话历史缓存（不落盘）：四级预算（全进程 `64 MiB` / 单设备 `24 MiB` & `32` 会话 / 单快照 `8 MiB` / `session/page` 与 `session/events` 分页缓存 `16 MiB` & `128` 页，分页键支持 `beforeSeq` 与 `throughSeq`）、双层 LRU（`prewarmed` 先于 `visited` 淘汰）、`600` 条整轮裁头（原地追加 + 逻辑队头批量压缩，避免高频数组拷贝）、`peekSnapshotMeta` 只读轻量元信息查询、`30 min` 离线回收与 `2,000 ms` 一次性交接槽 |
 | `src/session-prewarm.ts` | 冷安全后台自动预热调度器：按 `updatedAt` 降序、每在线设备 `concurrency = 1` 预热 Top `16` 根会话（跳过 `subagent`），前沿请求即刻 `abort()`、空闲 `300 ms` 后恢复，联动 `workspace/follow` 移出、`session/control` 水印、`api-session/status` 及 `404`/`403` 降级 |
@@ -65,7 +68,7 @@
 | `src/official-pairing-origin.ts` | 官方配对源解析（`ZR_OFFICIAL_PAIRING_ORIGIN` 覆写，`none`/`off` 关闭）；公开仓文档不展开默认值 |
 | `src/owner-peer.ts` | DSH 0.2.1-alpha.3 起为插件自身网关调用解析 owner Peer（缓存 `createPeer`，回退 `browserPeer`） |
 | `src/plain-object.ts` | host 侧 `isPlainObject` 唯一实现；`isRecord` 只是调用方别名，其他模块不得重复定义（护栏 ⑭） |
-| `src/shared/events-forward-guard.ts` | `$events` 转发帧白名单守卫单源（`isEventId` / `isForwardableWaterfall` / `isForwardableCancel` / `parseForwardableSessionEmit`），供 `src/intercept.ts` 与 `src/relay-server.ts` 共用 |
+| `src/shared/events-forward-guard.ts` | `$events` 转发帧白名单守卫单源（`isEventId` / `isForwardableWaterfall` / `isForwardableCancel` / `parseForwardableSessionEmit`），供 `src/intercept.ts` 与 `src/relay/stream-route.ts` 共用 |
 | `src/chunked-byte-queue.ts` | 共享分块字节队列：`ChunkedByteQueue` 维护队头游标与阈值压缩，支持零拷贝单块切片、跨块 `peekHeader`/`indexOf` 与按需线性拼接 |
 | `src/rfc6455-frame-parser.ts` | 零依赖共享 RFC 6455 帧编解码器：提供单次分配 + 4096B 池化掩码 + 32 位字长 XOR 的统一帧编码（`encodeRfc6455Frame`），以及基于 `ChunkedByteQueue` 的流式帧解析（仅窥探 2/4/10 字节帧头、超限即拒、32 位字长解掩码，支持调用方上限、`includeRaw` 与 `copyPayload`），供 `src/hosted-pwa/direct-bridge.ts`、`src/peer/ws-client.ts` 与 `src/plugin-tunnel.ts` 共用 |
 | `src/plugin-tunnel.ts` | 插件桥升级请求隧道转发：复用校验链、路由定位与方法校验，并经 `ChunkedByteQueue` 流式解析 RFC 6455 帧与泵送下游背压队列 |
@@ -143,9 +146,11 @@
 | `scripts/run-tests.mjs` | 自适应并发测试运行器：按 `ZR_TEST_CONCURRENCY`（默认 Windows `CI` 下 `min(availableParallelism(), 2)`、非 Windows `CI` 下 `min(availableParallelism(), 4)`、本地 `min(availableParallelism(), 6)`）、`LPT_PRIORITY_FILES` 长耗时优先调度与 `DEFAULT_TEST_TIMEOUT_MS`（300 秒）单文件超时驱动 `node --test` |
 | `scripts/clean-build.mjs` | 跨平台清理 `lib/` 与 `.client-build/`（`pnpm build` 入口步骤，防止本地残留过期编译产物） |
 | `scripts/check-orphan-lib.mjs` | 本地死产物门禁：比对 `lib/` 与源码产物，拦截未清理的过期产物（挂 `pnpm verify`） |
+| `scripts/check-dead-code.mjs` | 静态死代码门禁：检测未引用导出与孤儿源文件，只拦新增（挂 `pnpm verify`） |
+| `scripts/dead-code-gate.config.json` | 死代码门禁配置：声明扫描范围、豁免规则与历史存量基线（只降不升） |
 | `scripts/check-excuse-comments.mjs` | 注释治理门禁：借口注释、生产站点词（支持仓外词表注入）、死 `eslint-disable`、TS 抑制注释与评审过程噪音棘轮（挂 `pnpm verify`） |
 | `scripts/comment-noise-baseline.json` | 生产代码存量工单/评审轮次标注上限基线（只降不升，归零移出） |
-| `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion`、`docs/remote-access*.md` 依赖示例版本与两份 README 的 DSH 支持版本徽章；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |
+| `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion`、`src/compat-window-defaults.ts`（由 `compat-window.json` 生成）、`docs/remote-access*.md` 依赖示例版本与两份 README 的 DSH 支持版本徽章；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |
 | `scripts/extract-dsh-host-surface.mjs` | 宿主 UI 表面快照抽取与离线校验（从安装的 app.asar 或仓库快照对照 node_modules） |
 | `scripts/verify-pwa-ui.mjs` | 隔离真实 DSH + Playwright 的 PWA UI 契约验证（`pnpm test:pwa-ui`） |
 | `scripts/verify-better-sidebar-tarballs.mjs` | 离线维护者脚本：校验 `/tmp/bs-versions/` 历史 tarball 与 better-sidebar 适配器表（不进默认 `npm test`） |
