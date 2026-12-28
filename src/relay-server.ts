@@ -229,13 +229,21 @@ export function canonicalHome(): string {
 }
 
 /**
- * The DSH version reported in the handshake: `DSH_CLIENT_VERSION` when the
- * host sets it, else the version of the `@deepseek-ai/dsh` package resolved
- * from here (compositions without that package installed — tests, Electron —
- * report `'unknown'`). Never throws.
+ * The DSH version reported in the handshake: the profile context's
+ * `runtimeVersion` (web profiles), then `DSH_CLIENT_VERSION` / `DSH_APP_VERSION`,
+ * else the version of the `@deepseek-ai/dsh` package resolved from here
+ * (compositions without that package installed — tests, Electron — report
+ * `'unknown'`). Never throws.
  */
-export function resolveDshVersion(): string {
-  const fromEnv = process.env.DSH_CLIENT_VERSION
+export function resolveDshVersion(ctx?: { get?: (name: string) => unknown }): string {
+  try {
+    const profile = ctx?.get?.('profileContext') as { runtimeVersion?: unknown } | undefined
+    if (profile !== undefined && typeof profile.runtimeVersion === 'string' && profile.runtimeVersion !== '') {
+      return profile.runtimeVersion
+    }
+  } catch {
+  }
+  const fromEnv = process.env.DSH_CLIENT_VERSION ?? process.env.DSH_APP_VERSION
   if (typeof fromEnv === 'string' && fromEnv !== '') return fromEnv
   const anchors: string[] = []
   const entry = process.argv[1]
