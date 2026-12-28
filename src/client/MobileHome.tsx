@@ -41,7 +41,9 @@ import type { LocalPluginInfo } from '../client-data/plugin-bridge.ts'
 import { compatPolicyEquals, type CompatPolicyBundle } from '../compat-policy.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
-import { formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
+import { compatWarningPresentation, formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
+import { NoticeIcon } from './notifications/NoticeIcon.tsx'
+import { setHostConnBannerVisible } from './notifications/banner-arbiter.ts'
 import {
   canManageRemoteServer,
   dispatchOpenWorkspaceManage,
@@ -108,7 +110,14 @@ function localPluginsEqual(
   for (let i = 0; i < a.length; i += 1) {
     const ai = a[i]
     const bi = b[i]
-    if (ai === undefined || bi === undefined || ai.plugin !== bi.plugin || ai.version !== bi.version || ai.adapted !== bi.adapted) {
+    if (
+      ai === undefined
+      || bi === undefined
+      || ai.plugin !== bi.plugin
+      || ai.version !== bi.version
+      || ai.stagedVersion !== bi.stagedVersion
+      || ai.adapted !== bi.adapted
+    ) {
       return false
     }
   }
@@ -1439,9 +1448,14 @@ export function MobileHome({
     <div data-mobile-nav="compat-list">
       {items.map((item) => {
         const copy = formatCompatWarningCopy(item, t)
+        const pres = compatWarningPresentation(item)
         return (
-          <div key={item.id} data-mobile-nav="compat-item" data-severity={item.severity}>
-            <span data-mobile-nav="compat-item-title">{copy.title}</span>
+          <div key={item.id} data-mobile-nav="compat-item" data-severity={item.severity} data-tone={pres.tone}>
+            <div data-mobile-nav="compat-item-head">
+              <NoticeIcon kind={pres.icon} className="zr-compat-mobileIcon" />
+              <span data-mobile-nav="compat-item-title">{copy.title}</span>
+              <span data-mobile-nav="compat-item-badge">{t(pres.badgeKey)}</span>
+            </div>
             <span data-mobile-nav="compat-item-detail">{copy.detail}</span>
           </div>
         )
@@ -1489,18 +1503,6 @@ export function MobileHome({
           ) : null}
         </div>
       ) : null
-      if (phone) {
-        return (
-          <div data-mobile-nav="compat-banner" data-severity="hard" role="status">
-            <div data-mobile-nav="compat-head">
-              <span data-mobile-nav="compat-dot" aria-hidden="true" />
-              <span data-mobile-nav="compat-title">{t('compat.popover.hardTitle')}</span>
-            </div>
-            {renderCompatList(items)}
-            {actionsNode}
-          </div>
-        )
-      }
       const hardPillLabel = formatCompatPillLabel('hard', items.length, t)
       return (
         <div data-mobile-nav="compat-hard-wrap">
@@ -1508,6 +1510,7 @@ export function MobileHome({
             type="button"
             data-mobile-nav="compat-pill"
             data-severity="hard"
+            data-tone="danger"
             data-expanded={compatExpanded ? '1' : undefined}
             aria-expanded={compatExpanded}
             onClick={() => setCompatExpanded((open) => !open)}
@@ -1535,12 +1538,16 @@ export function MobileHome({
     const softItems = compatState.visibleSoft
     const canOpen = softItems.some((item) => item.canOpenPlugins)
     const pillLabel = formatCompatPillLabel('soft', softItems.length, t)
+    const softTone = softItems.some((item) => item.kind === 'plugin_reload_pending' || item.kind === 'plugin_bridge_blocked')
+      ? 'caution'
+      : 'info'
     return (
       <div data-mobile-nav="compat-soft-wrap">
         <button
           type="button"
           data-mobile-nav="compat-pill"
           data-severity="soft"
+          data-tone={softTone}
           data-expanded={compatExpanded ? '1' : undefined}
           aria-expanded={compatExpanded}
           onClick={() => setCompatExpanded((open) => !open)}
@@ -1597,6 +1604,16 @@ export function MobileHome({
       : bannerState === 'connecting'
         ? t('connConnecting')
         : null
+
+  const hostConnBannerVisible = ((phone && view === 'session') || (!phone && tablet))
+    && bannerState !== null
+    && bannerText !== null
+  useEffect(() => {
+    setHostConnBannerVisible(hostConnBannerVisible)
+    return () => {
+      if (hostConnBannerVisible) setHostConnBannerVisible(false)
+    }
+  }, [hostConnBannerVisible])
 
   if (!phone) {
     if (tablet) {

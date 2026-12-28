@@ -400,14 +400,15 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
 }
 [data-zen-remote="ws-manage-modal"] .zr-ws-notice[data-tone="error"],
 [data-zen-remote="compact-dir-browser"] .zr-dir-notice[data-tone="error"] {
-  border-color: var(--zr-ws-danger-text, #b91c1c);
-  color: var(--zr-ws-danger-text, #b91c1c);
+  border-color: var(--zr-n-danger-border, var(--zr-ws-danger-text, #b91c1c));
+  background: var(--zr-n-danger-bg, transparent);
+  color: var(--zr-n-danger-accent, var(--zr-ws-danger-text, #b91c1c));
 }
 [data-zen-remote="ws-manage-modal"] .zr-ws-notice[data-tone="warn"],
 [data-zen-remote="compact-dir-browser"] .zr-dir-notice[data-tone="warn"] {
-  border-color: var(--dsw-alias-state-warning-primary, var(--zr-warn, ${A11Y_LIGHT_COLORS.warn}));
-  background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, ${A11Y_LIGHT_COLORS.warnBg}));
-  color: var(--dsw-alias-state-warning-primary, var(--zr-warn, ${A11Y_LIGHT_COLORS.warn}));
+  border-color: var(--zr-n-caution-border, var(--dsw-alias-state-warn-primary, var(--zr-warn, ${A11Y_LIGHT_COLORS.warn})));
+  background: var(--zr-n-caution-bg, var(--dsw-alias-state-warn-tertiary, var(--zr-warn-bg, ${A11Y_LIGHT_COLORS.warnBg})));
+  color: var(--zr-n-caution-accent, var(--dsw-alias-state-warn-primary, var(--zr-warn, ${A11Y_LIGHT_COLORS.warn})));
 }
 [data-zen-remote="ws-manage-modal"] .zr-ws-activeList {
   margin: 6px 0 0;
@@ -627,23 +628,6 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, ${A11Y_LIGHT_COLORS.labelSecondary}));
   cursor: pointer;
   min-height: 32px;
-}
-
-[data-zen-remote="ws-manage-toast"] {
-  position: fixed;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 32px);
-  z-index: 2147483000;
-  max-width: min(460px, 90vw);
-  padding: 10px 16px;
-  border-radius: 10px;
-  background: rgba(0, 0, 0, 0.86);
-  color: #ffffff;
-  font-size: 13px;
-  line-height: 1.5;
-  text-align: center;
-  pointer-events: none;
 }
 
 [data-zen-remote="ws-manage-modal"] button:focus-visible,

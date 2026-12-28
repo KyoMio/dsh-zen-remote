@@ -26,6 +26,7 @@ import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
 import { REMOTE_STATUS_CSS } from '../src/client/remote-status-css.ts'
 import { REMOTE_SHARE_CSS } from '../src/client/remote-share-css.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
+import { NOTIFICATION_CSS } from '../src/client/notifications/notification-css.ts'
 import { readNoteTheme } from '../src/client/share/rasterize.ts'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -162,11 +163,14 @@ test('WCAG 2.2 AA contrast ratios pass for all light/dark accessibility tokens a
   assert.match(HOME_CSS, /var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger-solid,\s*#c23b3b\)\)/)
   assert.match(INFO_CSS, /var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
   assert.match(INFO_CSS, /var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
-  assert.match(SETTINGS_CSS, /var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
   assert.match(SETTINGS_CSS, /var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
   assert.match(REMOTE_STATUS_CSS, /var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
-  assert.match(REMOTE_STATUS_CSS, /var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(REMOTE_STATUS_CSS, /var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
   assert.match(REMOTE_SHARE_CSS, /var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
+  assert.match(NOTIFICATION_CSS, /--dsw-alias-state-warn-primary/)
+  assert.match(NOTIFICATION_CSS, /--dsw-alias-state-warn-tertiary/)
+  assert.doesNotMatch(NOTIFICATION_CSS, /--dsw-alias-state-warning-primary|--dsw-alias-state-warn-bg/)
 })
 
 test('compiled client bundle: RemoteStatusIcon, RemoteHeaderIcon, and DEFAULT_SHARE_THEME render distinct badge shapes, aria-pressed, and accessible colors', () => {
@@ -486,11 +490,11 @@ test('six client stylesheets use the tested fallback palette and focus indicator
   assert.doesNotMatch(downloadSection, /#6b7280|#dc2626|#4f6ef7/i)
 
   // 2. wizard-css.ts: deviceBadge (warn/invalid), goalBadge[data-tone="primary"], and versionPill
-  assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
   assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="invalid"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
   const versionPillMatch = WIZARD_CSS.match(/\[data-zen-remote="wizard"\] \.zr-wizard-versionPill\s*\{([^}]*)\}/)
   assert.ok(versionPillMatch, '.zr-wizard-versionPill rule must exist')
-  assert.match(versionPillMatch[1], /color:\s*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\);/)
+  assert.match(versionPillMatch[1], /color:\s*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\);/)
   assert.match(versionPillMatch[1], /background:\s*var\(--zr-warn-pill-bg,\s*rgba\(245, 158, 11, 0\.1\)\);/)
   assert.match(versionPillMatch[1], /border:\s*1px solid var\(--zr-warn-pill-border,\s*rgba\(245, 158, 11, 0\.35\)\);/)
   assert.doesNotMatch(WIZARD_CSS, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, 'WIZARD_CSS must consume shared --zr-* tokens instead of scattered dark selectors')
@@ -515,9 +519,9 @@ test('six client stylesheets use the tested fallback palette and focus indicator
   assert.match(SETTINGS_CSS, /\.zr-settings-limit-alert\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
   assert.match(SETTINGS_CSS, /\.zr-settings-version-pill\s*\{[^}]*color:\s*var\(--zr-settings-warning-text\)/)
   assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-live="true"\]\s*\{[^}]*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
-  assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-warn="true"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-warn="true"\]\s*\{[^}]*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
   assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="positive"\]\s*\{[^}]*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
-  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
   assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\] \.zr-settings-push-status-title\s*\{[^}]*color:\s*var\(--zr-settings-warning-text\)/)
   assert.doesNotMatch(SETTINGS_CSS, /#d5304f|#b45309|#16a34a|#4ade80|#fbbf24/i)
   assert.doesNotMatch(SETTINGS_CSS, /body\[data-ds-dark-theme\]\s+\[data-zen-remote="settings"\]/)

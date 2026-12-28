@@ -494,7 +494,14 @@ function localPluginsEquals(
   for (let i = 0; i < a.length; i += 1) {
     const x = a[i]!
     const y = b[i]!
-    if (x.plugin !== y.plugin || x.version !== y.version || x.adapted !== y.adapted) return false
+    if (
+      x.plugin !== y.plugin
+      || x.version !== y.version
+      || x.stagedVersion !== y.stagedVersion
+      || x.adapted !== y.adapted
+    ) {
+      return false
+    }
   }
   return true
 }

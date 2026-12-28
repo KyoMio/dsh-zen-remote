@@ -1,6 +1,7 @@
 import type { ClientContext } from '../compat/types.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../client-config.ts'
 import { isViaGatewayContext } from '../pwa-install-guide.ts'
+import { clearZenToast, showZenToast } from '../notifications/toast-bus.ts'
 import { probeClientConfigRole } from '../remote-share-register.ts'
 import { mutationTouchesSelector } from './dom-observer-bus.ts'
 import {
@@ -178,8 +179,6 @@ export function installRemoteWorkspaceGuard(
     let listenersAttached = false
     let activeStatusStore: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> | undefined
     let unsubscribeStatus: (() => void) | undefined
-    let toast: HTMLDivElement | undefined
-    let toastTimer: ReturnType<typeof setTimeout> | undefined
 
     const currentManageTarget = (): { workspaceId: string; serverId: string } | undefined => {
       if (!allowManage || pendingRemoteWorkspaceId === undefined) return undefined
@@ -192,40 +191,17 @@ export function installRemoteWorkspaceGuard(
     }
 
     const removeToast = (): void => {
-      if (toastTimer !== undefined) {
-        clearTimeout(toastTimer)
-        toastTimer = undefined
-      }
-      toast?.remove()
-      toast = undefined
+      clearZenToast(REMOTE_WS_HINT_TOAST_VALUE, document)
     }
 
     const showToast = (message: string): void => {
-      removeToast()
-      if (document.body === null) return
-      const el = document.createElement('div')
-      el.dataset.zenRemote = REMOTE_WS_HINT_TOAST_VALUE
-      el.setAttribute('role', 'status')
-      el.setAttribute('aria-live', 'polite')
-      el.textContent = message
-      el.style.cssText = [
-        'position:fixed',
-        'left:50%',
-        'transform:translateX(-50%)',
-        'bottom:calc(env(safe-area-inset-bottom, 0px) + 32px)',
-        'z-index:2147483000',
-        'background:rgba(0,0,0,.84)',
-        'color:#fff',
-        'font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
-        'padding:10px 16px',
-        'border-radius:10px',
-        'max-width:min(460px, 90vw)',
-        'text-align:center',
-        'pointer-events:none',
-      ].join(';')
-      document.body.appendChild(el)
-      toast = el
-      toastTimer = setTimeout(removeToast, toastDurationMs)
+      showZenToast({
+        message,
+        tone: 'info',
+        source: REMOTE_WS_HINT_TOAST_VALUE,
+        durationMs: toastDurationMs,
+        doc: document,
+      })
     }
 
     const restoreAnnotatedItem = (el: Element): void => {

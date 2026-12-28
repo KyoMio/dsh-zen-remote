@@ -1205,41 +1205,41 @@ test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles wi
   const phoneBlock = HOME_CSS.slice(phoneStart, tabletStart)
   for (const [label, block] of [['phone', phoneBlock], ['tablet', tabletBlock]]) {
     const session = ruleBody(block, '[data-mobile-nav="session-conn-banner"]', `HOME_CSS ${label} session-conn-banner`)
-    assert.match(session, /border:\s*1px solid var\(--zr-session-conn-banner-border, rgba\(61, 92, 255, \.28\)\);/)
-    assert.match(session, /background:\s*var\(--zr-session-conn-banner-bg-fallback, #eef2ff\);/, `${label} floating banner keeps an opaque light fallback token`)
-    assert.match(
-      session,
-      /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, var\(--zr-session-conn-banner-mix-base, #ffffff\)\) 88%, var\(--zr-session-conn-banner-mix-accent, #3D5CFF\)\);/,
-      `${label} floating banner mixes an opaque host base with theme tokens for the connecting state`,
-    )
-    assert.match(session, /color:\s*var\(--dsw-alias-label-primary, var\(--zr-label-primary, #111827\)\);/)
+    assert.match(session, /border:\s*1px solid var\(--zr-n-info-border\);/)
+    assert.match(session, /background:\s*var\(--zr-n-info-bg\);/)
+    assert.match(session, /color:\s*var\(--zr-n-info-fg\);/)
     assert.doesNotMatch(session, /background:\s*rgba\(/, `${label} floating banner must not use a translucent background`)
+    assert.doesNotMatch(session, /#3D5CFF|#d97706/i, `${label} floating banner must use unified --zr-n-* tokens`)
 
     const sessionState = /\[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*\[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(block)
     assert.ok(sessionState, `HOME_CSS ${label} session-conn-banner disconnected/offline rule is present`)
-    assert.match(sessionState[1], /border-color:\s*var\(--zr-conn-banner-warn-border, rgba\(217, 119, 6, \.34\)\);/)
-    assert.match(sessionState[1], /background:\s*var\(--zr-session-conn-banner-warn-bg-fallback, #fef3c7\);/)
-    assert.match(
-      sessionState[1],
-      /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, var\(--zr-session-conn-banner-mix-base, #ffffff\)\) 86%, var\(--zr-session-conn-banner-warn-mix-accent, #d97706\)\);/,
-    )
+    assert.match(sessionState[1], /border-color:\s*var\(--zr-n-caution-border\);/)
+    assert.match(sessionState[1], /background:\s*var\(--zr-n-caution-bg\);/)
     assert.doesNotMatch(sessionState[1], /background:\s*rgba\(/)
+    assert.doesNotMatch(sessionState[1], /#d97706/i)
+
+    const dot = ruleBody(block, '[data-mobile-nav="conn-banner-dot"]', `HOME_CSS ${label} conn-banner-dot`)
+    assert.match(dot, /background:\s*var\(--zr-n-info-icon\);/)
+    assert.doesNotMatch(dot, /#3D5CFF/i)
 
     assert.doesNotMatch(block, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, `HOME_CSS ${label} block must not duplicate dark-theme selectors`)
 
     const retry = ruleBody(block, '[data-mobile-nav="conn-banner-retry"]', `HOME_CSS ${label} conn-banner-retry`)
     assert.match(retry, /min-height:\s*var\(--zr-target-min, 24px\);/)
     assert.match(retry, /min-width:\s*var\(--zr-target-min, 24px\);/)
+    assert.match(retry, /color:\s*var\(--zr-n-caution-accent\);/)
   }
 
-  // Phone-only rules consume centralized --zr-* tokens instead of body[data-ds-dark-theme]-only overrides.
+  // Phone-only rules consume unified --zr-n-* tokens instead of hardcoded colors or scattered dark selectors.
   const connBanner = ruleBody(phoneBlock, '[data-mobile-nav="conn-banner"]', 'HOME_CSS phone conn-banner')
-  assert.match(connBanner, /border:\s*1px solid var\(--zr-conn-banner-border, rgba\(61, 92, 255, \.24\)\);/)
-  assert.match(connBanner, /background:\s*var\(--zr-conn-banner-bg, rgba\(61, 92, 255, \.08\)\);/)
+  assert.match(connBanner, /border:\s*1px solid var\(--zr-n-info-border\);/)
+  assert.match(connBanner, /background:\s*var\(--zr-n-info-bg\);/)
   const connBannerWarn = /\[data-mobile-nav="conn-banner"\]\[data-state="disconnected"\],\s*\[data-mobile-nav="conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(phoneBlock)
   assert.ok(connBannerWarn, 'HOME_CSS phone conn-banner disconnected/offline rule is present')
-  assert.match(connBannerWarn[1], /border-color:\s*var\(--zr-conn-banner-warn-border, rgba\(217, 119, 6, \.34\)\);/)
-  assert.match(connBannerWarn[1], /background:\s*var\(--zr-conn-banner-warn-bg, rgba\(217, 119, 6, \.12\)\);/)
+  assert.match(connBannerWarn[1], /border-color:\s*var\(--zr-n-caution-border\);/)
+  assert.match(connBannerWarn[1], /background:\s*var\(--zr-n-caution-bg\);/)
+  assert.doesNotMatch(connBanner, /#3D5CFF|#d97706/i)
+  assert.doesNotMatch(connBannerWarn[1], /#3D5CFF|#d97706/i)
 
   const installNote = ruleBody(phoneBlock, '[data-mobile-nav="pwa-install-note"]', 'HOME_CSS phone pwa-install-note')
   assert.match(installNote, /border:\s*1px solid var\(--zr-install-note-border, rgba\(61, 92, 255, \.24\)\);/)

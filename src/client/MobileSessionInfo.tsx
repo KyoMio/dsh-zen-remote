@@ -710,17 +710,7 @@ export function MobileSessionInfo({
             dark-theme fallback tokens stay paired. role="status" so assistive
             tech announces it as a polite status, not an alert. */}
         {notice !== null && (
-          <div
-            data-mobile-nav="info-notice"
-            role="status"
-            style={{
-              marginBottom: 8,
-              padding: '8px 10px',
-              borderRadius: 10,
-              fontSize: 12,
-              lineHeight: 1.4,
-            }}
-          >
+          <div data-mobile-nav="info-notice" role="status">
             {notice}
           </div>
         )}

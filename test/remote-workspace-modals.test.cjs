@@ -867,7 +867,36 @@ test('RemoteWorkspaceModals: idle zero-subscribe, renderFactorySlot delegation, 
   harness.unmount('modals-fallback')
 })
 
-test('RemoteWorkspaceModals: I-EDIT-4 disappearance aborts in-flight check and closes, I-DEL-1/2 and I-REV-5 hold', async () => {
+test('RemoteWorkspaceModals: I-EDIT-4 disappearance aborts in-flight check and closes, I-DEL-1/2 and I-REV-5 hold', async (t) => {
+  const prevDoc = globalThis.document
+  const toastNodes = []
+  const makeNode = (tag) => ({
+    tagName: String(tag).toUpperCase(),
+    className: '',
+    dataset: {},
+    textContent: '',
+    attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, String(v)) },
+    getAttribute(k) { return this.attrs.get(k) ?? null },
+    remove() {
+      const idx = toastNodes.indexOf(this)
+      if (idx >= 0) toastNodes.splice(idx, 1)
+    },
+  })
+  globalThis.document = {
+    body: {
+      appendChild(child) {
+        toastNodes.push(child)
+        return child
+      },
+    },
+    createElement: (tag) => makeNode(tag),
+  }
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+  })
+
   const harness = createReactHarness()
   const load = createTsLoader({
     react: harness.fakeReact,
@@ -926,10 +955,14 @@ test('RemoteWorkspaceModals: I-EDIT-4 disappearance aborts in-flight check and c
   harness.settle('i-edit-4', renderEditDisappear)
   assert.equal(checkSignal.aborted, false)
   workspacesList = []
-  const closedTree = harness.settle('i-edit-4', renderEditDisappear)
+  harness.settle('i-edit-4', renderEditDisappear)
   assert.equal(checkSignal.aborted, true)
-  assert.match(textOf(closedTree), /This remote workspace was removed/)
+  const toastEl = toastNodes.find((n) => n.dataset.zenRemote === 'ws-manage-toast')
+  assert.ok(toastEl, 'expected ws-manage-toast via shared toast bus')
+  assert.equal(toastEl.dataset.tone, 'caution')
+  assert.match(toastEl.textContent, /This remote workspace was removed/)
   harness.unmount('i-edit-4')
+  assert.equal(toastNodes.length, 0, 'unmounting clears ws-manage-toast')
 
   // I-DEL-1 & I-DEL-2: active session refusal list, then awaiting-follow-remove until ws disappears
   let deleteItems = [{ workspaceId: 'zr~a1b2c3d4~ws-2', title: 'Studio · Delete Me', path: '/tmp/b' }]
@@ -2492,8 +2525,36 @@ test('Defect D: local modals use local copy keys instead of remote copy', () => 
 
 test('MF-3: local modal states and directory browser emit zero remote copy in zh and en', async (t) => {
   const prevWindow = globalThis.window
+  const prevDoc = globalThis.document
+  const toastNodes = []
+  const makeNode = (tag) => ({
+    tagName: String(tag).toUpperCase(),
+    className: '',
+    dataset: {},
+    textContent: '',
+    attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, String(v)) },
+    getAttribute(k) { return this.attrs.get(k) ?? null },
+    remove() {
+      const idx = toastNodes.indexOf(this)
+      if (idx >= 0) toastNodes.splice(idx, 1)
+    },
+  })
   globalThis.window = createFakeWindow()
-  t.after(() => { globalThis.window = prevWindow })
+  globalThis.document = {
+    body: {
+      appendChild(child) {
+        toastNodes.push(child)
+        return child
+      },
+    },
+    createElement: (tag) => makeNode(tag),
+  }
+  t.after(() => {
+    globalThis.window = prevWindow
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+  })
 
   const reactHarness = createReactHarness()
   const loadTs = createTsLoader({
@@ -2620,9 +2681,11 @@ test('MF-3: local modal states and directory browser emit zero remote copy in zh
     }
     reactHarness.settle(`mf3-removed-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(removedProps), 4)
     liveItems = []
-    const removedTree = reactHarness.settle(`mf3-removed-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(removedProps), 4)
-    assert.ok(textOf(removedTree).includes(cfg.removed))
-    assert.equal(remoteWord.test(textOf(removedTree)), false, `${cfg.lang}: local workspaceRemovedNotice leaked remote copy`)
+    reactHarness.settle(`mf3-removed-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(removedProps), 4)
+    const removedToast = toastNodes.find((n) => n.dataset.zenRemote === 'ws-manage-toast')
+    assert.ok(removedToast, `${cfg.lang}: expected ws-manage-toast on local workspace removal`)
+    assert.ok(removedToast.textContent.includes(cfg.removed))
+    assert.equal(remoteWord.test(removedToast.textContent), false, `${cfg.lang}: local workspaceRemovedNotice leaked remote copy`)
     reactHarness.unmount(`mf3-removed-${cfg.lang}`)
 
     const gatewayStore = Object.assign(

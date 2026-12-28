@@ -14,7 +14,7 @@ export const SETTINGS_CSS = `
   /* Small labels share their hue with the badge tint. Blend toward host text for legibility. */
   --zr-settings-error-text: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 68%, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
   --zr-settings-success-text: color-mix(in srgb, var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346)) 50%, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
-  --zr-settings-warning-text: color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 50%, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
+  --zr-settings-warning-text: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 50%, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -39,8 +39,8 @@ export const SETTINGS_CSS = `
   flex-direction: column;
   gap: 8px;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 36%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
-  background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 36%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  background: var(--dsw-alias-state-warn-tertiary, var(--zr-warn-bg, #fbf5e8));
   color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
   padding: 12px 14px;
 }
@@ -59,7 +59,7 @@ export const SETTINGS_CSS = `
   margin-top: 5px;
   border-radius: 999px;
   flex-shrink: 0;
-  background: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  background: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
 }
 [data-zen-remote="settings"] .zr-settings-compat[data-severity="hard"] .zr-settings-compat-dot {
   background: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
@@ -466,8 +466,8 @@ export const SETTINGS_CSS = `
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346)) 10%, transparent);
 }
 [data-zen-remote="settings"] .zr-settings-push-badge[data-warn="true"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 40%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 12%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 40%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 12%, transparent);
 }
 [data-zen-remote="settings"] .zr-settings-push-status {
   display: flex;
@@ -485,8 +485,8 @@ export const SETTINGS_CSS = `
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346)) 9%, transparent);
 }
 [data-zen-remote="settings"] .zr-settings-push-status[data-tone="warn"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 42%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 11%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 11%, transparent);
 }
 [data-zen-remote="settings"] .zr-settings-push-status-title {
   font-size: 13px;

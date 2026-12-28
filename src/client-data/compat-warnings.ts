@@ -1,5 +1,6 @@
 import {
   DEFAULT_COMPAT_POLICY,
+  compareVersionDirection,
   evaluateBetterSidebarSupport,
   evaluateDshSupport,
   type CompatPolicyBundle,
@@ -22,6 +23,7 @@ export type CompatWarningKind =
   | 'dsh_deprecated'
   | 'remote_dsh_unsupported'
   | 'remote_dsh_deprecated'
+  | 'plugin_reload_pending'
   | 'plugin_bridge_blocked'
   | 'plugin_bridge_drift'
   | 'plugin_deprecated'
@@ -36,6 +38,7 @@ export interface CompatWarningItem {
   readonly serverId?: string
   readonly serverName?: string
   readonly localVersion?: string
+  readonly stagedVersion?: string
   readonly serverVersion?: string
   readonly olderSide?: PluginOlderSide
   readonly nextMinSupported?: string
@@ -79,7 +82,6 @@ export const COMPAT_WARN_SNOOZE_7D_MS = 7 * 24 * 60 * 60 * 1000
 const BLOCKED_BRIDGE_REASONS: Readonly<Partial<Record<PluginBridgeStateKey, string>>> = {
   'settings.bridge.stateVersionMismatch': 'version-mismatch',
   'settings.bridge.stateDeclarationMismatch': 'declaration-mismatch',
-  'settings.bridge.stateNotOnServer': 'not-on-server',
   'settings.bridge.stateUnlistedVersion': 'unlisted-version',
   'settings.bridge.stateServerTooOld': 'server-too-old',
 }
@@ -87,12 +89,13 @@ const BLOCKED_BRIDGE_REASONS: Readonly<Partial<Record<PluginBridgeStateKey, stri
 const KIND_ORDER: Readonly<Record<CompatWarningKind, number>> = {
   dsh_unsupported: 0,
   remote_dsh_unsupported: 1,
-  plugin_bridge_blocked: 2,
-  dsh_deprecated: 3,
-  plugin_deprecated: 4,
-  plugin_bridge_drift: 5,
-  remote_dsh_deprecated: 6,
-  remote_plugin_deprecated: 7,
+  plugin_reload_pending: 2,
+  plugin_bridge_blocked: 3,
+  dsh_deprecated: 4,
+  plugin_deprecated: 5,
+  plugin_bridge_drift: 6,
+  remote_dsh_deprecated: 7,
+  remote_plugin_deprecated: 8,
 }
 
 function compareText(a: string, b: string): number {
@@ -101,9 +104,14 @@ function compareText(a: string, b: string): number {
 }
 
 function canOpenPluginsForBlockedBridge(reason: string, olderSide: PluginOlderSide | undefined): boolean {
-  if (reason === 'not-on-server' || reason === 'server-too-old') return false
+  if (reason === 'server-too-old') return false
   if (reason === 'version-mismatch') return olderSide === 'local'
   return true
+}
+
+function isBridgeBlockReloadCandidate(reason: string, olderSide: PluginOlderSide | undefined): boolean {
+  if (reason === 'unlisted-version' || reason === 'declaration-mismatch') return true
+  return reason === 'version-mismatch' && olderSide === 'local'
 }
 
 function isOnlineServerState(state: string | undefined): boolean {
@@ -155,11 +163,43 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
     }
   }
 
+  const stagedByPlugin = new Map<string, { readonly localVersion: string; readonly stagedVersion: string }>()
+  for (const localPlugin of input.localPlugins ?? []) {
+    const version = localPlugin.version.trim()
+    const stagedVersion = typeof localPlugin.stagedVersion === 'string' ? localPlugin.stagedVersion.trim() : ''
+    if (
+      localPlugin.plugin !== ''
+      && version !== ''
+      && stagedVersion !== ''
+      && compareVersionDirection(version, stagedVersion) === 'local-older'
+    ) {
+      stagedByPlugin.set(localPlugin.plugin, { localVersion: version, stagedVersion })
+    }
+  }
+
   for (const localPlugin of input.localPlugins ?? []) {
     if (localPlugin.plugin !== bsPolicy.plugin) continue
     const version = localPlugin.version.trim()
     if (version === '') continue
     const verdict = evaluateBetterSidebarSupport(version, bsPolicy)
+    const staged = stagedByPlugin.get(localPlugin.plugin)
+    if (
+      (verdict === 'deprecated' || verdict === 'unsupported')
+      && staged !== undefined
+      && evaluateBetterSidebarSupport(staged.stagedVersion, bsPolicy) === 'supported'
+    ) {
+      addItem({
+        id: `local:plugin:${localPlugin.plugin}`,
+        fingerprint: `local:plugin:${localPlugin.plugin}:reload-pending:${version}:${staged.stagedVersion}`,
+        severity: 'soft',
+        kind: 'plugin_reload_pending',
+        plugin: localPlugin.plugin,
+        localVersion: version,
+        stagedVersion: staged.stagedVersion,
+        canOpenPlugins: false,
+      })
+      continue
+    }
     if (verdict === 'unsupported') {
       addItem({
         id: `local:plugin:${localPlugin.plugin}`,
@@ -233,10 +273,29 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
     for (const row of server.pluginBridge ?? []) {
       const blockedReason = BLOCKED_BRIDGE_REASONS[row.stateKey]
       if (blockedReason !== undefined) {
+        const staged = stagedByPlugin.get(row.plugin)
+        if (staged !== undefined && isBridgeBlockReloadCandidate(blockedReason, row.olderSide)) {
+          const localVer = row.localVersion !== '' ? row.localVersion : staged.localVersion
+          addItem({
+            id: `server:${serverKey}:plugin:${row.plugin}:bridge`,
+            fingerprint: `server:${serverKey}:plugin:${row.plugin}:reload-pending:${localVer}:${staged.stagedVersion}:${row.serverVersion ?? ''}`,
+            severity: 'soft',
+            kind: 'plugin_reload_pending',
+            plugin: row.plugin,
+            ...(serverId !== undefined ? { serverId } : {}),
+            ...(serverName !== undefined ? { serverName } : {}),
+            localVersion: localVer,
+            stagedVersion: staged.stagedVersion,
+            ...(row.serverVersion !== undefined && row.serverVersion !== '' ? { serverVersion: row.serverVersion } : {}),
+            reason: blockedReason,
+            canOpenPlugins: false,
+          })
+          continue
+        }
         addItem({
           id: `server:${serverKey}:plugin:${row.plugin}:bridge`,
           fingerprint: `server:${serverKey}:plugin:${row.plugin}:blocked:${blockedReason}:${row.localVersion}:${row.serverVersion ?? ''}`,
-          severity: 'hard',
+          severity: 'soft',
           kind: 'plugin_bridge_blocked',
           plugin: row.plugin,
           ...(serverId !== undefined ? { serverId } : {}),
@@ -451,11 +510,6 @@ export function deriveSessionHardCompatBanner(
     }],
   })
   return warnings.find(
-    (item) => item.severity === 'hard'
-      && (
-        item.kind === 'remote_dsh_unsupported'
-        || item.kind === 'plugin_bridge_blocked'
-        || item.kind === 'remote_plugin_deprecated'
-      ),
+    (item) => item.severity === 'hard' && item.kind === 'remote_dsh_unsupported',
   )
 }

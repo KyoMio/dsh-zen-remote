@@ -758,14 +758,8 @@ test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non
             serverName: 'Studio',
             displayName: 'Studio',
             state: 'online',
-            dshVersion: '0.3.0',
-            pluginBridge: [{
-              plugin: 'dsh-better-sidebar',
-              bridged: false,
-              reason: 'version-mismatch',
-              localVersion: '0.36.0',
-              serverVersion: '0.34.0',
-            }],
+            dshVersion: '0.2.0',
+            pluginBridge: [],
           }],
         }), { status: 200 })
       }
@@ -944,14 +938,8 @@ test('DesktopOnboardingPill keeps visibility-aware polling active while hidden a
             serverName: 'Studio',
             displayName: 'Studio',
             state: remoteOnlineConflict ? 'online' : 'offline',
-            dshVersion: '0.3.0',
-            pluginBridge: remoteOnlineConflict ? [{
-              plugin: 'dsh-better-sidebar',
-              bridged: false,
-              reason: 'version-mismatch',
-              localVersion: '0.36.0',
-              serverVersion: '0.35.1',
-            }] : [],
+            dshVersion: remoteOnlineConflict ? '0.2.0' : '0.3.0',
+            pluginBridge: [],
           }],
         }), { status: 200 })
       }
@@ -1000,14 +988,8 @@ test('DesktopOnboardingPill mixed hard+soft state allows independently snoozing 
             serverName: 'Studio',
             displayName: 'Studio',
             state: 'online',
-            dshVersion: '0.3.0',
-            pluginBridge: [{
-              plugin: 'dsh-better-sidebar',
-              bridged: false,
-              reason: 'version-mismatch',
-              localVersion: '0.36.0',
-              serverVersion: '0.35.1',
-            }],
+            dshVersion: '0.2.0',
+            pluginBridge: [],
           }],
         }), { status: 200 })
       }
@@ -1048,9 +1030,89 @@ test('DesktopOnboardingPill mixed hard+soft state allows independently snoozing 
     assert.equal(labelsAfter.includes(en['compat.action.snoozeSession']), false, 'snooze buttons disappear once 0 soft warnings remain')
     assert.equal(labelsAfter.includes(en['compat.action.snooze7d']), false)
     assert.equal([...localMap.keys()].filter((k) => k.startsWith('zr-compat-warn-7d:')).length, 1)
-    assert.equal([...localMap.keys()].some((k) => k.includes(':blocked:')), false, 'hard warning must never be snoozed')
+    assert.equal([...localMap.keys()].some((k) => k.includes(':unsupported:')), false, 'hard warning must never be snoozed')
   } finally {
     harness.dispose()
+  }
+})
+
+test('DesktopOnboardingPill treats plugin_bridge_blocked and plugin_reload_pending as snoozable compat_soft and silences not-on-server', async () => {
+  const silentHarness = mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      if (String(url).endsWith('/admin/status')) return new Response('not found', { status: 404 })
+      return new Response(JSON.stringify({
+        state: 'connected',
+        localDshVersion: '0.3.0',
+        servers: [{
+          entryId: 'e1',
+          serverId: 'aaaa1111',
+          serverUrl: 'http://192.168.1.10:3088',
+          serverName: 'Studio',
+          displayName: 'Studio',
+          state: 'online',
+          dshVersion: '0.3.0',
+          pluginBridge: [{
+            plugin: 'dsh-better-sidebar',
+            bridged: false,
+            reason: 'not-on-server',
+            localVersion: '0.36.0',
+          }],
+        }],
+      }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await silentHarness.settle()
+    assert.equal(silentHarness.getTree(), null, 'not-on-server must stay silent in DesktopOnboardingPill')
+  } finally {
+    silentHarness.dispose()
+  }
+
+  const softHarness = mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      if (String(url).endsWith('/admin/status')) return new Response('not found', { status: 404 })
+      return new Response(JSON.stringify({
+        state: 'connected',
+        localDshVersion: '0.3.0',
+        localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0', stagedVersion: '0.36.0' }],
+        servers: [{
+          entryId: 'e1',
+          serverId: 'aaaa1111',
+          serverUrl: 'http://192.168.1.10:3088',
+          serverName: 'Studio',
+          displayName: 'Studio',
+          state: 'online',
+          dshVersion: '0.3.0',
+          pluginBridge: [{
+            plugin: 'dsh-better-sidebar',
+            bridged: false,
+            reason: 'version-mismatch',
+            localVersion: '0.33.0',
+            serverVersion: '0.36.0',
+          }],
+        }],
+      }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await softHarness.settle()
+    const wrap = softHarness.getTree()
+    assert.equal(wrap.props['data-kind'], 'compat_soft')
+    const pill = softHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await softHarness.settle()
+    const dialog = softHarness.collect(softHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.ok(dialog)
+    assert.match(softHarness.textOf(dialog), /v0\.36\.0/)
+    const labels = softHarness.collect(dialog, (n) => n.type === 'button').map((b) => softHarness.textOf(b))
+    assert.equal(labels.includes(en['compat.action.snoozeSession']), true)
+    assert.equal(labels.includes(en['compat.action.snooze7d']), true)
+  } finally {
+    softHarness.dispose()
   }
 })
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExtern
 import type { FormEvent, ReactNode } from 'react'
 import type { RenderFactorySlot } from '@deepseek-ai/dsh-client-ui-slots'
 import { ModalDialog } from '../a11y/ModalDialog.tsx'
+import { clearZenToast, showZenToast } from '../notifications/toast-bus.ts'
 import type { SessionId } from '../compat/types.ts'
 import { abbreviateRemotePath } from '../../client-data/remote-path.ts'
 import {
@@ -214,7 +215,7 @@ export function RemoteWorkspaceModals({
   const [localRefreshState, setLocalRefreshState] = useState<'idle' | 'loading' | 'ready' | 'failed'>(() => (
     viaGateway && initialRequest !== null ? 'loading' : 'idle'
   ))
-  const [toastMessage, setToastMessage] = useState<string | null>(null)
+  const [toastState, setToastState] = useState<{ readonly message: string; readonly seq: number } | null>(null)
 
   const headerMenuRef = useRef<HTMLDivElement | null>(null)
   const headerMenuAnchorRef = useRef<WorkspaceHeaderMenuAnchor | null>(headerMenuAnchor)
@@ -264,12 +265,25 @@ export function RemoteWorkspaceModals({
 
   const showToast = useCallback((message: string): void => {
     clearToastTimer()
-    setToastMessage(message)
+    setToastState((prev) => ({ message, seq: (prev?.seq ?? 0) + 1 }))
     toastTimerRef.current = setTimeout(() => {
       toastTimerRef.current = null
-      setToastMessage(null)
+      setToastState(null)
     }, DEFAULT_TOAST_MS)
   }, [clearToastTimer])
+
+  useEffect(() => {
+    if (toastState === null || toastState.message === '') {
+      clearZenToast('ws-manage-toast')
+      return
+    }
+    return showZenToast({
+      message: toastState.message,
+      tone: 'caution',
+      source: 'ws-manage-toast',
+      durationMs: DEFAULT_TOAST_MS,
+    })
+  }, [toastState])
 
   const clearDeleteFollowTimer = useCallback((): void => {
     if (deleteFollowTimerRef.current !== null) {
@@ -987,20 +1001,8 @@ export function RemoteWorkspaceModals({
     )
   })() : null
 
-  const toastNode = toastMessage !== null ? (
-    <div data-zen-remote="ws-manage-toast" role="status" aria-live="polite">
-      {toastMessage}
-    </div>
-  ) : null
-
   if (request === null) {
-    if (headerMenuNode === null) return toastNode
-    return (
-      <>
-        {headerMenuNode}
-        {toastNode}
-      </>
-    )
+    return headerMenuNode
   }
 
   const controlsLocked = submitting
@@ -1587,7 +1589,6 @@ export function RemoteWorkspaceModals({
         ) : null}
       </ModalDialog>
       {dirBrowserNode}
-      {toastNode}
     </>
   )
 }
