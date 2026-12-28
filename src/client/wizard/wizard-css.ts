@@ -87,8 +87,9 @@ export const WIZARD_CSS = `
   line-height: 1.45;
 }
 [data-zen-remote="wizard"] .zr-wizard-notice[data-tone="error"] {
-  border-color: var(--dsw-alias-state-error-primary, #d5304f);
-  color: var(--dsw-alias-state-error-primary, #d5304f);
+  border-color: var(--zr-n-danger-border, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
+  background: var(--zr-n-danger-bg, var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform)));
+  color: var(--zr-n-danger-accent, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
 }
 [data-zen-remote="wizard"] .zr-wizard-notice[data-tone="ok"] {
   border-color: var(--zr-success-border);
@@ -151,12 +152,12 @@ export const WIZARD_CSS = `
    wear data-limit="true" at 8/8 and turn bold red (the same loudness the
    settings page's limit alert uses). */
 [data-zen-remote="wizard"] .zr-wizard-overviewValue[data-limit="true"] {
-  color: var(--dsw-alias-state-error-primary, #d5304f);
+  color: var(--zr-n-danger-accent, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
   font-weight: 700;
 }
 [data-zen-remote="wizard"] .zr-wizard-overviewSub[data-limit="true"],
 [data-zen-remote="wizard-modal"] .zr-wizard-subtitle[data-limit="true"] {
-  color: var(--dsw-alias-state-error-primary, #d5304f);
+  color: var(--zr-n-danger-accent, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
   font-weight: 600;
 }
 [data-zen-remote="wizard"] .zr-wizard-emptyBanner {
@@ -814,10 +815,10 @@ export const WIZARD_CSS = `
   background: var(--zr-success-solid);
 }
 [data-zen-remote="wizard"] .zr-wizard-dot[data-state="fail"] {
-  background: var(--dsw-alias-state-error-primary, #d5304f);
+  background: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
 }
 [data-zen-remote="wizard"] .zr-wizard-dot[data-state="pending"] {
-  background: var(--dsw-alias-state-warning-primary, #b8860b);
+  background: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
 }
 
 [data-zen-remote="wizard"] .zr-wizard-pairPanel {
@@ -947,7 +948,7 @@ export const WIZARD_CSS = `
   color: var(--zr-success-fg);
 }
 [data-zen-remote="wizard"] .zr-wizard-deviceBadge[data-tone="warn"] {
-  color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  color: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
 }
 [data-zen-remote="wizard"] .zr-wizard-deviceBadge[data-tone="invalid"] {
   color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
@@ -1158,8 +1159,9 @@ export const WIZARD_CSS = `
   line-height: 1.45;
 }
 [data-zen-remote="wizard-card"] .zr-wizard-notice[data-tone="error"] {
-  border-color: var(--dsw-alias-state-error-primary, #d5304f);
-  color: var(--dsw-alias-state-error-primary, #d5304f);
+  border-color: var(--zr-n-danger-border, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
+  background: var(--zr-n-danger-bg, var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform)));
+  color: var(--zr-n-danger-accent, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
 }
 [data-zen-remote="wizard-card"] .zr-wizard-cardActions {
   display: flex;
@@ -1184,7 +1186,7 @@ export const WIZARD_CSS = `
   border-radius: 8px;
   font-size: 12px;
   line-height: 1.4;
-  color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  color: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
   background: var(--zr-warn-pill-bg, rgba(245, 158, 11, 0.1));
   border: 1px solid var(--zr-warn-pill-border, rgba(245, 158, 11, 0.35));
 }

@@ -49,6 +49,7 @@
 | `src/plugin-route-intercept.ts` | 子客户端改道薄门面（PB-4）：校验宿主 webServer 形态（`checkWebServerShape`）并组合 `src/plugin-route-intercept/` 统一 HTTP/WS 代理流水线与拦截句柄生命周期 |
 | `src/plugin-route-intercept/` | 插件路由拦截器内部模块：`src/plugin-route-intercept/types.ts`（共享类型、诊断快照与选项契约）、`src/plugin-route-intercept/http-pipeline.ts`（单点拒绝计数/5 分钟窗口日志节流、回环旁路、统一 413/503 错误处理与深度 id 改写）、`src/plugin-route-intercept/ws-pipeline.ts`（WebSocket 升级匹配、隧道握手与帧转发流水线）、`src/plugin-route-intercept/surrogate-v1.ts`（HTTP 声明式代理路由 v1）、`src/plugin-route-intercept/surrogate-v2.ts`（HTTP 流式代理路由 v2）、`src/plugin-route-intercept/surrogate-adapter.ts`（适配器 HTTP 代理路由）、`src/plugin-route-intercept/ws-json-body.ts`（WS JSON 帧体 id 定位与改写）、`src/plugin-route-intercept/ws-surrogate.ts`（WS 声明/适配器替身连接） |
 | `src/plugin-adapter-core.ts` | 适配器框架核心（PB-11 / PB-27）：路由/定位器校验、三种定位（query/路径段/JSON 体）的「远程/本地/混合」判定与双向改写、`requiresSurface` 代次门（`string \| readonly string[]`、入表前严格校验 + 有 `surfaces` 时的 fail-closed 白名单闭包，不入路由表摘要）、通用 `surfaceExtractor` 校验（`validateSurfaceExtractor`）、服务端加载期冲突与形态校验（`assertValidAdapters`）、静态 `viaGatewayRefusals` 与 `refusalTelemetry` 校验/聚合（`collectViaGatewayRefusals` / `collectRefusalTelemetry`）、`AdapterVerdict.headerTimeoutMs` 逐次响应头超时覆写、摘要与让位判定；纯逻辑，框架两半只 import 这里 |
+| `src/adapter-reconciler.ts` | 插件适配器实时电平对账器：响应 `app-boot/config-reload` 与节流探活重新探测 `pluginPackages.packageOf`，原子刷新 `BridgeRegistry` 并向中继与路由拦截器暴露动态适配器列表；同时探测落盘新版本（`computeLatestResolution` / `package.json` / profile `node_modules`）并在运行态未切换时仅暴露 `stagedVersion`，避免伪桥接脑裂 |
 | `src/adapters/` | 适配器目录（`src/adapters/index.ts` 只导出 `ADAPTERS` 并在加载期调用 `assertValidAdapters`，`src/adapters/types.ts` 放作者接口）——可插拔铁律见 AGENTS.md 硬约束 |
 | `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义，覆盖 `0.25.0–0.37.0` 共 18 个版本（`0.37.0` 面向 DSH `>=0.4.0-rc.1`，与 `0.36.0` 共享线面摘要 `2a00a0507b8e4e25`），声明 `surfaceExtractor` / `viaGatewayRefusals` / `refusalTelemetry`，将 `/sidebar/api` 与 `/sidebar/write` 等路由转发到远程会话 |
 | `src/adapters/dsh-better-sidebar/methods.ts` | better-sidebar `/sidebar/api` 多版本方法表（覆盖已适配版本集合），未登记方法在远程会话一律拒绝 |
@@ -85,6 +86,7 @@
 | `src/client/a11y/useFocusTrap.ts` | 模态对话框栈感知焦点陷阱 Hook 与可聚焦元素查询工具：仅栈顶陷阱接管 Tab/Shift+Tab 与 Escape，支持忙碌锁抑制与关闭后焦点恢复 |
 | `src/client/a11y/ModalDialog.tsx` | 原地渲染的无障碍模态对话框包装器（无 `react-dom` portal）：统一 `role="dialog"`、`aria-modal="true"`、`closeDisabled` 自动映射 `aria-busy="true"`、必需可访问名称与 `useFocusTrap` |
 | `src/client/LiveRegion.tsx` | 共享 ARIA 实时区域原语（`FormError` / `StatusNotice` / `useAnnouncer`）：持久挂载 `role="alert"` 与 `role="status"` 容器、内联 `.sr-only` 样式保桌面 `>=1024px` 零全局样式副作用、重复同文案先清空后下一帧回填；纯文本签名逻辑与 `gateway-server/src/web/components/LiveRegion.tsx` 由 `test/live-region-parity.test.mjs` 对齐 |
+| `src/client/notifications/` | 客户端统一通知系统共享层：`src/client/notifications/notification-css.ts`（在 `body` / `body[data-ds-dark-theme]` 作用域派生 5 语义色调 `--zr-n-*` 令牌与 Toast/Notice/Dialog 统一样式，规避 `:root` 暗色继承陷阱）、`src/client/notifications/toast-bus.ts`（单队列防叠加 `showZenToast`/`clearZenToast`）、`src/client/notifications/banner-arbiter.ts`（宿主与远端双连接横幅单横幅仲裁状态源）与 `src/client/notifications/NoticeIcon.tsx`（WCAG 1.4.1 非纯色状态图标） |
 | `src/client/RemoteBadgeIcon.tsx` | 远程连接与共享状态共用的带角标地球图标（`dot` / `slash` / `warning` / `check` / `none` 五形，不单靠颜色区分状态，保持 `16x16` 避免挤压 `28x28` 顶栏槽位） |
 | `src/client/frame-scheduler.ts` | 客户端按帧合批调度器单源（`createFrameScheduler`，护栏 ⑭）：供 `MobileNavToggle` 与 `MobileSessionHeader` 共用，每帧最多触发一次回调、断连自动取消、无 `requestAnimationFrame` 时同步回退 |
 | `src/client/ios-user-agent.ts` | 客户端忽略大小写的 iOS / iPadOS User-Agent 判定单源（`isIosUserAgent`，护栏 ⑭）：供 `remote-file-save` 与 `pwa-install-guide` 共用（`src/client/effects/phone-chrome.ts` 的区分大小写 `isIosDevice` 与 `pwa/inject.js` 的 `isIOS` 有意保持独立） |
@@ -93,7 +95,8 @@
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
 | `src/client/effects/remote-workspace-sidebar.ts` | 桌面侧栏远程工作区增强：状态徽标/标题槽、隐藏与折叠策略，仅在存在远程工作区行时注入样式 |
-| `src/client/effects/remote-workspace-guard.ts` | 远程工作区管理入口守卫（桌面门前挂载，`host` 角色静默且不订阅状态轮询）：`reveal` 类本地文件管理器操作始终拦截提示；`viaGateway` 下额外校验 `snap?.view?.workspaceManage === true`，所属主机在线且具备 `workspace/manage` 时接管 `edit`/`rename`/`delete` 打开远程弹窗，否则平滑退化至只读提示 |
+| `src/client/effects/remote-workspace-guard.ts` | 远程工作区/目录/文件上下文菜单与编辑入口守卫（桌面门前挂载，`host` 角色静默且不订阅状态轮询）：通过 `contextMenus.active` 与插件/图标契约按目标类型裁决，跨机 OS 动作（Finder/用本机应用打开）同步打 `data-zr-remote-hide-item="1"` 隐藏，远端目录复制路径保留并轻提示，接管 `uiWorkspace.editProject`（环境卡齿轮）与工作区编辑/删除进入远程弹窗，`archiveAllSessions` 与无管理权限时弹窗提示；旧版无 `contextMenus` 宿主回退文案守卫 |
+| `src/client/effects/remote-check-resources.ts` | 桌面子客户端 `workspace/checkResources` 归属消歧守卫（桌面门前挂载，`host` 角色与 `viaGateway` 静默）：包装 `workspaces.model.remote.checkResources`，本机原生 `EditProjectDialog` 打开或本机会话时直通本机；远程会话下非同名远端路径转发至对应服务端 `check-resources`，双端同名（Evil Twin）或无管理权限时中和防污染全局 `unavailableDirectories` |
 | `src/client/workspace-manage/CompactRemoteDirectoryBrowser.tsx` | DSH `0.3.x` 回退远端目录浏览器弹窗（实现 `DirectoryBrowserDialogProps`：面包屑、路径直输、隐藏文件切换、受控新建子目录、序列号防竞态、语义列表 `ul[role="list"]` / `aria-pressed` / roving `tabIndex`、`ArrowUp`/`ArrowDown`/`Home`/`End`/`ArrowRight` 键盘导航、IME 安全的 `Escape` 处理、焦点陷阱与焦点恢复） |
 | `src/client/workspace-manage/RemoteWorkspaceHeaderAction.tsx` | 侧栏工作区头部 `sidebar.workspaces.header.action` 远端新建分体下拉按钮（`data-split="chevron"`、`aria-controls="zr-remote-ws-add-menu"`；`host` 角色不订阅状态轮询并返回空） |
 | `src/client/workspace-manage/RemoteWorkspaceModals.tsx` | `shell.overlay` 统一工作区管理弹窗与 `#zr-remote-ws-add-menu` 头部新建菜单（同时支持远程与本机 PWA `target: 'local'`、新建/编辑/删除与编辑→删除跳转、复用 `renderFactorySlot('directory.browser.dialog')` 与 `CompactRemoteDirectoryBrowser` 回退、两阶段编辑重试、删除活跃会话拒绝与 `awaiting-follow-remove`、能力热撤锁控） |
@@ -115,9 +118,10 @@
 | `src/client-data/qr.ts` | 纯函数二维码编码器（字节模式 v1–v8、ECC L、固定掩码，返回模块矩阵或 null） |
 | `src/client-data/remote-drop.ts` | 远程会话拖拽决策纯函数（识别虚拟会话并重包 File，去掉本机快路径路径避免远端坏附件） |
 | `src/client-data/remote-path.ts` | 零 Node 依赖跨平台路径纯函数（host 与 client 共用）：`isFullyQualifiedPath`（POSIX 与 Win32 盘符/UNC，拒设备命名空间与相对路径）、`validateDirectorySegment`（控制符/UTF-8 255B/Win32 保留名与尾点空格）、`isPathContained`（严格段边界与大小写折叠）、`abbreviateRemotePath` 与 `buildPathCrumbs` |
+| `src/client-data/remote-path-guard.ts` | 零 Node/DOM 依赖的远端路径归属与 Evil-Twin 同名路径判定纯函数（host 与 client 共用）：`collectWorkspaceDirectoryPaths`、`isPathInAnyRoot`、`isDisjointRemotePath` 与 `partitionRemoteCheckResources` |
 | `src/client-data/remote-status.ts` | 子客户端连接状态轮询存储与解析（多服务端映射、按会话解析各自服务端状态，内置页面可见性停表/回前台补拉与 `remoteStatusViewEquals` 结构相等去重，避免无变化快照触发无效重渲染） |
 | `src/client-data/remote-workspace-sidebar.ts` | 远程工作区侧栏/手机列表共享的标题解析、状态描述与折叠存储纯函数 |
-| `src/client-data/remote-workspace-guard.ts` | 远程工作区上下文菜单操作分类（含 `edit`/`rename`/`delete`/`reveal`）与中英双语提示文案纯函数 |
+| `src/client-data/remote-workspace-guard.ts` | 远程上下文菜单结构化分类器（`classifyStructuredMenuItem`）、传统文案回退分类（含 `edit`/`rename`/`delete`/`reveal`/`archive-all`）、远端复制路径轻提示与中英双语提示文案纯函数 |
 | `src/client-data/workspace-manage.ts` | 远程与本机工作区管理纯客户端数据层、事件总线、能力/主机发现、两阶段编辑状态机（`I-EDIT-1`..`I-EDIT-3`）、强类型远程 HTTP 客户端与本机 Typert 目录/工作区封装（`createLocalTypertDirectoryApi` / `createLocalWorkspaceApi`） |
 | `src/client-data/remote-workspace-visibility.ts` | 侧栏隐藏远程工作区行判定与 DOM 标记属性（`data-zr-hidden-ws`） |
 | `src/client-data/settings-form.ts` | 设置页表单与状态投影纯逻辑（配置来源、设备、宿主 PWA 引导视图） |

@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream'
 import type { RelayClient } from '../relay-client.js'
 import type { BridgeStatus, NormalizedBridgeRoute } from '../plugin-bridge.js'
 import { routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from '../plugin-bridge.js'
-import type { AdapterIdHit, NormalizedAdapterRoute } from '../plugin-adapter-core.js'
+import type { AdapterIdHit, NormalizedAdapter, NormalizedAdapterRoute } from '../plugin-adapter-core.js'
 import { MAX_ADAPTER_RESPONSE_BUFFER_BYTES } from '../plugin-adapter-core.js'
 import { fromVirtual, isVirtual, toVirtual } from '../virtual-id.js'
 import { isPlainObject as isRecord } from '../plain-object.js'
@@ -314,7 +314,8 @@ export function createProxyContext(
   getShape: () => WebServerShapeCheck,
 ): ProxyContext {
   const { registry, log, debug } = options
-  const adapters = options.adapters ?? []
+  const staticAdapters = options.adapters ?? []
+  const getAdapters = options.getAdapters ?? (() => staticAdapters)
   const getCurrentSession = options.getCurrentSession
   const getKnownRealIds = options.getKnownRealIds
   const onMintedVirtualIds = options.onMintedVirtualIds
@@ -513,7 +514,9 @@ export function createProxyContext(
     res.end()
   }
   return {
-    adapters,
+    get adapters(): readonly NormalizedAdapter[] {
+      return getAdapters()
+    },
     registry,
     getCurrentSession,
     onMintedVirtualIds,

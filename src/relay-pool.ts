@@ -167,6 +167,8 @@ export interface RelayPool {
   probeAndRestoreAll(): Promise<{ reachable: boolean; reconnected: boolean }>
   /** Forward a device rename to every paired server (T59). */
   queueDeviceNameAll(name: string): void
+  /** Trigger an immediate quiet handshake refresh on every online client. */
+  refreshHandshakes(): void
   stop(): void
 }
 
@@ -536,6 +538,14 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
 
     queueDeviceNameAll(name) {
       for (const entry of pool.values()) entry.client.queueDeviceName(name)
+    },
+
+    refreshHandshakes() {
+      for (const entry of pool.values()) {
+        if (entry.client.state === 'online' && typeof entry.client.refreshInfoNow === 'function') {
+          entry.client.refreshInfoNow()
+        }
+      }
     },
 
     stop() {

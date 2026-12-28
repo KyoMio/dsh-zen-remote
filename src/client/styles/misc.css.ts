@@ -108,6 +108,19 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
     margin-left: 0 !important;
     max-width: 100% !important;
   }
+  [data-phase="hero"] [data-forge-worktree] {
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    gap: 4px 6px !important;
+    max-width: 100% !important;
+  }
+  [data-phase="hero"] [data-forge-worktree] [data-forge-current-branch],
+  [data-phase="hero"] [data-forge-worktree] [data-forge-base-branch] {
+    box-sizing: border-box !important;
+    max-width: min(200px, 100%) !important;
+  }
   [data-phase="hero"] [data-environment],
   [data-phase="hero"] [data-exec-host] {
     flex: 0 1 auto !important;

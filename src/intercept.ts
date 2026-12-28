@@ -94,6 +94,13 @@ import {
 } from './shared/events-forward-guard.js'
 import type { GatewayShapeCheck } from './intercept-shape.js'
 import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
+import type { RemotePlatform } from './client-data/remote-path.js'
+import {
+  collectWorkspaceDirectoryPaths,
+  isDisjointRemotePath as isDisjointRemotePathInRoots,
+  type WorkspaceEnvironmentLike,
+  type WorkspacePathItemLike,
+} from './client-data/remote-path-guard.js'
 import { INVOKE_BINARY_RESULT_METHODS, extractResultAttachments, restoreInvokeBinary, type ResultAttachment } from './invoke-binary.js'
 import {
   createSessionHistoryCache,
@@ -527,6 +534,7 @@ const INTERCEPT_COPY = {
     workspaceDeleteUnsupported: '暂不支持删除远程工作区，请在服务端本机操作',
     workspaceEditUnsupported: '暂不支持编辑远程工作区或环境目录，请在服务端本机操作',
     workspaceUnsupported: '远程工作区暂不支持此操作，请在服务端本机操作',
+    desktopFileOpenUnsupported: '远程工作区的文件无法在本机打开，请先下载到本地',
   },
   en: {
     writeOffline: 'Server offline — remote session is temporarily read-only',
@@ -549,6 +557,7 @@ const INTERCEPT_COPY = {
     workspaceDeleteUnsupported: 'Deleting remote workspaces is not supported yet — please manage workspaces on the host machine',
     workspaceEditUnsupported: 'Editing remote workspaces or environment directories is not supported yet — please manage workspaces on the host machine',
     workspaceUnsupported: 'This action is not supported on remote workspaces yet — run it on the host machine',
+    desktopFileOpenUnsupported: 'Files inside a remote workspace cannot be opened on this device — download them first',
   },
 } as const
 
@@ -829,6 +838,7 @@ export interface InstallInterceptOptions {
   lang?: InterceptLang | (() => InterceptLang) | undefined
   historyCache?: SessionHistoryCache | SessionHistoryCacheOptions | false
   prewarm?: SessionPrewarmOptions | false
+  localPlatform?: RemotePlatform
 }
 
 export interface PoolEventDetail {
@@ -855,6 +865,8 @@ export interface InterceptHandle {
    * a Markdown image of a remote session's reply loads from the server's
    * disk instead of 404ing on the sub-client's own. */
   resolveRemoteFileScope(path: string): { serverId: string; sessionId: string; hostId?: string } | undefined
+  isDisjointRemotePath(candidatePath: string): boolean
+  noteLocalSavedPath(savedPath: string): void
   virtualizeWorkspaceId(serverId: string, rawWorkspaceId: string): string
   historyCacheStats?(): SessionHistoryCacheStats
 }
@@ -1533,6 +1545,11 @@ interface RemoteFollowLeg {
   release(): void
 }
 
+interface LocalWorkspaceSub {
+  noteFrame(frame: unknown): void
+  release(): void
+}
+
 interface MergedGlobalStreamDeps {
   endpoint: 'workspace/follow' | 'session/control'
   namespace: string
@@ -1553,7 +1570,10 @@ interface MergedGlobalStreamDeps {
   createSessionInventorySlot?: () => SessionInventorySlot
   workspaceEpochState?: GatewayWorkspaceEpochState
   acquireRemoteLeg?: (serverId: string) => RemoteFollowLeg
+  acquireLocalWorkspaceSub?: () => LocalWorkspaceSub
+  onLocalFrame?: (endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
+  onRemoteServerGone?: (serverId: string) => void
   onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => readonly string[]
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -1712,13 +1732,16 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     return
   }
 
+  let localSub: LocalWorkspaceSub | undefined
   const onExternalAbort = (): void => {
     alive = false
+    localSub?.release()
     releaseCurrentRemoteLeg()
     currentController?.abort()
     flushWaiters()
     channel.end()
   }
+  localSub = deps.acquireLocalWorkspaceSub?.()
   if (signal !== undefined) signal.addEventListener('abort', onExternalAbort)
 
   const waitOnline = async (): Promise<void> => {
@@ -1738,10 +1761,13 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
       while (alive) {
         const result = await localIterator.next()
         if (result.done === true) break
+        if (!alive) break
         informCurrentSession()
         if (isPlainObject(result.value) && (result.value.type === 'baseline' || result.value.type === 'replace')) {
           localBaselineFrame = result.value
         }
+        localSub?.noteFrame(result.value)
+        deps.onLocalFrame?.(endpoint, result.value)
         const out = merger.onLocal(result.value)
         for (const frame of out) channel.push(frame)
         noteForwardedSessions(out)
@@ -1753,6 +1779,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     }
     if (!alive) return
     alive = false
+    localSub?.release()
     releaseCurrentRemoteLeg()
     currentController?.abort()
     flushWaiters()
@@ -1771,6 +1798,9 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         if (identity.serverId !== merger.serverId) {
           const prevServerId = merger.serverId
           const gone = merger.onRemoteGone()
+          if (endpoint === 'workspace/follow' && prevServerId !== '') {
+            deps.onRemoteServerGone?.(prevServerId)
+          }
           const removes = gone.filter((frame) => isPlainObject(frame) && frame.type === 'remove')
           const envRemovals = gone.filter((frame) => isPlainObject(frame) && frame.type === 'environmentRemoved')
           if (endpoint === 'workspace/follow' && prevServerId !== '' && (removes.length > 0 || envRemovals.length > 0) && deps.workspaceEpochState !== undefined) {
@@ -1847,6 +1877,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     }
   } finally {
     alive = false
+    localSub?.release()
     if (sessionPoll !== undefined) clock.clearTimeout(sessionPoll)
     offCurrentSession()
     offUninstall()
@@ -1934,6 +1965,7 @@ interface MergedEventsStreamDeps {
   isPurgedSince?: (serverId: string, rawSessionId: string, seqAtStart: number) => boolean
   filterSessionList?: (remoteResult: unknown, serverId: string, seqAtStart: number) => unknown
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
+  onLocalEvent?: (frame: unknown) => void
 }
 
 async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator<unknown, void, undefined> {
@@ -2330,6 +2362,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       while (alive) {
         const result = await localIterator.next()
         if (result.done === true) break
+        deps.onLocalEvent?.(result.value)
         channel.push(result.value)
         if (!localOpened) {
           localOpened = true
@@ -2507,7 +2540,10 @@ interface MergedGlobalStreamMultiDeps {
   removedWorkspaceEpochsByServer?: Map<string, Map<string, number>>
   removedEnvironmentEpochsByServer?: Map<string, Map<string, number>>
   acquireRemoteLeg?: (serverId: string) => RemoteFollowLeg
+  acquireLocalWorkspaceSub?: () => LocalWorkspaceSub
+  onLocalFrame?: (endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
+  onRemoteServerGone?: (serverId: string) => void
   onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => readonly string[]
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -2661,6 +2697,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       slot.inventory = undefined
     }
     if (!isWorkspace) return
+    deps.onRemoteServerGone?.(serverId)
     const merger = slot.merger as WorkspaceMerger
     const gone = merger.onRemoteGone()
     const removes = gone.filter((frame) => isPlainObject(frame) && frame.type === 'remove')
@@ -3018,8 +3055,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     }
   })
 
+  let localSub: LocalWorkspaceSub | undefined
   const onExternalAbort = (): void => {
     alive = false
+    localSub?.release()
     for (const slot of [...slots.values()]) {
       releaseSlotLeg(slot)
       slot.controller?.abort()
@@ -3027,6 +3066,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     flushWaiters()
     channel.end()
   }
+  localSub = deps.acquireLocalWorkspaceSub?.()
   if (signal !== undefined) signal.addEventListener('abort', onExternalAbort)
 
   scanSlots()
@@ -3038,7 +3078,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       while (alive) {
         const result = await localIterator.next()
         if (result.done === true) break
+        if (!alive) break
         informCurrentSession()
+        localSub?.noteFrame(result.value)
+        deps.onLocalFrame?.(endpoint, result.value)
         if (isWorkspace) pushLocalWorkspace(result.value)
         else pushLocalControl(result.value)
         ensureSessionPoll()
@@ -3049,6 +3092,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     }
     if (!alive) return
     alive = false
+    localSub?.release()
     for (const slot of [...slots.values()]) {
       releaseSlotLeg(slot)
       slot.controller?.abort()
@@ -3066,6 +3110,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     }
   } finally {
     alive = false
+    localSub?.release()
     if (sessionPoll !== undefined) clock.clearTimeout(sessionPoll)
     offCurrentSession()
     offUninstall()
@@ -3383,6 +3428,7 @@ interface MergedEventsStreamMultiDeps {
   filterSessionList?: (remoteResult: unknown, serverId: string, seqAtStart: number) => unknown
   rememberSession?: (virtualId: string) => void
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
+  onLocalEvent?: (frame: unknown) => void
 }
 
 async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): AsyncGenerator<unknown, void, undefined> {
@@ -4020,6 +4066,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       while (alive) {
         const result = await localIterator.next()
         if (result.done === true) break
+        deps.onLocalEvent?.(result.value)
         channel.push(result.value)
         if (!localOpened) {
           localOpened = true
@@ -4131,6 +4178,7 @@ export function pathMatchesCwd(filePath: string, cwd: string): boolean {
 export function installIntercept(options: InstallInterceptOptions): InterceptHandle {
   const { raw, log } = options
   const clock = options.clock ?? defaultClock
+  const localPlatform: RemotePlatform = options.localPlatform ?? process.platform
   const pool = options.pool
   const relay = options.relay
   const getServerId = options.getServerId
@@ -4449,6 +4497,650 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const remoteSessionCwds = new Map<string, RemoteSessionCwd>()
   const remoteArchivedByServer = new Map<string, Set<string>>()
   const activeWorkspaceLegsByServer = new Map<string, number>()
+  interface SideWorkspacePaths {
+    items: Map<string, WorkspacePathItemLike>
+    environments: Map<string, WorkspaceEnvironmentLike>
+  }
+  let nextLocalFollowSubId = 1
+  const activeLocalFollowSubs = new Map<number, boolean>()
+  const localWorkspacePaths: SideWorkspacePaths = { items: new Map(), environments: new Map() }
+  type LocalWorkingDirectoryState =
+    | { readonly kind: 'sequenced'; readonly value: string | undefined; readonly seq: number }
+    | { readonly kind: 'cached'; readonly value: string | undefined }
+  interface LocalSessionDirEntry {
+    cwd?: string
+    workingDirectory?: LocalWorkingDirectoryState
+    durableSubagent?: boolean
+    parentSessionId?: string
+  }
+  const localSessionDirsById = new Map<string, LocalSessionDirEntry>()
+  let localSessionMutationSeq = 0
+  let localSessionListCallSeq = 0
+  let lastAppliedFullListCallSeq = -1
+  const localSessionEventSeqById = new Map<string, number>()
+  const localSessionRemovedAtSeq = new Map<string, number>()
+  const localSessionLifecycleGen = new Map<string, number>()
+  const localSessionProjWriteGen = new Map<string, number>()
+  const remoteWorkspacePathsByServer = new Map<string, SideWorkspacePaths>()
+  const LOCAL_SAVED_PATH_TTL_MS = 15 * 60_000
+  const MAX_LOCAL_SAVED_PATHS = 256
+  const WIN32_LOCAL_PATH_RE = /^[A-Za-z]:[\\/]|^\\\\/
+  const DARWIN_PRIVATE_LINK_RE = /^\/private\/(var|tmp|etc)(?=\/|$)/i
+  const localSavedPaths = new Map<string, number>()
+  const isLocalTrackedSessionId = (sessionId: unknown): sessionId is string =>
+    typeof sessionId === 'string' && sessionId !== '' && !isVirtual(sessionId)
+  const isFiniteSeq = (raw: unknown): raw is number =>
+    typeof raw === 'number' && Number.isFinite(raw)
+  const normalizeNonEmptyPath = (raw: unknown): string | undefined =>
+    typeof raw === 'string' && raw !== '' ? raw : undefined
+  const bumpSessionMutationSeq = (sessionId: string): number => {
+    const seq = ++localSessionMutationSeq
+    localSessionEventSeqById.set(sessionId, seq)
+    return seq
+  }
+  const bumpSessionLifecycleGen = (sessionId: string): void => {
+    localSessionLifecycleGen.set(sessionId, (localSessionLifecycleGen.get(sessionId) ?? 0) + 1)
+  }
+  const bumpSessionProjWriteGen = (sessionId: string): void => {
+    localSessionProjWriteGen.set(sessionId, (localSessionProjWriteGen.get(sessionId) ?? 0) + 1)
+  }
+  const extractParentSessionId = (record: Record<string, unknown>): string | undefined => {
+    for (const key of ['parentSessionId', 'parentSession', 'parentId'] as const) {
+      const candidate = record[key]
+      if (isLocalTrackedSessionId(candidate)) return candidate
+    }
+    return undefined
+  }
+  const setEntryWithoutWorkingDirectory = (sessionId: string, prev: LocalSessionDirEntry): void => {
+    const next: LocalSessionDirEntry = {}
+    if (prev.cwd !== undefined) next.cwd = prev.cwd
+    if (prev.durableSubagent === true) next.durableSubagent = true
+    if (prev.parentSessionId !== undefined) next.parentSessionId = prev.parentSessionId
+    if (Object.keys(next).length > 0) localSessionDirsById.set(sessionId, next)
+    else localSessionDirsById.delete(sessionId)
+  }
+  const noteLocalSessionMeta = (
+    sessionId: unknown,
+    durableSubagent: boolean | undefined,
+    parentSessionId: string | undefined,
+  ): void => {
+    if (!isLocalTrackedSessionId(sessionId)) return
+    const prev = localSessionDirsById.get(sessionId)
+    const nextDurable = durableSubagent === true || prev?.durableSubagent === true
+    const nextParent = parentSessionId !== undefined ? parentSessionId : prev?.parentSessionId
+    if (!nextDurable && nextParent === undefined) return
+    if (prev?.durableSubagent === (nextDurable ? true : undefined) && prev?.parentSessionId === nextParent) return
+    const next: LocalSessionDirEntry = { ...prev }
+    if (nextDurable) next.durableSubagent = true
+    if (nextParent !== undefined) next.parentSessionId = nextParent
+    localSessionDirsById.set(sessionId, next)
+  }
+  const noteLocalSessionCwd = (sessionId: unknown, rawCwd: unknown): void => {
+    if (!isLocalTrackedSessionId(sessionId)) return
+    const cwd = normalizeNonEmptyPath(rawCwd)
+    if (cwd === undefined) return
+    const prev = localSessionDirsById.get(sessionId)
+    localSessionDirsById.set(sessionId, { ...prev, cwd })
+  }
+  const applySequencedWorkingDirectory = (sessionId: unknown, rawValue: unknown, seq: unknown): void => {
+    if (!isLocalTrackedSessionId(sessionId) || !isFiniteSeq(seq)) return
+    const prev = localSessionDirsById.get(sessionId)
+    if (prev?.workingDirectory?.kind === 'sequenced' && seq <= prev.workingDirectory.seq) return
+    const value = normalizeNonEmptyPath(rawValue)
+    localSessionDirsById.set(sessionId, {
+      ...prev,
+      workingDirectory: { kind: 'sequenced', value, seq },
+    })
+    bumpSessionProjWriteGen(sessionId)
+  }
+  const applyCachedWorkingDirectory = (sessionId: unknown, rawValue: unknown): void => {
+    if (!isLocalTrackedSessionId(sessionId)) return
+    const prev = localSessionDirsById.get(sessionId)
+    if (prev?.workingDirectory?.kind === 'sequenced') return
+    const value = normalizeNonEmptyPath(rawValue)
+    if (value === undefined) {
+      if (prev?.workingDirectory?.kind !== 'cached') return
+      setEntryWithoutWorkingDirectory(sessionId, prev)
+      bumpSessionProjWriteGen(sessionId)
+      return
+    }
+    localSessionDirsById.set(sessionId, {
+      ...prev,
+      workingDirectory: { kind: 'cached', value },
+    })
+    bumpSessionProjWriteGen(sessionId)
+  }
+  const clearCachedWorkingDirectory = (sessionId: unknown): void => {
+    if (!isLocalTrackedSessionId(sessionId)) return
+    const prev = localSessionDirsById.get(sessionId)
+    if (prev === undefined || prev.workingDirectory?.kind === 'sequenced') return
+    setEntryWithoutWorkingDirectory(sessionId, prev)
+    bumpSessionProjWriteGen(sessionId)
+  }
+  const seedWorkingDirectory = (sessionId: unknown, values: Record<string, unknown>, asOfSeq: number): void => {
+    if (!isLocalTrackedSessionId(sessionId) || !isFiniteSeq(asOfSeq)) return
+    const prev = localSessionDirsById.get(sessionId)
+    if (prev?.workingDirectory?.kind === 'cached') {
+      setEntryWithoutWorkingDirectory(sessionId, prev)
+      bumpSessionProjWriteGen(sessionId)
+    }
+    if (Object.prototype.hasOwnProperty.call(values, 'workingDirectory')) {
+      applySequencedWorkingDirectory(sessionId, values.workingDirectory, asOfSeq)
+      return
+    }
+    const current = localSessionDirsById.get(sessionId)
+    if (current?.workingDirectory?.kind === 'sequenced' && current.workingDirectory.seq > asOfSeq) return
+    localSessionDirsById.set(sessionId, {
+      ...current,
+      workingDirectory: { kind: 'sequenced', value: undefined, seq: asOfSeq },
+    })
+    bumpSessionProjWriteGen(sessionId)
+  }
+  const applyProjectionBlock = (
+    sessionId: unknown,
+    block: unknown,
+    mode: 'list' | 'seed',
+    preserveCached = false,
+  ): void => {
+    if (!isLocalTrackedSessionId(sessionId) || !isPlainObject(block)) return
+    if (block.kind === 'sequenced' && isFiniteSeq(block.asOfSeq) && isPlainObject(block.values)) {
+      if (mode === 'seed') {
+        seedWorkingDirectory(sessionId, block.values, block.asOfSeq)
+      } else if (Object.prototype.hasOwnProperty.call(block.values, 'workingDirectory')) {
+        applySequencedWorkingDirectory(sessionId, block.values.workingDirectory, block.asOfSeq)
+      }
+      return
+    }
+    if ((block.kind === 'cached' || block.kind === 'migration-required') && isPlainObject(block.values)) {
+      if (!preserveCached && Object.prototype.hasOwnProperty.call(block.values, 'workingDirectory')) {
+        applyCachedWorkingDirectory(sessionId, block.values.workingDirectory)
+      }
+      return
+    }
+    if (isFiniteSeq(block.asOfSeq) && isPlainObject(block.values)) {
+      seedWorkingDirectory(sessionId, block.values, block.asOfSeq)
+      return
+    }
+    const values = isPlainObject(block.values) ? block.values : block
+    if (!preserveCached && Object.prototype.hasOwnProperty.call(values, 'workingDirectory')) {
+      applyCachedWorkingDirectory(sessionId, values.workingDirectory)
+    }
+  }
+  const deleteLocalSessionEntry = (sessionId: string, removedAtSeq: number | undefined): void => {
+    localSessionDirsById.delete(sessionId)
+    bumpSessionLifecycleGen(sessionId)
+    bumpSessionProjWriteGen(sessionId)
+    if (removedAtSeq !== undefined) {
+      localSessionRemovedAtSeq.set(sessionId, removedAtSeq)
+    }
+  }
+  const pruneMissingLocalSessions = (seen: ReadonlySet<string>, listStartSeq: number | undefined): void => {
+    for (const [existingId, existingEntry] of [...localSessionDirsById.entries()]) {
+      if (seen.has(existingId)) continue
+      if (listStartSeq !== undefined && (localSessionEventSeqById.get(existingId) ?? -1) > listStartSeq) continue
+      if (existingEntry.durableSubagent === true) continue
+      deleteLocalSessionEntry(existingId, undefined)
+    }
+    for (const [existingId, existingEntry] of [...localSessionDirsById.entries()]) {
+      if (seen.has(existingId)) continue
+      if (listStartSeq !== undefined && (localSessionEventSeqById.get(existingId) ?? -1) > listStartSeq) continue
+      if (existingEntry.durableSubagent !== true) continue
+      if (
+        existingEntry.parentSessionId !== undefined &&
+        !seen.has(existingEntry.parentSessionId) &&
+        !localSessionDirsById.has(existingEntry.parentSessionId)
+      ) {
+        deleteLocalSessionEntry(existingId, undefined)
+      }
+    }
+  }
+  const removeLocalSession = (sessionId: unknown, reason: 'event-removed' | 'delete'): void => {
+    if (!isLocalTrackedSessionId(sessionId)) return
+    const entry = localSessionDirsById.get(sessionId)
+    if (reason === 'event-removed' && entry?.durableSubagent === true) return
+    const seq = bumpSessionMutationSeq(sessionId)
+    deleteLocalSessionEntry(sessionId, seq)
+    if (reason === 'delete') {
+      for (const [childId, childEntry] of [...localSessionDirsById.entries()]) {
+        if (childEntry.durableSubagent === true && childEntry.parentSessionId === sessionId) {
+          const childSeq = bumpSessionMutationSeq(childId)
+          deleteLocalSessionEntry(childId, childSeq)
+        }
+      }
+    }
+  }
+  const noteLocalEventFrame = (frame: unknown): void => {
+    if (!installed || !isPlainObject(frame) || frame.type !== 'emit' || !Array.isArray(frame.args)) return
+    if (frame.event === 'api-session/added') {
+      const summary = frame.args[0]
+      if (!isPlainObject(summary)) return
+      const id = sessionItemId(summary)
+      if (!isLocalTrackedSessionId(id)) return
+      bumpSessionMutationSeq(id)
+      localSessionRemovedAtSeq.delete(id)
+      if (summary.origin === 'subagent') {
+        noteLocalSessionMeta(id, true, extractParentSessionId(summary))
+      }
+      noteLocalSessionCwd(id, summary.cwd)
+      if (isPlainObject(summary.projections)) {
+        applyProjectionBlock(id, summary.projections, 'list')
+      }
+      return
+    }
+    if (frame.event === 'api-session/removed') {
+      removeLocalSession(frame.args[0], 'event-removed')
+    }
+  }
+  const noteLocalSessionRow = (
+    id: string,
+    row: Record<string, unknown>,
+    preserveExisting = false,
+  ): void => {
+    if (row.origin === 'subagent') {
+      noteLocalSessionMeta(id, true, extractParentSessionId(row))
+    }
+    const prev = localSessionDirsById.get(id)
+    if (!preserveExisting || prev?.cwd === undefined) {
+      noteLocalSessionCwd(id, row.cwd)
+    }
+    const preserveCached = preserveExisting && prev?.workingDirectory !== undefined
+    if (isPlainObject(row.projections)) {
+      applyProjectionBlock(id, row.projections, 'list', preserveCached)
+    } else if (!preserveCached && isPlainObject(row.projectionValues) && Object.prototype.hasOwnProperty.call(row.projectionValues, 'workingDirectory')) {
+      applyCachedWorkingDirectory(id, row.projectionValues.workingDirectory)
+    } else if (!preserveCached && Object.prototype.hasOwnProperty.call(row, 'workingDirectory')) {
+      applyCachedWorkingDirectory(id, row.workingDirectory)
+    }
+  }
+  const noteLocalSessionListResult = (
+    localResult: unknown,
+    args: unknown,
+    listStartSeq: number,
+    listCallSeq: number,
+  ): void => {
+    if (!installed || !isPlainObject(localResult) || !Array.isArray(localResult.items)) return
+    const request = isPlainObject(args)
+      ? (isPlainObject(args._request) ? args._request : isPlainObject(args.request) ? args.request : args)
+      : undefined
+    const hasFilter = request !== undefined && Object.keys(request).some((key) => request[key] !== undefined)
+    const hasMore = (typeof localResult.nextCursor === 'string' && localResult.nextCursor !== '') || localResult.hasMore === true
+    const fullSnapshot = !hasFilter && !hasMore
+    if (fullSnapshot) {
+      if (listCallSeq < lastAppliedFullListCallSeq) return
+      lastAppliedFullListCallSeq = listCallSeq
+    }
+    const seen = new Set<string>()
+    for (const item of localResult.items) {
+      if (!isPlainObject(item)) continue
+      const id = sessionItemId(item)
+      if (!isLocalTrackedSessionId(id)) continue
+      if ((localSessionRemovedAtSeq.get(id) ?? -1) > listStartSeq) continue
+      seen.add(id)
+      const mutatedSinceStart = (localSessionEventSeqById.get(id) ?? -1) > listStartSeq
+      noteLocalSessionRow(id, item, mutatedSinceStart)
+    }
+    if (fullSnapshot) {
+      pruneMissingLocalSessions(seen, listStartSeq)
+    }
+  }
+  const noteLocalControlSessionFrame = (frame: unknown): void => {
+    if (!installed || !isPlainObject(frame)) return
+    if (frame.type === 'baseline' || frame.type === 'replace') {
+      const value = isPlainObject(frame.value) ? frame.value : undefined
+      if (value === undefined) return
+      const rows = Array.isArray(value.items)
+        ? value.items
+        : Array.isArray(value.sessions)
+          ? value.sessions
+          : undefined
+      if (rows !== undefined) {
+        const seen = new Set<string>()
+        for (const row of rows) {
+          if (!isPlainObject(row)) continue
+          const id = sessionItemId(row)
+          if (!isLocalTrackedSessionId(id)) continue
+          seen.add(id)
+          noteLocalSessionRow(id, row)
+        }
+        pruneMissingLocalSessions(seen, undefined)
+      }
+      if (isPlainObject(value.projections)) {
+        for (const [sessionId, record] of Object.entries(value.projections)) {
+          if (!isLocalTrackedSessionId(sessionId) || !isPlainObject(record)) continue
+          noteLocalSessionCwd(sessionId, record.cwd)
+          applyProjectionBlock(sessionId, record, 'seed')
+        }
+      }
+      return
+    }
+    if (frame.type === 'projection' && typeof frame.sessionId === 'string' && frame.sessionId !== '') {
+      const changes = controlProjectionChanges(frame)
+      if (changes === undefined) return
+      const seq = isFiniteSeq(frame.seq) ? frame.seq : undefined
+      for (const change of changes) {
+        if (change.key !== 'workingDirectory') continue
+        if (seq !== undefined) applySequencedWorkingDirectory(frame.sessionId, change.value, seq)
+        else applyCachedWorkingDirectory(frame.sessionId, change.value)
+      }
+    }
+  }
+  const noteLocalSessionFollowFrame = (
+    frame: unknown,
+    fallbackSessionId: string,
+    isSubagentFollow = false,
+    followParentSessionId?: string,
+  ): void => {
+    if (!installed || !isPlainObject(frame)) return
+    if (frame.type === 'snapshot') {
+      const header = isPlainObject(frame.header) ? frame.header : undefined
+      const sessionId = header !== undefined && typeof header.id === 'string' && header.id !== ''
+        ? header.id
+        : fallbackSessionId
+      if (!isLocalTrackedSessionId(sessionId)) return
+      const isSubagent = isSubagentFollow || header?.origin === 'subagent'
+      if (isSubagent) {
+        const parentId = followParentSessionId ?? (header !== undefined ? extractParentSessionId(header) : undefined)
+        noteLocalSessionMeta(sessionId, true, parentId)
+      }
+      noteLocalSessionCwd(sessionId, header?.cwd)
+      if (isPlainObject(frame.projections)) {
+        applyProjectionBlock(sessionId, frame.projections, 'seed')
+      } else if (isPlainObject(frame.projectionValues)) {
+        if (Object.prototype.hasOwnProperty.call(frame.projectionValues, 'workingDirectory')) {
+          applyCachedWorkingDirectory(sessionId, frame.projectionValues.workingDirectory)
+        }
+      } else if (isPlainObject(frame.values)) {
+        if (isFiniteSeq(frame.asOfSeq)) seedWorkingDirectory(sessionId, frame.values, frame.asOfSeq)
+        else if (Object.prototype.hasOwnProperty.call(frame.values, 'workingDirectory')) {
+          applyCachedWorkingDirectory(sessionId, frame.values.workingDirectory)
+        }
+      }
+      return
+    }
+    if (frame.type === 'projection' || frame.type === 'projections') {
+      const sessionId = typeof frame.sessionId === 'string' && frame.sessionId !== ''
+        ? frame.sessionId
+        : fallbackSessionId
+      if (!isLocalTrackedSessionId(sessionId)) return
+      if (isSubagentFollow) {
+        noteLocalSessionMeta(sessionId, true, followParentSessionId)
+      }
+      const changes = controlProjectionChanges(frame)
+      if (changes !== undefined) {
+        const seq = isFiniteSeq(frame.seq) ? frame.seq : undefined
+        for (const change of changes) {
+          if (change.key !== 'workingDirectory') continue
+          if (seq !== undefined) applySequencedWorkingDirectory(sessionId, change.value, seq)
+          else applyCachedWorkingDirectory(sessionId, change.value)
+        }
+        return
+      }
+      if (isPlainObject(frame.projections)) {
+        applyProjectionBlock(sessionId, frame.projections, 'seed')
+      } else if (isFiniteSeq(frame.asOfSeq) && isPlainObject(frame.values)) {
+        seedWorkingDirectory(sessionId, frame.values, frame.asOfSeq)
+      } else {
+        const values = isPlainObject(frame.values)
+          ? frame.values
+          : isPlainObject(frame.projectionValues)
+            ? frame.projectionValues
+            : undefined
+        if (values !== undefined && Object.prototype.hasOwnProperty.call(values, 'workingDirectory')) {
+          const seq = isFiniteSeq(frame.seq) ? frame.seq : undefined
+          if (seq !== undefined) applySequencedWorkingDirectory(sessionId, values.workingDirectory, seq)
+          else applyCachedWorkingDirectory(sessionId, values.workingDirectory)
+        }
+      }
+    }
+  }
+  async function* observeLocalSessionFollow(
+    local: AsyncIterable<unknown>,
+    fallbackSessionId: string,
+    capturedLifecycleGen: number,
+    signal: AbortSignal | undefined,
+    isSubagentFollow = false,
+    followParentSessionId?: string,
+    capturedParentLifecycleGen?: number,
+  ): AsyncGenerator<unknown, void, undefined> {
+    for await (const frame of local) {
+      if (
+        installed &&
+        signal?.aborted !== true &&
+        (localSessionLifecycleGen.get(fallbackSessionId) ?? 0) === capturedLifecycleGen &&
+        (followParentSessionId === undefined ||
+          (localSessionLifecycleGen.get(followParentSessionId) ?? 0) === capturedParentLifecycleGen)
+      ) {
+        noteLocalSessionFollowFrame(frame, fallbackSessionId, isSubagentFollow, followParentSessionId)
+      }
+      yield frame
+    }
+  }
+  const observeRpcResult = (
+    result: unknown,
+    onOk: (res: Record<string, unknown>) => void,
+    signal?: AbortSignal,
+  ): unknown => {
+    if (result !== null && typeof result === 'object' && typeof (result as PromiseLike<unknown>).then === 'function') {
+      return (result as Promise<unknown>).then((resolved) => {
+        if (installed && signal?.aborted !== true && isPlainObject(resolved) && resolved.ok === true) onOk(resolved)
+        return resolved
+      })
+    }
+    if (installed && signal?.aborted !== true && isPlainObject(result) && result.ok === true) onOk(result)
+    return result
+  }
+  const canonicalizeSavedPath = (rawPath: string): string | undefined => {
+    if (typeof rawPath !== 'string' || rawPath.trim() === '') return undefined
+    const cleaned = rawPath
+    if (cleaned.length > 4096 || /[\u0000-\u001f\u007f]/.test(cleaned)) return undefined
+    const effectivePlatform: RemotePlatform = WIN32_LOCAL_PATH_RE.test(cleaned)
+      ? 'win32'
+      : localPlatform === 'darwin'
+        ? 'darwin'
+        : 'linux'
+    if (effectivePlatform === 'win32') {
+      const normalized = cleaned.replace(/\//g, '\\')
+      const drive = /^[A-Za-z]:\\/.exec(normalized)
+      const unc = drive === null ? /^\\\\([^\\]+)\\([^\\]+)/.exec(normalized) : null
+      if (drive === null && unc === null) return undefined
+      const rootPrefix = drive !== null ? drive[0] : `${unc![0]}\\`
+      const rest = normalized.slice(rootPrefix.length)
+      const segs: string[] = []
+      for (const part of rest.split('\\')) {
+        if (part === '' || part === '.') continue
+        if (part === '..') segs.pop()
+        else segs.push(part)
+      }
+      if (segs.length === 0) return undefined
+      return (rootPrefix + segs.join('\\')).toLowerCase()
+    }
+    if (!cleaned.startsWith('/')) return undefined
+    const folded = effectivePlatform === 'darwin' ? cleaned.replace(DARWIN_PRIVATE_LINK_RE, '/$1') : cleaned
+    const segs: string[] = []
+    for (const part of folded.split('/')) {
+      if (part === '' || part === '.') continue
+      if (part === '..') segs.pop()
+      else segs.push(part)
+    }
+    if (segs.length === 0) return undefined
+    const out = `/${segs.join('/')}`
+    return effectivePlatform === 'darwin' ? out.toLowerCase() : out
+  }
+  const pruneExpiredSavedPaths = (nowMs: number): void => {
+    for (const [key, expiresAt] of localSavedPaths) {
+      if (expiresAt <= nowMs) localSavedPaths.delete(key)
+    }
+  }
+  const noteLocalSavedPath = (savedPath: string): void => {
+    const key = canonicalizeSavedPath(savedPath)
+    if (key === undefined) return
+    const nowMs = clock.now()
+    pruneExpiredSavedPaths(nowMs)
+    localSavedPaths.delete(key)
+    while (localSavedPaths.size >= MAX_LOCAL_SAVED_PATHS) {
+      const oldest = localSavedPaths.keys().next()
+      if (oldest.done === true) break
+      localSavedPaths.delete(oldest.value)
+    }
+    localSavedPaths.set(key, nowMs + LOCAL_SAVED_PATH_TTL_MS)
+  }
+  const isTrustedLocalSavedPath = (candidatePath: string): boolean => {
+    if (localSavedPaths.size === 0) return false
+    const key = canonicalizeSavedPath(candidatePath)
+    if (key === undefined) return false
+    const expiresAt = localSavedPaths.get(key)
+    if (expiresAt === undefined) return false
+    if (expiresAt <= clock.now()) {
+      localSavedPaths.delete(key)
+      return false
+    }
+    return true
+  }
+  const clearLocalWorkspaceState = (): void => {
+    localWorkspacePaths.items.clear()
+    localWorkspacePaths.environments.clear()
+  }
+  const hasLiveLocalBaseline = (): boolean => {
+    if (activeLocalFollowSubs.size === 0) return false
+    for (const seen of activeLocalFollowSubs.values()) {
+      if (seen) return true
+    }
+    return false
+  }
+  const remoteHostPlatformOf = (serverId: string): RemotePlatform | undefined => {
+    const rawPlatform = pool !== undefined
+      ? pool.getByServerId(serverId)?.client.handshakeInfo?.hostPlatform
+      : relayIdentityOf(singleRelay)?.serverId === serverId
+        ? singleRelay.handshakeInfo?.hostPlatform
+        : undefined
+    return typeof rawPlatform === 'string' && rawPlatform !== '' ? rawPlatform : undefined
+  }
+  const normalizeWorkspacePathItem = (record: Record<string, unknown>): WorkspacePathItemLike => ({
+    workspaceId: record.workspaceId as string,
+    ...(typeof record.path === 'string' && record.path !== '' ? { path: record.path } : {}),
+    ...(typeof record.defaultEnvironmentId === 'string' && record.defaultEnvironmentId !== ''
+      ? { defaultEnvironmentId: record.defaultEnvironmentId }
+      : {}),
+  })
+  const normalizeWorkspaceEnvironment = (record: Record<string, unknown>): WorkspaceEnvironmentLike => {
+    const resources: Array<{ kind: string; path?: string }> = []
+    if (Array.isArray(record.resources)) {
+      for (const entry of record.resources) {
+        if (!isPlainObject(entry) || typeof entry.kind !== 'string') continue
+        if (typeof entry.path === 'string' && entry.path !== '') {
+          resources.push({ kind: entry.kind, path: entry.path })
+        }
+      }
+    }
+    return {
+      environmentId: record.environmentId as string,
+      resources,
+    }
+  }
+  const applyWorkspacePathFrame = (target: SideWorkspacePaths, frame: unknown): boolean => {
+    if (!isPlainObject(frame)) return false
+    switch (frame.type) {
+      case 'baseline':
+      case 'replace': {
+        if (!isPlainObject(frame.value) || !Array.isArray(frame.value.items)) return false
+        target.items.clear()
+        for (const item of frame.value.items) {
+          if (isPlainObject(item) && typeof item.workspaceId === 'string' && item.workspaceId !== '') {
+            target.items.set(item.workspaceId, normalizeWorkspacePathItem(item))
+          }
+        }
+        if (Array.isArray(frame.value.environments)) {
+          target.environments.clear()
+          for (const env of frame.value.environments) {
+            if (isPlainObject(env) && typeof env.environmentId === 'string' && env.environmentId !== '') {
+              target.environments.set(env.environmentId, normalizeWorkspaceEnvironment(env))
+            }
+          }
+        }
+        return true
+      }
+      case 'upsert': {
+        if (isPlainObject(frame.workspace) && typeof frame.workspace.workspaceId === 'string' && frame.workspace.workspaceId !== '') {
+          target.items.set(frame.workspace.workspaceId, normalizeWorkspacePathItem(frame.workspace))
+        }
+        return false
+      }
+      case 'remove': {
+        if (typeof frame.workspaceId === 'string' && frame.workspaceId !== '') {
+          target.items.delete(frame.workspaceId)
+        }
+        return false
+      }
+      case 'environment': {
+        if (isPlainObject(frame.environment) && typeof frame.environment.environmentId === 'string' && frame.environment.environmentId !== '') {
+          target.environments.set(frame.environment.environmentId, normalizeWorkspaceEnvironment(frame.environment))
+        }
+        return false
+      }
+      case 'environmentRemoved': {
+        if (typeof frame.environmentId === 'string' && frame.environmentId !== '') {
+          target.environments.delete(frame.environmentId)
+        }
+        return false
+      }
+      default:
+        return false
+    }
+  }
+  const acquireLocalWorkspaceSub = (): LocalWorkspaceSub => {
+    const subId = nextLocalFollowSubId++
+    activeLocalFollowSubs.set(subId, false)
+    return {
+      noteFrame(frame: unknown) {
+        if (!activeLocalFollowSubs.has(subId)) return
+        if (applyWorkspacePathFrame(localWorkspacePaths, frame)) {
+          activeLocalFollowSubs.set(subId, true)
+        }
+      },
+      release() {
+        if (!activeLocalFollowSubs.delete(subId)) return
+        if (activeLocalFollowSubs.size === 0) {
+          clearLocalWorkspaceState()
+        }
+      },
+    }
+  }
+  const recordRemoteWorkspaceFrame = (sid: string, ep: 'workspace/follow' | 'session/control', frame: unknown): void => {
+    if (ep !== 'workspace/follow' || sid === '') return
+    let side = remoteWorkspacePathsByServer.get(sid)
+    if (side === undefined) {
+      side = { items: new Map(), environments: new Map() }
+      remoteWorkspacePathsByServer.set(sid, side)
+    }
+    applyWorkspacePathFrame(side, frame)
+  }
+  const isDisjointRemotePath = (candidatePath: string, trustSavedFile = true): boolean => {
+    if (!hasLiveLocalBaseline() || typeof candidatePath !== 'string' || candidatePath === '') return false
+    if (trustSavedFile && isTrustedLocalSavedPath(candidatePath)) return false
+    const localCollected = collectWorkspaceDirectoryPaths(
+      [...localWorkspacePaths.items.values()],
+      [...localWorkspacePaths.environments.values()],
+    )
+    const localRoots = [...localCollected.localPaths, ...localCollected.allRemotePaths]
+    for (const entry of localSessionDirsById.values()) {
+      if (entry.cwd !== undefined) localRoots.push(entry.cwd)
+      if (entry.workingDirectory?.value !== undefined) localRoots.push(entry.workingDirectory.value)
+    }
+    for (const [sid, side] of remoteWorkspacePathsByServer.entries()) {
+      const collected = collectWorkspaceDirectoryPaths([...side.items.values()], [...side.environments.values()])
+      const serverRemoteRoots = [...collected.localPaths, ...collected.allRemotePaths]
+      if (serverRemoteRoots.length === 0) continue
+      if (
+        isDisjointRemotePathInRoots(candidatePath, localRoots, serverRemoteRoots, {
+          localPlatform,
+          remotePlatform: remoteHostPlatformOf(sid),
+        })
+      ) {
+        return true
+      }
+    }
+    return false
+  }
   const noteRemoteWorkspaceArchived = (serverId: string, frame: unknown): void => {
     if (serverId === '' || !isPlainObject(frame)) return
     let rawIds: unknown
@@ -4928,6 +5620,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (permanent) bumpServerFollowInvalidationEpoch(oldServerId)
     historyCache?.deleteServer(oldServerId)
     prewarmScheduler?.onServerRemoved(oldServerId)
+    remoteWorkspacePathsByServer.delete(oldServerId)
     for (const abort of removedFollowAborts) abort()
     for (const sink of [...eventRemovalSinks]) sink(oldServerId, [...drained])
   }
@@ -5054,6 +5747,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             bumpServerInvalidationEpoch(lastSingleServerId)
             historyCache?.deleteServer(lastSingleServerId)
             prewarmScheduler?.onServerRemoved(lastSingleServerId)
+            remoteWorkspacePathsByServer.delete(lastSingleServerId)
             abortFollowsForPairingLoss(lastSingleServerId, state)
           }
           lastSingleServerId = undefined
@@ -5125,6 +5819,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             bumpServerInvalidationEpoch(serverId)
             historyCache?.deleteServer(serverId)
             prewarmScheduler?.onServerRemoved(serverId)
+            remoteWorkspacePathsByServer.delete(serverId)
             abortFollowsForPairingLoss(serverId, state)
             return
           }
@@ -6481,6 +7176,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     peer: unknown,
   ): Promise<unknown> {
+    const listStartSeq = localSessionMutationSeq
+    const listCallSeq = ++localSessionListCallSeq
     const localEnvelope = (await (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
       raw,
       endpoint,
@@ -6489,6 +7186,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       peer,
     )) as unknown
     if (!isPlainObject(localEnvelope) || localEnvelope.ok !== true) return localEnvelope
+    if (signal?.aborted !== true) {
+      noteLocalSessionListResult(localEnvelope.value, args, listStartSeq, listCallSeq)
+    }
     const request = isPlainObject(args) ? args._request : undefined
     if (isPlainObject(request) && request.cursor !== undefined) return localEnvelope
     if (pool !== undefined) {
@@ -7300,6 +8000,95 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (endpoint === 'agentPresets/list') {
         return mergedAgentPresetsListCall(endpoint, payload, signal, peer)
       }
+      if (endpoint === 'workspace/checkResources') {
+        const current = getCurrentSession()
+        const remoteActive = current.kind === 'open'
+          ? isVirtual(current.sessionId) && lastFollowedSession?.kind !== 'local'
+          : lastFollowedSession?.kind === 'remote'
+            ? true
+            : lastFollowedSession?.kind === 'local'
+              ? false
+              : activeRemoteFollows.size > 0
+        if (remoteActive) {
+          const reqObj = isPlainObject(args) && isPlainObject(args.request) ? args.request : args
+          const resources = isPlainObject(reqObj) ? reqObj.resources : undefined
+          if (Array.isArray(resources) && resources.length > 0) {
+            const dirPaths: string[] = []
+            let validDirs = true
+            for (const entry of resources) {
+              if (!isPlainObject(entry) || entry.kind !== 'dir' || typeof entry.path !== 'string' || entry.path === '') {
+                validDirs = false
+                break
+              }
+              dirPaths.push(entry.path)
+            }
+            if (validDirs && dirPaths.every((p) => isDisjointRemotePath(p, false))) {
+              return { ok: true, value: { unavailable: [] } }
+            }
+          }
+        }
+      }
+      if (endpoint === 'desktopFiles/open') {
+        const reqObj = isPlainObject(args) && isPlainObject(args.request) ? args.request : args
+        if (isPlainObject(reqObj) && typeof reqObj.path === 'string' && isDisjointRemotePath(reqObj.path)) {
+          return failEnvelope(endpoint, 'remote-unsupported', copy().desktopFileOpenUnsupported)
+        }
+      }
+      if (endpoint === 'desktopFiles/applications') {
+        const reqObj = isPlainObject(args) && isPlainObject(args.request) ? args.request : args
+        if (isPlainObject(reqObj) && typeof reqObj.path === 'string' && isDisjointRemotePath(reqObj.path)) {
+          return failEnvelope(endpoint, 'remote-unsupported', copy().desktopFileOpenUnsupported)
+        }
+      }
+      if (endpoint === 'session/create' || endpoint === 'session/fork') {
+        const result = (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
+        return observeRpcResult(result, (res) => {
+          if (!isPlainObject(res.value)) return
+          const record = isPlainObject(res.value.session)
+            ? res.value.session
+            : isPlainObject(res.value.header)
+              ? res.value.header
+              : res.value
+          const id = sessionItemId(record) ?? sessionItemId(res.value)
+          const cwd = typeof record.cwd === 'string' && record.cwd !== '' ? record.cwd : res.value.cwd
+          if (isLocalTrackedSessionId(id)) {
+            bumpSessionMutationSeq(id)
+            localSessionRemovedAtSeq.delete(id)
+            if (record.origin === 'subagent' || res.value.origin === 'subagent') {
+              const parentId = extractParentSessionId(record) ?? extractParentSessionId(res.value)
+              noteLocalSessionMeta(id, true, parentId)
+            }
+          }
+          noteLocalSessionCwd(id, cwd)
+        }, signal)
+      }
+      if (endpoint === 'session/projections') {
+        const reqObj = isPlainObject(args) && isPlainObject(args.request) ? args.request : args
+        const sessionId = isPlainObject(reqObj) ? sessionItemId(reqObj) : undefined
+        const capturedLifecycleGen = sessionId !== undefined ? (localSessionLifecycleGen.get(sessionId) ?? 0) : 0
+        const capturedProjWriteGen = sessionId !== undefined ? (localSessionProjWriteGen.get(sessionId) ?? 0) : 0
+        const result = (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
+        return observeRpcResult(result, (res) => {
+          if (sessionId === undefined || !isLocalTrackedSessionId(sessionId)) return
+          if ((localSessionLifecycleGen.get(sessionId) ?? 0) !== capturedLifecycleGen) return
+          const projChanged = (localSessionProjWriteGen.get(sessionId) ?? 0) !== capturedProjWriteGen
+          if (res.value === null) {
+            if (!projChanged) {
+              clearCachedWorkingDirectory(sessionId)
+            }
+            return
+          }
+          applyProjectionBlock(sessionId, res.value, 'seed', projChanged)
+        }, signal)
+      }
+      if (endpoint === 'session/delete') {
+        const reqObj = isPlainObject(args) && isPlainObject(args.request) ? args.request : args
+        const sessionId = isPlainObject(reqObj) ? sessionItemId(reqObj) : undefined
+        const result = (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
+        return observeRpcResult(result, () => {
+          removeLocalSession(sessionId, 'delete')
+        })
+      }
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
     }
     if (fields === undefined && endpoint.startsWith('workspace/')) {
@@ -7368,6 +8157,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             filterSessionList: filterSessionListSince,
             rememberSession: rememberVirtualSessionId,
             onSessionStatus: (sid, sessId, running) => prewarmScheduler?.noteSessionStatus(sid, sessId, running),
+            onLocalEvent: noteLocalEventFrame,
           })
         }
         return mergedEventsStream({
@@ -7390,6 +8180,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           isPurgedSince,
           filterSessionList: filterSessionListSince,
           onSessionStatus: (sid, sessId, running) => prewarmScheduler?.noteSessionStatus(sid, sessId, running),
+          onLocalEvent: noteLocalEventFrame,
         })
       })()
     }
@@ -7446,14 +8237,48 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       if (endpoint === 'session/follow') {
         const address = isPlainObject(args) && isPlainObject(args.request) ? args.request.address : undefined
-        if (
-          isPlainObject(address) &&
-          address.kind === 'session' &&
-          typeof address.sessionId === 'string' &&
-          address.sessionId !== '' &&
-          !isVirtual(address.sessionId)
-        ) {
-          lastFollowedSession = { kind: 'local' }
+        if (isPlainObject(address)) {
+          const isLocalSessionFollow =
+            address.kind === 'session' &&
+            typeof address.sessionId === 'string' &&
+            address.sessionId !== '' &&
+            !isVirtual(address.sessionId)
+          const isLocalSubagentFollow =
+            address.kind === 'subagent' &&
+            typeof address.childSessionId === 'string' &&
+            address.childSessionId !== '' &&
+            !isVirtual(address.childSessionId) &&
+            (address.parentSessionId === undefined ||
+              (typeof address.parentSessionId === 'string' && !isVirtual(address.parentSessionId)))
+          if (isLocalSessionFollow || isLocalSubagentFollow) {
+            lastFollowedSession = { kind: 'local' }
+            if (probe === undefined) {
+              const localSessionId = isLocalSubagentFollow
+                ? (address.childSessionId as string)
+                : (address.sessionId as string)
+              const followParentSessionId = isLocalSubagentFollow && typeof address.parentSessionId === 'string' && address.parentSessionId !== ''
+                ? address.parentSessionId
+                : undefined
+              const capturedLifecycleGen = localSessionLifecycleGen.get(localSessionId) ?? 0
+              const capturedParentLifecycleGen = followParentSessionId !== undefined
+                ? (localSessionLifecycleGen.get(followParentSessionId) ?? 0)
+                : undefined
+              const open = chainTarget.openWireStream as (this: unknown, ...callArgs: unknown[]) => unknown
+              return (async (): Promise<unknown> => {
+                const local = await open.call(raw, endpoint, payload, uplink, peer, signal, control, uplinkWindow)
+                if (!isAsyncIterable(local)) return local
+                return observeLocalSessionFollow(
+                  local,
+                  localSessionId,
+                  capturedLifecycleGen,
+                  signal,
+                  isLocalSubagentFollow,
+                  followParentSessionId,
+                  capturedParentLifecycleGen,
+                )
+              })()
+            }
+          }
         }
       }
       if (endpoint === 'forgePanel/changeRequestStates' || endpoint === 'sessionStatus/follow') {
@@ -7534,14 +8359,20 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               removedWorkspaceEpochsByServer,
               removedEnvironmentEpochsByServer,
               lang: options.lang,
-              ...(endpoint === 'workspace/follow' ? { acquireRemoteLeg: acquireWorkspaceFollowLeg } : {}),
+              ...(endpoint === 'workspace/follow'
+                ? { acquireRemoteLeg: acquireWorkspaceFollowLeg, acquireLocalWorkspaceSub }
+                : { onLocalFrame: (_ep, frame) => noteLocalControlSessionFrame(frame) }),
               onRemoteFrame: (sid, ep, frame) => {
                 if (ep === 'workspace/follow') {
+                  recordRemoteWorkspaceFrame(sid, ep, frame)
                   prewarmScheduler?.noteWorkspaceFrame(sid, frame)
                 } else {
                   noteRemoteControlWorkingDirectoryHosts(sid, frame)
                   prewarmScheduler?.noteControlFrame(sid, frame)
                 }
+              },
+              onRemoteServerGone: (sid) => {
+                remoteWorkspacePathsByServer.delete(sid)
               },
               onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
             })
@@ -7562,14 +8393,20 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             summarySync,
             workspaceEpochState: epochState,
             lang: options.lang,
-            ...(endpoint === 'workspace/follow' ? { acquireRemoteLeg: acquireWorkspaceFollowLeg } : {}),
+            ...(endpoint === 'workspace/follow'
+              ? { acquireRemoteLeg: acquireWorkspaceFollowLeg, acquireLocalWorkspaceSub }
+              : { onLocalFrame: (_ep, frame) => noteLocalControlSessionFrame(frame) }),
             onRemoteFrame: (sid, ep, frame) => {
               if (ep === 'workspace/follow') {
+                recordRemoteWorkspaceFrame(sid, ep, frame)
                 prewarmScheduler?.noteWorkspaceFrame(sid, frame)
               } else {
                 noteRemoteControlWorkingDirectoryHosts(sid, frame)
                 prewarmScheduler?.noteControlFrame(sid, frame)
               }
+            },
+            onRemoteServerGone: (sid) => {
+              remoteWorkspacePathsByServer.delete(sid)
             },
             onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
             ...(createSessionInventorySlot !== undefined
@@ -7929,6 +8766,18 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       remoteSessionCwds.clear()
       remoteArchivedByServer.clear()
       activeWorkspaceLegsByServer.clear()
+      activeLocalFollowSubs.clear()
+      clearLocalWorkspaceState()
+      localSessionDirsById.clear()
+      localSessionMutationSeq = 0
+      localSessionListCallSeq = 0
+      lastAppliedFullListCallSeq = -1
+      localSessionEventSeqById.clear()
+      localSessionRemovedAtSeq.clear()
+      localSessionLifecycleGen.clear()
+      localSessionProjWriteGen.clear()
+      localSavedPaths.clear()
+      remoteWorkspacePathsByServer.clear()
       attachedChildrenByParent.clear()
       knownVirtualSessionsByServer.clear()
       eventRemovalSinks.clear()
@@ -8006,6 +8855,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
     },
     resolveRemoteFileScope,
+    isDisjointRemotePath: (candidatePath: string) => isDisjointRemotePath(candidatePath, true),
+    noteLocalSavedPath,
     virtualizeWorkspaceId,
     ...(historyCache !== undefined ? { historyCacheStats: () => historyCache.stats() } : {}),
   }

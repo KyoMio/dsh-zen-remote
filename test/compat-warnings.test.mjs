@@ -51,7 +51,7 @@ function makeMemoryStorage() {
   }
 }
 
-test('deriveCompatWarnings covers all 8 kinds, canOpenPlugins, offline/consent-off exclusion, dedupe, and hard-before-soft ordering', () => {
+test('deriveCompatWarnings covers all kinds, silent not-on-server, soft bridge blocks, plugin_reload_pending, dedupe, and hard-before-soft ordering', () => {
   const healthy = deriveCompatWarnings({
     localDshVersion: '0.3.0',
     localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.35.0', adapted: true }],
@@ -105,6 +105,12 @@ test('deriveCompatWarnings covers all 8 kinds, canOpenPlugins, offline/consent-o
             localVersion: '1.0.0',
             serverVersion: '1.0.0',
           },
+          {
+            plugin: 'only-local-plugin',
+            bridged: false,
+            reason: 'not-on-server',
+            localVersion: '1.0.0',
+          },
         ]),
       },
     ],
@@ -127,18 +133,47 @@ test('deriveCompatWarnings covers all 8 kinds, canOpenPlugins, offline/consent-o
       ]),
     }],
   })
-  assert.equal(allBlockedReasons.length, 7)
-  assert.equal(allBlockedReasons.every((item) => item.severity === 'hard' && item.kind === 'plugin_bridge_blocked'), true)
+  assert.equal(allBlockedReasons.length, 6)
+  assert.equal(allBlockedReasons.every((item) => item.severity === 'soft' && item.kind === 'plugin_bridge_blocked'), true)
   const byPlugin = new Map(allBlockedReasons.map((item) => [item.plugin, item]))
   assert.equal(byPlugin.get('p-mismatch-local').canOpenPlugins, true)
   assert.equal(byPlugin.get('p-mismatch-local').olderSide, 'local')
   assert.equal(byPlugin.get('p-mismatch-server').canOpenPlugins, false)
   assert.equal(byPlugin.get('p-mismatch-server').olderSide, 'server')
   assert.equal(byPlugin.get('p-decl').canOpenPlugins, true)
-  assert.equal(byPlugin.get('p-absent').canOpenPlugins, false)
+  assert.equal(byPlugin.has('p-absent'), false, 'not-on-server stays globally silent')
   assert.equal(byPlugin.get('p-unlisted').canOpenPlugins, true)
   assert.equal(byPlugin.get('p-old').canOpenPlugins, false)
   assert.equal(allBlockedReasons.some((item) => item.kind === 'remote_plugin_deprecated'), false)
+
+  const reloadPending = deriveCompatWarnings({
+    localDshVersion: '0.3.0',
+    localPlugins: [
+      { plugin: 'dsh-better-sidebar', version: '0.33.0', stagedVersion: '0.36.0', adapted: true },
+      { plugin: 'p-server-older', version: '1.0.0', stagedVersion: '1.2.0' },
+    ],
+    servers: [{
+      serverId: 'rel00001',
+      serverName: 'Studio',
+      state: 'online',
+      dshVersion: '0.3.0',
+      pluginBridge: derivePluginBridgeStatuses([
+        { plugin: 'dsh-better-sidebar', bridged: false, reason: 'version-mismatch', localVersion: '0.33.0', serverVersion: '0.36.0' },
+        { plugin: 'p-server-older', bridged: false, reason: 'version-mismatch', localVersion: '1.0.0', serverVersion: '0.9.0' },
+      ]),
+    }],
+  })
+  const localPending = reloadPending.find((item) => item.id === 'local:plugin:dsh-better-sidebar')
+  assert.equal(localPending?.kind, 'plugin_reload_pending')
+  assert.equal(localPending?.severity, 'soft')
+  assert.equal(localPending?.stagedVersion, '0.36.0')
+  assert.equal(localPending?.canOpenPlugins, false)
+  const bridgePending = reloadPending.find((item) => item.id === 'server:rel00001:plugin:dsh-better-sidebar:bridge')
+  assert.equal(bridgePending?.kind, 'plugin_reload_pending')
+  assert.equal(bridgePending?.severity, 'soft')
+  assert.equal(bridgePending?.stagedVersion, '0.36.0')
+  const serverOlder = reloadPending.find((item) => item.plugin === 'p-server-older')
+  assert.equal(serverOlder?.kind, 'plugin_bridge_blocked', 'server-older mismatch does not convert to reload_pending')
 
   const mixed = deriveCompatWarnings({
     localDshVersion: '0.2.3',
@@ -333,9 +368,11 @@ test('deriveSessionHardCompatBanner scopes strictly to virtual session serverId 
 
   assert.equal(deriveSessionHardCompatBanner(view, 'zr~bbbb2222~sess-2'), undefined)
 
-  const bannerC = deriveSessionHardCompatBanner(view, 'zr~cccc3333~sess-3')
-  assert.equal(bannerC?.kind, 'plugin_bridge_blocked')
-  assert.equal(bannerC?.olderSide, 'server')
+  assert.equal(
+    deriveSessionHardCompatBanner(view, 'zr~cccc3333~sess-3'),
+    undefined,
+    'optional plugin_bridge_blocked must stay out of session composer hard banner',
+  )
 
   assert.equal(deriveSessionHardCompatBanner(view, 'zr~dddd4444~sess-4'), undefined)
 
@@ -396,6 +433,19 @@ test('formatCompatWarningCopy and formatCompatPillLabel produce clean ZH and EN 
     ...deriveCompatWarnings({
       localDshVersion: '0.2.0',
       localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.24.0' }],
+    }),
+    ...deriveCompatWarnings({
+      localDshVersion: '0.3.0',
+      localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0', stagedVersion: '0.36.0' }],
+      servers: [{
+        serverId: 's0',
+        serverName: 'ReloadBox',
+        state: 'online',
+        dshVersion: '0.3.0',
+        pluginBridge: derivePluginBridgeStatuses([
+          { plugin: 'dsh-better-sidebar', bridged: false, reason: 'version-mismatch', localVersion: '0.33.0', serverVersion: '0.36.0' },
+        ]),
+      }],
     }),
     ...deriveCompatWarnings({
       localDshVersion: '0.2.3',
@@ -477,6 +527,13 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
         versionMismatch: false,
         serverName: 'ServerA',
         bridgedPlugins: [],
+        dshVersion: '0.2.0',
+      },
+      bbbb2222: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'ServerB',
+        bridgedPlugins: [],
         dshVersion: '0.3.0',
         pluginBridge: [{
           plugin: 'dsh-better-sidebar',
@@ -485,13 +542,6 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
           localVersion: '0.34.0',
           serverVersion: '0.36.0',
         }],
-      },
-      bbbb2222: {
-        state: 'online',
-        versionMismatch: false,
-        serverName: 'ServerB',
-        bridgedPlugins: ['dsh-better-sidebar'],
-        dshVersion: '0.3.0',
       },
       cccc3333: {
         state: 'offline',
@@ -515,9 +565,8 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
   })
   assert.ok(treeA)
   assert.equal(treeA.props['data-compat-severity'], 'hard')
-  assert.match(textOf(treeA), /dsh-better-sidebar/)
-  assert.match(textOf(treeA), /v0\.34\.0/)
-  assert.match(textOf(treeA), /v0\.36\.0/)
+  assert.match(textOf(treeA), /ServerA/)
+  assert.match(textOf(treeA), /v0\.2\.0/)
   assert.deepEqual(blockCalls, [], 'hard compat banner must not disable composer input')
 
   const treeB = runtime.render(mod.RemoteComposerBanner, {
@@ -526,7 +575,7 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
     t,
     setComposerBlock,
   })
-  assert.equal(treeB, null)
+  assert.equal(treeB, null, 'plugin_bridge_blocked must not intrude into session composer')
 
   const treeC = runtime.render(mod.RemoteComposerBanner, {
     sessionId: 'zr~cccc3333~s3',
@@ -653,7 +702,8 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
       remoteStatusBody: { state: 'online', closed: {}, bridgedPlugins: [], localDshVersion: '0.2.0', servers: {} },
     })
     try {
-      assert.equal(findAll(h.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner').length, 0)
+      assert.equal(findAll(h.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill').length, 0)
+      assert.equal(findAll(h.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-card').length, 0)
     } finally {
       h.cleanup()
     }
@@ -671,12 +721,20 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
       },
     })
     try {
-      const banner = findOne(h.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')
-      assert.ok(banner)
-      assert.equal(banner.props['data-severity'], 'hard')
-      assert.equal(findAll(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn').length, 0)
-      assert.equal(findAll(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle').length, 0)
-      const openBtn = findOne(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-action-primary')
+      const pill = findOne(h.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      assert.ok(pill, 'phone hard warning starts collapsed as a compact chip bar')
+      assert.equal(pill.props['data-severity'], 'hard')
+      assert.equal(pill.props['aria-expanded'], false)
+      assert.equal(findAll(h.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-card').length, 0)
+
+      pill.props.onClick()
+      const expanded = h.render()
+      const card = findOne(expanded, (n) => n.props?.['data-mobile-nav'] === 'compat-card')
+      assert.ok(card)
+      assert.equal(card.props['data-severity'], 'hard')
+      assert.equal(findAll(card, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn').length, 0)
+      assert.equal(findAll(card, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle').length, 0)
+      const openBtn = findOne(card, (n) => n.props?.['data-mobile-nav'] === 'compat-action-primary')
       assert.ok(openBtn)
       openBtn.props.onClick()
       assert.equal(h.getOpenedPlugins(), 1)
@@ -796,22 +854,27 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
       },
     })
     try {
-      const banner = findOne(phoneMixed.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')
-      assert.ok(banner)
-      assert.equal(findAll(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-item').length, 2)
-      const snoozeSession = findOne(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn')
-      const snooze7d = findOne(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle')
-      assert.ok(snoozeSession && snooze7d, 'mixed phone hard banner exposes soft snooze controls')
+      const pill = findOne(phoneMixed.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      assert.ok(pill)
+      assert.equal(pill.props['data-severity'], 'hard')
+      pill.props.onClick()
+      const expanded = phoneMixed.render()
+      const card = findOne(expanded, (n) => n.props?.['data-mobile-nav'] === 'compat-card')
+      assert.ok(card)
+      assert.equal(findAll(card, (n) => n.props?.['data-mobile-nav'] === 'compat-item').length, 2)
+      const snoozeSession = findOne(card, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn')
+      const snooze7d = findOne(card, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle')
+      assert.ok(snoozeSession && snooze7d, 'mixed phone hard card exposes soft snooze controls')
 
       snoozeSession.props.onClick()
       const afterTree = phoneMixed.render()
-      const bannerAfter = findOne(afterTree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')
-      assert.ok(bannerAfter)
-      const itemsAfter = findAll(bannerAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-item')
+      const cardAfter = findOne(afterTree, (n) => n.props?.['data-mobile-nav'] === 'compat-card')
+      assert.ok(cardAfter)
+      const itemsAfter = findAll(cardAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-item')
       assert.equal(itemsAfter.length, 1)
       assert.equal(itemsAfter[0].props['data-severity'], 'hard')
-      assert.equal(findAll(bannerAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn').length, 0)
-      assert.equal(findAll(bannerAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle').length, 0)
+      assert.equal(findAll(cardAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn').length, 0)
+      assert.equal(findAll(cardAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle').length, 0)
       assert.equal([...phoneMixed.sessionStore.map.keys()].filter((k) => k.startsWith(COMPAT_WARN_SESSION_PREFIX)).length, 1)
     } finally {
       phoneMixed.cleanup()
@@ -874,7 +937,14 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
       remoteStatusBody: { state: 'online', closed: {}, bridgedPlugins: [], localDshVersion: '0.3.0', servers },
     })
     try {
-      const list = findOne(phoneMany.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-list')
+      const pill = findOne(phoneMany.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      assert.ok(pill)
+      assert.equal(pill.props['data-severity'], 'hard')
+      assert.match(textOf(pill), /17/)
+      assert.equal(findAll(phoneMany.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-card').length, 0)
+      pill.props.onClick()
+      const expanded = phoneMany.render()
+      const list = findOne(expanded, (n) => n.props?.['data-mobile-nav'] === 'compat-list')
       assert.ok(list)
       assert.equal(findAll(list, (n) => n.props?.['data-mobile-nav'] === 'compat-item').length, 17)
     } finally {
@@ -994,13 +1064,14 @@ test('HOME_CSS bounds compat-list internal scroll and anchors tablet-compat-wrap
   assert.match(listMatch[1], /overscroll-behavior:\s*contain;/)
   assert.match(listMatch[1], /min-height:\s*0;/)
 
-  const boxMatch = /\[data-mobile-nav="compat-banner"\],\s*\[data-mobile-nav="compat-card"\]\s*\{([^}]*)\}/.exec(sharedBlock)
+  const boxMatch = /\[data-mobile-nav="compat-card"\]\s*\{([^}]*)\}/.exec(sharedBlock)
   assert.ok(boxMatch)
   assert.match(boxMatch[1], /max-height:\s*45vh;/)
   assert.match(boxMatch[1], /min-height:\s*0;/)
 
   const hardPillMatch = /\[data-mobile-nav="compat-pill"\]\[data-severity="hard"\]\s*\{([^}]*)\}/.exec(sharedBlock)
   assert.ok(hardPillMatch)
+  assert.match(hardPillMatch[1], /--zr-n-danger-border/)
   assert.match(hardPillMatch[1], /--dsw-alias-state-error-primary/)
   assert.match(hardPillMatch[1], /--zr-danger/)
 
@@ -1023,13 +1094,25 @@ test('HOME_CSS bounds compat-list internal scroll and anchors tablet-compat-wrap
   assert.ok(tabletPillMatch)
   assert.match(tabletPillMatch[1], /pointer-events:\s*auto;/)
 
-  const tabletBoxMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-banner"\],\s*\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-card"\]\s*\{([^}]*)\}/.exec(tabletBlock)
+  const tabletBoxMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-card"\]\s*\{([^}]*)\}/.exec(tabletBlock)
   assert.ok(tabletBoxMatch)
   assert.match(tabletBoxMatch[1], /pointer-events:\s*auto;/)
 
   const tabletListMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-list"\]\s*\{([^}]*)\}/.exec(tabletBlock)
   assert.ok(tabletListMatch)
   assert.match(tabletListMatch[1], /max-height:\s*min\(280px,\s*calc\(100vh\s*-\s*220px\)\);/)
+
+  const phoneBlock = HOME_CSS.slice(mobileCompatEnd, tabletStart)
+  const phoneWrapMatch = /\[data-mobile-nav="compat-soft-wrap"\],\s*\[data-mobile-nav="compat-hard-wrap"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(phoneWrapMatch)
+  assert.match(phoneWrapMatch[1], /align-items:\s*stretch;/)
+  const phonePillMatch = /\[data-mobile-nav="compat-pill"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(phonePillMatch)
+  assert.match(phonePillMatch[1], /width:\s*100%;/)
+  assert.match(phonePillMatch[1], /display:\s*flex;/)
+  const phonePillTextMatch = /\[data-mobile-nav="compat-pill-text"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(phonePillTextMatch)
+  assert.match(phonePillTextMatch[1], /flex:\s*1 1 auto;/)
 })
 
 test('SettingsSection renders local compat notice card and directional/drift/sunset BridgeDiagnosticRow copy', async (t) => {
@@ -1339,12 +1422,16 @@ test('custom compatPolicy dynamically changes verdicts, triggers, snooze fingerp
     renderMobile()
     await new Promise((r) => setTimeout(r, 15))
     const tree = renderMobile()
-    const banner = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')
-    assert.ok(banner, 'MobileHome must apply custom compatPolicy from client-config')
-    assert.equal(banner.props['data-severity'], 'hard')
-    const bannerText = textOf(banner)
-    assert.match(bannerText, /DSH v0\.2\.3/)
-    assert.match(bannerText, /0\.6\.5-rc/)
+    const pill = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+    assert.ok(pill, 'MobileHome must apply custom compatPolicy from client-config')
+    assert.equal(pill.props['data-severity'], 'hard')
+    pill.props.onClick()
+    const expanded = renderMobile()
+    const card = findOne(expanded, (n) => n.props?.['data-mobile-nav'] === 'compat-card')
+    assert.ok(card)
+    const cardText = textOf(card)
+    assert.match(cardText, /DSH v0\.2\.3/)
+    assert.match(cardText, /0\.6\.5-rc/)
   } finally {
     mobileRuntime.cleanup()
   }
@@ -1475,10 +1562,11 @@ test('MF-01..MF-04: remote adapter unsupported hard banner, MIN/SUNSET snooze re
   assert.match(enCopy.title, /unsupported dsh-better-sidebar v0\.34\.0/)
   assert.match(enCopy.detail, /v0\.34\.1/)
   const sessionBanner = deriveSessionHardCompatBanner(remoteUnsupportedView, 'zr~aaaa1111~sess1')
-  assert.ok(sessionBanner, 'session hard banner must surface unsupported remote adapter even when patch-drift bridged')
-  assert.equal(sessionBanner.kind, 'remote_plugin_deprecated')
-  assert.equal(sessionBanner.severity, 'hard')
-  assert.equal(sessionBanner.nextMinSupported, '0.34.1')
+  assert.equal(
+    sessionBanner,
+    undefined,
+    'session hard banner only surfaces remote_dsh_unsupported, keeping plugin warnings out of chat composer',
+  )
 
   // MF-02: changing only minSupported or only sunsetBefore resets snoozed soft warnings.
   const basePolicy = {
@@ -1733,14 +1821,14 @@ test('MF-01..MF-04: remote adapter unsupported hard banner, MIN/SUNSET snooze re
     await new Promise((r) => setTimeout(r, 15))
     const afterVis = renderMobile()
     assert.equal(configFetchCount, 2)
-    assert.equal(findOne(afterVis, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')?.props['data-severity'], 'hard')
+    assert.equal(findOne(afterVis, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')?.props['data-severity'], 'hard')
 
-    // Transient 503 during a later refresh preserves the last known good hard banner.
+    // Transient 503 during a later refresh preserves the last known good hard chip.
     configShouldFail = true
     for (const fn of [...(winListeners.get('focus') ?? [])]) fn({ type: 'focus' })
     await new Promise((r) => setTimeout(r, 15))
     const afterFail = renderMobile()
-    assert.equal(findOne(afterFail, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')?.props['data-severity'], 'hard')
+    assert.equal(findOne(afterFail, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')?.props['data-severity'], 'hard')
 
     // Reconnect after host restart refreshes back to soft policy when host relaxes minSupported.
     configShouldFail = false
@@ -1896,9 +1984,7 @@ test('MF-03-R1: out-of-order client-config responses and initial connecting->con
     })
     const assertHardVisible = async (label) => {
       const tree = render()
-      const hardNode = isPhone
-        ? findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner' && n.props?.['data-severity'] === 'hard')
-        : findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill' && n.props?.['data-severity'] === 'hard')
+      const hardNode = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill' && n.props?.['data-severity'] === 'hard')
       assert.ok(hardNode, `${label}: hard compat warning must stay visible (${width}px)`)
       const cachedCfg = await mods.cfg.clientConfig()
       assert.equal(cachedCfg.compatPolicy?.dsh.minSupported, '0.3.0', `${label}: cached policy must stay at 0.3.0 (${width}px)`)

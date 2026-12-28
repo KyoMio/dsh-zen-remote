@@ -15,27 +15,30 @@ const CONNECTING_RETRY_DELAYS_MS = [1500, 3000, 6000] as const
 const MODAL_CSS = `
 dialog[data-zen-remote="legacy-gateway-modal"] {
   max-width: min(460px, calc(100vw - 32px));
+  box-sizing: border-box;
   padding: 20px 22px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  border-radius: 14px;
-  background: var(--dsw-alias-bg-layer-2, #ffffff);
-  color: var(--dsw-alias-label-primary, #111827);
-  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.24);
+  border: 1px solid var(--zr-n-caution-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  border-radius: var(--dsw-radius-lg, 16px);
+  background: var(--dsw-alias-bg-layer-2, var(--zr-surface-card, #ffffff));
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+  box-shadow: var(--dsw-shadow-lv3, 0 20px 48px rgba(0, 0, 0, 0.24));
   font-family: inherit;
 }
 dialog[data-zen-remote="legacy-gateway-modal"]::backdrop {
-  background: rgba(0, 0, 0, 0.45);
+  background: rgba(0, 0, 0, 0.48);
 }
 dialog[data-zen-remote="legacy-gateway-modal"] h3 {
   margin: 0 0 8px;
   font-size: 16px;
+  line-height: 1.35;
   font-weight: 600;
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
 }
 dialog[data-zen-remote="legacy-gateway-modal"] p {
   margin: 0 0 12px;
   font-size: 13px;
   line-height: 1.5;
-  color: var(--dsw-alias-label-secondary, #4b5563);
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
 }
 dialog[data-zen-remote="legacy-gateway-modal"] .zr-lgw-cmd-row {
   display: flex;
@@ -48,9 +51,10 @@ dialog[data-zen-remote="legacy-gateway-modal"] code {
   min-width: 0;
   overflow-x: auto;
   padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  background: var(--dsw-alias-bg-layer-3, rgba(127, 127, 127, 0.08));
+  border-radius: var(--dsw-radius-sm, 8px);
+  border: 1px solid var(--zr-n-caution-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  background: var(--zr-n-caution-bg, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
+  color: var(--zr-n-caution-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   white-space: nowrap;
@@ -63,21 +67,45 @@ dialog[data-zen-remote="legacy-gateway-modal"] .zr-lgw-actions {
 }
 dialog[data-zen-remote="legacy-gateway-modal"] button,
 dialog[data-zen-remote="legacy-gateway-modal"] a.zr-lgw-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
   font: inherit;
   font-size: 12.5px;
   font-weight: 500;
   padding: 6px 12px;
-  border-radius: 8px;
+  border-radius: var(--dsw-radius-sm, 8px);
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3));
   background: transparent;
-  color: inherit;
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
   cursor: pointer;
   text-decoration: none;
 }
+dialog[data-zen-remote="legacy-gateway-modal"] button:hover,
+dialog[data-zen-remote="legacy-gateway-modal"] a.zr-lgw-link:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.1));
+}
 dialog[data-zen-remote="legacy-gateway-modal"] button.zr-lgw-primary {
-  background: var(--dsw-alias-label-primary, #111827);
-  color: var(--dsw-alias-bg-layer-2, #ffffff);
+  background: var(--dsw-alias-state-business-primary, var(--zr-accent-solid, #2f55c6));
+  color: #ffffff;
   border-color: transparent;
+  font-weight: 600;
+}
+dialog[data-zen-remote="legacy-gateway-modal"] button.zr-lgw-primary:hover {
+  background: var(--dsw-alias-state-business-primary, var(--zr-accent-solid, #2f55c6));
+  opacity: 0.92;
+}
+dialog[data-zen-remote="legacy-gateway-modal"] button:focus-visible,
+dialog[data-zen-remote="legacy-gateway-modal"] a.zr-lgw-link:focus-visible {
+  outline: 2px solid var(--zr-focus-ring, #2f55c6);
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  dialog[data-zen-remote="legacy-gateway-modal"] button:focus-visible,
+  dialog[data-zen-remote="legacy-gateway-modal"] a.zr-lgw-link:focus-visible {
+    outline: 2px solid Highlight;
+  }
 }
 `
 
@@ -219,6 +247,7 @@ export function mountLegacyGatewayUpgradePrompt(
       mountedStyle = styleEl
 
       const dialog = doc.createElement('dialog') as unknown as DialogElementLike
+      dialog.className = 'zr-u-dialog'
       dialog.dataset.zenRemote = 'legacy-gateway-modal'
 
       const title = doc.createElement('h3')

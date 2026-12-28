@@ -3,15 +3,19 @@ import { test } from 'node:test'
 
 import {
   classifyRemoteWorkspaceMenuLabel,
+  classifyStructuredMenuItem,
   normalizeRemoteWorkspaceGuardLang,
+  remoteCopyPathNotice,
   remoteWorkspaceActionHint,
 } from '../src/client-data/remote-workspace-guard.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../src/client/client-config.ts'
 import {
+  REMOTE_WS_HIDDEN_ITEM_ATTR,
   REMOTE_WS_HINT_TOAST_VALUE,
   REMOTE_WS_UNSUPPORTED_ITEM_ATTR,
   installRemoteWorkspaceGuard,
 } from '../src/client/effects/remote-workspace-guard.ts'
+import { REMOTE_SESSION_CSS } from '../src/client/styles/remote-session.css.ts'
 
 test('classifyRemoteWorkspaceMenuLabel and remoteWorkspaceActionHint classify edit/rename/delete and leave allowed actions untouched', () => {
   assert.equal(normalizeRemoteWorkspaceGuardLang('zh-CN'), 'zh')
@@ -94,22 +98,33 @@ function createMockDom() {
   }
 
   function matchesSingle(el, sel) {
-    if (sel === '[role="treeitem"]') return el.getAttribute('role') === 'treeitem'
-    if (sel === '[data-context-menu]') return el.hasAttribute('data-context-menu')
-    if (sel === '[data-submenu-layout]') return el.hasAttribute('data-submenu-layout')
-    if (sel === '[aria-controls]') return el.hasAttribute('aria-controls')
-    if (sel === '[aria-owns]') return el.hasAttribute('aria-owns')
-    if (sel === '[role="menu"]') return el.getAttribute('role') === 'menu'
-    if (sel === '[role="menuitem"]') return el.getAttribute('role') === 'menuitem'
-    if (sel === '[role="menuitemcheckbox"]') return el.getAttribute('role') === 'menuitemcheckbox'
-    if (sel === '[role="menuitemradio"]') return el.getAttribute('role') === 'menuitemradio'
-    if (sel === 'button[role="menuitem"]') {
-      return el.tagName === 'BUTTON' && el.getAttribute('role') === 'menuitem'
+    const trimmed = sel.trim()
+    if (trimmed === '') return false
+    let rest = trimmed
+    const tagMatch = /^[a-zA-Z][a-zA-Z0-9-]*/.exec(rest)
+    if (tagMatch) {
+      if (el.tagName !== tagMatch[0].toUpperCase()) return false
+      rest = rest.slice(tagMatch[0].length)
     }
-    if (sel === `[${REMOTE_WS_UNSUPPORTED_ITEM_ATTR}]`) {
-      return el.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR)
+    const attrRe = /^\[([a-zA-Z0-9_-]+)(?:(\^)?="([^"]*)")?\]/
+    while (rest.length > 0) {
+      const m = attrRe.exec(rest)
+      if (!m) return false
+      const [, attrName, op, expected] = m
+      if (expected === undefined) {
+        if (!el.hasAttribute(attrName)) return false
+      } else {
+        const actual = el.getAttribute(attrName)
+        if (actual === null) return false
+        if (op === '^') {
+          if (!actual.startsWith(expected)) return false
+        } else if (actual !== expected) {
+          return false
+        }
+      }
+      rest = rest.slice(m[0].length)
     }
-    return false
+    return true
   }
 
   function makeEl(tag, attrs = {}, text = '') {
@@ -2125,5 +2140,1234 @@ test('installRemoteWorkspaceGuard blocks real 0.4.0 reveal labels across click/E
   gwMenu.remove()
   pwaCleanup?.()
   delete win.__DSH_PWA__
+})
+
+test('classifyStructuredMenuItem, archive-all hints, and remoteCopyPathNotice cover all DSH target kinds and icon contracts', () => {
+  const OPEN_IN_APP = '@deepseek-ai/dsh-client-ui-open-in-app'
+  const WORKSPACE = '@deepseek-ai/dsh-client-ui-workspace'
+  const FILE_ACTIONS = '@deepseek-ai/dsh-client-ui-file-actions'
+
+  assert.equal(classifyRemoteWorkspaceMenuLabel('归档全部会话'), 'archive-all')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('Archive all sessions'), 'archive-all')
+  assert.match(remoteWorkspaceActionHint('archive-all', 'zh'), /批量归档远程工作区会话/)
+  assert.match(remoteWorkspaceActionHint('archive-all', 'en'), /Archiving all sessions of a remote workspace/)
+
+  assert.equal(remoteCopyPathNotice('zh', 'Studio'), '已复制远端路径（Studio）')
+  assert.equal(remoteCopyPathNotice('zh', '  Studio  '), '已复制远端路径（Studio）')
+  assert.equal(remoteCopyPathNotice('zh', ''), '已复制远端路径（位于远端主机）')
+  assert.equal(remoteCopyPathNotice('zh'), '已复制远端路径（位于远端主机）')
+  assert.equal(remoteCopyPathNotice('en', 'Studio'), 'Copied remote path (Studio)')
+  assert.equal(remoteCopyPathNotice('en', '   '), 'Copied remote path (lives on the host machine)')
+  assert.equal(remoteCopyPathNotice('en'), 'Copied remote path (lives on the host machine)')
+
+  assert.match(
+    REMOTE_SESSION_CSS,
+    /\[data-context-menu\] button\[role="menuitem"\]\[data-zr-remote-hide-item="1"\] \{\s*display: none !important;/,
+  )
+  assert.match(
+    REMOTE_SESSION_CSS,
+    /\[data-submenu-layout\] button\[role="menuitem"\]\[data-zr-remote-hide-item="1"\] \{\s*display: none !important;/,
+  )
+  assert.match(remoteWorkspaceActionHint('open', 'zh'), /无法在本机应用中打开远程工作区目录/)
+  assert.match(remoteWorkspaceActionHint('open', 'en'), /Cannot open a remote workspace directory in a local app/)
+
+  assert.deepEqual(
+    classifyStructuredMenuItem(null, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16' }),
+    { effect: 'allow' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(
+      { kind: 'workspace', value: { workspaceId: 'local-ws-1' } },
+      { plugin: WORKSPACE, icon: 'dsw-icon-edit-outline-16' },
+    ),
+    { effect: 'allow' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(
+      { kind: 'workspace', value: { workspaceId: 'zr~nothex~ws-1' } },
+      { plugin: WORKSPACE, icon: 'dsw-icon-trash-outline-16' },
+    ),
+    { effect: 'allow' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(
+      { kind: 'file', value: { sessionId: 'session-local-1', path: '/tmp/a.ts' } },
+      { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16' },
+    ),
+    { effect: 'allow' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(
+      { kind: 'image', value: { path: '/tmp/pic.png' } },
+      { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16' },
+    ),
+    { effect: 'allow' },
+  )
+  const urlTarget = { kind: 'url', value: { sessionId: 'zr~a1b2c3d4~s-1', url: 'https://example.com' } }
+  assert.deepEqual(
+    classifyStructuredMenuItem(urlTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16' }),
+    { effect: 'allow' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(urlTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16' }),
+    { effect: 'allow' },
+  )
+
+  const wsTarget = { kind: 'workspace', value: { workspaceId: 'zr~a1b2c3d4~ws-1', path: '/srv/app' } }
+  assert.deepEqual(
+    classifyStructuredMenuItem(wsTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16' }),
+    { effect: 'hide', reason: 'reveal' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(wsTarget, { plugin: OPEN_IN_APP, hasImageIcon: true }),
+    { effect: 'hide', reason: 'open-app' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(wsTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16' }),
+    { effect: 'hide', reason: 'open-app' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(wsTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16' }),
+    { effect: 'copy-path-notice', serverId: 'a1b2c3d4' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(wsTarget, { plugin: WORKSPACE, icon: 'dsw-icon-edit-outline-16' }),
+    { effect: 'takeover-or-hint', kind: 'edit', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(wsTarget, { plugin: WORKSPACE, icon: 'dsw-icon-trash-outline-16' }),
+    { effect: 'takeover-or-hint', kind: 'delete', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(wsTarget, { plugin: WORKSPACE, icon: 'dsw-icon-archive-outline-16' }),
+    { effect: 'hint', kind: 'archive-all' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(wsTarget, { plugin: WORKSPACE, icon: 'dsw-icon-plus-outline-16' }),
+    { effect: 'allow' },
+  )
+
+  const fileTarget = { kind: 'file', value: { sessionId: 'zr~deadbeef~s-2', path: '/srv/app/a.ts' } }
+  assert.deepEqual(
+    classifyStructuredMenuItem(fileTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-panel-left-outline-16' }),
+    { effect: 'allow' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(fileTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', seenRevealBefore: false }),
+    { effect: 'allow' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(fileTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', seenRevealBefore: false }),
+    { effect: 'hide', reason: 'reveal' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(fileTarget, { plugin: OPEN_IN_APP, hasImageIcon: true, seenRevealBefore: false }),
+    { effect: 'hide', reason: 'open-app' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(fileTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', seenRevealBefore: true }),
+    { effect: 'hide', reason: 'open-app' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(fileTarget, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16', seenRevealBefore: true }),
+    { effect: 'copy-path-notice', serverId: 'deadbeef' },
+  )
+  assert.deepEqual(
+    classifyStructuredMenuItem(fileTarget, { plugin: FILE_ACTIONS, icon: 'dsw-icon-edit-outline-16' }),
+    { effect: 'allow' },
+  )
+
+  for (const kind of ['directory', 'image']) {
+    const target = { kind, value: { sessionId: 'zr~11223344~s-3', path: '/srv/app' } }
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16' }),
+      { effect: 'hide', reason: 'reveal' },
+    )
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: OPEN_IN_APP, hasImageIcon: true }),
+      { effect: 'hide', reason: 'open-app' },
+    )
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16' }),
+      { effect: 'hide', reason: 'open-app' },
+    )
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16' }),
+      { effect: 'copy-path-notice', serverId: '11223344' },
+    )
+  }
+
+  for (const kind of ['session', 'sessionHeader']) {
+    const target = { kind, value: { sessionId: 'zr~a1b2c3d4~s-9' } }
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', seenRevealBefore: false }),
+      { effect: 'hide', reason: 'open-app' },
+    )
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: OPEN_IN_APP, hasImageIcon: true }),
+      { effect: 'hide', reason: 'open-app' },
+    )
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: WORKSPACE, icon: 'dsw-icon-edit-outline-16' }),
+      { effect: 'allow' },
+    )
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: WORKSPACE, icon: 'dsw-icon-archive-outline-16' }),
+      { effect: 'allow' },
+    )
+    assert.deepEqual(
+      classifyStructuredMenuItem(target, { plugin: WORKSPACE, icon: 'dsw-icon-trash-outline-16' }),
+      { effect: 'allow' },
+    )
+  }
+})
+
+function createContextMenusStore(initial = null) {
+  let value = initial
+  const listeners = new Set()
+  const notifications = []
+  let subscribeCalls = 0
+  const store = {
+    get subscribeCalls() { return subscribeCalls },
+    get activeSubscribers() { return listeners.size },
+    notifications,
+    active: {
+      getSnapshot: () => value,
+      subscribe: (fn) => {
+        subscribeCalls += 1
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+    },
+    notify(message, ok, ...rest) {
+      notifications.push({ message, ok, rest })
+    },
+    setActive(next) {
+      value = next
+      for (const fn of [...listeners]) fn()
+    },
+  }
+  return store
+}
+
+function makeStructuredMenuItem(makeEl, { plugin, icon, hasImg = false, label = '', title, disabled = false }) {
+  const attrs = { role: 'menuitem' }
+  if (title !== undefined) attrs.title = title
+  if (disabled) attrs.disabled = ''
+  const btn = makeEl('button', attrs)
+  if (disabled) btn.disabled = true
+  if (plugin !== undefined) {
+    const slot = btn.appendChild(makeEl('span', { 'data-slot': 'contextMenu.icon', 'data-plugin': plugin }))
+    if (hasImg) {
+      slot.appendChild(makeEl('img', { src: '/open-in-app/icon/vscode' }))
+    } else if (icon !== undefined) {
+      slot.appendChild(makeEl('svg', { 'data-icon': icon }))
+    }
+  }
+  btn.appendChild(makeEl('span', {}, label))
+  btn.textContent = label
+  return btn
+}
+
+test('installRemoteWorkspaceGuard mediates structured contextMenus.active across locales, file float vs open, session rename/archive, url, copyPath A1, archiveAll A3, and cleanup', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, body, makeEl, makeEvent } = dom
+
+  const OPEN_IN_APP = '@deepseek-ai/dsh-client-ui-open-in-app'
+  const WORKSPACE = '@deepseek-ai/dsh-client-ui-workspace'
+  const FILE_ACTIONS = '@deepseek-ai/dsh-client-ui-file-actions'
+
+  const contextMenus = createContextMenusStore(null)
+  let statusView = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'Mac Studio',
+    closed: {},
+    bridgedPlugins: [],
+    servers: {
+      a1b2c3d4: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Mac Studio',
+        bridgedPlugins: [],
+        capabilities: ['workspace/manage'],
+      },
+      deadbeef: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        bridgedPlugins: [],
+      },
+    },
+    hasServersMap: true,
+    asOf: 1,
+  }
+  const statusListeners = new Set()
+  const statusStore = {
+    getSnapshot: () => ({ ready: true, view: statusView }),
+    subscribe(fn) {
+      statusListeners.add(fn)
+      return () => statusListeners.delete(fn)
+    },
+  }
+
+  let lang = 'zh'
+  const hints = []
+  const manageActions = []
+  const copyNotices = []
+  let cleanup
+  const ctx = {
+    effect(fn) {
+      cleanup = fn()
+      trackCleanup(() => cleanup?.())
+    },
+    get(name) {
+      if (name === 'contextMenus') return contextMenus
+      return undefined
+    },
+  }
+
+  installRemoteWorkspaceGuard(ctx, {
+    probeRole: async () => 'client',
+    lang: () => lang,
+    toastDurationMs: 60_000,
+    statusStore,
+    onHint: (kind, message) => hints.push({ kind, message }),
+    onManageAction: (req) => manageActions.push(req),
+    onCopyPathNotice: (message, serverId) => copyNotices.push({ message, serverId }),
+  })
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(contextMenus.activeSubscribers, 1)
+
+  const localeFileCases = [
+    { lang: 'zh', labels: ['在侧边栏打开', '在浮窗中打开', '在访达中显示', '用 Visual Studio Code 打开', '用 iTerm 打开', '复制文件路径', '重命名'] },
+    { lang: 'en', labels: ['Open in sidebar', 'Open in floating panel', 'Reveal in Finder', 'Open in Visual Studio Code', 'Open in iTerm', 'Copy file path', 'Rename'] },
+    { lang: 'ja', labels: ['サイドバーで開く', 'フローティングパネルで開く', 'Finder で表示', 'Visual Studio Code で開く', 'iTerm で開く', 'ファイルパスをコピー', '名前を変更'] },
+    { lang: 'de', labels: ['In Seitenleiste öffnen', 'Im schwebenden Panel öffnen', 'Im Finder anzeigen', 'Mit Visual Studio Code öffnen', 'Mit iTerm öffnen', 'Dateipfad kopieren', 'Umbenennen'] },
+  ]
+  for (const tc of localeFileCases) {
+    lang = tc.lang === 'zh' ? 'zh' : 'en'
+    contextMenus.setActive({ kind: 'file', value: { sessionId: 'zr~a1b2c3d4~s-1', path: '/srv/repo/app.ts' } })
+    const menu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+    const sidebar = menu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-panel-left-outline-16', label: tc.labels[0] }))
+    const floatItem = menu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', label: tc.labels[1] }))
+    const reveal = menu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: tc.labels[2] }))
+    const openImg = menu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, hasImg: true, label: tc.labels[3] }))
+    const openFallback = menu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', label: tc.labels[4] }))
+    const copyPath = menu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16', label: tc.labels[5] }))
+    const fileAction = menu.appendChild(makeStructuredMenuItem(makeEl, { plugin: FILE_ACTIONS, icon: 'dsw-icon-edit-outline-16', label: tc.labels[6] }))
+
+    assert.equal(sidebar.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false, `${tc.lang}: sidebar must stay visible`)
+    assert.equal(floatItem.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false, `${tc.lang}: float before reveal must stay visible`)
+    assert.equal(reveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', `${tc.lang}: reveal must be hidden`)
+    assert.equal(openImg.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', `${tc.lang}: img app open must be hidden`)
+    assert.equal(openFallback.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', `${tc.lang}: fallback right-up after reveal must be hidden`)
+    assert.equal(copyPath.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false, `${tc.lang}: copyPath must stay visible`)
+    assert.equal(fileAction.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false, `${tc.lang}: file-actions must stay visible`)
+
+    const floatClick = makeEvent('click', floatItem)
+    doc.dispatchEvent(floatClick)
+    assert.equal(floatClick.defaultPrevented, false)
+
+    const fileActionClick = makeEvent('click', fileAction)
+    doc.dispatchEvent(fileActionClick)
+    assert.equal(fileActionClick.defaultPrevented, false)
+
+    const hiddenEnter = makeEvent('keydown', openFallback, { key: 'Enter' })
+    doc.dispatchEvent(hiddenEnter)
+    assert.equal(hiddenEnter.defaultPrevented, true)
+    assert.equal(hiddenEnter.propagationStopped, true)
+
+    const revealSpace = makeEvent('keydown', reveal, { key: ' ' })
+    doc.dispatchEvent(revealSpace)
+    assert.equal(revealSpace.defaultPrevented, true)
+
+    contextMenus.setActive(null)
+    assert.equal(reveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', `${tc.lang}: reveal stays hidden during exit animation`)
+    assert.equal(openImg.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', `${tc.lang}: img app open stays hidden during exit animation`)
+    assert.equal(openFallback.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', `${tc.lang}: fallback stays hidden during exit animation`)
+    assert.equal(reveal.disabled, true)
+    assert.equal(openImg.disabled, true)
+    assert.equal(openFallback.disabled, true)
+    menu.remove()
+  }
+
+  lang = 'zh'
+  contextMenus.setActive({ kind: 'directory', value: { sessionId: 'zr~a1b2c3d4~s-1', path: '/srv/repo/src' } })
+  const dirMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const dirReveal = dirMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: '在访达中显示' }))
+  const dirCopy = dirMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16', label: '复制文件夹路径' }))
+  const dirCopyDisabled = dirMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16', label: '复制路径', disabled: true }))
+  assert.equal(dirReveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(dirCopy.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+
+  const dirCopyClick = makeEvent('click', dirCopy)
+  doc.dispatchEvent(dirCopyClick)
+  assert.equal(dirCopyClick.defaultPrevented, false, 'A1 copyPath must not prevent native copy')
+  assert.equal(dirCopyClick.propagationStopped, false, 'A1 copyPath must not stop propagation')
+  assert.equal(copyNotices.length, 0, 'A1 copyPath must wait for contextMenus.notify(ok=true)')
+  contextMenus.setActive(null)
+  contextMenus.notify('已复制', true)
+  assert.deepEqual(copyNotices.at(-1), { message: '已复制远端路径（Mac Studio）', serverId: 'a1b2c3d4' })
+  assert.deepEqual(contextMenus.notifications.at(-1), { message: '已复制远端路径（Mac Studio）', ok: true, rest: [] })
+
+  const prevCopyCount = copyNotices.length
+  contextMenus.setActive({ kind: 'directory', value: { sessionId: 'zr~a1b2c3d4~s-1', path: '/srv/repo/src' } })
+  const copySpace = makeEvent('keydown', dirCopy, { key: ' ' })
+  doc.dispatchEvent(copySpace)
+  assert.equal(copySpace.defaultPrevented, false)
+  await new Promise((r) => setTimeout(r, 320))
+  assert.equal(copyNotices.length, prevCopyCount, 'Space keydown hold without click must not fire premature toast')
+  doc.dispatchEvent(makeEvent('click', dirCopy))
+  contextMenus.notify('已复制', true)
+  assert.equal(copyNotices.length, prevCopyCount + 1, 'Space followed by single click must emit exactly once')
+
+  doc.dispatchEvent(makeEvent('click', dirCopy))
+  contextMenus.notify('复制失败', false)
+  assert.equal(copyNotices.length, prevCopyCount + 1, 'failed clipboard write must not emit remote-copied notice')
+  assert.deepEqual(contextMenus.notifications.at(-1), { message: '复制失败', ok: false, rest: [] })
+
+  doc.dispatchEvent(makeEvent('click', dirCopyDisabled))
+  contextMenus.notify('已复制', true)
+  assert.equal(copyNotices.length, prevCopyCount + 1)
+
+  lang = 'en'
+  contextMenus.setActive({ kind: 'directory', value: { sessionId: 'zr~deadbeef~s-2', path: '/srv/other' } })
+  doc.dispatchEvent(makeEvent('click', dirCopy))
+  contextMenus.notify('Copied', true)
+  assert.deepEqual(copyNotices.at(-1), { message: 'Copied remote path (lives on the host machine)', serverId: 'deadbeef' })
+  assert.deepEqual(contextMenus.notifications.at(-1), { message: 'Copied remote path (lives on the host machine)', ok: true, rest: [] })
+  dirMenu.remove()
+  contextMenus.setActive(null)
+
+  lang = 'en'
+  contextMenus.setActive({ kind: 'workspace', value: { workspaceId: 'zr~a1b2c3d4~ws-1', path: '/srv/app' } })
+  const wsMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const wsNew = wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-plus-outline-16', label: '新しいセッション' }))
+  const wsEdit = wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-edit-outline-16', label: 'ワークスペースを編集', title: 'Orig edit' }))
+  const wsDelete = wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-trash-outline-16', label: 'ワークスペースを削除' }))
+  const wsArchiveAll = wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-archive-outline-16', label: 'すべてのセッションをアーカイブ', title: 'Orig archive' }))
+  const wsReveal = wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Finder で表示' }))
+  const wsOpenApp = wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, hasImg: true, label: 'Visual Studio Code で開く' }))
+
+  assert.equal(wsNew.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  assert.equal(wsNew.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(wsEdit.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, 'manageable edit has no unsupported annotation')
+  assert.equal(wsDelete.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(wsArchiveAll.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false, 'A3 archive-all stays visible')
+  assert.equal(wsArchiveAll.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'archive-all')
+  assert.match(wsArchiveAll.getAttribute('title') ?? '', /Archiving all sessions/)
+  assert.equal(wsReveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(wsOpenApp.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+
+  const wsEditClick = makeEvent('click', wsEdit)
+  doc.dispatchEvent(wsEditClick)
+  assert.equal(wsEditClick.defaultPrevented, true)
+  assert.deepEqual(manageActions, [{ mode: 'edit', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' }])
+
+  const wsDelEnter = makeEvent('keydown', wsDelete, { key: 'Enter' })
+  doc.dispatchEvent(wsDelEnter)
+  assert.equal(wsDelEnter.defaultPrevented, true)
+  assert.deepEqual(manageActions[1], { mode: 'delete', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' })
+
+  const wsArchiveClick = makeEvent('click', wsArchiveAll)
+  doc.dispatchEvent(wsArchiveClick)
+  assert.equal(wsArchiveClick.defaultPrevented, true)
+  assert.equal(wsArchiveClick.propagationStopped, true)
+  assert.equal(hints.at(-1).kind, 'archive-all')
+  assert.match(hints.at(-1).message, /Archiving all sessions/)
+
+  statusView = {
+    ...statusView,
+    servers: {
+      ...statusView.servers,
+      a1b2c3d4: { ...statusView.servers.a1b2c3d4, state: 'offline' },
+    },
+    asOf: 2,
+  }
+  for (const fn of statusListeners) fn()
+  assert.equal(wsEdit.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+  assert.equal(wsDelete.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'delete')
+  const offlineEditClick = makeEvent('click', wsEdit)
+  doc.dispatchEvent(offlineEditClick)
+  assert.equal(offlineEditClick.defaultPrevented, true)
+  assert.equal(manageActions.length, 2)
+  assert.equal(hints.at(-1).kind, 'edit')
+
+  contextMenus.setActive({ kind: 'workspace', value: { workspaceId: 'local-ws-1', path: '/Users/me/app' } })
+  // Exiting remote wsMenu stays guarded until unmounted (DSH key={occurrence} replacement).
+  assert.equal(wsEdit.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+  assert.equal(wsArchiveAll.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'archive-all')
+  assert.equal(wsReveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(wsOpenApp.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+
+  const localWsMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const localWsEdit = localWsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-edit-outline-16', label: 'ワークスペースを編集', title: 'Orig edit' }))
+  const localWsArchiveAll = localWsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-archive-outline-16', label: 'すべてのセッションをアーカイブ', title: 'Orig archive' }))
+  const localWsReveal = localWsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Finder で表示' }))
+  const localWsOpenApp = localWsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, hasImg: true, label: 'Visual Studio Code で開く' }))
+  assert.equal(localWsEdit.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(localWsEdit.getAttribute('title'), 'Orig edit')
+  assert.equal(localWsArchiveAll.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(localWsArchiveAll.getAttribute('title'), 'Orig archive')
+  assert.equal(localWsReveal.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  assert.equal(localWsOpenApp.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  const localWsEditClick = makeEvent('click', localWsEdit)
+  doc.dispatchEvent(localWsEditClick)
+  assert.equal(localWsEditClick.defaultPrevented, false)
+  wsMenu.remove()
+  localWsMenu.remove()
+
+  for (const kind of ['session', 'sessionHeader']) {
+    contextMenus.setActive({ kind, value: { sessionId: 'zr~a1b2c3d4~s-5' } })
+    const sMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+    const openWithFallback = sMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', label: '用其他应用打开' }))
+    const openWithImg = sMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, hasImg: true, label: 'Cursor' }))
+    const renameSession = sMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-edit-outline-16', label: '重命名' }))
+    const archiveSession = sMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-archive-outline-16', label: '归档' }))
+    assert.equal(openWithFallback.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', `${kind}: openWith fallback hidden`)
+    assert.equal(openWithImg.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', `${kind}: openWith img hidden`)
+    assert.equal(renameSession.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+    assert.equal(renameSession.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+    assert.equal(archiveSession.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+    assert.equal(archiveSession.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+    const renClick = makeEvent('click', renameSession)
+    doc.dispatchEvent(renClick)
+    assert.equal(renClick.defaultPrevented, false)
+    const archClick = makeEvent('click', archiveSession)
+    doc.dispatchEvent(archClick)
+    assert.equal(archClick.defaultPrevented, false)
+    sMenu.remove()
+  }
+
+  contextMenus.setActive({ kind: 'url', value: { sessionId: 'zr~a1b2c3d4~s-5', url: 'https://example.com' } })
+  const urlMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const urlOpen = urlMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', label: 'Open link' }))
+  const urlCopy = urlMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16', label: 'Copy link' }))
+  assert.equal(urlOpen.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  const beforeUrlNotices = copyNotices.length
+  const urlOpenClick = makeEvent('click', urlOpen)
+  const urlCopyClick = makeEvent('click', urlCopy)
+  doc.dispatchEvent(urlOpenClick)
+  doc.dispatchEvent(urlCopyClick)
+  assert.equal(urlOpenClick.defaultPrevented, false)
+  assert.equal(urlCopyClick.defaultPrevented, false)
+  assert.equal(copyNotices.length, beforeUrlNotices)
+  urlMenu.remove()
+
+  contextMenus.setActive({ kind: 'image', value: { sessionId: 'zr~a1b2c3d4~s-5', path: '/srv/a.png' } })
+  const imgMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const imgReveal = imgMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Show in Folder' }))
+  assert.equal(imgReveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  contextMenus.setActive({ kind: 'image', value: { path: '/local/a.png' } })
+  assert.equal(imgReveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', 'exiting remote image menu stays hidden until unmounted')
+  const localImgMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const localImgReveal = localImgMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Show in Folder' }))
+  assert.equal(localImgReveal.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  imgMenu.remove()
+  localImgMenu.remove()
+
+  contextMenus.setActive({ kind: 'file', value: { sessionId: 'zr~a1b2c3d4~s-1', path: '/srv/a.ts' } })
+  const disposeMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const disposeReveal = disposeMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Reveal' }))
+  assert.equal(disposeReveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  cleanup()
+  assert.equal(disposeReveal.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  assert.equal(contextMenus.activeSubscribers, 0)
+  disposeMenu.remove()
+})
+
+test('installRemoteWorkspaceGuard hooks uiWorkspace.editProject (immediate and lazy inject) and restores cleanly on dispose', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { body } = dom
+
+  const originalCalls = []
+  class FakeUiWorkspace {
+    editProject(workspaceId, extra) {
+      originalCalls.push({ self: this, workspaceId, extra })
+      return `orig:${workspaceId}`
+    }
+  }
+  const uiWorkspace = new FakeUiWorkspace()
+  const originalFn = FakeUiWorkspace.prototype.editProject
+
+  let serverOnline = true
+  const statusStore = {
+    getSnapshot: () => ({
+      ready: true,
+      view: {
+        state: serverOnline ? 'online' : 'offline',
+        versionMismatch: false,
+        serverName: 'Studio',
+        closed: {},
+        bridgedPlugins: [],
+        servers: {
+          a1b2c3d4: {
+            state: serverOnline ? 'online' : 'offline',
+            versionMismatch: false,
+            serverName: 'Studio',
+            bridgedPlugins: [],
+            capabilities: ['workspace/manage'],
+          },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    subscribe: () => () => {},
+  }
+
+  const manageActions = []
+  const hints = []
+  let cleanup1
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup1 = fn()
+        trackCleanup(() => cleanup1?.())
+      },
+      get(name) {
+        if (name === 'uiWorkspace') return uiWorkspace
+        return undefined
+      },
+    },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'zh',
+      toastDurationMs: 60_000,
+      statusStore,
+      onManageAction: (req) => manageActions.push(req),
+      onHint: (kind, message) => hints.push({ kind, message }),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  uiWorkspace.editProject('zr~a1b2c3d4~ws-99')
+  assert.equal(originalCalls.length, 0)
+  assert.deepEqual(manageActions, [{ mode: 'edit', workspaceId: 'zr~a1b2c3d4~ws-99', serverId: 'a1b2c3d4' }])
+  assert.equal(hints.length, 0)
+
+  serverOnline = false
+  uiWorkspace.editProject('zr~a1b2c3d4~ws-99')
+  assert.equal(originalCalls.length, 0)
+  assert.equal(manageActions.length, 1)
+  assert.equal(hints.length, 1)
+  assert.equal(hints[0].kind, 'edit')
+  assert.match(hints[0].message, /编辑远程工作区/)
+  assert.equal(body.children.filter((el) => el.dataset.zenRemote === REMOTE_WS_HINT_TOAST_VALUE).length, 1)
+
+  const localRet = uiWorkspace.editProject('local-ws-1', 'opt')
+  assert.equal(localRet, 'orig:local-ws-1')
+  assert.equal(originalCalls.length, 1)
+  assert.equal(originalCalls[0].self, uiWorkspace)
+  assert.equal(originalCalls[0].extra, 'opt')
+
+  cleanup1()
+  assert.equal(Object.prototype.hasOwnProperty.call(uiWorkspace, 'editProject'), false)
+  assert.equal(uiWorkspace.editProject, originalFn)
+  uiWorkspace.editProject('zr~a1b2c3d4~ws-99')
+  assert.equal(originalCalls.length, 2, 'after dispose, editProject calls original directly')
+
+  const injectCallbacks = new Map()
+  const disposedFibers = []
+  let lazyService
+  let lazyContextMenus
+  const lazyManage = []
+  let cleanup2
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup2 = fn()
+        trackCleanup(() => cleanup2?.())
+      },
+      get(name) {
+        if (name === 'uiWorkspace') return lazyService
+        if (name === 'contextMenus') return lazyContextMenus
+        return undefined
+      },
+      inject(deps, cb) {
+        injectCallbacks.set(deps[0], cb)
+        return { dispose: () => disposedFibers.push(deps[0]) }
+      },
+    },
+    {
+      probeRole: async () => 'peer',
+      lang: () => 'en',
+      statusStore,
+      onManageAction: (req) => lazyManage.push(req),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  assert.ok(injectCallbacks.has('uiWorkspace'))
+  assert.ok(injectCallbacks.has('contextMenus'))
+
+  serverOnline = true
+  const lazyCalls = []
+  lazyService = {
+    editProject(id) {
+      lazyCalls.push(id)
+    },
+  }
+  const origLazyEdit = lazyService.editProject
+  injectCallbacks.get('uiWorkspace')({ get: () => lazyService })
+
+  lazyService.editProject('zr~a1b2c3d4~ws-lazy')
+  assert.equal(lazyCalls.length, 0)
+  assert.deepEqual(lazyManage, [{ mode: 'edit', workspaceId: 'zr~a1b2c3d4~ws-lazy', serverId: 'a1b2c3d4' }])
+
+  lazyContextMenus = createContextMenusStore({ kind: 'file', value: { sessionId: 'zr~a1b2c3d4~s-1', path: '/srv/a.ts' } })
+  const lazyMenu = body.appendChild(dom.makeEl('div', { 'data-context-menu': '' }))
+  const lazyReveal = lazyMenu.appendChild(makeStructuredMenuItem(dom.makeEl, {
+    plugin: '@deepseek-ai/dsh-client-ui-open-in-app',
+    icon: 'dsw-icon-folder-open-outline-16',
+    label: 'Reveal',
+  }))
+  injectCallbacks.get('contextMenus')({ get: () => lazyContextMenus })
+  assert.equal(lazyReveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+
+  const ourWrapper = lazyService.editProject
+  const externalCalls = []
+  const externalWrapper = function (id) {
+    externalCalls.push(id)
+    return ourWrapper.call(this, id)
+  }
+  lazyService.editProject = externalWrapper
+
+  cleanup2()
+  assert.equal(lazyService.editProject, externalWrapper, 'dispose must not clobber a newer external wrapper')
+  assert.equal(lazyReveal.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  assert.ok(disposedFibers.includes('uiWorkspace'))
+  assert.ok(disposedFibers.includes('contextMenus'))
+  lazyService.editProject('zr~a1b2c3d4~ws-after-dispose')
+  assert.deepEqual(externalCalls, ['zr~a1b2c3d4~ws-after-dispose'])
+  assert.deepEqual(lazyCalls, ['zr~a1b2c3d4~ws-after-dispose'])
+  assert.notEqual(origLazyEdit, externalWrapper)
+  lazyMenu.remove()
+})
+
+test('installRemoteWorkspaceGuard stays completely inactive on host role and tears down structured hooks on client->host switch', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, win, body, makeEl, makeEvent } = dom
+
+  const contextMenus = createContextMenusStore({ kind: 'workspace', value: { workspaceId: 'zr~a1b2c3d4~ws-1' } })
+  const origCalls = []
+  const origEditProject = (id) => { origCalls.push(id) }
+  const uiWorkspace = { editProject: origEditProject }
+
+  let hostCleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        hostCleanup = fn()
+        trackCleanup(() => hostCleanup?.())
+      },
+      get(name) {
+        if (name === 'contextMenus') return contextMenus
+        if (name === 'uiWorkspace') return uiWorkspace
+        return undefined
+      },
+    },
+    { probeRole: async () => 'host', lang: () => 'en' },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(contextMenus.subscribeCalls, 0)
+  assert.equal(uiWorkspace.editProject, origEditProject)
+
+  const menu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const reveal = menu.appendChild(makeStructuredMenuItem(makeEl, {
+    plugin: '@deepseek-ai/dsh-client-ui-open-in-app',
+    icon: 'dsw-icon-folder-open-outline-16',
+    label: 'Reveal',
+  }))
+  const archiveAll = menu.appendChild(makeStructuredMenuItem(makeEl, {
+    plugin: '@deepseek-ai/dsh-client-ui-workspace',
+    icon: 'dsw-icon-archive-outline-16',
+    label: 'Archive all sessions',
+    title: 'Host title',
+  }))
+  assert.equal(reveal.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  assert.equal(archiveAll.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(archiveAll.getAttribute('title'), 'Host title')
+  const hostClick = makeEvent('click', archiveAll)
+  doc.dispatchEvent(hostClick)
+  assert.equal(hostClick.defaultPrevented, false)
+  uiWorkspace.editProject('zr~a1b2c3d4~ws-1')
+  assert.deepEqual(origCalls, ['zr~a1b2c3d4~ws-1'])
+  hostCleanup()
+
+  let role = 'client'
+  let switchCleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        switchCleanup = fn()
+        trackCleanup(() => switchCleanup?.())
+      },
+      get(name) {
+        if (name === 'contextMenus') return contextMenus
+        if (name === 'uiWorkspace') return uiWorkspace
+        return undefined
+      },
+    },
+    { probeRole: async () => role, lang: () => 'en' },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(contextMenus.activeSubscribers, 1)
+  assert.notEqual(uiWorkspace.editProject, origEditProject)
+  assert.equal(reveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(archiveAll.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'archive-all')
+
+  role = 'host'
+  win.dispatchEvent({ type: CLIENT_CONFIG_CHANGED_EVENT })
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(contextMenus.activeSubscribers, 0)
+  assert.equal(uiWorkspace.editProject, origEditProject)
+  assert.equal(reveal.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  assert.equal(archiveAll.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(archiveAll.getAttribute('title'), 'Host title')
+  menu.remove()
+  switchCleanup()
+})
+
+test('MF-03: installRemoteWorkspaceGuard blocks workspace.openLocal shortcut on remote sessions (default, rebound, late register) and restores cleanly', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { win, body } = dom
+
+  let mainSessionId = 'zr~a1b2c3d4~evil-twin-s1'
+  const sessions = {
+    list: {
+      getSnapshot: () => ({
+        byId: {
+          'zr~a1b2c3d4~evil-twin-s1': { id: 'zr~a1b2c3d4~evil-twin-s1', cwd: '/Users/me/shared-repo', retainedBy: { mainView: 1 } },
+          'zr~a1b2c3d4~outside-s2': { id: 'zr~a1b2c3d4~outside-s2', cwd: '/etc/outside', retainedBy: { mainView: 0 } },
+          'local-s3': { id: 'local-s3', cwd: '/Users/me/local-repo', retainedBy: { mainView: 0 } },
+        },
+      }),
+    },
+  }
+  const uiSession = {
+    get current() {
+      return { value: { key: mainSessionId } }
+    },
+  }
+
+  let runCalls = 0
+  const commands = new Map()
+  const initialCommand = {
+    id: 'workspace.openLocal',
+    resolve: () => ({ status: 'ready', run: () => { runCalls += 1 } }),
+  }
+  const origInitialResolve = initialCommand.resolve
+  commands.set('workspace.openLocal', initialCommand)
+  const shortcuts = {
+    registry: { commands },
+    register(command) {
+      commands.set(command.id, command)
+      return () => { commands.delete(command.id) }
+    },
+  }
+  const origRegister = shortcuts.register
+
+  const hints = []
+  let role = 'client'
+  let cleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup = fn()
+        trackCleanup(() => cleanup?.())
+      },
+      get(name) {
+        if (name === 'shortcuts') return shortcuts
+        if (name === 'sessions') return sessions
+        if (name === 'uiSession') return uiSession
+        return undefined
+      },
+    },
+    {
+      probeRole: async () => role,
+      lang: () => 'zh',
+      toastDurationMs: 60_000,
+      onHint: (kind, message) => hints.push({ kind, message }),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  // Evil-Twin remote session sharing local cwd path is blocked
+  const evilRes = commands.get('workspace.openLocal').resolve({ key: 'Cmd+O' })
+  assert.equal(evilRes.status, 'blocked')
+  assert.match(evilRes.reason, /无法在本机应用中打开远程工作区目录/)
+  assert.equal(runCalls, 0)
+  assert.equal(hints.length, 1)
+  assert.equal(hints[0].kind, 'open')
+  assert.equal(body.children.filter((el) => el.dataset.zenRemote === REMOTE_WS_HINT_TOAST_VALUE).length, 1)
+
+  // Repeat on same session debounces toast/hint while still blocking
+  const evilRepeat = commands.get('workspace.openLocal').resolve({ key: 'Cmd+Shift+P' })
+  assert.equal(evilRepeat.status, 'blocked')
+  assert.equal(hints.length, 1)
+
+  // Outside-root remote session (custom rebound key) is blocked
+  mainSessionId = 'zr~a1b2c3d4~outside-s2'
+  sessions.list.getSnapshot = () => ({
+    byId: {
+      'zr~a1b2c3d4~outside-s2': { id: 'zr~a1b2c3d4~outside-s2', cwd: '/etc/outside', retainedBy: { mainView: 1 } },
+      'local-s3': { id: 'local-s3', cwd: '/Users/me/local-repo', retainedBy: { mainView: 0 } },
+    },
+  })
+  const outsideRes = commands.get('workspace.openLocal').resolve({ key: 'Ctrl+Alt+O' })
+  assert.equal(outsideRes.status, 'blocked')
+  assert.equal(runCalls, 0)
+  assert.equal(hints.length, 2)
+
+  // Local session delegates cleanly and allows run()
+  mainSessionId = 'local-s3'
+  sessions.list.getSnapshot = () => ({
+    byId: {
+      'local-s3': { id: 'local-s3', cwd: '/Users/me/local-repo', retainedBy: { mainView: 1 } },
+    },
+  })
+  const localRes = commands.get('workspace.openLocal').resolve({ key: 'Cmd+O' })
+  assert.equal(localRes.status, 'ready')
+  localRes.run()
+  assert.equal(runCalls, 1)
+
+  // Late registration of workspace.openLocal is wrapped too
+  let lateRuns = 0
+  const lateCmd = {
+    id: 'workspace.openLocal',
+    resolve: () => ({ status: 'ready', run: () => { lateRuns += 1 } }),
+  }
+  const origLateResolve = lateCmd.resolve
+  shortcuts.register(lateCmd)
+  mainSessionId = 'zr~a1b2c3d4~evil-twin-s1'
+  sessions.list.getSnapshot = () => ({
+    byId: {
+      'zr~a1b2c3d4~evil-twin-s1': { id: 'zr~a1b2c3d4~evil-twin-s1', cwd: '/Users/me/shared-repo', retainedBy: { mainView: 1 } },
+    },
+  })
+  const lateBlocked = commands.get('workspace.openLocal').resolve({ key: 'Alt+O' })
+  assert.equal(lateBlocked.status, 'blocked')
+  assert.equal(lateRuns, 0)
+
+  // Switching to host restores both register and command.resolve cleanly
+  role = 'host'
+  win.dispatchEvent({ type: CLIENT_CONFIG_CHANGED_EVENT })
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(shortcuts.register, origRegister)
+  assert.equal(initialCommand.resolve, origInitialResolve)
+  assert.equal(lateCmd.resolve, origLateResolve)
+  const hostRes = commands.get('workspace.openLocal').resolve({ key: 'Cmd+O' })
+  assert.equal(hostRes.status, 'ready')
+  hostRes.run()
+  assert.equal(lateRuns, 1)
+  cleanup()
+})
+
+test('MF-05: installRemoteWorkspaceGuard reports fileActions.save path before resolving, ignores non-saved results, stays off on host, and restores on dispose', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+
+  const timeline = []
+  let nextSaveResult = { status: 'saved', path: '/Users/me/Downloads/report.pdf' }
+  const origSave = async function (source, mode) {
+    timeline.push(`orig:${source}:${mode}`)
+    return nextSaveResult
+  }
+  const fileActions = { save: origSave }
+
+  const reported = []
+  let cleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup = fn()
+        trackCleanup(() => cleanup?.())
+      },
+      get(name) {
+        if (name === 'fileActions') return fileActions
+        return undefined
+      },
+    },
+    {
+      probeRole: async () => 'client',
+      reportLocalSavedPath: async (savedPath) => {
+        timeline.push(`report:${savedPath}`)
+        reported.push(savedPath)
+      },
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  const saved = await fileActions.save('artifact-1', 'save-as')
+  timeline.push('resolved')
+  assert.deepEqual(saved, { status: 'saved', path: '/Users/me/Downloads/report.pdf' })
+  assert.deepEqual(reported, ['/Users/me/Downloads/report.pdf'])
+  assert.deepEqual(timeline, [
+    'orig:artifact-1:save-as',
+    'report:/Users/me/Downloads/report.pdf',
+    'resolved',
+  ])
+
+  nextSaveResult = { status: 'cancelled' }
+  assert.deepEqual(await fileActions.save('artifact-2', 'save-as'), { status: 'cancelled' })
+  nextSaveResult = { status: 'requested' }
+  assert.deepEqual(await fileActions.save('artifact-3', 'download'), { status: 'requested' })
+  assert.equal(reported.length, 1)
+
+  cleanup()
+  assert.equal(fileActions.save, origSave)
+
+  let hostCleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        hostCleanup = fn()
+        trackCleanup(() => hostCleanup?.())
+      },
+      get(name) {
+        if (name === 'fileActions') return fileActions
+        return undefined
+      },
+    },
+    {
+      probeRole: async () => 'host',
+      reportLocalSavedPath: async (savedPath) => {
+        reported.push(`host:${savedPath}`)
+      },
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(fileActions.save, origSave)
+  hostCleanup()
+})
+
+test('MF-10 + MF-11: hidden menu items leave button:not(:disabled) keyboard nav, survive active=null exit fade, restore on menu reuse, and hide sibling [data-submenu-layout] items', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, body, makeEl, makeEvent } = dom
+
+  const OPEN_IN_APP = '@deepseek-ai/dsh-client-ui-open-in-app'
+  const WORKSPACE = '@deepseek-ai/dsh-client-ui-workspace'
+  const contextMenus = createContextMenusStore(null)
+
+  const navItemsOf = (menu) =>
+    menu.querySelectorAll('button').filter((btn) => btn.disabled !== true && !btn.hasAttribute('disabled'))
+
+  let cleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup = fn()
+        trackCleanup(() => cleanup?.())
+      },
+      get(name) {
+        if (name === 'contextMenus') return contextMenus
+        return undefined
+      },
+    },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'en',
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  // File menu + sibling [data-submenu-layout] panel (not nested in [data-context-menu])
+  contextMenus.setActive({ kind: 'file', value: { sessionId: 'zr~a1b2c3d4~s-1', path: '/srv/a.ts' } })
+  const fileMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const sidebar = fileMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-panel-left-outline-16', label: 'Sidebar' }))
+  const floatItem = fileMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', label: 'Float' }))
+  const reveal = fileMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Reveal' }))
+  const openApp = fileMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, hasImg: true, label: 'VS Code' }))
+  const copyPath = fileMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16', label: 'Copy path' }))
+  const hostDisabledReveal = fileMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Reveal disabled', disabled: true }))
+
+  const submenu = body.appendChild(makeEl('div', { 'data-submenu-layout': '' }))
+  const subVsCode = submenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, hasImg: true, label: 'VS Code' }))
+  const subFallback = submenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-right-up-outline-16', label: 'Other app' }))
+
+  // Trigger a second sync pass to verify original disabled state is not clobbered
+  contextMenus.setActive({ kind: 'file', value: { sessionId: 'zr~a1b2c3d4~s-1', path: '/srv/a.ts' } })
+
+  assert.deepEqual(
+    navItemsOf(fileMenu).map((b) => b.textContent),
+    ['Sidebar', 'Float', 'Copy path'],
+    'ArrowDown/ArrowUp/Home/End/Tab must skip hidden reveal/open items',
+  )
+  assert.equal(reveal.disabled, true)
+  assert.equal(reveal.getAttribute('aria-hidden'), 'true')
+  assert.equal(reveal.tabIndex, -1)
+  assert.equal(openApp.disabled, true)
+  assert.equal(subVsCode.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(subVsCode.disabled, true)
+  assert.equal(subFallback.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(subFallback.disabled, true)
+
+  const subClick = makeEvent('click', subFallback)
+  doc.dispatchEvent(subClick)
+  assert.equal(subClick.defaultPrevented, true)
+
+  // Dismiss/replace exit animation: active becomes null while DOM stays mounted
+  contextMenus.setActive(null)
+  assert.equal(reveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(reveal.disabled, true)
+  assert.equal(subVsCode.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(subVsCode.disabled, true)
+  assert.equal(subFallback.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+
+  // R2-06: real DSH key={occurrence} replacement switches active directly to localTarget
+  // WHILE exiting remote menu M1 is still mounted (before fresh local menu M2 mounts).
+  contextMenus.setActive({ kind: 'file', value: { sessionId: 'local-1', path: '/local/a.ts' } })
+  assert.equal(reveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', 'exiting remote menu M1 must stay hidden while animating out')
+  assert.equal(reveal.disabled, true)
+  assert.equal(openApp.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(openApp.disabled, true)
+  assert.equal(subVsCode.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(subVsCode.disabled, true)
+  assert.equal(subFallback.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(subFallback.disabled, true)
+
+  // Mount fresh local menu M2 (new DOM node) alongside exiting M1
+  const localMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const localReveal = localMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Reveal' }))
+  const localCopyPath = localMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16', label: 'Copy path' }))
+  assert.equal(localReveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), null, 'fresh local menu M2 items must stay visible')
+  assert.equal(Boolean(localReveal.disabled), false)
+  assert.equal(localReveal.hasAttribute('disabled'), false)
+  assert.equal(localCopyPath.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), null)
+  assert.equal(Boolean(localCopyPath.disabled), false)
+  assert.equal(localCopyPath.hasAttribute('disabled'), false)
+  assert.equal(reveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', 'exiting M1 stays hidden while M2 is mounted')
+  assert.equal(reveal.disabled, true)
+
+  // Unmount exiting M1 and verify clean state with no leak
+  submenu.remove()
+  fileMenu.remove()
+  localMenu.remove()
+
+  // Direct remote -> local replacement without intervening null, plus hostDisabledReveal restore on cleanup
+  contextMenus.setActive({ kind: 'file', value: { sessionId: 'zr~a1b2c3d4~s-2', path: '/srv/b.ts' } })
+  const m3 = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const m3Reveal = m3.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Reveal' }))
+  const m3HostDisabled = m3.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Reveal disabled', disabled: true }))
+  assert.equal(m3Reveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1')
+  assert.equal(m3Reveal.disabled, true)
+  contextMenus.setActive({ kind: 'file', value: { sessionId: 'local-2', path: '/local/b.ts' } })
+  assert.equal(m3Reveal.getAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), '1', 'direct remote -> local must not unhide exiting M3')
+  assert.equal(m3Reveal.disabled, true)
+
+  // Workspace menu: edit -> [hidden reveal] -> archive -> delete
+  contextMenus.setActive({ kind: 'workspace', value: { workspaceId: 'zr~a1b2c3d4~ws-1' } })
+  const wsMenu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-edit-outline-16', label: 'Edit' }))
+  wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-folder-open-outline-16', label: 'Reveal' }))
+  wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-archive-outline-16', label: 'Archive all' }))
+  wsMenu.appendChild(makeStructuredMenuItem(makeEl, { plugin: WORKSPACE, icon: 'dsw-icon-trash-outline-16', label: 'Delete' }))
+  assert.deepEqual(
+    navItemsOf(wsMenu).map((b) => b.textContent),
+    ['Edit', 'Archive all', 'Delete'],
+  )
+  wsMenu.remove()
+  assert.equal(Boolean(sidebar.disabled), false)
+  assert.equal(Boolean(floatItem.disabled), false)
+  assert.equal(Boolean(copyPath.disabled), false)
+  cleanup()
+  assert.equal(m3Reveal.hasAttribute(REMOTE_WS_HIDDEN_ITEM_ATTR), false)
+  assert.equal(m3Reveal.disabled, false)
+  assert.equal(m3Reveal.hasAttribute('disabled'), false)
+  assert.equal(m3Reveal.hasAttribute('aria-hidden'), false)
+  assert.equal(m3Reveal.hasAttribute('tabindex'), false)
+  assert.equal(m3HostDisabled.disabled, true, 'host-disabled button must remain disabled after restore')
+  assert.equal(m3HostDisabled.hasAttribute('disabled'), true)
+  assert.equal(hostDisabledReveal.disabled, true, 'host-disabled button must remain disabled after restore')
+  m3.remove()
+})
+
+test('R2-07: concurrent fileActions save (with/without finderAction) and copyImage do not steal pendingRemoteCopy', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, body, makeEl, makeEvent } = dom
+
+  const OPEN_IN_APP = '@deepseek-ai/dsh-client-ui-open-in-app'
+  const contextMenus = createContextMenusStore(null)
+  const copyNotices = []
+  const reported = []
+  let nextSaveResult = { status: 'saved', path: '/tmp/file.png' }
+  const origSave = async () => nextSaveResult
+  const origCopyImage = async () => undefined
+  const fileActions = { save: origSave, copyImage: origCopyImage }
+
+  let cleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup = fn()
+        trackCleanup(() => cleanup?.())
+      },
+      get(name) {
+        if (name === 'contextMenus') return contextMenus
+        if (name === 'fileActions') return fileActions
+        return undefined
+      },
+    },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'en',
+      onCopyPathNotice: (message, serverId) => copyNotices.push({ message, serverId }),
+      reportLocalSavedPath: async (savedPath) => {
+        reported.push(savedPath)
+      },
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  contextMenus.setActive({ kind: 'file', value: { sessionId: 'zr~a1b2c3d4~s-1', path: '/srv/a.ts' } })
+  const menu = body.appendChild(makeEl('div', { 'data-context-menu': '' }))
+  const copyPath = menu.appendChild(makeStructuredMenuItem(makeEl, { plugin: OPEN_IN_APP, icon: 'dsw-icon-copy-outline-16', label: 'Copy path' }))
+
+  // 1) Interleaved download carrying finderAction must pass through untouched, then clipboard failure must pass through untouched
+  const finderAction = { label: 'Reveal', run: () => {} }
+  doc.dispatchEvent(makeEvent('click', copyPath))
+  contextMenus.notify('Downloaded', true, finderAction)
+  assert.deepEqual(contextMenus.notifications.at(-1), { message: 'Downloaded', ok: true, rest: [finderAction] })
+  assert.equal(copyNotices.length, 0)
+  contextMenus.notify('Copy failed', false)
+  assert.deepEqual(contextMenus.notifications.at(-1), { message: 'Copy failed', ok: false, rest: [] })
+  assert.equal(copyNotices.length, 0)
+
+  // 2) Interleaved download without finderAction (status: 'requested') must not steal pendingRemoteCopy
+  doc.dispatchEvent(makeEvent('click', copyPath))
+  nextSaveResult = { status: 'requested' }
+  await fileActions.save('artifact-req', 'download')
+  contextMenus.notify('Download started', true)
+  assert.deepEqual(contextMenus.notifications.at(-1), { message: 'Download started', ok: true, rest: [] })
+  assert.equal(copyNotices.length, 0)
+
+  // 3) Interleaved fileActions.copyImage must not steal pendingRemoteCopy
+  await fileActions.copyImage('artifact-img')
+  contextMenus.notify('Copied', true)
+  assert.deepEqual(contextMenus.notifications.at(-1), { message: 'Copied', ok: true, rest: [] })
+  assert.equal(copyNotices.length, 0)
+
+  // 4) Subsequent real copyPath notify STILL rewrites to localized remote notice
+  contextMenus.notify('Copied', true)
+  assert.deepEqual(copyNotices, [{ message: 'Copied remote path (lives on the host machine)', serverId: 'a1b2c3d4' }])
+  assert.deepEqual(contextMenus.notifications.at(-1), {
+    message: 'Copied remote path (lives on the host machine)',
+    ok: true,
+    rest: [],
+  })
+
+  // 5) Restore both save and copyImage cleanly on dispose
+  assert.deepEqual(reported, [])
+  cleanup()
+  assert.equal(fileActions.save, origSave)
+  assert.equal(fileActions.copyImage, origCopyImage)
+  menu.remove()
 })
 

@@ -50,9 +50,17 @@ test('composer dock lines: every full-width entry claims order 1..4 and gates fl
 
   const gate = /\[data-slot="conversation\.input\.dock"\]:has\(([^)]*)\) \{\s*flex-wrap: wrap/.exec(composer)
   assert.ok(gate, 'the wrap gate must exist')
+  assert.ok(gate[1].includes('[data-zen-remote="remote-banner"]'), 'wrap gate missing [data-zen-remote="remote-banner"]')
   for (const [marker] of FULL_WIDTH) {
     assert.ok(gate[1].includes(marker), `wrap gate missing ${marker}`)
   }
+
+  const bannerHead = '[data-slot="conversation.input.dock"] > [data-zen-remote="remote-banner"],\n  [data-slot="conversation.input.dock"] > [data-slot-item] > [data-zen-remote="remote-banner"] {'
+  const bannerAt = composer.indexOf(bannerHead)
+  assert.ok(bannerAt !== -1, 'the dual-gen dock rule for [data-zen-remote="remote-banner"] must exist')
+  const bannerDecls = strip(composer.slice(bannerAt + bannerHead.length, composer.indexOf('\n  }', bannerAt + bannerHead.length)))
+  assert.match(bannerDecls, /flex: 1 0 100% !important;/)
+  assert.match(bannerDecls, /order: 0 !important;/)
 
   assert.match(
     strip(composer),
