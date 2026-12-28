@@ -3,6 +3,58 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 3.1.11（2026-12-28）
+
+### English
+
+#### Compatibility
+
+- Improved local gateway compatibility with DeepSeek Harness `0.4`, including support for its updated timer service.
+
+#### Added
+
+- **Plugin reload status.** When a newer plugin version is installed on disk but not yet loaded, desktop, mobile, and Settings now show a clear "reload pending" notice and clear it automatically after a restart or plugin reload.
+
+#### Improved
+
+- **Unified notifications.** Desktop, mobile, and Settings now share one notice style with clearer icons and badges. Remote session offline banners wait briefly for unstable networks and offer an inline Reconnect now action.
+- **Live plugin and host updates.** Plugin bridge adapters are re-checked when plugins change, paired hosts refresh their compatibility data automatically, and reconnecting now targets the exact paired server.
+- **Safer remote workspace management.** Unavailable primary folders now block folder changes with a clear explanation, unavailable extra folders can still be saved or removed, and local-only workspace actions no longer appear on remote workspaces.
+- **Small-screen layout polish.** Phone compatibility notices span the full width, tablet notices no longer block taps on underlying controls, and the mobile worktree selector aligns horizontally.
+
+#### Fixed
+
+- Fixed copying the device authorization code on non-HTTPS LAN addresses, with clear feedback when copying still fails.
+- Fixed push notification resync after an offline cold start; it now waits for connectivity, retries automatically on reconnect, and stops on authentication errors.
+- Fixed remote workspace directory checks leaking across sessions or hosts.
+- Fixed inconsistent member profile values and error responses between SQLite and PostgreSQL self-hosted gateways.
+
+---
+
+### 中文
+
+#### 兼容
+
+- 提升本地网关对 DeepSeek Harness `0.4` 的兼容性，适配新版定时器服务。
+
+#### 新增
+
+- **插件待重载提示。** 插件新版本已安装到磁盘但当前进程尚未加载时，桌面端、手机端与设置页会显示明确的「待重载」提示，并在重启或重载插件后自动消失。
+
+#### 优化
+
+- **统一提示样式。** 桌面端、手机端与设置页现共用一套通知样式，图标与标签更清晰；远程会话离线横幅会先等待网络抖动恢复，并提供内联「立即重连」按钮。
+- **插件与主机实时更新。** 插件变化时会重新检查桥接适配器，已配对主机会自动刷新兼容信息，重连请求也会精确指向对应的已配对服务器。
+- **更安全的远程工作区管理。** 主目录不可用时会明确提示并阻止保存目录更改，附加目录不可用时仍可保存或移除，远端工作区不再显示仅限本地的操作入口。
+- **小屏排版优化。** 手机端兼容提示改为全宽显示，平板端提示不再遮挡底层控件点击，手机端工作树选择器改为横向对齐。
+
+#### 修复
+
+- 修复非 HTTPS 局域网地址下无法复制设备授权码的问题，并在复制仍失败时给出明确提示。
+- 修复离线冷启动后的推送同步异常：现在会等待网络恢复，在重连后自动重试，并在鉴权失效时停止重试。
+- 修复远程工作区目录检查可能跨会话或跨主机串扰的问题。
+- 修复自建网关在 SQLite 与 PostgreSQL 下成员资料字段和错误响应不一致的问题。
+
 ## 3.1.10（2026-12-28）
 
 ### English
