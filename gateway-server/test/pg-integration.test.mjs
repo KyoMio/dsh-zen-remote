@@ -2052,6 +2052,5 @@ function runTestChild(mode, schema, deadlineMs) {
   registerStoreContractSuite(
     'PgStore',
     (seed) => createPgContractFixture(seed),
-    { emptyMemberTextAsNull: true },
   );
 });

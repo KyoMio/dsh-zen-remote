@@ -11,6 +11,28 @@ import {
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
 import {
+  buildNetworkOwnerQuotaRecord,
+  evaluateNetworkInvite,
+  resolveEffectiveMaxPeers,
+  resolveEffectiveQuotaFromRow,
+  resolveEffectiveRateFromRow,
+  resolveTransitionPlan,
+} from './quota-admission.js';
+import {
+  mapGroupRow,
+  mapMemberRow,
+  mapNetworkRow,
+  mapPwaLookup,
+  mapUserRow,
+  optIso,
+  optText,
+  str,
+  toIso,
+  toNum,
+} from './row-mappers.js';
+import type { Row } from './row-mappers.js';
+import { prepareTelemetryBatch } from './telemetry-batch.js';
+import {
   BASE_SETTINGS_KEYS,
   DEFAULT_EXTENDED_SETTINGS,
   DEFAULT_GROUP_CODE,
@@ -26,7 +48,6 @@ import {
   decodeMemberStatus,
   decideJoinAttempt,
   decideOtpVerify,
-  decideTransition,
   encodeSettingsValue,
   isUserGroupExpired,
   parseExtendedSettingsRows,
@@ -56,7 +77,6 @@ import type {
   MemberProfilePatch,
   MemberRecord,
   MemberStatus,
-  NatType,
   NetworkMemberStats,
   NetworkOwnerQuotaRecord,
   NetworkPatch,
@@ -212,102 +232,6 @@ interface PgPoolLike {
   connect(): Promise<PgClientLike>;
   end(): Promise<void>;
   on?(event: 'error', listener: (err: Error) => void): void;
-}
-
-type Row = Record<string, unknown>;
-
-function str(value: unknown): string {
-  return typeof value === 'string' ? value : String(value);
-}
-
-function toNum(value: unknown): number {
-  if (typeof value === 'number') return value;
-  if (typeof value === 'bigint') return Number(value);
-  if (typeof value === 'string') return Number(value);
-  return 0;
-}
-
-/** pg 的 timestamptz 返回 Date；统一转 ISO 字符串 */
-function toIso(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  return str(value);
-}
-
-/** 可空 timestamptz → ISO 字符串或 null */
-function optIso(value: unknown): string | null {
-  return value === null || value === undefined ? null : toIso(value);
-}
-
-function optText(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
-}
-
-function mapUserRow(row: Row): UserRecord {
-  return {
-    id: str(row.id),
-    email: str(row.email),
-    passwordHash: str(row.password_hash),
-    role: str(row.role) === 'admin' ? 'admin' : 'user',
-    active: row.active === true || row.active === 1,
-    groupId: optText(row.group_id) ?? DEFAULT_GROUP_ID,
-    groupExpiresAt: optIso(row.group_expires_at),
-    emailVerifiedAt: optIso(row.email_verified_at),
-    createdAt: toIso(row.created_at),
-  };
-}
-
-function mapGroupRow(row: Row): UserGroupRecord {
-  const quota = row.monthly_relay_quota_bytes;
-  return {
-    id: str(row.id),
-    code: str(row.code),
-    name: str(row.name),
-    description: typeof row.description === 'string' ? row.description : '',
-    isDefault: row.is_default === true || row.is_default === 1,
-    maxNetworks: toNum(row.max_networks),
-    maxPeersPerNetwork: toNum(row.max_peers_per_network),
-    relayRateKbps: toNum(row.relay_rate_kbps),
-    monthlyRelayQuotaBytes: quota === null || quota === undefined ? null : toNum(quota),
-    createdAt: toIso(row.created_at),
-    updatedAt: toIso(row.updated_at),
-  };
-}
-
-function mapNetworkRow(row: Row): NetworkRecord {
-  return {
-    id: str(row.id),
-    ownerId: str(row.owner_id),
-    name: str(row.name),
-    admissionMode: str(row.admission_mode) as AdmissionMode,
-    joinKeyEnc: str(row.join_key_enc),
-    joinKeyExpiresAt: optIso(row.join_key_expires_at),
-    joinKeyMaxUses: toNum(row.join_key_max_uses),
-    joinKeyUses: toNum(row.join_key_uses),
-    maxPeers: toNum(row.max_peers),
-    peerDirectMaxRttMs: row.peer_direct_max_rtt_ms === null || row.peer_direct_max_rtt_ms === undefined
-      ? PEER_DIRECT_MAX_RTT_MS_DEFAULT
-      : toNum(row.peer_direct_max_rtt_ms),
-    createdAt: toIso(row.created_at),
-  };
-}
-
-function mapMemberRow(row: Row): MemberRecord {
-  return {
-    networkId: str(row.network_id),
-    nodeId: str(row.node_id),
-    name: optText(row.name),
-    note: optText(row.note),
-    pwaSubdomain: optText(row.pwa_subdomain),
-    status: decodeMemberStatus(str(row.status)),
-    publicKeyHex: str(row.public_key_hex),
-    deviceRole: row.device_role === 'owner' || row.device_role === 'member' ? row.device_role : null,
-    candidatePublicKeyHex: optText(row.candidate_public_key_hex),
-    lastIp: optText(row.last_ip),
-    natType: str(row.nat_type) as NatType,
-    cumulativeRelayBytes: toNum(row.cumulative_relay_bytes),
-    lastSeenAt: row.last_seen_at === null || row.last_seen_at === undefined ? null : toIso(row.last_seen_at),
-    createdAt: toIso(row.created_at),
-  };
 }
 
 function sha256Hex(text: string): string {
@@ -1088,15 +1012,8 @@ export class PgStore implements GatewayStore {
     let syntheticDefault: UserGroupRecord | undefined;
     for (const raw of rows) {
       const row = raw as Row;
-      const groupExpiresAt = optIso(row.group_expires_at);
-      const isExpiredFallback = isUserGroupExpired(groupExpiresAt, at);
-      const assignedExists = row.assigned_rate_kbps !== null && row.assigned_rate_kbps !== undefined;
-      let rateKbps: number;
-      if (!isExpiredFallback && assignedExists) {
-        rateKbps = toNum(row.assigned_rate_kbps);
-      } else if (row.default_rate_kbps !== null && row.default_rate_kbps !== undefined) {
-        rateKbps = toNum(row.default_rate_kbps);
-      } else {
+      let rateKbps = resolveEffectiveRateFromRow(row, at);
+      if (rateKbps === null) {
         syntheticDefault ??= buildSyntheticDefaultGroup(await this.querySettingsOn(this.query));
         rateKbps = syntheticDefault.relayRateKbps;
       }
@@ -1142,38 +1059,19 @@ export class PgStore implements GatewayStore {
     let syntheticDefault: UserGroupRecord | undefined;
     for (const raw of rows) {
       const row = raw as Row;
-      const groupExpiresAt = optIso(row.group_expires_at);
-      const isExpiredFallback = isUserGroupExpired(groupExpiresAt, at);
-      const assignedExists = row.assigned_rate_kbps !== null && row.assigned_rate_kbps !== undefined;
-      let relayRateKbps: number;
-      let monthlyRelayQuotaBytes: number | null;
-      if (!isExpiredFallback && assignedExists) {
-        relayRateKbps = toNum(row.assigned_rate_kbps);
-        monthlyRelayQuotaBytes =
-          row.assigned_quota_bytes === null || row.assigned_quota_bytes === undefined
-            ? null
-            : toNum(row.assigned_quota_bytes);
-      } else if (row.default_rate_kbps !== null && row.default_rate_kbps !== undefined) {
-        relayRateKbps = toNum(row.default_rate_kbps);
-        monthlyRelayQuotaBytes =
-          row.default_quota_bytes === null || row.default_quota_bytes === undefined
-            ? null
-            : toNum(row.default_quota_bytes);
-      } else {
+      const { groupExpiresAt, isExpiredFallback, resolved } = resolveEffectiveQuotaFromRow(row, at);
+      let quotaParts = resolved;
+      if (quotaParts === null) {
         syntheticDefault ??= buildSyntheticDefaultGroup(await this.querySettingsOn(this.query));
-        relayRateKbps = syntheticDefault.relayRateKbps;
-        monthlyRelayQuotaBytes = syntheticDefault.monthlyRelayQuotaBytes;
+        quotaParts = {
+          relayRateKbps: syntheticDefault.relayRateKbps,
+          monthlyRelayQuotaBytes: syntheticDefault.monthlyRelayQuotaBytes,
+        };
       }
-      quotas.set(str(row.network_id), {
-        ownerId: str(row.owner_id),
-        isAdmin: str(row.owner_role) === 'admin',
-        relayRateKbps,
-        monthlyRelayQuotaBytes,
-        dbUsedBytes: row.relay_bytes === null || row.relay_bytes === undefined ? 0 : toNum(row.relay_bytes),
-        yearMonth,
-        groupExpiresAt,
-        isExpiredFallback,
-      });
+      quotas.set(
+        str(row.network_id),
+        buildNetworkOwnerQuotaRecord(row, yearMonth, groupExpiresAt, isExpiredFallback, quotaParts),
+      );
     }
     return quotas;
   }
@@ -1555,17 +1453,8 @@ export class PgStore implements GatewayStore {
       // GC-fix-batch1 R1：调用方压入的 maxPeersCap 与网络容量取小后作为同一事务内的
       // 有效席位上限（非管理员属主的用户组 maxPeersPerNetwork 经此原子生效）；
       // 查询次数与顺序保持不变，只在求值处取小
-      const effectiveMax = input.maxPeersCap !== undefined
-        ? Math.min(toNum(networkRow.max_peers), input.maxPeersCap)
-        : toNum(networkRow.max_peers);
-      const storedKeyEnc = str(networkRow.join_key_enc);
-      const expiresAtRaw = optIso(networkRow.join_key_expires_at);
-      const expiresAtMs = expiresAtRaw === null ? NaN : Date.parse(expiresAtRaw);
-      const inviteUsable = storedKeyEnc !== ''
-        && Number.isFinite(expiresAtMs)
-        && Date.now() < expiresAtMs
-        && toNum(networkRow.join_key_uses) < toNum(networkRow.join_key_max_uses);
-      const inviteMatched = input.joinKeyMatched && storedKeyEnc !== '' && input.verifiedJoinKeyEnc === storedKeyEnc;
+      const effectiveMax = resolveEffectiveMaxPeers(toNum(networkRow.max_peers), input.maxPeersCap);
+      const { inviteUsable, inviteMatched } = evaluateNetworkInvite(networkRow, input);
       const pairing = input.pairingOwnerId !== undefined;
       if (pairing && input.pairingOwnerId !== str(networkRow.owner_id)) return null;
       const decision = decideJoinAttempt({
@@ -1643,23 +1532,11 @@ export class PgStore implements GatewayStore {
         throw new StoreError('member-not-found', `member ${nodeId} does not exist in network ${networkId}`);
       }
       const row = found.rows[0] as Row;
-      const status = decodeMemberStatus(str(row.status));
-      const outcome = decideTransition(status, action);
-      if (outcome === 'invalid') {
-        throw new StoreError('invalid-transition', `action ${action} not allowed from status ${status}`);
-      }
-      // F2 加固：repin 前要求候选公钥存在；缺失（数据损坏）绝不把 "null" 写进 public_key_hex
-      const candidateHex =
-        typeof row.candidate_public_key_hex === 'string' && row.candidate_public_key_hex.length > 0
-          ? row.candidate_public_key_hex
-          : null;
-      if (outcome.requiresCandidate === true && candidateHex === null) {
-        throw new StoreError('invalid-transition', `repin requires a stored candidate public key (member ${nodeId})`);
-      }
+      const { outcome, nextPublicKey, nextDeviceRole } = resolveTransitionPlan(row, nodeId, action);
       if (outcome.needsCapacityCheck === true) {
         // GC-fix-batch1 R1：maxPeersCap 压低有效上限（与网络容量取小），approve 的
         // 空位判定在同一事务内对照压低后的上限；SQL 查询次数与顺序不变
-        const effectiveMax = maxPeersCap !== undefined ? Math.min(maxPeers, maxPeersCap) : maxPeers;
+        const effectiveMax = resolveEffectiveMaxPeers(maxPeers, maxPeersCap);
         // PC-10 统一口径：mismatch 也占席，approve 的空位判定必须把 mismatch 计入
         const counted = await tx(
           `SELECT COUNT(*) AS count FROM network_members WHERE network_id = $1 AND status IN (${OCCUPYING_SQL})`,
@@ -1670,10 +1547,9 @@ export class PgStore implements GatewayStore {
           throw new StoreError('limit-reached', `network ${networkId} is at max peers (${effectiveMax})`);
         }
       }
-      const nextPublicKey = outcome.promoteCandidate === true ? (candidateHex as string) : str(row.public_key_hex);
       const updated = await tx(
         'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = NULL, device_role = $5 WHERE network_id = $1 AND node_id = $2 RETURNING *',
-        [networkId, nodeId, outcome.next, nextPublicKey, outcome.promoteCandidate === true ? 'member' : row.device_role],
+        [networkId, nodeId, outcome.next, nextPublicKey, nextDeviceRole],
       );
       return mapMemberRow(updated.rows[0] as Row);
     });
@@ -1713,16 +1589,6 @@ export class PgStore implements GatewayStore {
     }
   }
 
-  private mapPwaLookup(row: Row): PwaMemberLookup {
-    return {
-      networkId: str(row.network_id),
-      nodeId: str(row.node_id),
-      status: decodeMemberStatus(str(row.status)),
-      name: optText(row.name),
-      pwaSubdomain: optText(row.pwa_subdomain),
-    };
-  }
-
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1731,7 +1597,7 @@ export class PgStore implements GatewayStore {
       [normalized],
     );
     if (direct.rows.length > 0) {
-      return this.mapPwaLookup(direct.rows[0] as Row);
+      return mapPwaLookup(direct.rows[0] as Row);
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
@@ -1739,7 +1605,7 @@ export class PgStore implements GatewayStore {
       "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = $1 AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
       [autoMatch[1] as string],
     );
-    return fallback.rows.length > 0 ? this.mapPwaLookup(fallback.rows[0] as Row) : null;
+    return fallback.rows.length > 0 ? mapPwaLookup(fallback.rows[0] as Row) : null;
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
@@ -1749,7 +1615,7 @@ export class PgStore implements GatewayStore {
       "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = $1 AND status <> 'revoked' LIMIT 1",
       [normalized],
     );
-    return rows.length > 0 ? this.mapPwaLookup(rows[0] as Row) : null;
+    return rows.length > 0 ? mapPwaLookup(rows[0] as Row) : null;
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {
@@ -1773,68 +1639,7 @@ export class PgStore implements GatewayStore {
   async flushMemberTelemetry(updates: TelemetryUpdate[]): Promise<void> {
     if (updates.length === 0) return;
 
-    // 批内所有省略 lastSeenAt 的条目统一归入入口时刻的单一 UTC 月份快照，
-    // 不随批内处理耗时跨月分裂。
-    const batchNowIso = new Date().toISOString();
-    const batchNowYearMonth = batchNowIso.slice(0, 7);
-
-    // Coalesce duplicate (networkId, nodeId) entries deterministically before the bulk UPDATE.
-    // Monthly relay usage is accumulated per original update so cross-month entries, mixed
-    // relayBytesSettledSeparately flags, and positive/negative deltas preserve sequential semantics.
-    const memberMap = new Map<string, CoalescedMemberTelemetry>();
-    const usageMap = new Map<string, AggregatedMonthlyUsage>();
-
-    for (const update of updates) {
-      const lastSeenAt = update.lastSeenAt;
-      // 逐条校验每个非空 lastSeenAt，重复项合并前也不掩盖非法时间戳。
-      const yearMonth =
-        lastSeenAt !== undefined && lastSeenAt !== null ? telemetryYearMonth(lastSeenAt) : batchNowYearMonth;
-      const delta = telemetryDeltaToBigInt(update.relayBytesDelta ?? 0);
-      const memberKey = `${update.networkId}\0${update.nodeId}`;
-      const existing = memberMap.get(memberKey);
-      if (existing === undefined) {
-        memberMap.set(memberKey, {
-          networkId: update.networkId,
-          nodeId: update.nodeId,
-          relayBytesDelta: delta,
-          lastIp: update.lastIp ?? null,
-          natType: update.natType ?? null,
-          lastSeenAt: lastSeenAt ?? null,
-        });
-      } else {
-        existing.relayBytesDelta += delta;
-        if (update.lastIp !== undefined && update.lastIp !== null) {
-          existing.lastIp = update.lastIp;
-        }
-        if (update.natType !== undefined && update.natType !== null) {
-          // Keep any invalid natType from an earlier duplicate so the CHECK constraint still aborts the batch.
-          if (existing.natType === null || VALID_NAT_TYPES.has(existing.natType)) {
-            existing.natType = update.natType;
-          }
-        }
-        if (lastSeenAt !== undefined && lastSeenAt !== null) {
-          existing.lastSeenAt = lastSeenAt;
-        }
-      }
-
-      if (delta > 0n && update.relayBytesSettledSeparately !== true) {
-        const usageKey = `${update.networkId}\0${yearMonth}`;
-        const existingUsage = usageMap.get(usageKey);
-        if (existingUsage === undefined) {
-          usageMap.set(usageKey, {
-            networkId: update.networkId,
-            yearMonth,
-            relayBytes: delta,
-          });
-        } else {
-          existingUsage.relayBytes += delta;
-        }
-      }
-    }
-
-    const memberRows = [...memberMap.values()].sort(
-      (a, b) => compareText(a.networkId, b.networkId) || compareText(a.nodeId, b.nodeId),
-    );
+    const { memberRows, usageRows } = prepareTelemetryBatch(updates);
     const networkIds: string[] = [];
     const nodeIds: string[] = [];
     const relayBytesDeltas: string[] = [];
@@ -1850,9 +1655,6 @@ export class PgStore implements GatewayStore {
       lastSeenAts.push(row.lastSeenAt);
     }
 
-    const usageRows = [...usageMap.values()].sort(
-      (a, b) => compareText(a.networkId, b.networkId) || compareText(a.yearMonth, b.yearMonth),
-    );
     const usageNetworkIds: string[] = [];
     const usageYearMonths: string[] = [];
     const usageRelayBytes: string[] = [];
@@ -1911,93 +1713,4 @@ export class PgStore implements GatewayStore {
       await this.options.onClose();
     }
   }
-}
-
-// ── 遥测批次聚合辅助（flushMemberTelemetry 专用） ──
-
-const VALID_NAT_TYPES: ReadonlySet<string> = new Set(['cone', 'symmetric', 'public', 'unknown']);
-
-function compareText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function telemetryDeltaToBigInt(delta: number): bigint {
-  // 非整数、负数与非安全整数一律拒收：BIGINT 列不接受小数，负数会让成员表与月度表
-  // 的累计口径分叉，超出安全整数的值在转换前已丢失精度。全部在开启事务前中止整批。
-  if (!Number.isSafeInteger(delta) || delta < 0) {
-    throw new RangeError(`invalid relayBytesDelta: must be a non-negative safe integer, received ${String(delta)}`);
-  }
-  return BigInt(delta);
-}
-
-const STRICT_LAST_SEEN_AT = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-](\d{2}):?(\d{2}))?)?$/;
-
-function telemetryYearMonth(lastSeenAt: string): string {
-  if (typeof lastSeenAt !== 'string' || lastSeenAt.length === 0) {
-    throw new RangeError('invalid lastSeenAt timestamp: must be a non-empty parseable timestamp');
-  }
-  // Date.parse 会静默接受前导空格、带符号的扩展年份与小进位时间，也会把
-  // 2026-02-29 / 2026-04-31 滚到次月；先做锚定的完整格式与真实日历/时间核对。
-  const match = STRICT_LAST_SEEN_AT.exec(lastSeenAt);
-  if (match === null) {
-    throw new RangeError(`invalid lastSeenAt timestamp format: ${lastSeenAt}`);
-  }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  // PostgreSQL timestamptz 不接受年份 0000 与超过 ±15:59 的偏移，提前在 JS 侧拒收，
-  // 避免同成员前项非法被后项合法覆盖后仍累加字节。
-  if (year < 1) {
-    throw new RangeError(`lastSeenAt has an out-of-range year: ${lastSeenAt}`);
-  }
-  const calendarDate = new Date(0);
-  calendarDate.setUTCFullYear(year);
-  calendarDate.setUTCMonth(month - 1);
-  calendarDate.setUTCDate(day);
-  if (
-    calendarDate.getUTCFullYear() !== year ||
-    calendarDate.getUTCMonth() + 1 !== month ||
-    calendarDate.getUTCDate() !== day
-  ) {
-    throw new RangeError(`lastSeenAt is not a real calendar date: ${lastSeenAt}`);
-  }
-  if (match[4] !== undefined) {
-    const hour = Number(match[4]);
-    const minute = Number(match[5]);
-    const second = match[6] === undefined ? 0 : Number(match[6]);
-    if (hour > 23 || minute > 59 || second > 59) {
-      throw new RangeError(`lastSeenAt has an out-of-range time: ${lastSeenAt}`);
-    }
-  }
-  if (match[7] !== undefined) {
-    const offsetHour = Number(match[7]);
-    const offsetMinute = Number(match[8]);
-    if (offsetHour > 15 || offsetMinute > 59) {
-      throw new RangeError(`lastSeenAt has an out-of-range timezone offset: ${lastSeenAt}`);
-    }
-  }
-  const ms = Date.parse(lastSeenAt);
-  if (!Number.isFinite(ms)) {
-    throw new RangeError(`invalid lastSeenAt timestamp: ${lastSeenAt}`);
-  }
-  const yearMonth = new Date(ms).toISOString().slice(0, 7);
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(yearMonth)) {
-    throw new RangeError(`lastSeenAt timestamp does not yield a valid YYYY-MM month: ${lastSeenAt}`);
-  }
-  return yearMonth;
-}
-
-interface CoalescedMemberTelemetry {
-  networkId: string;
-  nodeId: string;
-  relayBytesDelta: bigint;
-  lastIp: string | null;
-  natType: string | null;
-  lastSeenAt: string | null;
-}
-
-interface AggregatedMonthlyUsage {
-  networkId: string;
-  yearMonth: string;
-  relayBytes: bigint;
 }

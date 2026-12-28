@@ -13,6 +13,26 @@ import {
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
 import {
+  buildNetworkOwnerQuotaRecord,
+  evaluateNetworkInvite,
+  resolveEffectiveMaxPeers,
+  resolveEffectiveQuotaFromRow,
+  resolveEffectiveRateFromRow,
+  resolveTransitionPlan,
+} from './quota-admission.js';
+import {
+  mapGroupRow,
+  mapMemberRow,
+  mapNetworkRow,
+  mapPwaLookup,
+  mapUserRow,
+  optText,
+  str,
+  toNum,
+} from './row-mappers.js';
+import type { Row } from './row-mappers.js';
+import { prepareTelemetryBatch } from './telemetry-batch.js';
+import {
   BASE_SETTINGS_KEYS,
   DEFAULT_EXTENDED_SETTINGS,
   DEFAULT_GROUP_CODE,
@@ -28,7 +48,6 @@ import {
   decodeMemberStatus,
   decideJoinAttempt,
   decideOtpVerify,
-  decideTransition,
   encodeSettingsValue,
   isUserGroupExpired,
   parseExtendedSettingsRows,
@@ -58,7 +77,6 @@ import type {
   MemberProfilePatch,
   MemberRecord,
   MemberStatus,
-  NatType,
   NetworkMemberStats,
   NetworkOwnerQuotaRecord,
   NetworkPatch,
@@ -190,92 +208,6 @@ function randomId16(): string {
 
 function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex');
-}
-
-type Row = Record<string, unknown>;
-
-function str(value: unknown): string {
-  return typeof value === 'string' ? value : String(value);
-}
-
-function toNum(value: unknown): number {
-  if (typeof value === 'number') return value;
-  if (typeof value === 'string') return Number(value);
-  if (typeof value === 'bigint') return Number(value);
-  return 0;
-}
-
-function optText(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
-}
-
-function mapUserRow(row: Row): UserRecord {
-  return {
-    id: str(row.id),
-    email: str(row.email),
-    passwordHash: str(row.password_hash),
-    role: str(row.role) === 'admin' ? 'admin' : 'user',
-    active: row.active === 1 || row.active === true,
-    groupId: optText(row.group_id) ?? DEFAULT_GROUP_ID,
-    groupExpiresAt: optText(row.group_expires_at),
-    emailVerifiedAt: optText(row.email_verified_at),
-    createdAt: str(row.created_at),
-  };
-}
-
-function mapGroupRow(row: Row): UserGroupRecord {
-  const quota = row.monthly_relay_quota_bytes;
-  return {
-    id: str(row.id),
-    code: str(row.code),
-    name: str(row.name),
-    description: typeof row.description === 'string' ? row.description : '',
-    isDefault: row.is_default === 1 || row.is_default === true,
-    maxNetworks: toNum(row.max_networks),
-    maxPeersPerNetwork: toNum(row.max_peers_per_network),
-    relayRateKbps: toNum(row.relay_rate_kbps),
-    monthlyRelayQuotaBytes: quota === null || quota === undefined ? null : toNum(quota),
-    createdAt: str(row.created_at),
-    updatedAt: str(row.updated_at),
-  };
-}
-
-function mapNetworkRow(row: Row): NetworkRecord {
-  return {
-    id: str(row.id),
-    ownerId: str(row.owner_id),
-    name: str(row.name),
-    admissionMode: str(row.admission_mode) as AdmissionMode,
-    joinKeyEnc: str(row.join_key_enc),
-    joinKeyExpiresAt: optText(row.join_key_expires_at),
-    joinKeyMaxUses: toNum(row.join_key_max_uses),
-    joinKeyUses: toNum(row.join_key_uses),
-    maxPeers: toNum(row.max_peers),
-    peerDirectMaxRttMs: row.peer_direct_max_rtt_ms === null || row.peer_direct_max_rtt_ms === undefined
-      ? PEER_DIRECT_MAX_RTT_MS_DEFAULT
-      : toNum(row.peer_direct_max_rtt_ms),
-    createdAt: str(row.created_at),
-  };
-}
-
-function mapMemberRow(row: Row): MemberRecord {
-  const candidate = row.candidate_public_key_hex;
-  return {
-    networkId: str(row.network_id),
-    nodeId: str(row.node_id),
-    name: typeof row.name === 'string' ? row.name : null,
-    note: typeof row.note === 'string' ? row.note : null,
-    pwaSubdomain: typeof row.pwa_subdomain === 'string' && row.pwa_subdomain.length > 0 ? row.pwa_subdomain : null,
-    status: decodeMemberStatus(str(row.status)),
-    publicKeyHex: str(row.public_key_hex),
-    deviceRole: row.device_role === 'owner' || row.device_role === 'member' ? row.device_role : null,
-    candidatePublicKeyHex: typeof candidate === 'string' && candidate.length > 0 ? candidate : null,
-    lastIp: typeof row.last_ip === 'string' ? row.last_ip : null,
-    natType: str(row.nat_type) as NatType,
-    cumulativeRelayBytes: toNum(row.cumulative_relay_bytes),
-    lastSeenAt: typeof row.last_seen_at === 'string' ? row.last_seen_at : null,
-    createdAt: str(row.created_at),
-  };
 }
 
 export class SqliteStore implements GatewayStore {
@@ -981,15 +913,8 @@ export class SqliteStore implements GatewayStore {
       }
       succeededChunks += 1;
       for (const row of rows) {
-        const groupExpiresAt = optText(row.group_expires_at);
-        const isExpiredFallback = isUserGroupExpired(groupExpiresAt, at);
-        const assignedExists = row.assigned_rate_kbps !== null && row.assigned_rate_kbps !== undefined;
-        let rateKbps: number;
-        if (!isExpiredFallback && assignedExists) {
-          rateKbps = toNum(row.assigned_rate_kbps);
-        } else if (row.default_rate_kbps !== null && row.default_rate_kbps !== undefined) {
-          rateKbps = toNum(row.default_rate_kbps);
-        } else {
+        let rateKbps = resolveEffectiveRateFromRow(row, at);
+        if (rateKbps === null) {
           syntheticDefault ??= buildSyntheticDefaultGroup(this.getSettingsSync());
           rateKbps = syntheticDefault.relayRateKbps;
         }
@@ -1056,38 +981,18 @@ export class SqliteStore implements GatewayStore {
       }
       succeededChunks += 1;
       for (const row of rows) {
-        const groupExpiresAt = optText(row.group_expires_at);
-        const isExpiredFallback = isUserGroupExpired(groupExpiresAt, at);
-        const assignedExists = row.assigned_rate_kbps !== null && row.assigned_rate_kbps !== undefined;
-        let relayRateKbps: number;
-        let monthlyRelayQuotaBytes: number | null;
-        if (!isExpiredFallback && assignedExists) {
-          relayRateKbps = toNum(row.assigned_rate_kbps);
-          monthlyRelayQuotaBytes =
-            row.assigned_quota_bytes === null || row.assigned_quota_bytes === undefined
-              ? null
-              : toNum(row.assigned_quota_bytes);
-        } else if (row.default_rate_kbps !== null && row.default_rate_kbps !== undefined) {
-          relayRateKbps = toNum(row.default_rate_kbps);
-          monthlyRelayQuotaBytes =
-            row.default_quota_bytes === null || row.default_quota_bytes === undefined
-              ? null
-              : toNum(row.default_quota_bytes);
-        } else {
+        const { groupExpiresAt, isExpiredFallback, resolved } = resolveEffectiveQuotaFromRow(row, at);
+        const quotaParts = resolved ?? (() => {
           syntheticDefault ??= buildSyntheticDefaultGroup(this.getSettingsSync());
-          relayRateKbps = syntheticDefault.relayRateKbps;
-          monthlyRelayQuotaBytes = syntheticDefault.monthlyRelayQuotaBytes;
-        }
-        quotas.set(str(row.network_id), {
-          ownerId: str(row.owner_id),
-          isAdmin: str(row.owner_role) === 'admin',
-          relayRateKbps,
-          monthlyRelayQuotaBytes,
-          dbUsedBytes: row.relay_bytes === null || row.relay_bytes === undefined ? 0 : toNum(row.relay_bytes),
-          yearMonth,
-          groupExpiresAt,
-          isExpiredFallback,
-        });
+          return {
+            relayRateKbps: syntheticDefault.relayRateKbps,
+            monthlyRelayQuotaBytes: syntheticDefault.monthlyRelayQuotaBytes,
+          };
+        })();
+        quotas.set(
+          str(row.network_id),
+          buildNetworkOwnerQuotaRecord(row, yearMonth, groupExpiresAt, isExpiredFallback, quotaParts),
+        );
       }
     }
     if (succeededChunks === 0 && lastChunkError !== undefined) {
@@ -1441,17 +1346,8 @@ export class SqliteStore implements GatewayStore {
 
       // GC-fix-batch1 R1：调用方压入的 maxPeersCap 与网络容量取小后作为同一事务内的
       // 有效席位上限（非管理员属主的用户组 maxPeersPerNetwork 经此原子生效）
-      const effectiveMax = input.maxPeersCap !== undefined
-        ? Math.min(toNum(network.max_peers), input.maxPeersCap)
-        : toNum(network.max_peers);
-      const storedKeyEnc = str(network.join_key_enc);
-      const expiresAtRaw = optText(network.join_key_expires_at);
-      const expiresAtMs = expiresAtRaw === null ? NaN : Date.parse(expiresAtRaw);
-      const inviteUsable = storedKeyEnc !== ''
-        && Number.isFinite(expiresAtMs)
-        && Date.now() < expiresAtMs
-        && toNum(network.join_key_uses) < toNum(network.join_key_max_uses);
-      const inviteMatched = input.joinKeyMatched && storedKeyEnc !== '' && input.verifiedJoinKeyEnc === storedKeyEnc;
+      const effectiveMax = resolveEffectiveMaxPeers(toNum(network.max_peers), input.maxPeersCap);
+      const { inviteUsable, inviteMatched } = evaluateNetworkInvite(network, input);
       const pairing = input.pairingOwnerId !== undefined;
       if (pairing && input.pairingOwnerId !== str(network.owner_id)) return null;
       const decision = decideJoinAttempt({
@@ -1529,28 +1425,23 @@ export class SqliteStore implements GatewayStore {
     maxPeersCap?: number,
   ): Promise<MemberRecord> {
     return this.tx(() => {
-      const row = this.db
-        .prepare(
-          'SELECT m.*, n.max_peers AS max_peers FROM network_members m JOIN networks n ON n.id = m.network_id WHERE m.network_id = ? AND m.node_id = ?',
-        )
-        .get(networkId, nodeId) as Row | undefined;
+      const network = this.db
+        .prepare('SELECT id, max_peers FROM networks WHERE id = ?')
+        .get(networkId) as Row | undefined;
+      if (network === undefined) {
+        throw new StoreError('network-not-found', `network ${networkId} does not exist`);
+      }
+      const maxPeers = toNum(network.max_peers);
+
+      const row = this.getMemberRow(networkId, nodeId);
       if (row === undefined) {
         throw new StoreError('member-not-found', `member ${nodeId} does not exist in network ${networkId}`);
       }
-      const status = decodeMemberStatus(str(row.status));
-      const outcome = decideTransition(status, action);
-      if (outcome === 'invalid') {
-        throw new StoreError('invalid-transition', `action ${action} not allowed from status ${status}`);
-      }
-      // F2 加固：repin 前要求候选公钥存在；缺失（数据损坏）绝不把 "null" 写进 public_key_hex
-      const candidateHex = typeof row.candidate_public_key_hex === 'string' && row.candidate_public_key_hex.length > 0 ? row.candidate_public_key_hex : null;
-      if (outcome.requiresCandidate === true && candidateHex === null) {
-        throw new StoreError('invalid-transition', `repin requires a stored candidate public key (member ${nodeId})`);
-      }
+      const { outcome, nextPublicKey, nextDeviceRole } = resolveTransitionPlan(row, nodeId, action);
       if (outcome.needsCapacityCheck === true) {
         // GC-fix-batch1 R1：maxPeersCap 压低有效上限（与网络容量取小），approve 的
         // 空位判定在同一事务内对照压低后的上限（并发 TOCTOU 超限在此被挡）
-        const effectiveMax = maxPeersCap !== undefined ? Math.min(toNum(row.max_peers), maxPeersCap) : toNum(row.max_peers);
+        const effectiveMax = resolveEffectiveMaxPeers(maxPeers, maxPeersCap);
         // PC-10 统一口径：mismatch 也占席，approve 的空位判定必须把 mismatch 计入
         const countRow = this.db
           .prepare(`SELECT COUNT(*) AS n FROM network_members WHERE network_id = ? AND status IN (${OCCUPYING_SQL})`)
@@ -1559,12 +1450,11 @@ export class SqliteStore implements GatewayStore {
           throw new StoreError('limit-reached', `network ${networkId} is at max peers (${effectiveMax})`);
         }
       }
-      const nextPublicKey = outcome.promoteCandidate === true ? (candidateHex as string) : str(row.public_key_hex);
       this.db
         .prepare(
           'UPDATE network_members SET status = ?, public_key_hex = ?, candidate_public_key_hex = NULL, device_role = ? WHERE network_id = ? AND node_id = ?',
         )
-        .run(outcome.next, nextPublicKey, outcome.promoteCandidate === true ? 'member' : row.device_role as string | null, networkId, nodeId);
+        .run(outcome.next, nextPublicKey, nextDeviceRole, networkId, nodeId);
       const updated = this.getMemberRow(networkId, nodeId);
       if (updated === undefined) throw new StoreError('member-not-found', 'member disappeared after transition');
       return mapMemberRow(updated);
@@ -1608,16 +1498,6 @@ export class SqliteStore implements GatewayStore {
     });
   }
 
-  private mapPwaLookup(row: Row): PwaMemberLookup {
-    return {
-      networkId: str(row.network_id),
-      nodeId: str(row.node_id),
-      status: decodeMemberStatus(str(row.status)),
-      name: optText(row.name),
-      pwaSubdomain: optText(row.pwa_subdomain),
-    };
-  }
-
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1627,7 +1507,7 @@ export class SqliteStore implements GatewayStore {
       )
       .get(normalized) as Row | undefined;
     if (direct !== undefined) {
-      return this.mapPwaLookup(direct);
+      return mapPwaLookup(direct);
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
@@ -1636,7 +1516,7 @@ export class SqliteStore implements GatewayStore {
         "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
       )
       .get(autoMatch[1] as string) as Row | undefined;
-    return row !== undefined ? this.mapPwaLookup(row) : null;
+    return row !== undefined ? mapPwaLookup(row) : null;
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
@@ -1647,7 +1527,7 @@ export class SqliteStore implements GatewayStore {
         "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' LIMIT 1",
       )
       .get(normalized) as Row | undefined;
-    return row !== undefined ? this.mapPwaLookup(row) : null;
+    return row !== undefined ? mapPwaLookup(row) : null;
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {
@@ -1663,6 +1543,7 @@ export class SqliteStore implements GatewayStore {
 
   async flushMemberTelemetry(updates: TelemetryUpdate[]): Promise<void> {
     if (updates.length === 0) return;
+    const { memberRows, usageRows } = prepareTelemetryBatch(updates);
     const statement = this.db.prepare(
       `UPDATE network_members SET
          cumulative_relay_bytes = cumulative_relay_bytes + ?,
@@ -1671,34 +1552,37 @@ export class SqliteStore implements GatewayStore {
          last_seen_at = COALESCE(?, last_seen_at)
        WHERE network_id = ? AND node_id = ?`,
     );
-    const ownerStatement = this.db.prepare('SELECT owner_id FROM networks WHERE id = ?');
-    const usageStatement = this.db.prepare(
-      'INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES (?, ?, ?) ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes',
-    );
+    const ownerStatement = usageRows.length > 0 ? this.db.prepare('SELECT owner_id FROM networks WHERE id = ?') : null;
+    const usageStatement =
+      usageRows.length > 0
+        ? this.db.prepare(
+            'INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES (?, ?, ?) ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes',
+          )
+        : null;
     this.tx(() => {
-      // 同批内按 networkId 缓存属主查询，避免重复 SELECT
-      const ownerCache = new Map<string, string | null>();
-      for (const update of updates) {
+      for (const row of memberRows) {
         statement.run(
-          update.relayBytesDelta ?? 0,
-          update.lastIp ?? null,
-          update.natType ?? null,
-          update.lastSeenAt ?? null,
-          update.networkId,
-          update.nodeId,
+          row.relayBytesDelta,
+          row.lastIp,
+          row.natType,
+          row.lastSeenAt,
+          row.networkId,
+          row.nodeId,
         );
-        // 月度流量只对正向字节做原子累计（与成员更新同批事务，全成/全败）
-        const delta = update.relayBytesDelta ?? 0;
-        if (delta <= 0 || update.relayBytesSettledSeparately === true) continue;
-        let ownerId = ownerCache.get(update.networkId);
-        if (ownerId === undefined) {
-          const ownerRow = ownerStatement.get(update.networkId) as Row | undefined;
-          ownerId = ownerRow === undefined ? null : str(ownerRow.owner_id);
-          ownerCache.set(update.networkId, ownerId);
+      }
+      if (ownerStatement !== null && usageStatement !== null) {
+        // 同批内按 networkId 缓存属主查询，避免重复 SELECT
+        const ownerCache = new Map<string, string | null>();
+        for (const usage of usageRows) {
+          let ownerId = ownerCache.get(usage.networkId);
+          if (ownerId === undefined) {
+            const ownerRow = ownerStatement.get(usage.networkId) as Row | undefined;
+            ownerId = ownerRow === undefined ? null : str(ownerRow.owner_id);
+            ownerCache.set(usage.networkId, ownerId);
+          }
+          if (ownerId === null) continue; // 网络行缺失：与成员 UPDATE 一样静默跳过
+          usageStatement.run(ownerId, usage.yearMonth, usage.relayBytes);
         }
-        if (ownerId === null) continue; // 网络行缺失：与成员 UPDATE 一样静默跳过
-        const yearMonth = (update.lastSeenAt ?? nowIso()).slice(0, 7);
-        usageStatement.run(ownerId, yearMonth, delta);
       }
     });
   }
