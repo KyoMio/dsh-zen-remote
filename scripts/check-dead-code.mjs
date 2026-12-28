@@ -284,7 +284,13 @@ for (const [rel, namesMap] of exportMap) {
     const key = `${rel}#${name}`
     if (usedExports.has(key) || namespaceUsed.has(rel)) continue
     const exempt = exemptExports.some((e) => {
-      const nameOk = e.name ? e.name === name : e.namePattern ? new RegExp(e.namePattern).test(name) : false
+      const nameOk = e.name
+        ? e.name === name
+        : Array.isArray(e.names)
+          ? e.names.includes(name)
+          : e.namePattern
+            ? new RegExp(e.namePattern).test(name)
+            : false
       const fileOk = e.file ? e.file === rel : e.filePattern ? new RegExp(e.filePattern).test(rel) : false
       return nameOk && fileOk
     })

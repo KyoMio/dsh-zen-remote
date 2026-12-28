@@ -2,7 +2,7 @@ import type { WebSocket } from 'ws';
 import { DEFAULT_SETTINGS, currentUtcYearMonth } from '../store/types.js';
 import type { GatewayStore, NetworkOwnerQuotaRecord } from '../store/types.js';
 import { DEFAULT_ADVANCED_TUNING } from '../store/advanced-tuning.js';
-import type { RuntimeStatsSnapshot } from '../http/auth.js';
+import type { RuntimeStatsSnapshot } from '../shared/runtime-contracts.js';
 import {
   RELAY_FRAME_TYPE_HELLO,
   RELAY_MAX_NON_HELLO_CONTROL_FRAME_BYTES,

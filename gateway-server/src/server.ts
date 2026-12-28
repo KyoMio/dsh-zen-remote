@@ -4,27 +4,29 @@ import http from 'node:http';
 import { IncomingMessage, ServerResponse } from 'node:http';
 
 import type { GatewayIceServer } from './config.js';
-import {
-  bindRequestTrustedProxies,
-  buildAuthRoutes,
-  isCrossSiteWrite,
-  matchRoute,
-  NOOP_RUNTIME_STATS,
-  parseTrustedProxyCidrs,
-  requestClientIp,
-  sendError,
-  storeErrorToApiError,
-} from './http/auth.js';
+import { NOOP_RUNTIME_STATS } from './shared/runtime-contracts.js';
 import type {
   ApiServerConfig,
   GatewayHooks,
   GatewayRuntimeMeta,
   GatewayRuntimeStats,
-  RouteContext,
-  RouteDef,
   TopologyProvider,
-  TrustedProxyEntries,
-} from './http/auth.js';
+} from './shared/runtime-contracts.js';
+import {
+  bindRequestTrustedProxies,
+  parseTrustedProxyCidrs,
+  requestClientIp,
+} from './shared/trusted-proxy.js';
+import type { TrustedProxyEntries } from './shared/trusted-proxy.js';
+import {
+  ApiError,
+  matchRoute,
+  sendError,
+  storeErrorToApiError,
+} from './http/primitives.js';
+import type { RouteContext, RouteDef } from './http/primitives.js';
+import { buildAuthRoutes } from './http/routes-auth.js';
+import { isCrossSiteWrite } from './http/session-guard.js';
 import { buildAccountRoutes } from './http/routes-account.js';
 import { buildNetworkRoutes } from './http/routes-networks.js';
 import { buildRelayControlRoutes } from './http/routes-relay-control.js';
@@ -47,7 +49,6 @@ import {
   resolvePwaTunnelRequestState,
 } from './pwa-tunnel/routes.js';
 import type { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
-import { ApiError } from './http/auth.js';
 import { PgStore } from './store/pg-store.js';
 import { StoreError } from './store/types.js';
 import type { ExtendedSystemSettings, GatewayStore, PwaMemberLookup } from './store/types.js';

@@ -51,9 +51,9 @@ import type {
   TopologyLink,
   TopologyMemberRow,
   TopologyPwaTunnelSummary,
-  ParsedCidr,
-} from '../http/auth.js';
-import { ipInCidr, parseTrustedProxyCidrs } from '../http/auth.js';
+} from '../shared/runtime-contracts.js';
+import { ipInCidr, parseTrustedProxyCidrs } from '../shared/trusted-proxy.js';
+import type { ParsedCidr } from '../shared/trusted-proxy.js';
 import { isHostedFrameBuffer } from '../pwa-tunnel/protocol.js';
 import type { MemberPwaTopologyFields } from '../pwa-tunnel/routes.js';
 import { decryptSecret } from '../master-key.js';

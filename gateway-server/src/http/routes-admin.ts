@@ -38,19 +38,21 @@ import type {
   UserRecord,
   UserRole,
 } from '../store/types.js';
+import { requestIsHttps } from '../shared/trusted-proxy.js';
+import { ApiError, readJsonObjectBody, runHook, sendOk } from './primitives.js';
+import type { RouteContext, RouteDef } from './primitives.js';
 import {
-  ApiError,
+  SYSTEM_API_ADMIN_ID,
+  hashToken,
+  isValidEmail,
+  requireAdmin,
+} from './session-guard.js';
+import {
   decodeSmtpConfig,
   encodeSmtpConfig,
-  hashToken,
   isSmtpConfigured,
-  isValidEmail,
-  readJsonObjectBody,
-  requireAdmin,
-  runHook,
-  sendOk,
-  SYSTEM_API_ADMIN_ID,
-} from './auth.js';
+} from './smtp-otp.js';
+import type { StoredSmtpConfig } from './smtp-otp.js';
 import { sanitizeRedirectHost } from '../tls/dual-protocol-server.js';
 import {
   DEFAULT_TLS_CERT_FILE,
@@ -62,8 +64,6 @@ import type { AdminTlsView } from '../tls/tls-manager.js';
 import { DOCKER_UPGRADE_COMMAND } from '../update/update-manager.js';
 import type { AdminUpdateRuntimeSummary, AdminUpdateView } from '../update/update-manager.js';
 import { readPackageVersion, resolveAppRootPackagePath } from '../update/version.js';
-import { requestIsHttps } from './auth.js';
-import type { RouteContext, RouteDef, StoredSmtpConfig } from './auth.js';
 import { isLoopbackOrPrivateHostname } from './hostname.js';
 
 function parseIntInRange(value: unknown, min: number, max: number, label: string): number {

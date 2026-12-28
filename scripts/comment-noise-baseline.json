@@ -2,7 +2,6 @@
   "version": 1,
   "description": "存量工单编号/评审轮次标注上限（scripts/check-excuse-comments.mjs 棘轮）。新文件必须为 0；既有文件只许减少，禁止净增。清理归 0 的文件直接移出本表。",
   "files": {
-    "gateway-server/src/http/auth.ts": 24,
     "gateway-server/src/http/routes-admin.ts": 6,
     "gateway-server/src/http/routes-networks.ts": 8,
     "gateway-server/src/http/routes-topology.ts": 2,
