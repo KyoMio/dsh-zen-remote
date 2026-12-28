@@ -66,7 +66,7 @@ function formatHostForUrl(host) {
 }
 
 export function apply(ctx, config) {
-  const timer = ctx.get('timer')
+  const timer = ctx.get('std:timer') ?? ctx.get('timer')
   let handle = null
   let running = false
   let currentHosted = Boolean(config && typeof config === 'object' && config.hostedActive)

@@ -516,6 +516,95 @@ test('M23: stale handle exit and delayed stdout drain never emit events for a su
   assert.deepEqual(ports, [{ port: 5555, gen: 3 }])
 })
 
+test('lan-gate: resolves std:timer first (DSH >=0.4), falls back to legacy timer, and skips safely when absent', async () => {
+  const entry = await loadEntry()
+  const runCase = async (getService, listeningPort) => {
+    const ports = []
+    let stdoutPending = ''
+    const makeCollector = (isStdout) => ({
+      readFrom(offset) {
+        if (!isStdout || offset > 0 || stdoutPending === '') return { text: '', nextOffset: offset }
+        const text = stdoutPending
+        stdoutPending = ''
+        return { text, nextOffset: offset + text.length }
+      },
+    })
+    const ctx = {
+      webServer: { port: 3999 },
+      connection: { authenticatedUrl: (url) => `${url}?token=t` },
+      get: getService,
+      effect(fn) { return fn() },
+      subprocess: {
+        resolveExecutable: async () => process.execPath,
+        spawn() {
+          return {
+            collected: { stdout: makeCollector(true), stderr: makeCollector(false) },
+            terminate() {},
+            done: new Promise(() => {}),
+          }
+        },
+      },
+    }
+    entry.apply(ctx, {
+      onGatewayPort(port, gen) { ports.push({ port, gen }) },
+    })
+    await FLUSH()
+    await FLUSH()
+    if (listeningPort !== undefined) {
+      stdoutPending = `[lan-gate] listening on 127.0.0.1:${listeningPort}\n`
+    }
+    return { ports }
+  }
+
+  // 1. DSH 0.4+ host: only std:timer is provided.
+  const stdOnlyCalls = []
+  const stdOnly = await runCase(
+    (name) => (name === 'std:timer' ? { timeout(fn, ms) { stdOnlyCalls.push({ fn, ms }) } } : undefined),
+    41234,
+  )
+  assert.deepEqual(stdOnlyCalls.map((t) => t.ms), [1500, 4500], 'std:timer must schedule 1500ms and 4500ms drainOnce polls')
+  for (const t of stdOnlyCalls) t.fn()
+  assert.deepEqual(stdOnly.ports, [{ port: 41234, gen: 1 }], 'std:timer drain must trigger onGatewayPort')
+
+  // 2. Legacy DSH host (0.1.7–0.3.x): only timer is provided.
+  const legacyOnlyCalls = []
+  const legacyOnly = await runCase(
+    (name) => (name === 'timer' ? { timeout(fn, ms) { legacyOnlyCalls.push({ fn, ms }) } } : undefined),
+    42345,
+  )
+  assert.deepEqual(legacyOnlyCalls.map((t) => t.ms), [1500, 4500], 'legacy timer fallback must schedule 1500ms and 4500ms polls')
+  for (const t of legacyOnlyCalls) t.fn()
+  assert.deepEqual(legacyOnly.ports, [{ port: 42345, gen: 1 }], 'legacy timer fallback must trigger onGatewayPort')
+
+  // 3. Both std:timer and timer present: std:timer wins without duplicate scheduling.
+  const bothStdCalls = []
+  const bothLegacyCalls = []
+  const both = await runCase((name) => {
+    if (name === 'std:timer') return { timeout(fn, ms) { bothStdCalls.push({ fn, ms }) } }
+    if (name === 'timer') return { timeout(fn, ms) { bothLegacyCalls.push({ fn, ms }) } }
+    return undefined
+  }, 43456)
+  assert.deepEqual(bothStdCalls.map((t) => t.ms), [1500, 4500], 'std:timer must take precedence when both keys exist')
+  assert.deepEqual(bothLegacyCalls, [], 'legacy timer must not be scheduled when std:timer is present')
+  for (const t of bothStdCalls) t.fn()
+  assert.deepEqual(both.ports, [{ port: 43456, gen: 1 }])
+
+  // 4. std:timer returns null: falls back to legacy timer.
+  const nullFallbackCalls = []
+  const nullFallback = await runCase((name) => {
+    if (name === 'std:timer') return null
+    if (name === 'timer') return { timeout(fn, ms) { nullFallbackCalls.push({ fn, ms }) } }
+    return undefined
+  }, 44567)
+  assert.deepEqual(nullFallbackCalls.map((t) => t.ms), [1500, 4500], 'null std:timer must fall back to legacy timer')
+  for (const t of nullFallbackCalls) t.fn()
+  assert.deepEqual(nullFallback.ports, [{ port: 44567, gen: 1 }])
+
+  // 5. Neither std:timer nor timer is provided: safely skips polling without throwing.
+  const absent = await runCase(() => undefined, 45678)
+  assert.deepEqual(absent.ports, [], 'absent timer must skip polling safely without reporting a port')
+})
+
 test('lan-gate: exports LAN_GATE_TARGET_HOST and LAN_GATE_TARGET_PROTOCOL for IPv4, IPv6, wildcard, and HTTPS upstreams', async () => {
   // Missing webServer (0.1.7 compatibility) must not inject target env vars, so
   // lan-gate-server.cjs can still read targetHost from lan-gate.config.json.
