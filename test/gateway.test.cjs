@@ -6397,6 +6397,294 @@ test('inject.js: VAPID key mismatch unsubscribes in resyncPush & doSubscribe, In
   assert.strictEqual(macDesktop.pwa.pushFallback, null)
 })
 
+test('inject.js: offline cold start defers resyncPush, reconnect retries with deduplication, 5xx/network stay silent, 401/403 stop retries, and manual flows keep errors', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const flushMicrotasks = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+
+  const mountPushSandbox = ({
+    onLine = true,
+    permission = 'granted',
+    vapid = 'AQIDBA',
+    fetchImpl,
+    readyPromise,
+  } = {}) => {
+    const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const makeEl = (tag) => ({
+      tagName: tag,
+      id: '',
+      innerHTML: '',
+      textContent: '',
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = v },
+      querySelector() { return { addEventListener() {} } },
+      remove() {
+        const list = this.parentNode && this.parentNode.children
+        if (list) { const i = list.indexOf(this); if (i >= 0) list.splice(i, 1) }
+      },
+    })
+    const doc = {
+      readyState: 'loading',
+      visibilityState: 'visible',
+      title: 'DSH',
+      documentElement: { dataset: {}, getAttribute: () => null },
+      head,
+      body,
+      createElement: makeEl,
+      getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+      querySelector: () => null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+    const winListeners = {}
+    const sessionStore = new Map()
+    const pushPosts = []
+    const fakeSub = {
+      options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer },
+      toJSON: () => ({ endpoint: 'https://push.example.test/sub', keys: { p256dh: 'k', auth: 'a' } }),
+    }
+    const fakeReg = {
+      pushManager: {
+        getSubscription: async () => fakeSub,
+        subscribe: async () => fakeSub,
+      },
+    }
+    const win = {
+      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '' },
+      matchMedia: (q) => ({ matches: q.includes('standalone') }),
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: {
+        getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+        setItem: (k, v) => { sessionStore.set(k, String(v)) },
+        removeItem: (k) => { sessionStore.delete(k) },
+      },
+      PushManager: function () {},
+      Notification: { permission, requestPermission: async () => permission },
+      fetch: async (url, init) => {
+        if (url === '/pwa/push/subscribe') {
+          pushPosts.push({ url, body: init && init.body ? JSON.parse(init.body) : null })
+        }
+        if (fetchImpl) return fetchImpl(url, init)
+        return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+        maxTouchPoints: 0,
+        standalone: true,
+        onLine,
+        serviceWorker: {
+          addEventListener: () => {},
+          register: async () => ({ active: { postMessage: () => {} } }),
+          ready: readyPromise || Promise.resolve(fakeReg),
+        },
+      },
+      document: doc,
+      addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn) },
+      dispatchEvent: (ev) => {
+        const list = winListeners[ev.type] || []
+        for (const fn of list) fn(ev)
+        return true
+      },
+      __DSH_PWA__: { lang: 'en', vapid },
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: doc,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Uint8Array,
+      ArrayBuffer,
+      fetch: (...args) => win.fetch(...args),
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+      console: { warn: () => {}, log: () => {}, error: () => {} },
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    return { win, pwa: win.__DSH_PWA__, doc, body, pushPosts, sessionStore, fakeReg, fakeSub }
+  }
+
+  // 1. Offline cold start defers resyncPush without fetching or showing error state/card
+  let resolveInFlight
+  const offlineBoot = mountPushSandbox({
+    onLine: false,
+    fetchImpl: () => new Promise((resolve) => {
+      resolveInFlight = () => resolve(new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    }),
+  })
+  await flushMicrotasks()
+  assert.strictEqual(offlineBoot.pushPosts.length, 0, 'offline cold start must not POST /pwa/push/subscribe')
+  assert.strictEqual(offlineBoot.pwa.pushFailure, null, 'offline cold start must not set pushFailure')
+  assert.strictEqual(offlineBoot.pwa.pushFallback, null, 'offline cold start must not set pushFallback')
+  assert.strictEqual(offlineBoot.doc.getElementById('dsh-pwa-notif-hint'), null, 'offline cold start must not render error card')
+  assert.strictEqual(offlineBoot.sessionStore.get('dsh-pwa-push-fail-shown'), undefined, 'offline cold start must not mark shown key')
+
+  // 2. Reconnect event burst (online + revalidation-status + connection-state) deduplicates to 1 POST
+  offlineBoot.win.navigator.onLine = true
+  offlineBoot.win.dispatchEvent(new CustomEvent('online'))
+  offlineBoot.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+  offlineBoot.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'connected' } }))
+  await flushMicrotasks()
+  assert.strictEqual(offlineBoot.pushPosts.length, 1, 'reconnect burst must deduplicate into a single /pwa/push/subscribe POST')
+  resolveInFlight()
+  await flushMicrotasks()
+  assert.strictEqual(offlineBoot.pwa.pushFailure, null)
+  assert.strictEqual(offlineBoot.pwa.pushFallback, null)
+
+  // Subsequent online event after successful recovery should not trigger redundant POST
+  offlineBoot.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(offlineBoot.pushPosts.length, 1, 'no redundant resync after push is synced')
+
+  // 3. Automatic resyncPush encountering 502, 503, and Failed to fetch stays silent and recovers on reconnect events
+  const responses = [
+    () => new Response('{"error":"bad gateway"}', { status: 502, headers: { 'Content-Type': 'application/json' } }),
+    () => new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+    () => Promise.reject(new TypeError('Failed to fetch')),
+    () => new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+  ]
+  const transient = mountPushSandbox({
+    onLine: true,
+    fetchImpl: () => {
+      const next = responses.shift()
+      return Promise.resolve().then(next)
+    },
+  })
+  await flushMicrotasks()
+  assert.strictEqual(transient.pushPosts.length, 1, 'initial 502 attempt made')
+  assert.strictEqual(transient.pwa.pushFailure, null, '502 during auto resync must not set pushFailure')
+  assert.strictEqual(transient.doc.getElementById('dsh-pwa-notif-hint'), null, '502 during auto resync must not render error card')
+  assert.strictEqual(transient.sessionStore.get('dsh-pwa-push-fail-shown'), undefined)
+
+  // Retry via dsh-pwa:revalidation-status (reachable) -> hits 503, stays silent
+  transient.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+  await flushMicrotasks()
+  assert.strictEqual(transient.pushPosts.length, 2, 'revalidation-status reachable retries pending push resync')
+  assert.strictEqual(transient.pwa.pushFailure, null, '503 during auto resync must not set pushFailure')
+  assert.strictEqual(transient.doc.getElementById('dsh-pwa-notif-hint'), null)
+
+  // Retry via dsh-pwa:connection-state (direct) -> hits Failed to fetch, stays silent
+  transient.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct' } }))
+  await flushMicrotasks()
+  assert.strictEqual(transient.pushPosts.length, 3, 'connection-state direct retries pending push resync')
+  assert.strictEqual(transient.pwa.pushFailure, null, 'Failed to fetch during auto resync must not set pushFailure')
+  assert.strictEqual(transient.doc.getElementById('dsh-pwa-notif-hint'), null)
+
+  // Retry via dsh-pwa:connection-state (ready) -> succeeds and clears any stale failure state/card/sessionStorage
+  transient.pwa.pushFailure = { reason: 'channel-unreachable', at: 1 }
+  transient.pwa.pushFallback = { active: true, reason: 'channel-unreachable' }
+  transient.sessionStore.set('dsh-pwa-push-fail-shown', '1')
+  transient.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'ready' } }))
+  await flushMicrotasks()
+  assert.strictEqual(transient.pushPosts.length, 4, 'connection-state ready retries pending push resync')
+  assert.strictEqual(transient.pwa.pushFailure, null, 'recovery clears pushFailure')
+  assert.strictEqual(transient.pwa.pushFallback, null, 'recovery clears pushFallback')
+  assert.strictEqual(transient.sessionStore.has('dsh-pwa-push-fail-shown'), false, 'recovery clears sessionStorage shown flag')
+
+  // 4. Dropping offline while navigator.serviceWorker.ready is pending preserves pending state for next online
+  let resolveReady
+  const readyWait = mountPushSandbox({
+    onLine: true,
+    readyPromise: new Promise((resolve) => { resolveReady = resolve }),
+  })
+  readyWait.win.navigator.onLine = false
+  resolveReady(readyWait.fakeReg)
+  await flushMicrotasks()
+  assert.strictEqual(readyWait.pushPosts.length, 0, 'going offline during serviceWorker.ready must not POST')
+  assert.strictEqual(readyWait.pwa.pushFailure, null)
+  readyWait.win.navigator.onLine = true
+  readyWait.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(readyWait.pushPosts.length, 1, 'online after ready-phase offline drop retries and succeeds')
+
+  // 5. 401 and 403 are treated as authLost (not channel-unreachable) and stop retries
+  for (const status of [401, 403]) {
+    const authCase = mountPushSandbox({
+      onLine: true,
+      fetchImpl: async () => new Response('{"error":"unauthorized"}', { status, headers: { 'Content-Type': 'application/json' } }),
+    })
+    await flushMicrotasks()
+    assert.strictEqual(authCase.pushPosts.length, 1)
+    assert.strictEqual(authCase.pwa.pushFailure, null, `${status} must not mark channel-unreachable`)
+    assert.strictEqual(authCase.pwa.pushFallback, null, `${status} must not activate pushFallback`)
+    assert.strictEqual(authCase.doc.getElementById('dsh-pwa-notif-hint'), null, `${status} must not render push failure card`)
+    authCase.win.dispatchEvent(new CustomEvent('online'))
+    authCase.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+    await flushMicrotasks()
+    assert.strictEqual(authCase.pushPosts.length, 1, `${status} must stop further automatic push retries`)
+  }
+
+  // dsh-pwa:auth-lost event clears pending resync so later online does not retry
+  const authEventCase = mountPushSandbox({ onLine: false })
+  await flushMicrotasks()
+  authEventCase.win.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+  authEventCase.win.navigator.onLine = true
+  authEventCase.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(authEventCase.pushPosts.length, 0, 'dsh-pwa:auth-lost must clear pending push resync')
+
+  // 6. Persistent non-401/403 4xx in auto resyncPush keeps failure mark and single-shot card
+  const persistent4xx = mountPushSandbox({
+    onLine: true,
+    fetchImpl: async () => new Response('{"reason":"bad subscription payload"}', { status: 400, headers: { 'Content-Type': 'application/json' } }),
+  })
+  await flushMicrotasks()
+  assert.strictEqual(persistent4xx.pwa.pushFailure.reason, 'channel-unreachable')
+  assert.strictEqual(persistent4xx.pwa.pushFallback.active, true)
+  assert.ok(persistent4xx.doc.getElementById('dsh-pwa-notif-hint'), 'persistent 400 still renders failure card')
+  assert.strictEqual(persistent4xx.sessionStore.get('dsh-pwa-push-fail-shown'), '1')
+
+  // 7. Manual askPush(true) and subscribe() still report errors immediately when offline or on 503
+  const manualOffline = mountPushSandbox({
+    onLine: false,
+    fetchImpl: async () => { throw new TypeError('Failed to fetch') },
+  })
+  await flushMicrotasks()
+  assert.strictEqual(manualOffline.doc.getElementById('dsh-pwa-notif-hint'), null)
+  manualOffline.pwa.askPush(true)
+  await flushMicrotasks()
+  assert.strictEqual(manualOffline.pwa.pushFailure.reason, 'channel-unreachable', 'manual askPush(true) while offline marks failure')
+  assert.ok(manualOffline.doc.getElementById('dsh-pwa-notif-hint'), 'manual askPush(true) while offline renders failure card')
+
+  // When online returns, stale channel-unreachable failure & card from manual attempt are cleared automatically
+  manualOffline.win.fetch = async (url, init) => {
+    if (url === '/pwa/push/subscribe') manualOffline.pushPosts.push({ url, body: JSON.parse(init.body) })
+    return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  manualOffline.win.navigator.onLine = true
+  manualOffline.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(manualOffline.pwa.pushFailure, null, 'online recovery clears stale channel-unreachable failure')
+  assert.strictEqual(manualOffline.doc.getElementById('dsh-pwa-notif-hint'), null, 'online recovery removes stale failure card')
+
+  const manual503 = mountPushSandbox({
+    onLine: true,
+    permission: 'granted',
+    fetchImpl: async () => new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+  })
+  await flushMicrotasks()
+  assert.strictEqual(manual503.pwa.pushFailure, null, 'auto 503 stayed silent')
+  await manual503.pwa.subscribe().then(
+    () => assert.fail('manual subscribe() on 503 must reject'),
+    (err) => assert.strictEqual(err.pushReason, 'channel-unreachable'),
+  )
+  assert.strictEqual(manual503.pwa.pushFailure.reason, 'channel-unreachable', 'manual subscribe() on 503 sets pushFailure')
+})
+
 test('WebPush: pushSendHandler preserves sanitized tag, sessionId, and relative url while blocking open redirects', async () => {
   const crypto = require('node:crypto')
   const decryptAes128Gcm = (ciphertext, receiverPriv, receiverPubRaw, authSecret) => {
