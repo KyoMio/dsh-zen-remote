@@ -6397,6 +6397,1222 @@ test('inject.js: VAPID key mismatch unsubscribes in resyncPush & doSubscribe, In
   assert.strictEqual(macDesktop.pwa.pushFallback, null)
 })
 
+test('inject.js: offline cold start defers resyncPush, reconnect retries with deduplication, 5xx/network stay silent, 401/403 stop retries, and manual flows keep errors', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const flushMicrotasks = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+
+  const mountPushSandbox = ({
+    onLine = true,
+    permission = 'granted',
+    vapid = 'AQIDBA',
+    fetchImpl,
+    readyPromise,
+  } = {}) => {
+    const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const makeEl = (tag) => ({
+      tagName: tag,
+      id: '',
+      innerHTML: '',
+      textContent: '',
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = v },
+      querySelector() { return { addEventListener() {} } },
+      remove() {
+        const list = this.parentNode && this.parentNode.children
+        if (list) { const i = list.indexOf(this); if (i >= 0) list.splice(i, 1) }
+      },
+    })
+    const doc = {
+      readyState: 'loading',
+      visibilityState: 'visible',
+      title: 'DSH',
+      documentElement: { dataset: {}, getAttribute: () => null },
+      head,
+      body,
+      createElement: makeEl,
+      getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+      querySelector: () => null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+    const winListeners = {}
+    const sessionStore = new Map()
+    const pushPosts = []
+    const fakeSub = {
+      options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer },
+      toJSON: () => ({ endpoint: 'https://push.example.test/sub', keys: { p256dh: 'k', auth: 'a' } }),
+    }
+    const fakeReg = {
+      pushManager: {
+        getSubscription: async () => fakeSub,
+        subscribe: async () => fakeSub,
+      },
+    }
+    const win = {
+      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '' },
+      matchMedia: (q) => ({ matches: q.includes('standalone') }),
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: {
+        getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+        setItem: (k, v) => { sessionStore.set(k, String(v)) },
+        removeItem: (k) => { sessionStore.delete(k) },
+      },
+      PushManager: function () {},
+      Notification: { permission, requestPermission: async () => permission },
+      fetch: async (url, init) => {
+        if (url === '/pwa/push/subscribe') {
+          pushPosts.push({ url, body: init && init.body ? JSON.parse(init.body) : null })
+        }
+        if (fetchImpl) return fetchImpl(url, init)
+        return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+        maxTouchPoints: 0,
+        standalone: true,
+        onLine,
+        serviceWorker: {
+          addEventListener: () => {},
+          register: async () => ({ active: { postMessage: () => {} } }),
+          ready: readyPromise || Promise.resolve(fakeReg),
+        },
+      },
+      document: doc,
+      addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn) },
+      dispatchEvent: (ev) => {
+        const list = winListeners[ev.type] || []
+        for (const fn of list) fn(ev)
+        return true
+      },
+      __DSH_PWA__: { lang: 'en', vapid },
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: doc,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Uint8Array,
+      ArrayBuffer,
+      fetch: (...args) => win.fetch(...args),
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+      console: { warn: () => {}, log: () => {}, error: () => {} },
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    return { win, pwa: win.__DSH_PWA__, doc, body, pushPosts, sessionStore, fakeReg, fakeSub }
+  }
+
+  // 1. Offline cold start defers resyncPush without fetching or showing error state/card
+  let resolveInFlight
+  const offlineBoot = mountPushSandbox({
+    onLine: false,
+    fetchImpl: () => new Promise((resolve) => {
+      resolveInFlight = () => resolve(new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    }),
+  })
+  await flushMicrotasks()
+  assert.strictEqual(offlineBoot.pushPosts.length, 0, 'offline cold start must not POST /pwa/push/subscribe')
+  assert.strictEqual(offlineBoot.pwa.pushFailure, null, 'offline cold start must not set pushFailure')
+  assert.strictEqual(offlineBoot.pwa.pushFallback, null, 'offline cold start must not set pushFallback')
+  assert.strictEqual(offlineBoot.doc.getElementById('dsh-pwa-notif-hint'), null, 'offline cold start must not render error card')
+  assert.strictEqual(offlineBoot.sessionStore.get('dsh-pwa-push-fail-shown'), undefined, 'offline cold start must not mark shown key')
+
+  // 2. Reconnect event burst (online + revalidation-status + connection-state) deduplicates to 1 POST
+  offlineBoot.win.navigator.onLine = true
+  offlineBoot.win.dispatchEvent(new CustomEvent('online'))
+  offlineBoot.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+  offlineBoot.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'connected' } }))
+  await flushMicrotasks()
+  assert.strictEqual(offlineBoot.pushPosts.length, 1, 'reconnect burst must deduplicate into a single /pwa/push/subscribe POST')
+  resolveInFlight()
+  await flushMicrotasks()
+  assert.strictEqual(offlineBoot.pwa.pushFailure, null)
+  assert.strictEqual(offlineBoot.pwa.pushFallback, null)
+
+  // Subsequent online event after successful recovery should not trigger redundant POST
+  offlineBoot.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(offlineBoot.pushPosts.length, 1, 'no redundant resync after push is synced')
+
+  // 3. Automatic resyncPush encountering 502, 503, and Failed to fetch stays silent and recovers on reconnect events
+  const responses = [
+    () => new Response('{"error":"bad gateway"}', { status: 502, headers: { 'Content-Type': 'application/json' } }),
+    () => new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+    () => Promise.reject(new TypeError('Failed to fetch')),
+    () => new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+  ]
+  const transient = mountPushSandbox({
+    onLine: true,
+    fetchImpl: () => {
+      const next = responses.shift()
+      return Promise.resolve().then(next)
+    },
+  })
+  await flushMicrotasks()
+  assert.strictEqual(transient.pushPosts.length, 1, 'initial 502 attempt made')
+  assert.strictEqual(transient.pwa.pushFailure, null, '502 during auto resync must not set pushFailure')
+  assert.strictEqual(transient.doc.getElementById('dsh-pwa-notif-hint'), null, '502 during auto resync must not render error card')
+  assert.strictEqual(transient.sessionStore.get('dsh-pwa-push-fail-shown'), undefined)
+
+  // Retry via dsh-pwa:revalidation-status (reachable) -> hits 503, stays silent
+  transient.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+  await flushMicrotasks()
+  assert.strictEqual(transient.pushPosts.length, 2, 'revalidation-status reachable retries pending push resync')
+  assert.strictEqual(transient.pwa.pushFailure, null, '503 during auto resync must not set pushFailure')
+  assert.strictEqual(transient.doc.getElementById('dsh-pwa-notif-hint'), null)
+
+  // Retry via dsh-pwa:connection-state (direct) -> hits Failed to fetch, stays silent
+  transient.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct' } }))
+  await flushMicrotasks()
+  assert.strictEqual(transient.pushPosts.length, 3, 'connection-state direct retries pending push resync')
+  assert.strictEqual(transient.pwa.pushFailure, null, 'Failed to fetch during auto resync must not set pushFailure')
+  assert.strictEqual(transient.doc.getElementById('dsh-pwa-notif-hint'), null)
+
+  // Retry via dsh-pwa:connection-state (ready) -> succeeds and clears any stale failure state/card/sessionStorage
+  transient.pwa.pushFailure = { reason: 'channel-unreachable', at: 1 }
+  transient.pwa.pushFallback = { active: true, reason: 'channel-unreachable' }
+  transient.sessionStore.set('dsh-pwa-push-fail-shown', '1')
+  transient.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'ready' } }))
+  await flushMicrotasks()
+  assert.strictEqual(transient.pushPosts.length, 4, 'connection-state ready retries pending push resync')
+  assert.strictEqual(transient.pwa.pushFailure, null, 'recovery clears pushFailure')
+  assert.strictEqual(transient.pwa.pushFallback, null, 'recovery clears pushFallback')
+  assert.strictEqual(transient.sessionStore.has('dsh-pwa-push-fail-shown'), false, 'recovery clears sessionStorage shown flag')
+
+  // 4. Dropping offline while navigator.serviceWorker.ready is pending preserves pending state for next online
+  let resolveReady
+  const readyWait = mountPushSandbox({
+    onLine: true,
+    readyPromise: new Promise((resolve) => { resolveReady = resolve }),
+  })
+  readyWait.win.navigator.onLine = false
+  resolveReady(readyWait.fakeReg)
+  await flushMicrotasks()
+  assert.strictEqual(readyWait.pushPosts.length, 0, 'going offline during serviceWorker.ready must not POST')
+  assert.strictEqual(readyWait.pwa.pushFailure, null)
+  readyWait.win.navigator.onLine = true
+  readyWait.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(readyWait.pushPosts.length, 1, 'online after ready-phase offline drop retries and succeeds')
+
+  // 5. 401 and 403 are treated as authLost (not channel-unreachable) and stop retries
+  for (const status of [401, 403]) {
+    const authCase = mountPushSandbox({
+      onLine: true,
+      fetchImpl: async () => new Response('{"error":"unauthorized"}', { status, headers: { 'Content-Type': 'application/json' } }),
+    })
+    await flushMicrotasks()
+    assert.strictEqual(authCase.pushPosts.length, 1)
+    assert.strictEqual(authCase.pwa.pushFailure, null, `${status} must not mark channel-unreachable`)
+    assert.strictEqual(authCase.pwa.pushFallback, null, `${status} must not activate pushFallback`)
+    assert.strictEqual(authCase.doc.getElementById('dsh-pwa-notif-hint'), null, `${status} must not render push failure card`)
+    authCase.win.dispatchEvent(new CustomEvent('online'))
+    authCase.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+    await flushMicrotasks()
+    assert.strictEqual(authCase.pushPosts.length, 1, `${status} must stop further automatic push retries`)
+  }
+
+  // dsh-pwa:auth-lost event clears pending resync so later online does not retry
+  const authEventCase = mountPushSandbox({ onLine: false })
+  await flushMicrotasks()
+  authEventCase.win.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+  authEventCase.win.navigator.onLine = true
+  authEventCase.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(authEventCase.pushPosts.length, 0, 'dsh-pwa:auth-lost must clear pending push resync')
+
+  // 6. Persistent non-401/403 4xx in auto resyncPush keeps failure mark and single-shot card
+  const persistent4xx = mountPushSandbox({
+    onLine: true,
+    fetchImpl: async () => new Response('{"reason":"bad subscription payload"}', { status: 400, headers: { 'Content-Type': 'application/json' } }),
+  })
+  await flushMicrotasks()
+  assert.strictEqual(persistent4xx.pwa.pushFailure.reason, 'channel-unreachable')
+  assert.strictEqual(persistent4xx.pwa.pushFallback.active, true)
+  assert.ok(persistent4xx.doc.getElementById('dsh-pwa-notif-hint'), 'persistent 400 still renders failure card')
+  assert.strictEqual(persistent4xx.sessionStore.get('dsh-pwa-push-fail-shown'), '1')
+
+  // 7. Manual askPush(true) and subscribe() still report errors immediately when offline or on 503
+  const manualOffline = mountPushSandbox({
+    onLine: false,
+    fetchImpl: async () => { throw new TypeError('Failed to fetch') },
+  })
+  await flushMicrotasks()
+  assert.strictEqual(manualOffline.doc.getElementById('dsh-pwa-notif-hint'), null)
+  manualOffline.pwa.askPush(true)
+  await flushMicrotasks()
+  assert.strictEqual(manualOffline.pwa.pushFailure.reason, 'channel-unreachable', 'manual askPush(true) while offline marks failure')
+  assert.ok(manualOffline.doc.getElementById('dsh-pwa-notif-hint'), 'manual askPush(true) while offline renders failure card')
+
+  // When online returns, stale channel-unreachable failure & card from manual attempt are cleared automatically
+  manualOffline.win.fetch = async (url, init) => {
+    if (url === '/pwa/push/subscribe') manualOffline.pushPosts.push({ url, body: JSON.parse(init.body) })
+    return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  manualOffline.win.navigator.onLine = true
+  manualOffline.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(manualOffline.pwa.pushFailure, null, 'online recovery clears stale channel-unreachable failure')
+  assert.strictEqual(manualOffline.doc.getElementById('dsh-pwa-notif-hint'), null, 'online recovery removes stale failure card')
+
+  const manual503 = mountPushSandbox({
+    onLine: true,
+    permission: 'granted',
+    fetchImpl: async () => new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+  })
+  await flushMicrotasks()
+  assert.strictEqual(manual503.pwa.pushFailure, null, 'auto 503 stayed silent')
+  await manual503.pwa.subscribe().then(
+    () => assert.fail('manual subscribe() on 503 must reject'),
+    (err) => assert.strictEqual(err.pushReason, 'channel-unreachable'),
+  )
+  assert.strictEqual(manual503.pwa.pushFailure.reason, 'channel-unreachable', 'manual subscribe() on 503 sets pushFailure')
+})
+
+test('inject.js: M1 in-flight recovery queueing, M2 bounded backoff & real recovery signals, M3 manual 401/403 feedback, and M4 non-retryable persistent errors', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const flushMicrotasks = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+
+  const mountRichPushSandbox = ({
+    onLine = true,
+    permission = 'granted',
+    requestPermissionResult = 'granted',
+    vapid = 'AQIDBA',
+    fetchImpl,
+    getSubscriptionImpl,
+    subscribeImpl,
+  } = {}) => {
+    const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const makeEl = (tag) => {
+      const btnListeners = {}
+      return {
+        tagName: tag,
+        id: '',
+        innerHTML: '',
+        textContent: '',
+        attributes: {},
+        setAttribute(k, v) { this.attributes[k] = v },
+        querySelector(sel) {
+          return {
+            addEventListener: (ev, fn) => { (btnListeners[`${sel}:${ev}`] ||= []).push(fn) },
+          }
+        },
+        clickButton(sel) {
+          const list = btnListeners[`${sel}:click`] || []
+          for (const fn of list) fn()
+        },
+        remove() {
+          const list = this.parentNode && this.parentNode.children
+          if (list) { const i = list.indexOf(this); if (i >= 0) list.splice(i, 1) }
+        },
+      }
+    }
+    const docListeners = {}
+    const doc = {
+      readyState: 'loading',
+      visibilityState: 'visible',
+      title: 'DSH',
+      documentElement: { dataset: {}, getAttribute: () => null },
+      head,
+      body,
+      createElement: makeEl,
+      getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+      querySelector: () => null,
+      addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn) },
+      removeEventListener: (ev, fn) => {
+        const list = docListeners[ev]
+        if (list) { const i = list.indexOf(fn); if (i >= 0) list.splice(i, 1) }
+      },
+      dispatchEvent: (ev) => {
+        const list = docListeners[ev.type] || []
+        for (const fn of list) fn(ev)
+        return true
+      },
+    }
+    const winListeners = {}
+    const sessionStore = new Map()
+    const pushPosts = []
+    const timers = new Map()
+    const swListeners = {}
+    let nextTimerId = 1
+    const fakeSub = {
+      options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer },
+      toJSON: () => ({ endpoint: 'https://push.example.test/sub', keys: { p256dh: 'k', auth: 'a' } }),
+    }
+    const fakeReg = {
+      pushManager: {
+        getSubscription: async () => (getSubscriptionImpl ? getSubscriptionImpl() : fakeSub),
+        subscribe: async (opts) => (subscribeImpl ? subscribeImpl(opts) : fakeSub),
+      },
+    }
+    class FakeWebSocket {
+      constructor(url) {
+        this.url = url
+        this.readyState = 0
+        this._listeners = {}
+      }
+      addEventListener(ev, fn) {
+        (this._listeners[ev] ||= []).push(fn)
+      }
+      open() {
+        this.readyState = 1
+        for (const fn of (this._listeners.open || [])) fn()
+      }
+    }
+    FakeWebSocket.CONNECTING = 0
+    FakeWebSocket.OPEN = 1
+    FakeWebSocket.CLOSING = 2
+    FakeWebSocket.CLOSED = 3
+
+    const win = {
+      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '', replace: () => {} },
+      matchMedia: (q) => ({ matches: q.includes('standalone') }),
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: {
+        getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+        setItem: (k, v) => { sessionStore.set(k, String(v)) },
+        removeItem: (k) => { sessionStore.delete(k) },
+      },
+      WebSocket: FakeWebSocket,
+      PushManager: function () {},
+      Notification: {
+        permission,
+        requestPermission: async () => {
+          win.Notification.permission = requestPermissionResult
+          return requestPermissionResult
+        },
+      },
+      fetch: async (url, init) => {
+        if (url === '/pwa/push/subscribe') {
+          pushPosts.push({ url, body: init && init.body ? JSON.parse(init.body) : null })
+        }
+        if (fetchImpl) return fetchImpl(url, init)
+        return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+        maxTouchPoints: 0,
+        standalone: true,
+        onLine,
+        serviceWorker: {
+          addEventListener: (ev, fn) => { (swListeners[ev] ||= []).push(fn) },
+          register: async () => ({ active: { postMessage: () => {} } }),
+          ready: Promise.resolve(fakeReg),
+        },
+      },
+      document: doc,
+      addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn) },
+      dispatchEvent: (ev) => {
+        const list = winListeners[ev.type] || []
+        for (const fn of list) fn(ev)
+        return true
+      },
+      __DSH_PWA__: { lang: 'en', vapid },
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: doc,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Uint8Array,
+      ArrayBuffer,
+      fetch: (...args) => win.fetch(...args),
+      setTimeout: (fn, ms) => {
+        const id = nextTimerId++
+        timers.set(id, { fn, ms })
+        return id
+      },
+      clearTimeout: (id) => { timers.delete(id) },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+      console: { warn: () => {}, log: () => {}, error: () => {} },
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    const runNextBackoffTimer = () => {
+      const entry = [...timers.entries()].find(([, t]) => [5000, 15000, 30000, 60000].includes(t.ms))
+      if (!entry) return null
+      const [id, t] = entry
+      timers.delete(id)
+      t.fn()
+      return t.ms
+    }
+    const pendingBackoffDelays = () => [...timers.values()].map((t) => t.ms).filter((ms) => [5000, 15000, 30000, 60000].includes(ms))
+    const emitSwMessage = (data) => {
+      for (const fn of [...(swListeners.message || [])]) fn({ data })
+    }
+    return { win, pwa: win.__DSH_PWA__, doc, body, pushPosts, sessionStore, timers, runNextBackoffTimer, pendingBackoffDelays, emitSwMessage }
+  }
+
+  // ---- M1: Recovery event arriving while a resync request is in-flight ----
+  // M1a: offline cold start -> online starts POST #1 (pending) -> reachable arrives -> POST #1 fails 503 -> follow-up POST #2 fires and succeeds
+  let resolveFirstM1a
+  let m1aCalls = 0
+  const m1a = mountRichPushSandbox({
+    onLine: false,
+    fetchImpl: () => {
+      m1aCalls += 1
+      if (m1aCalls === 1) {
+        return new Promise((resolve) => {
+          resolveFirstM1a = () => resolve(new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }))
+        })
+      }
+      return Promise.resolve(new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    },
+  })
+  await flushMicrotasks()
+  assert.strictEqual(m1a.pushPosts.length, 0)
+  m1a.win.navigator.onLine = true
+  m1a.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(m1a.pushPosts.length, 1, 'M1a: online starts first POST')
+  // Recovery signal arrives BEFORE first POST settles
+  m1a.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+  await flushMicrotasks()
+  assert.strictEqual(m1a.pushPosts.length, 1, 'M1a: in-flight coalescing prevents parallel POST')
+  // First POST now fails with 503 -> queued recovery signal triggers follow-up POST #2
+  resolveFirstM1a()
+  await flushMicrotasks()
+  assert.strictEqual(m1a.pushPosts.length, 2, 'M1a: queued recovery triggers follow-up POST after transient 503')
+  assert.strictEqual(m1a.pwa.pushFailure, null)
+  assert.strictEqual(m1a.pendingBackoffDelays().length, 0, 'M1a: success clears backoff timers')
+
+  // M1b: online cold start (pushResyncPending initially false) -> recovery arrives in-flight -> POST #1 fails 503 -> follow-up POST #2 fires
+  let resolveFirstM1b
+  let m1bCalls = 0
+  const m1b = mountRichPushSandbox({
+    onLine: true,
+    fetchImpl: () => {
+      m1bCalls += 1
+      if (m1bCalls === 1) {
+        return new Promise((resolve) => {
+          resolveFirstM1b = () => resolve(new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }))
+        })
+      }
+      return Promise.resolve(new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    },
+  })
+  await flushMicrotasks()
+  assert.strictEqual(m1b.pushPosts.length, 1)
+  m1b.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+  resolveFirstM1b()
+  await flushMicrotasks()
+  assert.strictEqual(m1b.pushPosts.length, 2, 'M1b: online boot records recovery while in-flight and retries after 503')
+
+  // M1c: recovery arrives in-flight -> POST #1 succeeds -> consumed without follow-up POST
+  let resolveFirstM1c
+  const m1c = mountRichPushSandbox({
+    onLine: true,
+    fetchImpl: () => new Promise((resolve) => {
+      resolveFirstM1c = () => resolve(new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    }),
+  })
+  await flushMicrotasks()
+  m1c.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+  resolveFirstM1c()
+  await flushMicrotasks()
+  assert.strictEqual(m1c.pushPosts.length, 1, 'M1c: successful POST consumes queued recovery with no duplicate POST')
+
+  // M1d: recovery arrives in-flight -> POST #1 fails with 401 or persistent 400 -> NO follow-up POST
+  for (const status of [401, 400]) {
+    let resolveFirst
+    const m1d = mountRichPushSandbox({
+      onLine: true,
+      fetchImpl: () => new Promise((resolve) => {
+        resolveFirst = () => resolve(new Response('{"reason":"bad-subscription"}', { status, headers: { 'Content-Type': 'application/json' } }))
+      }),
+    })
+    await flushMicrotasks()
+    m1d.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+    resolveFirst()
+    await flushMicrotasks()
+    assert.strictEqual(m1d.pushPosts.length, 1, `M1d: status ${status} must not trigger follow-up POST`)
+    assert.strictEqual(m1d.pendingBackoffDelays().length, 0, `M1d: status ${status} must not schedule backoff`)
+  }
+
+  // ---- M2: Standalone 5xx/network recovery via bounded backoff and real production signals ----
+  // M2a: bounded backoff recovers without online event, and caps at 4 retries on continuous 503
+  let m2aAttempts = 0
+  const m2a = mountRichPushSandbox({
+    onLine: true,
+    fetchImpl: async () => {
+      m2aAttempts += 1
+      if (m2aAttempts < 3) return new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } })
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+  })
+  await flushMicrotasks()
+  assert.strictEqual(m2a.pushPosts.length, 1)
+  assert.deepStrictEqual(m2a.pendingBackoffDelays(), [5000], 'M2a: first 503 schedules 5s backoff')
+  assert.strictEqual(m2a.runNextBackoffTimer(), 5000)
+  await flushMicrotasks()
+  assert.strictEqual(m2a.pushPosts.length, 2)
+  assert.deepStrictEqual(m2a.pendingBackoffDelays(), [15000], 'M2a: second 503 schedules 15s backoff')
+  assert.strictEqual(m2a.runNextBackoffTimer(), 15000)
+  await flushMicrotasks()
+  assert.strictEqual(m2a.pushPosts.length, 3, 'M2a: third attempt succeeds via backoff')
+  assert.deepStrictEqual(m2a.pendingBackoffDelays(), [], 'M2a: success clears backoff')
+
+  // Verify bounded backoff stops after 4 retries on continuous 503
+  const m2Bound = mountRichPushSandbox({
+    onLine: true,
+    fetchImpl: async () => new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+  })
+  await flushMicrotasks()
+  const firedDelays = []
+  let d
+  while ((d = m2Bound.runNextBackoffTimer()) !== null) {
+    firedDelays.push(d)
+    await flushMicrotasks()
+  }
+  assert.deepStrictEqual(firedDelays, [5000, 15000, 30000, 60000], 'M2a: backoff is strictly bounded')
+  assert.strictEqual(m2Bound.pushPosts.length, 5, 'M2a: 1 initial + 4 bounded retries')
+
+  // M2b: offline pauses backoff and auth-lost stops backoff
+  const m2Offline = mountRichPushSandbox({
+    onLine: true,
+    fetchImpl: async () => new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+  })
+  await flushMicrotasks()
+  assert.deepStrictEqual(m2Offline.pendingBackoffDelays(), [5000])
+  m2Offline.win.navigator.onLine = false
+  m2Offline.win.dispatchEvent(new CustomEvent('offline'))
+  assert.deepStrictEqual(m2Offline.pendingBackoffDelays(), [], 'M2b: offline pauses backoff timer')
+
+  const m2Auth = mountRichPushSandbox({
+    onLine: true,
+    fetchImpl: async () => new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+  })
+  await flushMicrotasks()
+  assert.deepStrictEqual(m2Auth.pendingBackoffDelays(), [5000])
+  m2Auth.win.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+  assert.deepStrictEqual(m2Auth.pendingBackoffDelays(), [], 'M2b: auth-lost cancels backoff timer')
+
+  // M2c: real production recovery signals (same-origin WS open, direct, visibilitychange, pageshow)
+  const recoveryTriggers = [
+    ['same-origin WebSocket open', (ctx) => {
+      const ws = new ctx.win.WebSocket('wss://d.example/ws')
+      ws.open()
+    }],
+    ['connection-state direct', (ctx) => {
+      ctx.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct' } }))
+    }],
+    ['visibilitychange visible', (ctx) => {
+      ctx.doc.visibilityState = 'hidden'
+      ctx.doc.dispatchEvent(new CustomEvent('visibilitychange'))
+      ctx.doc.visibilityState = 'visible'
+      ctx.doc.dispatchEvent(new CustomEvent('visibilitychange'))
+    }],
+    ['pageshow', (ctx) => {
+      ctx.win.dispatchEvent(new CustomEvent('pageshow'))
+    }],
+  ]
+  for (const [label, trigger] of recoveryTriggers) {
+    let calls = 0
+    const ctx = mountRichPushSandbox({
+      onLine: true,
+      fetchImpl: async () => {
+        calls += 1
+        if (calls === 1) return new Response('{"error":"unavailable"}', { status: 503, headers: { 'Content-Type': 'application/json' } })
+        return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    await flushMicrotasks()
+    assert.strictEqual(ctx.pushPosts.length, 1, `M2c (${label}): initial 503`)
+    trigger(ctx)
+    await flushMicrotasks()
+    assert.strictEqual(ctx.pushPosts.length, 2, `M2c (${label}): recovers pending push resync`)
+    assert.deepStrictEqual(ctx.pendingBackoffDelays(), [], `M2c (${label}): clears backoff after recovery`)
+  }
+
+  // M2d: integrated production inject.js + direct-client.js + ice-url-utils.cjs under virtual clock:
+  // continuous 503 with direct-client road-b fallback loops must NOT reset push backoff budget
+  {
+    const iceUtilsSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'ice-url-utils.cjs'), 'utf8')
+    const directSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
+    const mountIntegratedPushDirect = ({
+      permission = 'granted',
+      requestPermissionResult = 'granted',
+      fetchImpl,
+      autoConnectDirect = true,
+    } = {}) => {
+      let nowMs = 1_700_000_000_000
+      let nextTimerId = 1
+      const timers = new Map()
+      const winListeners = {}
+      const docListeners = {}
+      const swListeners = {}
+      const pushPosts = []
+      const directFetches = []
+      const roadBEvents = []
+      const authLostEvents = []
+      const locationReplaces = []
+      const localStore = new Map()
+      const sessionStore = new Map()
+      const makeEl = (tag) => {
+        const attrs = new Map()
+        const el = {
+          tagName: String(tag || 'div').toUpperCase(),
+          id: '',
+          innerHTML: '',
+          textContent: '',
+          style: {},
+          className: '',
+          children: [],
+          parentNode: null,
+          listeners: {},
+          setAttribute: (k, v) => { attrs.set(String(k), String(v)) },
+          getAttribute: (k) => attrs.has(String(k)) ? attrs.get(String(k)) : null,
+          addEventListener: (ev, fn) => { (el.listeners[ev] ||= []).push(fn) },
+          removeEventListener: (ev, fn) => {
+            if (!el.listeners[ev]) return
+            el.listeners[ev] = el.listeners[ev].filter((f) => f !== fn)
+          },
+          appendChild: (c) => { c.parentNode = el; el.children.push(c); return c },
+          remove: () => {
+            if (el.parentNode) {
+              el.parentNode.children = el.parentNode.children.filter((c) => c !== el)
+              el.parentNode = null
+            }
+          },
+          contains: () => false,
+          querySelector: (sel) => {
+            if (sel === '[data-act="on"]' || sel === '[data-act="off"]') {
+              return {
+                addEventListener: (ev, fn) => { (el.listeners[sel + ':' + ev] ||= []).push(fn) },
+              }
+            }
+            return null
+          },
+          clickButton: (sel) => {
+            for (const fn of (el.listeners[sel + ':click'] || [])) fn({})
+          },
+        }
+        return el
+      }
+      const body = makeEl('body')
+      const head = makeEl('head')
+      const doc = {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        body,
+        head,
+        documentElement: makeEl('html'),
+        activeElement: null,
+        createElement: makeEl,
+        getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+        querySelector: () => null,
+        addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn) },
+        removeEventListener: (ev, fn) => {
+          if (!docListeners[ev]) return
+          docListeners[ev] = docListeners[ev].filter((f) => f !== fn)
+        },
+        dispatchEvent: (ev) => {
+          for (const fn of [...(docListeners[ev.type] || [])]) fn(ev)
+          return true
+        },
+      }
+      const fakeSub = { endpoint: 'https://push.example/sub/int', toJSON: () => ({ endpoint: 'https://push.example/sub/int' }) }
+      const fakeReg = {
+        pushManager: {
+          getSubscription: async () => fakeSub,
+          subscribe: async () => fakeSub,
+        },
+      }
+      class FakeWS {
+        constructor(url) {
+          this.url = url
+          this.readyState = 0
+          this.listeners = {}
+        }
+        addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn) }
+        send() {}
+        close() { this.readyState = 3 }
+        open() {
+          this.readyState = 1
+          for (const fn of (this.listeners.open || [])) fn({})
+        }
+      }
+      FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSING = 2; FakeWS.CLOSED = 3
+      class FakeRTCPeerConnection {
+        constructor() {
+          this.iceConnectionState = 'new'
+          this.connectionState = 'new'
+          this.iceGatheringState = 'new'
+          this.localDescription = null
+          this.onicecandidate = null
+          this.onicegatheringstatechange = null
+          this.oniceconnectionstatechange = null
+          this.onconnectionstatechange = null
+        }
+        createDataChannel() {
+          return {
+            readyState: 'connecting',
+            bufferedAmount: 0,
+            close() { this.readyState = 'closed' },
+            send() {},
+          }
+        }
+        async createOffer() { return { type: 'offer', sdp: 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n' } }
+        async setLocalDescription(desc) {
+          this.localDescription = desc
+          this.iceGatheringState = 'complete'
+          if (typeof this.onicecandidate === 'function') this.onicecandidate({ candidate: null })
+          if (typeof this.onicegatheringstatechange === 'function') this.onicegatheringstatechange()
+        }
+        async setRemoteDescription() {}
+        async addIceCandidate() {}
+        close() { this.connectionState = 'closed'; this.iceConnectionState = 'closed' }
+      }
+      const VirtualDate = class extends Date {
+        constructor(...args) {
+          super(...(args.length ? args : [nowMs]))
+        }
+        static now() { return nowMs }
+      }
+      const win = {
+        location: { origin: 'https://d.example', host: 'd.example', protocol: 'https:', pathname: '/', search: '', hash: '', replace: (u) => { locationReplaces.push(u) } },
+        matchMedia: () => ({ matches: false }),
+        PushManager: function () {},
+        WebSocket: FakeWS,
+        RTCPeerConnection: FakeRTCPeerConnection,
+        AbortController: globalThis.AbortController,
+        localStorage: {
+          getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+          setItem: (k, v) => { localStore.set(k, String(v)) },
+          removeItem: (k) => { localStore.delete(k) },
+        },
+        sessionStorage: {
+          getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+          setItem: (k, v) => { sessionStore.set(k, String(v)) },
+          removeItem: (k) => { sessionStore.delete(k) },
+        },
+        Notification: {
+          permission,
+          requestPermission: async () => {
+            win.Notification.permission = requestPermissionResult
+            return requestPermissionResult
+          },
+        },
+        fetch: async (url, init) => {
+          const u = String(url)
+          if (u === '/pwa/push/subscribe') pushPosts.push({ url: u, at: nowMs })
+          if (u.startsWith('/pwa/direct/')) directFetches.push({ url: u, at: nowMs })
+          return fetchImpl(u, init)
+        },
+        navigator: {
+          userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+          maxTouchPoints: 0,
+          standalone: true,
+          onLine: true,
+          serviceWorker: {
+            addEventListener: (ev, fn) => { (swListeners[ev] ||= []).push(fn) },
+            register: async () => ({ active: { postMessage: () => {} } }),
+            ready: Promise.resolve(fakeReg),
+          },
+        },
+        document: doc,
+        addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn) },
+        removeEventListener: (ev, fn) => {
+          if (!winListeners[ev]) return
+          winListeners[ev] = winListeners[ev].filter((f) => f !== fn)
+        },
+        dispatchEvent: (ev) => {
+          if (ev.type === 'dsh-pwa:connection-state' && ev.detail && ev.detail.phase === 'road-b') {
+            roadBEvents.push({ at: nowMs, reason: ev.detail.reason })
+          }
+          if (ev.type === 'dsh-pwa:auth-lost') authLostEvents.push(nowMs)
+          for (const fn of [...(winListeners[ev.type] || [])]) fn(ev)
+          return true
+        },
+        __DSH_PWA__: {
+          lang: 'en',
+          vapid: 'AQIDBA',
+          hosted: { direct: true, stunServers: ['stun:stun.example:3478'] },
+        },
+      }
+      const sandbox = {
+        window: win,
+        self: win,
+        location: win.location,
+        document: doc,
+        navigator: win.navigator,
+        localStorage: win.localStorage,
+        sessionStorage: win.sessionStorage,
+        RTCPeerConnection: FakeRTCPeerConnection,
+        AbortController: globalThis.AbortController,
+        CustomEvent: globalThis.CustomEvent,
+        Response,
+        Headers,
+        URL,
+        Date: VirtualDate,
+        Math,
+        Object,
+        JSON,
+        Promise,
+        Uint8Array,
+        ArrayBuffer,
+        fetch: (...args) => win.fetch(...args),
+        setTimeout: (fn, ms) => {
+          const id = nextTimerId++
+          const delay = Math.max(0, Number(ms) || 0)
+          timers.set(id, { fn, due: nowMs + delay, ms: delay })
+          return id
+        },
+        clearTimeout: (id) => { timers.delete(id) },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+        console: { warn: () => {}, log: () => {}, error: () => {} },
+      }
+      const ctx = vm.createContext(sandbox)
+      vm.runInContext(injectSrc, ctx, { filename: 'inject.js' })
+      vm.runInContext(iceUtilsSrc, ctx, { filename: 'ice-url-utils.cjs' })
+      if (autoConnectDirect) {
+        vm.runInContext(directSrc, ctx, { filename: 'direct-client.js' })
+      }
+      const advanceTime = async (deltaMs) => {
+        const target = nowMs + deltaMs
+        for (let guard = 0; guard < 500; guard += 1) {
+          await flushMicrotasks()
+          let nextId = null
+          let nextTimer = null
+          for (const [id, t] of timers.entries()) {
+            if (t.due <= target && (!nextTimer || t.due < nextTimer.due)) {
+              nextId = id
+              nextTimer = t
+            }
+          }
+          if (!nextTimer) break
+          timers.delete(nextId)
+          nowMs = nextTimer.due
+          nextTimer.fn()
+        }
+        nowMs = target
+        await flushMicrotasks()
+      }
+      const emitSwMessage = (data) => {
+        for (const fn of [...(swListeners.message || [])]) fn({ data })
+      }
+      return {
+        win,
+        pwa: win.__DSH_PWA__,
+        doc,
+        pushPosts,
+        directFetches,
+        roadBEvents,
+        authLostEvents,
+        locationReplaces,
+        advanceTime,
+        emitSwMessage,
+      }
+    }
+
+    // Continuous 503 from hosted gateway (desktop offline, phone online)
+    let serverRecovered = false
+    const int503 = mountIntegratedPushDirect({
+      permission: 'granted',
+      fetchImpl: async (url) => {
+        if (serverRecovered && url === '/pwa/push/subscribe') {
+          return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        return new Response('{"ok":false,"reason":"gateway-503"}', { status: 503, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    await int503.advanceTime(120_000)
+    assert.ok(int503.roadBEvents.length >= 4, `M2d: direct-client emitted repeated road-b fallbacks (got ${int503.roadBEvents.length})`)
+    assert.strictEqual(int503.pushPosts.length, 5, 'M2d: push POSTs stay strictly capped at 5 after 120s despite direct-client road-b loops')
+    await int503.advanceTime(180_000) // total 300s
+    assert.strictEqual(int503.pushPosts.length, 5, 'M2d: push POSTs stay strictly capped at 5 after 300s with no recovery')
+
+    // Once a genuine recovery signal arrives (direct channel open), push resync recovers cleanly
+    serverRecovered = true
+    int503.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct', reason: 'channel-open' } }))
+    await flushMicrotasks()
+    assert.strictEqual(int503.pushPosts.length, 6, 'M2d: real direct recovery signal still resumes pending push resync')
+
+    // ---- M3d: Integrated inject.js + direct-client.js background resume & auth-lost orderings ----
+    // Helper: simulate page resumed from background where direct-client triggers ICE handshake and user clicks Enable
+    const runAuthRaceCase = async (ordering) => {
+      let resolveIce
+      let resolveSub
+      const iceReady = new Promise((r) => { resolveIce = r })
+      const subReady = new Promise((r) => { resolveSub = r })
+      const race = mountIntegratedPushDirect({
+        permission: 'default',
+        requestPermissionResult: 'granted',
+        fetchImpl: (url) => {
+          if (url === '/pwa/direct/ice') {
+            return iceReady.then(() => new Response('{"error":"unauthorized"}', { status: 401, headers: { 'Content-Type': 'application/json' } }))
+          }
+          if (url === '/pwa/push/subscribe') {
+            return subReady.then(() => new Response('{"error":"unauthorized"}', { status: 401, headers: { 'Content-Type': 'application/json' } }))
+          }
+          return Promise.resolve(new Response('{"ok":false}', { status: 401, headers: { 'Content-Type': 'application/json' } }))
+        },
+      })
+      await flushMicrotasks()
+      race.pwa.askPush(true)
+      const promptCard = race.doc.getElementById('dsh-pwa-notif-hint')
+      assert.ok(promptCard, `M3d (${ordering}): prompt card rendered`)
+
+      if (ordering === 'subscribe-first') {
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+        resolveSub()
+        await flushMicrotasks()
+        resolveIce()
+        await flushMicrotasks()
+      } else if (ordering === 'ice-first-while-sub-in-flight') {
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+        assert.strictEqual(race.pushPosts.length, 1, 'M3d (ice-first-while-sub-in-flight): subscribe POST is in-flight')
+        resolveIce()
+        await flushMicrotasks()
+        assert.strictEqual(race.pwa.authLost, true, 'M3d (ice-first-while-sub-in-flight): direct-client set pwa.authLost = true')
+        assert.strictEqual(race.authLostEvents.length, 0, 'M3d (ice-first-while-sub-in-flight): direct-client did not emit SW auth-lost event')
+        assert.strictEqual(race.locationReplaces.length, 0, 'M3d (ice-first-while-sub-in-flight): direct-client did not redirect')
+        resolveSub()
+        await flushMicrotasks()
+      } else if (ordering === 'ice-before-click') {
+        resolveIce()
+        await flushMicrotasks()
+        assert.strictEqual(race.pwa.authLost, true, 'M3d (ice-before-click): direct-client set pwa.authLost = true before click')
+        assert.strictEqual(race.authLostEvents.length, 0, 'M3d (ice-before-click): no SW auth-lost event emitted')
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+      } else if (ordering === 'sw-auth-lost-before-click') {
+        race.emitSwMessage({ type: 'dsh-pwa-auth-lost' })
+        await flushMicrotasks()
+        assert.strictEqual(race.authLostEvents.length, 1, 'M3d (sw-auth-lost-before-click): SW auth-lost event emitted')
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+      } else if (ordering === 'sw-auth-lost-while-sub-in-flight') {
+        promptCard.clickButton('[data-act="on"]')
+        await flushMicrotasks()
+        assert.strictEqual(race.pushPosts.length, 1)
+        race.emitSwMessage({ type: 'dsh-pwa-auth-lost' })
+        await flushMicrotasks()
+        resolveSub()
+        await flushMicrotasks()
+      }
+      return race
+    }
+
+    const r1 = await runAuthRaceCase('subscribe-first')
+    assert.strictEqual(r1.pushPosts.length, 1, 'M3d (subscribe-first): 1 POST')
+    const c1 = r1.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(c1 && /pairing has expired/i.test(c1.innerHTML), 'M3d (subscribe-first): shows pairing-expired card')
+
+    const r2 = await runAuthRaceCase('ice-first-while-sub-in-flight')
+    assert.strictEqual(r2.pushPosts.length, 1, 'M3d (ice-first-while-sub-in-flight): 1 POST')
+    const c2 = r2.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(c2 && /pairing has expired/i.test(c2.innerHTML), 'M3d (ice-first-while-sub-in-flight): still shows pairing-expired card despite direct-client pwa.authLost')
+
+    const r3 = await runAuthRaceCase('ice-before-click')
+    assert.strictEqual(r3.pushPosts.length, 0, 'M3d (ice-before-click): 0 POSTs after direct-client authLost')
+    const c3 = r3.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(c3 && /pairing has expired/i.test(c3.innerHTML), 'M3d (ice-before-click): still shows pairing-expired card on manual click')
+
+    // Also verify manual askPush(true) when permission is already granted after direct-client stopForAuthLost()
+    const grantedIceFirst = mountIntegratedPushDirect({
+      permission: 'granted',
+      fetchImpl: async (url) => {
+        if (url === '/pwa/direct/ice') return new Response('{"error":"unauthorized"}', { status: 401, headers: { 'Content-Type': 'application/json' } })
+        return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    await flushMicrotasks()
+    const postsBeforeManual = grantedIceFirst.pushPosts.length
+    assert.strictEqual(grantedIceFirst.pwa.authLost, true)
+    grantedIceFirst.pwa.askPush(true)
+    await flushMicrotasks()
+    assert.strictEqual(grantedIceFirst.pushPosts.length, postsBeforeManual, 'M3d (granted askPush after ICE 401): 0 extra POSTs')
+    const grantedCard = grantedIceFirst.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(grantedCard && /pairing has expired/i.test(grantedCard.innerHTML), 'M3d (granted askPush after ICE 401): shows pairing-expired card')
+
+    const rSwBefore = await runAuthRaceCase('sw-auth-lost-before-click')
+    assert.strictEqual(rSwBefore.pushPosts.length, 0, 'M3d (sw-auth-lost-before-click): 0 POSTs')
+    assert.strictEqual(rSwBefore.doc.getElementById('dsh-pwa-notif-hint'), null, 'M3d (sw-auth-lost-before-click): no duplicate push card when SW took over')
+
+    const rSwInFlight = await runAuthRaceCase('sw-auth-lost-while-sub-in-flight')
+    assert.strictEqual(rSwInFlight.pushPosts.length, 1, 'M3d (sw-auth-lost-while-sub-in-flight): 1 in-flight POST')
+    assert.strictEqual(rSwInFlight.doc.getElementById('dsh-pwa-notif-hint'), null, 'M3d (sw-auth-lost-while-sub-in-flight): no duplicate push card when SW took over in-flight')
+  }
+
+  // ---- M3: Manual subscribe / button click / askPush(true) on 401/403 ----
+  for (const status of [401, 403]) {
+    // M3a: real button click flow ("Enable" button)
+    const btnCase = mountRichPushSandbox({
+      onLine: true,
+      permission: 'default',
+      requestPermissionResult: 'granted',
+      fetchImpl: async () => new Response('{"error":"unauthorized"}', { status, headers: { 'Content-Type': 'application/json' } }),
+    })
+    btnCase.pwa.pushFailure = { reason: 'channel-unreachable', at: 1 }
+    btnCase.pwa.pushFallback = { active: true, reason: 'channel-unreachable' }
+    btnCase.pwa.askPush(true)
+    const promptCard = btnCase.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(promptCard, `M3a (${status}): prompt card rendered`)
+    promptCard.clickButton('[data-act="on"]')
+    await flushMicrotasks()
+    assert.strictEqual(btnCase.pushPosts.length, 1)
+    assert.strictEqual(btnCase.pwa.pushFailure, null, `M3a (${status}): clears stale channel-unreachable pushFailure`)
+    assert.strictEqual(btnCase.pwa.pushFallback, null, `M3a (${status}): clears stale pushFallback`)
+    const authCard = btnCase.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(authCard, `M3a (${status}): renders auth-lost feedback card`)
+    assert.match(authCard.innerHTML, /pairing has expired/i, `M3a (${status}): card explains pairing/auth expiry`)
+    assert.doesNotMatch(authCard.innerHTML, /Cannot reach the push channel/i, `M3a (${status}): card does not show misleading channel error`)
+    // Subsequent online does not retry automatically
+    btnCase.win.dispatchEvent(new CustomEvent('online'))
+    await flushMicrotasks()
+    assert.strictEqual(btnCase.pushPosts.length, 1, `M3a (${status}): auto retry remains stopped after 401/403`)
+
+    // Direct subscribe() rejects with err.authLost = true when SW has not taken over
+    const directSub = mountRichPushSandbox({
+      onLine: true,
+      permission: 'granted',
+      fetchImpl: async () => new Response('{"error":"unauthorized"}', { status, headers: { 'Content-Type': 'application/json' } }),
+    })
+    await flushMicrotasks()
+    await directSub.pwa.subscribe().then(
+      () => assert.fail(`M3a (${status}): direct subscribe() must reject on ${status}`),
+      (err) => {
+        assert.strictEqual(err.authLost, true)
+        assert.strictEqual(err.status, status)
+      },
+    )
+
+    // M3b: manual askPush(true) when permission is already granted
+    const askManual = mountRichPushSandbox({
+      onLine: true,
+      permission: 'granted',
+      fetchImpl: async () => new Response('{"error":"unauthorized"}', { status, headers: { 'Content-Type': 'application/json' } }),
+    })
+    await flushMicrotasks()
+    assert.strictEqual(askManual.doc.getElementById('dsh-pwa-notif-hint'), null, `M3b (${status}): auto resync stayed silent`)
+    askManual.pwa.pushFailure = { reason: 'channel-unreachable', at: 1 }
+    askManual.pwa.pushFallback = { active: true, reason: 'channel-unreachable' }
+    askManual.pwa.askPush(true)
+    await flushMicrotasks()
+    assert.strictEqual(askManual.pwa.pushFailure, null, `M3b (${status}): manual askPush(true) clears stale channel-unreachable`)
+    assert.strictEqual(askManual.pwa.pushFallback, null, `M3b (${status}): manual askPush(true) clears stale pushFallback`)
+    const manualAuthCard = askManual.doc.getElementById('dsh-pwa-notif-hint')
+    assert.ok(manualAuthCard && /pairing has expired/i.test(manualAuthCard.innerHTML), `M3b (${status}): manual askPush(true) shows auth-lost card`)
+  }
+
+  // M3c: when real SW dsh-pwa-auth-lost has already taken over, manual subscribe() / askPush(true) avoid duplicate card
+  const swAuthTakenOver = mountRichPushSandbox({
+    onLine: true,
+    permission: 'granted',
+    fetchImpl: async () => new Response('{"error":"unauthorized"}', { status: 401, headers: { 'Content-Type': 'application/json' } }),
+  })
+  swAuthTakenOver.doc.readyState = 'interactive'
+  swAuthTakenOver.doc.dispatchEvent(new CustomEvent('readystatechange'))
+  await flushMicrotasks()
+  swAuthTakenOver.emitSwMessage({ type: 'dsh-pwa-auth-lost' })
+  const subRes = await swAuthTakenOver.pwa.subscribe()
+  assert.strictEqual(subRes, null, 'M3c: subscribe() resolves null when real SW auth-lost is active')
+  swAuthTakenOver.pwa.askPush(true)
+  await flushMicrotasks()
+  assert.strictEqual(swAuthTakenOver.doc.getElementById('dsh-pwa-notif-hint'), null, 'M3c: no duplicate push card when real SW auth-lost is active')
+
+  // ---- M4: Persistent/deterministic failures do not auto-retry or re-pop cards ----
+  // M4a: 400 bad-subscription & 429 too-many-subscriptions do not retry on online/direct/reachable/pageshow/visibilitychange
+  for (const [status, reason] of [[400, 'bad-subscription'], [429, 'too-many-subscriptions']]) {
+    const pCase = mountRichPushSandbox({
+      onLine: true,
+      fetchImpl: async () => new Response(JSON.stringify({ ok: false, reason }), { status, headers: { 'Content-Type': 'application/json' } }),
+    })
+    await flushMicrotasks()
+    assert.strictEqual(pCase.pushPosts.length, 1)
+    assert.strictEqual(pCase.pwa.pushFailure.reason, 'channel-unreachable')
+    assert.deepStrictEqual(pCase.pendingBackoffDelays(), [], `M4a (${status}): no backoff scheduled`)
+    pCase.win.dispatchEvent(new CustomEvent('online'))
+    pCase.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct' } }))
+    pCase.win.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+    pCase.win.dispatchEvent(new CustomEvent('pageshow'))
+    pCase.doc.dispatchEvent(new CustomEvent('visibilitychange'))
+    await flushMicrotasks()
+    assert.strictEqual(pCase.pushPosts.length, 1, `M4a (${status}): persistent ${status} must not auto-retry on recovery events`)
+  }
+
+  // M4b: manual 400 -> dismiss card -> online must NOT retry or re-pop the card
+  const manual400 = mountRichPushSandbox({
+    onLine: true,
+    permission: 'default',
+    requestPermissionResult: 'granted',
+    fetchImpl: async () => new Response('{"ok":false,"reason":"bad-subscription"}', { status: 400, headers: { 'Content-Type': 'application/json' } }),
+  })
+  manual400.pwa.askPush(true)
+  manual400.doc.getElementById('dsh-pwa-notif-hint').clickButton('[data-act="on"]')
+  await flushMicrotasks()
+  assert.strictEqual(manual400.pushPosts.length, 1)
+  const errCard400 = manual400.doc.getElementById('dsh-pwa-notif-hint')
+  assert.ok(errCard400, 'M4b: manual 400 shows error card')
+  errCard400.remove()
+  assert.strictEqual(manual400.doc.getElementById('dsh-pwa-notif-hint'), null)
+  manual400.win.dispatchEvent(new CustomEvent('online'))
+  manual400.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct' } }))
+  await flushMicrotasks()
+  assert.strictEqual(manual400.pushPosts.length, 1, 'M4b: manual 400 must not auto-retry on online/direct')
+  assert.strictEqual(manual400.doc.getElementById('dsh-pwa-notif-hint'), null, 'M4b: dismissed 400 card must not re-pop on online')
+
+  // M4c: offline cold start -> online -> deterministic InvalidStateError clears pending and does not retry
+  let invalidStateCalls = 0
+  const offlineToVapid = mountRichPushSandbox({
+    onLine: false,
+    getSubscriptionImpl: async () => null,
+    subscribeImpl: async () => {
+      invalidStateCalls += 1
+      const err = new Error('A subscription with a different applicationServerKey already exists.')
+      err.name = 'InvalidStateError'
+      throw err
+    },
+  })
+  await flushMicrotasks()
+  assert.strictEqual(invalidStateCalls, 0, 'M4c: offline cold start defers subscribe')
+  offlineToVapid.win.navigator.onLine = true
+  offlineToVapid.win.dispatchEvent(new CustomEvent('online'))
+  await flushMicrotasks()
+  assert.strictEqual(invalidStateCalls, 1)
+  assert.strictEqual(offlineToVapid.pwa.pushFailure.reason, 'vapid-invalid')
+  assert.deepStrictEqual(offlineToVapid.pendingBackoffDelays(), [], 'M4c: InvalidStateError schedules no backoff')
+  offlineToVapid.win.dispatchEvent(new CustomEvent('online'))
+  offlineToVapid.win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase: 'direct' } }))
+  await flushMicrotasks()
+  assert.strictEqual(invalidStateCalls, 1, 'M4c: deterministic InvalidStateError must clear pending and not retry on recovery')
+})
+
 test('WebPush: pushSendHandler preserves sanitized tag, sessionId, and relative url while blocking open redirects', async () => {
   const crypto = require('node:crypto')
   const decryptAes128Gcm = (ciphertext, receiverPriv, receiverPubRaw, authSecret) => {
