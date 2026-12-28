@@ -1087,6 +1087,18 @@ test('HOME_CSS bounds compat-list internal scroll and anchors tablet-compat-wrap
   const tabletListMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-list"\]\s*\{([^}]*)\}/.exec(tabletBlock)
   assert.ok(tabletListMatch)
   assert.match(tabletListMatch[1], /max-height:\s*min\(280px,\s*calc\(100vh\s*-\s*220px\)\);/)
+
+  const phoneBlock = HOME_CSS.slice(mobileCompatEnd, tabletStart)
+  const phoneWrapMatch = /\[data-mobile-nav="compat-soft-wrap"\],\s*\[data-mobile-nav="compat-hard-wrap"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(phoneWrapMatch)
+  assert.match(phoneWrapMatch[1], /align-items:\s*stretch;/)
+  const phonePillMatch = /\[data-mobile-nav="compat-pill"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(phonePillMatch)
+  assert.match(phonePillMatch[1], /width:\s*100%;/)
+  assert.match(phonePillMatch[1], /display:\s*flex;/)
+  const phonePillTextMatch = /\[data-mobile-nav="compat-pill-text"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(phonePillTextMatch)
+  assert.match(phonePillTextMatch[1], /flex:\s*1 1 auto;/)
 })
 
 test('SettingsSection renders local compat notice card and directional/drift/sunset BridgeDiagnosticRow copy', async (t) => {

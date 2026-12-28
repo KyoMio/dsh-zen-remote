@@ -1333,10 +1333,24 @@ export const HOME_CSS = `/* ---------- compat notices (<= 1023px) ---------- */
   }
   [data-mobile-nav="compat-soft-wrap"],
   [data-mobile-nav="compat-hard-wrap"] {
-    align-items: flex-start;
+    align-items: stretch;
     margin: 2px 16px 8px;
     flex: 0 0 auto;
     min-width: 0;
+  }
+  [data-mobile-nav="compat-pill"] {
+    display: flex;
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 36px;
+    gap: 8px;
+    padding: 7px 12px;
+    border-radius: var(--dsw-radius-md, 12px);
+  }
+  [data-mobile-nav="compat-pill-text"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: left;
   }
   /* Non-standalone browser safety: approval cards and the composer must stay
      inside the 360px phone column without overlapping the home list. */
