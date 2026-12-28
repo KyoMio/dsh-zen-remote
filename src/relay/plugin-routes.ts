@@ -465,7 +465,8 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
       digest: pluginDigest,
       ...compat,
     }
-    const adapterHit = matchAdapterRoute(bridge.adapters, routePath)
+    const liveAdapters = bridge.getAdapters ? bridge.getAdapters() : bridge.adapters
+    const adapterHit = matchAdapterRoute(liveAdapters, routePath)
     if (adapterHit !== undefined && adapterOwnsRegistryEntry(adapterHit.adapter, bridge.registry.get(adapterHit.adapter.plugin))) {
       await handleAdapterPluginRequest(
         req,

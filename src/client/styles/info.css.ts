@@ -299,8 +299,9 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     margin-bottom: 8px;
     padding: 8px 10px;
     border-radius: 10px;
-    background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
-    color: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
+    border: 1px solid var(--zr-n-caution-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+    background: var(--zr-n-caution-bg, var(--dsw-alias-state-warn-tertiary, var(--zr-warn-bg, #fbf5e8)));
+    color: var(--zr-n-caution-accent, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)));
     font-size: 12px;
     line-height: 1.4;
   }
@@ -308,8 +309,9 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     margin-bottom: 8px;
     padding: 8px 10px;
     border-radius: 10px;
-    background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));
-    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+    border: 1px solid var(--zr-n-neutral-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+    background: var(--zr-n-neutral-bg, var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8)));
+    color: var(--zr-n-neutral-muted, var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664)));
     font-size: 12px;
     line-height: 1.4;
   }

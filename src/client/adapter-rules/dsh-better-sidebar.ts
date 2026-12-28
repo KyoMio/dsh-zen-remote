@@ -83,10 +83,14 @@ html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"]) [d
 html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"]) [data-dsh-native-tab-host]::before {
   content: var(--zr-bridge-note);
   display: block;
-  padding: 24px 16px;
-  font-size: 13px;
-  line-height: 1.7;
-  color: var(--dsh-fg-muted, #6b7280);
+  margin: 16px 12px;
+  padding: 14px 16px;
+  border-radius: var(--dsw-radius-md, 12px);
+  border: 1px solid var(--zr-n-neutral-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  background: var(--zr-n-neutral-bg, var(--dsw-alias-bg-module-platform, var(--zr-surface-bg, #f5f6f8)));
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--zr-n-neutral-muted, var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664)));
   word-break: break-word;
 }
 html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"]) [data-dockkit-tab]:has([class$="_chipIcon"]) {

@@ -260,4 +260,12 @@ html[data-zr-via-gateway="1"] .zr-download-action[data-phase="ready"] {
 [role="tree"] [role="treeitem"][data-row-key^="workspace:zr~"][data-zr-hidden-ws="1"] {
   display: none !important;
 }
+
+[data-context-menu] button[role="menuitem"][data-zr-remote-hide-item="1"] {
+  display: none !important;
+}
+
+[data-submenu-layout] button[role="menuitem"][data-zr-remote-hide-item="1"] {
+  display: none !important;
+}
 `

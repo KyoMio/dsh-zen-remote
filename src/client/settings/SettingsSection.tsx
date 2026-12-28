@@ -4,6 +4,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { Button, SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { showZenToast } from '../notifications/toast-bus.ts'
 import { useVisibilityClock, useVisibilityPolling } from '../visibility-polling.ts'
 import { FormField } from '../FormField.tsx'
 import { notifyClientConfigChanged } from '../client-config.ts'
@@ -262,30 +263,13 @@ async function postJson(url: string, payload: Record<string, unknown>): Promise<
   }
 }
 
-let debugToast: HTMLDivElement | undefined
-let debugToastTimer: number | undefined
-function showDebugToast(text: string): void {
-  if (debugToastTimer !== undefined) window.clearTimeout(debugToastTimer)
-  debugToast?.remove()
-  const el = document.createElement('div')
-  el.dataset.zenRemote = 'debug-export-toast'
-  el.textContent = text
-  el.style.cssText = [
-    'position:fixed', 'left:50%', 'transform:translateX(-50%)',
-    'bottom:calc(env(safe-area-inset-bottom, 0px) + 32px)',
-    'z-index:2147483000',
-    'background:rgba(0,0,0,.82)', 'color:#fff',
-    'font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
-    'padding:10px 16px', 'border-radius:10px', 'max-width:90vw', 'text-align:center',
-    'pointer-events:none',
-  ].join(';')
-  document.body.appendChild(el)
-  debugToast = el
-  debugToastTimer = window.setTimeout(() => {
-    el.remove()
-    if (debugToast === el) debugToast = undefined
-    debugToastTimer = undefined
-  }, 3000)
+function showDebugToast(text: string, isError = false): void {
+  showZenToast({
+    message: text,
+    tone: isError ? 'danger' : 'positive',
+    source: 'debug-export-toast',
+    durationMs: 3000,
+  })
 }
 
 export function SettingsSection(props: SettingsSectionProps) {
@@ -1203,9 +1187,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       anchor.click()
       anchor.remove()
       window.setTimeout(() => { URL.revokeObjectURL(url) }, 0)
-      showDebugToast(t('settings.debug.done'))
+      showDebugToast(t('settings.debug.done'), false)
     } catch {
-      showDebugToast(t('settings.debug.fail'))
+      showDebugToast(t('settings.debug.fail'), true)
     }
     setDebugBusy(false)
   }

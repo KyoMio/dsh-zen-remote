@@ -8,6 +8,28 @@ export interface CompatWarningCopy {
   readonly detail: string
 }
 
+interface CompatWarningPresentation {
+  readonly tone: 'danger' | 'caution' | 'neutral'
+  readonly icon: 'danger' | 'caution' | 'reload' | 'info'
+  readonly badgeKey: MobileNavKey
+}
+
+export function compatWarningPresentation(item: CompatWarningItem): CompatWarningPresentation {
+  if (item.severity === 'hard') {
+    return { tone: 'danger', icon: 'danger', badgeKey: 'compat.badge.unsupported' }
+  }
+  if (item.kind === 'plugin_reload_pending') {
+    return { tone: 'caution', icon: 'reload', badgeKey: 'compat.badge.reloadPending' }
+  }
+  if (item.kind === 'plugin_bridge_blocked') {
+    return { tone: 'caution', icon: 'caution', badgeKey: 'compat.badge.blocked' }
+  }
+  if (item.kind === 'plugin_bridge_drift') {
+    return { tone: 'neutral', icon: 'info', badgeKey: 'compat.badge.drift' }
+  }
+  return { tone: 'neutral', icon: 'info', badgeKey: 'compat.badge.deprecated' }
+}
+
 export function formatCompatWarningCopy(
   item: CompatWarningItem,
   t: Translate<MobileNavKey>,
@@ -89,6 +111,29 @@ export function formatCompatWarningCopy(
           trigger: item.nextMinTrigger ?? fallbackAdapterPolicy?.nextMinTrigger ?? '?',
         }),
       }
+    case 'plugin_reload_pending': {
+      const staged = item.stagedVersion ?? '?'
+      const title = t('compat.item.pluginReloadPendingTitle', { plugin, staged })
+      if (item.serverId !== undefined || item.serverName !== undefined) {
+        const detail = item.serverVersion !== undefined && item.serverVersion !== ''
+          ? t('compat.item.pluginReloadPendingBridgeDetail', {
+              local,
+              staged,
+              server,
+              serverVersion: remote,
+            })
+          : t('compat.item.pluginReloadPendingBridgeNoRemoteDetail', {
+              local,
+              staged,
+              server,
+            })
+        return { title, detail }
+      }
+      return {
+        title,
+        detail: t('compat.item.pluginReloadPendingLocalDetail', { local, staged }),
+      }
+    }
     case 'plugin_bridge_blocked': {
       const title = t('compat.item.bridgeBlockedTitle', { server, plugin })
       if (item.reason === 'version-mismatch') {

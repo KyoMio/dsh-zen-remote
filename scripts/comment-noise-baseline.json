@@ -31,7 +31,6 @@
     "src/cli/args.ts": 2,
     "src/cli/command-setup.ts": 2,
     "src/cli/ipc-server.ts": 1,
-    "src/client/RemoteComposerBanner.tsx": 1,
     "src/client/settings/SettingsSection.tsx": 1,
     "src/client/styles/compat.css.ts": 1,
     "src/debug-redact.ts": 1,

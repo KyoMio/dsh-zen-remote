@@ -739,13 +739,14 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   [data-slot="conversation.input.dock"] > [data-zen-remote="remote-banner"],
   [data-slot="conversation.input.dock"] > [data-slot-item] > [data-zen-remote="remote-banner"] {
     flex: 1 0 100% !important;
-    order: 2 !important;
+    order: 0 !important;
+    min-width: 0 !important;
     max-width: none !important;
     min-height: 0 !important;
     max-height: none !important;
     overflow: visible !important;
-    border-radius: 12px !important;
-    font-size: 12px !important;
+    border-radius: var(--dsw-radius-md, 12px) !important;
+    font-size: 12.5px !important;
     line-height: 18px !important;
   }
 
@@ -773,7 +774,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      sits closest to the input it will be sent from. The rail only wraps
      while one of the two full-width entries exists, so a session with
      neither keeps the original single scrolling chip line. */
-  [data-slot="conversation.input.dock"]:has([data-queue-dock], [data-mobile-nav="attach-chips"], [data-testid="todo-panel"], [data-goal-bar], .timeline-dock) {
+  [data-slot="conversation.input.dock"]:has([data-zen-remote="remote-banner"], [data-queue-dock], [data-mobile-nav="attach-chips"], [data-testid="todo-panel"], [data-goal-bar], .timeline-dock) {
     flex-wrap: wrap !important;
   }
   [data-slot="conversation.input.dock"] > [data-queue-dock],
@@ -1027,12 +1028,16 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     align-items: center;
     gap: 6px;
     padding: 5px 8px;
-    border-radius: 8px;
+    border-radius: var(--dsw-radius-sm, 8px);
+    border: 1px solid var(--zr-n-danger-border);
     font-size: 12px;
     line-height: 1.3;
-    background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, .82));
-    color: var(--dsw-alias-label-primary, #fff);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, .24);
+    background: var(--zr-n-danger-bg);
+    color: var(--zr-n-danger-fg);
+    box-shadow: var(--dsw-shadow-lv2, 0 2px 8px rgba(0, 0, 0, .18));
+  }
+  [data-mobile-nav="attach-error"] .zr-u-ico {
+    color: var(--zr-n-danger-icon);
   }
   [data-mobile-nav="attach-error-text"] {
     white-space: nowrap;

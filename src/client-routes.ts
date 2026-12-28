@@ -110,6 +110,8 @@ export const CLIENT_UNSHARE_ROUTE = `${CLIENT_ROUTE_PREFIX}/unshare`
 
 export const CLIENT_CURRENT_SESSION_ROUTE = `${CLIENT_ROUTE_PREFIX}/current-session`
 
+const CLIENT_LOCAL_SAVED_PATH_ROUTE = `${CLIENT_ROUTE_PREFIX}/local-saved-path`
+
 export const CLIENT_UNPAIR_ROUTE = `${CLIENT_ROUTE_PREFIX}/unpair`
 
 /** Prefix of the peer-role management routes. All of them sit behind
@@ -176,9 +178,10 @@ export interface ClientHandlerOptions {
   getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined
   getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined
   getPluginBridgeStatus?: () => BridgeStatus[]
-  getLocalPlugins?: () => readonly { plugin: string; version: string; adapted?: boolean }[]
+  getLocalPlugins?: () => readonly { plugin: string; version: string; adapted?: boolean; stagedVersion?: string }[]
   remoteStatusOnly?: boolean
   onCurrentSession?: (read: CurrentSessionRead, reportedLang?: 'zh' | 'en') => void
+  onLocalSavedPath?: (savedPath: string) => void
   lang?: 'zh' | 'en' | (() => 'zh' | 'en') | undefined
   getLogSnapshot?: () => readonly LogRingEntry[]
   getGatewaySummary?: () => Record<string, unknown> | Promise<Record<string, unknown>>
@@ -712,6 +715,9 @@ function diagnosticsDecorator(
               plugin: entry.plugin,
               version: entry.version,
               ...(entry.adapted !== undefined ? { adapted: entry.adapted } : {}),
+              ...(typeof entry.stagedVersion === 'string' && entry.stagedVersion !== ''
+                ? { stagedVersion: entry.stagedVersion }
+                : {}),
             })),
           }
         : {}),
@@ -1533,12 +1539,13 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         if (pool !== undefined) {
           const body = await readJsonBody(req)
           const entryId = typeof body.entryId === 'string' && body.entryId !== '' ? body.entryId : undefined
-          if (entryId === undefined) {
+          const serverId = typeof body.serverId === 'string' && body.serverId !== '' ? body.serverId : undefined
+          if (entryId === undefined && serverId === undefined) {
             const started = await pool.reconnect()
             responseJson(res, 200, { ok: true, started })
             return
           }
-          const entry = pool.getByEntryId(entryId)
+          const entry = entryId !== undefined ? pool.getByEntryId(entryId) : pool.getByServerId(serverId!)
           if (entry === undefined) {
             responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'No such paired server' } })
             return
@@ -1607,7 +1614,15 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         const localMeta: Record<string, unknown> = {
           ...(localDshVersion !== '' ? { localDshVersion } : {}),
           ...(localPluginsRaw !== undefined
-            ? { localPlugins: localPluginsRaw.map((entry) => ({ plugin: entry.plugin, version: entry.version })) }
+            ? {
+                localPlugins: localPluginsRaw.map((entry) => ({
+                  plugin: entry.plugin,
+                  version: entry.version,
+                  ...(typeof entry.stagedVersion === 'string' && entry.stagedVersion !== ''
+                    ? { stagedVersion: entry.stagedVersion }
+                    : {}),
+                })),
+              }
             : {}),
           compatPolicy: serializeCompatPolicyBundle(resolveCompatPolicy(process.env)),
         }
@@ -1739,6 +1754,36 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         const read: CurrentSessionRead = raw === null ? { kind: 'none' } : { kind: 'open', sessionId: raw }
         const reportedLang = body.lang === 'en' ? ('en' as const) : body.lang === 'zh' ? ('zh' as const) : undefined
         sink(read, reportedLang)
+        responseJson(res, 200, { ok: true })
+        return
+      }
+      if (route === CLIENT_LOCAL_SAVED_PATH_ROUTE) {
+        const sink = options.onLocalSavedPath
+        if (sink === undefined) {
+          responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
+          return
+        }
+        if (method !== 'POST') {
+          res.setHeader('Allow', 'POST')
+          responseJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'Use POST' } })
+          return
+        }
+        if (!sameOriginPost(req)) {
+          responseJson(res, 403, {
+            ok: false,
+            error: { code: 'origin-rejected', message: 'The request must originate from this DSH Web application' },
+          })
+          return
+        }
+        const body = await readJsonBody(req)
+        if (typeof body.path !== 'string' || body.path.trim() === '' || body.path.length > 4096) {
+          responseJson(res, 400, {
+            ok: false,
+            error: { code: 'bad-request', message: 'path must be a non-empty string of at most 4096 characters' },
+          })
+          return
+        }
+        sink(body.path)
         responseJson(res, 200, { ok: true })
         return
       }

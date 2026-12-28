@@ -26,6 +26,7 @@ export type PluginOlderSide = 'local' | 'server' | 'unknown'
 export interface LocalPluginInfo {
   readonly plugin: string
   readonly version: string
+  readonly stagedVersion?: string
   readonly adapted?: boolean
 }
 
@@ -37,9 +38,13 @@ export function parseLocalPlugins(value: unknown): LocalPluginInfo[] | undefined
     const record = entry as Record<string, unknown>
     if (typeof record.plugin !== 'string' || record.plugin === '') continue
     const version = typeof record.version === 'string' ? record.version : ''
+    const stagedVersion = typeof record.stagedVersion === 'string' && record.stagedVersion.trim() !== ''
+      ? record.stagedVersion.trim()
+      : undefined
     rows.push({
       plugin: record.plugin,
       version,
+      ...(stagedVersion !== undefined ? { stagedVersion } : {}),
       ...(typeof record.adapted === 'boolean' ? { adapted: record.adapted } : {}),
     })
   }

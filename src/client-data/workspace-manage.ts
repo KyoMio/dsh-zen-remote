@@ -173,6 +173,8 @@ export interface WorkspaceEditDiff {
   readonly titleChanged: boolean
   readonly foldersChanged: boolean
   readonly trimmedTitle: string
+  readonly primaryUnavailable: boolean
+  readonly hasSecondaryUnavailable: boolean
   readonly canSubmit: boolean
 }
 
@@ -202,16 +204,42 @@ export function createWorkspaceEditDraft(
   }
 }
 
-export function computeEditDiff(draft: WorkspaceEditDraft): WorkspaceEditDiff {
+export function computeEditDiff(
+  draft: WorkspaceEditDraft,
+  options?: {
+    readonly foldersCheckPending?: boolean | undefined
+    readonly pendingCheckPaths?: readonly string[] | undefined
+    readonly initialCheckPending?: boolean | undefined
+  },
+): WorkspaceEditDiff {
   const trimmedTitle = draft.title.trim()
   const titleChanged = trimmedTitle !== draft.baselineTitle.trim()
   const foldersChanged = draft.folders.length !== draft.baselineFolders.length
     || draft.folders.some((folder, idx) => folder.path !== draft.baselineFolders[idx]?.path)
+  const primaryPath = draft.folders[0]?.path
+  const primaryChanged = primaryPath !== draft.baselineFolders[0]?.path
+  const unavailableSet = new Set(draft.unavailablePaths)
+  const primaryUnavailable = primaryPath !== undefined && unavailableSet.has(primaryPath)
+  const hasSecondaryUnavailable = draft.folders.slice(1).some((folder) => unavailableSet.has(folder.path))
+  const isPureSecondaryAddition = draft.folders.length > draft.baselineFolders.length
+    && draft.baselineFolders.every((base, idx) => draft.folders[idx]?.path === base.path)
+  const primaryCheckPending = options?.foldersCheckPending === true
+    || (options?.initialCheckPending === true && !isPureSecondaryAddition)
+    || (
+      primaryChanged
+      && primaryPath !== undefined
+      && options?.pendingCheckPaths?.includes(primaryPath) === true
+    )
   return {
     titleChanged,
     foldersChanged,
     trimmedTitle,
-    canSubmit: trimmedTitle !== '' && draft.folders.length > 0 && (titleChanged || foldersChanged),
+    primaryUnavailable,
+    hasSecondaryUnavailable,
+    canSubmit: trimmedTitle !== ''
+      && draft.folders.length > 0
+      && (titleChanged || foldersChanged)
+      && !(foldersChanged && (primaryUnavailable || primaryCheckPending)),
   }
 }
 
@@ -258,6 +286,7 @@ export function removeFolderFromDraft(draft: WorkspaceEditDraft, path: string): 
 }
 
 export function makePrimaryFolderInDraft(draft: WorkspaceEditDraft, path: string): WorkspaceEditDraft {
+  if (draft.unavailablePaths.includes(path)) return draft
   const idx = draft.folders.findIndex((folder) => folder.path === path)
   if (idx <= 0) return draft
   const selected = draft.folders[idx]

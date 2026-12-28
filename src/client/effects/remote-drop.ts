@@ -3,6 +3,7 @@ import { decideRemoteDrop, decideRemoteIntake, isRemoteSessionId, rewrapFiles } 
 import type { RemoteDropItemDescriptor, RemoteIntakeDescriptor } from '../../client-data/remote-drop.ts'
 import { CURRENT_SESSION_STORAGE_KEY, parseCurrentSessionStorage } from '../../client-data/current-session.ts'
 import { en, zh } from '../locales.ts'
+import { clearZenToast, showZenToast } from '../notifications/toast-bus.ts'
 
 interface StorageLike {
   getItem(key: string): string | null
@@ -167,31 +168,17 @@ export function mountRemoteDropGuard(ctx: ClientContext): void {
     }
     diagnostics.installed = true
 
-    let toast: HTMLDivElement | undefined
-    let toastTimer: ReturnType<typeof setTimeout> | undefined
     const removeToast = (): void => {
-      if (toastTimer !== undefined) clearTimeout(toastTimer)
-      toastTimer = undefined
-      toast?.remove()
-      toast = undefined
+      clearZenToast('remote-drop-toast', document)
     }
     const showToast = (): void => {
-      removeToast()
-      const el = document.createElement('div')
-      el.dataset.zenRemote = 'remote-drop-toast'
-      el.textContent = toastText(navigator.language)
-      el.style.cssText = [
-        'position:fixed', 'left:50%', 'transform:translateX(-50%)',
-        'bottom:calc(env(safe-area-inset-bottom, 0px) + 32px)',
-        'z-index:2147483000',
-        'background:rgba(0,0,0,.82)', 'color:#fff',
-        'font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
-        'padding:10px 16px', 'border-radius:10px', 'max-width:90vw', 'text-align:center',
-        'pointer-events:none',
-      ].join(';')
-      document.body.appendChild(el)
-      toast = el
-      toastTimer = setTimeout(removeToast, 3000)
+      showZenToast({
+        message: toastText(navigator.language),
+        tone: 'caution',
+        source: 'remote-drop-toast',
+        durationMs: 3000,
+        doc: document,
+      })
     }
 
     const onDrop = (event: DragEvent): void => {

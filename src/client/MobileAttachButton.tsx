@@ -4,6 +4,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId } from './compat/types.ts'
 import { NS } from './locales.ts'
+import { NoticeIcon } from './notifications/NoticeIcon.tsx'
 import {
   appendDraftOf,
   parseUploadResponse,
@@ -204,7 +205,8 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
           <IconPaperclipOutlineRegular size={16} />
         </button>
         {error === null ? null : (
-          <div data-mobile-nav="attach-error" role="status">
+          <div data-mobile-nav="attach-error" data-tone="danger" role="status">
+            <NoticeIcon kind="danger" />
             <span data-mobile-nav="attach-error-text">{error.label}</span>
             <button
               type="button"

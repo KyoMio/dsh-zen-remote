@@ -76,6 +76,8 @@ const SEAM_IDS = [
   'HOME-ZINDEX',
   'CMP-INPUT',
   'CORE-SLOTS',
+  'REMOTE-WS-MEDIATION',
+  'REMOTE-CHECK-RESOURCES',
 ];
 
 const LOCAL_ASAR = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar';
@@ -482,6 +484,8 @@ function buildSignals(scanned) {
   const modelPkg = scanned.get('dsh-client-ui-model-selection');
   const permissionPkg = scanned.get('dsh-client-ui-permission-presets');
   const contextPkg = scanned.get('dsh-client-ui-context-menu');
+  const openInAppPkg = scanned.get('dsh-client-ui-open-in-app');
+  const workspacePkg = scanned.get('dsh-client-ui-workspace');
   const rendererPkg = scanned.get('dsh-client-ui-renderer');
   const settingsModelsPkg = scanned.get('dsh-client-ui-settings-models');
   const chatPkg = scanned.get('dsh-client-ui-chat');
@@ -654,6 +658,74 @@ function buildSignals(scanned) {
     : pluginDataAttrs.includes('data-plugin-item-detail') ? 'data-plugin-item-detail' : null;
   const configAttr = pluginDataAttrs.includes('data-plugin-config') ? 'data-plugin-config' : null;
 
+  const sessionPanelIndexText = sessionPanelPkg === undefined
+    ? ''
+    : (findSourceFile(sessionPanelPkg, (rel) => rel.endsWith('/client/index.ts'))?.text ?? sessionPanelPkg.combinedText ?? '');
+  const sessionPanelCallsCheckResources = /\bcheckResources\s*\(/.test(sessionPanelIndexText);
+  const sessionPanelCallsUiWorkspaceEditProject = /\buiWorkspace\.editProject\s*\(/.test(sessionPanelIndexText);
+
+  const contextIndexText = contextPkg === undefined
+    ? ''
+    : (findSourceFile(contextPkg, (rel) => rel.endsWith('/client/index.ts'))?.text ?? contextPkg.combinedText ?? '');
+  const contextHasActiveTargetStore = extractContextMenuActiveTargetStore(contextIndexText);
+  const primitivesCodeFiles = primitivesPkg === undefined
+    ? []
+    : [...primitivesPkg.sourceFiles.entries()].filter(([rel]) => /\.(?:tsx|jsx|ts|js)$/.test(rel));
+  const hasJsxRenderedSubmenuLayoutProp = (text) =>
+    /<[A-Za-z][^<>]*?\sdata-submenu-layout\s*=\s*(?:\{|["'])/.test(text);
+  const hasCompiledSubmenuLayoutProp = (text) =>
+    /[{,]\s*['"]data-submenu-layout['"]\s*:/.test(text);
+  const primitivesHasSubmenuLayoutAttr = primitivesPkg !== undefined && (
+    primitivesCodeFiles.length > 0
+      ? primitivesCodeFiles.some(([, text]) => {
+        const clean = stripComments(text);
+        return hasJsxRenderedSubmenuLayoutProp(clean) || hasCompiledSubmenuLayoutProp(clean);
+      })
+      : hasCompiledSubmenuLayoutProp(stripComments(primitivesPkg.combinedText))
+  );
+
+  const openInAppIndexText = openInAppPkg === undefined
+    ? ''
+    : (findSourceFile(openInAppPkg, (rel) => rel.endsWith('/client/index.ts'))?.text ?? openInAppPkg.combinedText ?? '');
+  const openInAppMenuText = openInAppPkg === undefined
+    ? ''
+    : (findSourceFile(openInAppPkg, (rel) => rel.endsWith('/client/context-menus.tsx'))?.text ?? openInAppPkg.combinedText ?? '');
+  const openInAppHasFloatIcon = /['"]open-in-app\.float['"]\s*:\s*IconRightUpOutlineRegular\b/.test(openInAppIndexText)
+    || /key\s*:\s*['"]open-in-app\.float['"][\s\S]{0,80}?IconRightUpOutlineRegular\b/.test(openInAppIndexText);
+  const openInAppHasRevealIcon = /['"]open-in-app\.reveal['"]\s*:\s*IconFolderOpenOutlineRegular\b/.test(openInAppIndexText)
+    || /key\s*:\s*['"]open-in-app\.reveal['"][\s\S]{0,80}?IconFolderOpenOutlineRegular\b/.test(openInAppIndexText);
+  const openInAppHasCopyIcon = /['"]open-in-app\.copy['"]\s*:\s*IconCopyOutlineRegular\b/.test(openInAppIndexText)
+    || /key\s*:\s*['"]open-in-app\.copy['"][\s\S]{0,80}?IconCopyOutlineRegular\b/.test(openInAppIndexText);
+  const openInAppHasApplicationIcon = /key\s*:\s*['"]open-in-app\.application['"]/.test(openInAppIndexText)
+    && /<img\b/.test(openInAppMenuText)
+    && /\bIconRightUpOutlineRegular\b/.test(openInAppMenuText);
+  const fileMenuStart = openInAppMenuText.search(/\bconst\s+fileMenu\s*=/);
+  const fileMenuSlice = fileMenuStart >= 0 ? openInAppMenuText.slice(fileMenuStart, fileMenuStart + 2600) : '';
+  const findQuotedToken = (text, token) => {
+    const single = text.indexOf(`'${token}'`);
+    if (single >= 0) return single;
+    return text.indexOf(`"${token}"`);
+  };
+  const floatIdx = findQuotedToken(fileMenuSlice, 'open-in-app.float');
+  const revealIdx = findQuotedToken(fileMenuSlice, 'open-in-app.reveal');
+  const appIdx = findQuotedToken(fileMenuSlice, 'open-in-app.application');
+  const fileFloatBeforeReveal = floatIdx >= 0 && revealIdx > floatIdx && appIdx > revealIdx;
+
+  const workspaceIndexText = workspacePkg === undefined
+    ? ''
+    : (findSourceFile(workspacePkg, (rel) => rel.endsWith('/client/index.ts'))?.text ?? workspacePkg.combinedText ?? '');
+  const workspaceNavText = workspacePkg === undefined
+    ? ''
+    : (findSourceFile(workspacePkg, (rel) => rel.endsWith('/client/navigation.ts'))?.text ?? '');
+  const hasUiWorkspaceEditProject = workspaceNavText !== ''
+    ? /\bclass\s+UiWorkspaceService\b[\s\S]*?\beditProject\s*\(/.test(workspaceNavText)
+    : /\beditProject\s*\(/.test(workspacePkg?.combinedText ?? '');
+  const hasWorkspaceMenuIcons = /['"]workspace\.rename['"]\s*:\s*IconEditOutlineRegular\b/.test(workspaceIndexText)
+    && /['"]workspace\.delete['"]\s*:\s*IconTrashOutlineRegular\b/.test(workspaceIndexText)
+    && /['"]workspace\.archive['"]\s*:\s*IconArchiveOutlineRegular\b/.test(workspaceIndexText);
+  const workspaceHasProjectFolderAttr = workspacePkg?.dataAttrs.includes('data-project-folder') === true;
+  const workspaceCallsCheckResources = /\bworkspaces\.checkResources\s*\(/.test(workspaceIndexText);
+
   return {
     sessionPanel: {
       hasToggleAttr: sessionPanelHasToggle,
@@ -661,6 +733,8 @@ function buildSignals(scanned) {
       hasAsideAttr,
       sections: extractSections(scanned),
       activityAttrs,
+      callsCheckResources: sessionPanelCallsCheckResources,
+      callsUiWorkspaceEditProject: sessionPanelCallsUiWorkspaceEditProject,
     },
     subagentHeader: {
       slotsRegistered: subagentSlots,
@@ -689,6 +763,21 @@ function buildSignals(scanned) {
       usesPortal: contextUsesPortal,
       rendersDataContextMenu,
       rendersRoleSeparator,
+      hasActiveTargetStore: contextHasActiveTargetStore,
+      hasSubmenuLayoutAttr: primitivesHasSubmenuLayoutAttr,
+    },
+    openInApp: {
+      hasFloatIcon: openInAppHasFloatIcon,
+      hasRevealIcon: openInAppHasRevealIcon,
+      hasCopyIcon: openInAppHasCopyIcon,
+      hasApplicationIcon: openInAppHasApplicationIcon,
+      fileFloatBeforeReveal,
+    },
+    workspace: {
+      hasUiWorkspaceEditProject,
+      hasWorkspaceMenuIcons,
+      hasProjectFolderAttr: workspaceHasProjectFolderAttr,
+      callsCheckResources: workspaceCallsCheckResources,
     },
     sessionLogExport: {
       hasCopyAction,
@@ -735,7 +824,7 @@ function serializePackage(pkg) {
   };
 }
 
-function scanSurfaceFromRoot(rootDir, packageNames, source, dshVersion) {
+export function scanSurfaceFromRoot(rootDir, packageNames, source, dshVersion) {
   const scanned = new Map();
   for (const name of packageNames) {
     const pkgDir = join(rootDir, name);
@@ -1516,6 +1605,41 @@ function hasAutoResumePluginCoverage(css) {
   return false;
 }
 
+function extractContextMenuActiveTargetStore(text) {
+  if (typeof text !== 'string' || text === '') return false;
+  const stores = new Map();
+  for (const match of text.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*createSnapshotStore(?:<([^>]*)>)?\s*\(/g)) {
+    stores.set(match[1], match[2] ?? null);
+  }
+  if (stores.size === 0) return false;
+  for (const match of text.matchAll(/\bconst\s+contextMenus\b[^=]*=\s*\{/g)) {
+    const open = text.indexOf('{', match.index + match[0].length - 1);
+    if (open < 0) continue;
+    const close = findMatchingBrace(text, open);
+    if (close < 0) continue;
+    const block = text.slice(open + 1, close);
+    const activeBinding = /\bactive\s*:\s*([A-Za-z_$][\w$]*)\b/.exec(block);
+    if (activeBinding === null) continue;
+    const activeVar = activeBinding[1];
+    if (!stores.has(activeVar)) continue;
+    const typeArg = stores.get(activeVar);
+    if (typeArg !== null && !/\bContextMenuTarget\b/.test(typeArg)) continue;
+    const escapedVar = escapeRegExp(activeVar);
+    const setsTarget = new RegExp(`\\b${escapedVar}\\.set\\(\\s*target\\s*\\)`).test(text);
+    const setsNull = new RegExp(`\\b${escapedVar}\\.set\\(\\s*null\\s*\\)`).test(text);
+    if (setsTarget && setsNull) return true;
+  }
+  return false;
+}
+
+function isModernDsh04Plus(version) {
+  const match = /^(\d+)\.(\d+)/.exec(typeof version === 'string' ? version : '');
+  if (match === null) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 0 || minor >= 4;
+}
+
 export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROOT) {
   const failures = [];
   const fail = (seamId, hostPackage, message) => {
@@ -1530,6 +1654,8 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
   const subagentPopover = signals.subagentPopover ?? {};
   const permissionMenu = signals.permissionMenu ?? {};
   const contextMenu = signals.contextMenu ?? {};
+  const openInApp = signals.openInApp ?? {};
+  const workspace = signals.workspace ?? {};
   const renderer = signals.renderer ?? {};
   const welcomeNotice = signals.welcomeNotice ?? {};
   const runningStatus = signals.runningStatus ?? {};
@@ -1849,6 +1975,192 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
         `core slot "${slot}" is absent from every host package's slotsRendered`,
       );
     }
+  }
+
+  const expectModernWsMediation = isModernDsh04Plus(surface?.dshVersion)
+    || contextMenu.hasActiveTargetStore === true
+    || openInApp.hasFloatIcon === true
+    || openInApp.hasRevealIcon === true
+    || openInApp.hasCopyIcon === true
+    || openInApp.hasApplicationIcon === true
+    || openInApp.fileFloatBeforeReveal === true
+    || workspace.hasUiWorkspaceEditProject === true
+    || workspace.hasWorkspaceMenuIcons === true;
+  const clientEntrySource = source('index.tsx');
+  if (expectModernWsMediation) {
+    if (contextMenu.hasActiveTargetStore !== true) {
+      fail(
+        'REMOTE-WS-MEDIATION',
+        '@deepseek-ai/dsh-client-ui-context-menu',
+        'host context menu service no longer exposes the active target snapshot store',
+      );
+    }
+    const missingOpenInAppSignals = [
+      ['hasFloatIcon', openInApp.hasFloatIcon],
+      ['hasRevealIcon', openInApp.hasRevealIcon],
+      ['hasCopyIcon', openInApp.hasCopyIcon],
+      ['hasApplicationIcon', openInApp.hasApplicationIcon],
+      ['fileFloatBeforeReveal', openInApp.fileFloatBeforeReveal],
+    ].filter(([, value]) => value !== true).map(([key, value]) => `${key}=${String(value)}`);
+    if (missingOpenInAppSignals.length > 0) {
+      fail(
+        'REMOTE-WS-MEDIATION',
+        '@deepseek-ai/dsh-client-ui-open-in-app',
+        `host open-in-app context menu contract drifted: ${missingOpenInAppSignals.join(', ')}`,
+      );
+    }
+    const missingWorkspaceSignals = [
+      ['hasUiWorkspaceEditProject', workspace.hasUiWorkspaceEditProject],
+      ['hasWorkspaceMenuIcons', workspace.hasWorkspaceMenuIcons],
+    ].filter(([, value]) => value !== true).map(([key, value]) => `${key}=${String(value)}`);
+    if (missingWorkspaceSignals.length > 0) {
+      fail(
+        'REMOTE-WS-MEDIATION',
+        '@deepseek-ai/dsh-client-ui-workspace',
+        `host workspace mediation contract drifted: ${missingWorkspaceSignals.join(', ')}`,
+      );
+    }
+  }
+  if ((isModernDsh04Plus(surface?.dshVersion) || contextMenu.hasSubmenuLayoutAttr === true)
+    && contextMenu.hasSubmenuLayoutAttr !== true) {
+    fail(
+      'REMOTE-WS-MEDIATION',
+      '@deepseek-ai/dsh-client-ui-primitives',
+      'host primitives submenu panel no longer exposes [data-submenu-layout]',
+    );
+  }
+  if (!/(?<!\bfunction\s+)(?<![.\w$])installRemoteWorkspaceGuard\s*\(\s*ctx\b/.test(clientEntrySource)) {
+    fail(
+      'REMOTE-WS-MEDIATION',
+      '@deepseek-ai/dsh-client-ui-context-menu',
+      'src/client/index.tsx must mount installRemoteWorkspaceGuard(ctx)',
+    );
+  }
+  const wsGuardEffect = source('effects/remote-workspace-guard.ts');
+  const wsGuardMissingTokens = [
+    'data-zr-remote-hide-item',
+    'data-submenu-layout',
+    'contextMenus',
+    '.active',
+    'uiWorkspace',
+    'editProject',
+    'contextMenu.icon',
+    'data-plugin',
+    'data-icon',
+  ].filter((token) => !wsGuardEffect.includes(token));
+  if (wsGuardMissingTokens.length > 0) {
+    fail(
+      'REMOTE-WS-MEDIATION',
+      '@deepseek-ai/dsh-client-ui-context-menu',
+      `src/client/effects/remote-workspace-guard.ts missing mediation wiring: ${wsGuardMissingTokens.join(', ')}`,
+    );
+  }
+  const wsGuardData = source('../client-data/remote-workspace-guard.ts');
+  const wsGuardDataMissingTokens = [
+    '@deepseek-ai/dsh-client-ui-open-in-app',
+    '@deepseek-ai/dsh-client-ui-workspace',
+    'dsw-icon-folder-open-outline',
+    'dsw-icon-copy-outline',
+    'dsw-icon-right-up-outline',
+    'dsw-icon-edit-outline',
+    'dsw-icon-trash-outline',
+    'dsw-icon-archive-outline',
+    'hasImageIcon',
+    'seenRevealBefore',
+    "'workspace'",
+    "'directory'",
+    "'file'",
+    "'image'",
+    "'session'",
+    "'sessionHeader'",
+    "'url'",
+  ].filter((token) => !wsGuardData.includes(token));
+  if (wsGuardDataMissingTokens.length > 0) {
+    fail(
+      'REMOTE-WS-MEDIATION',
+      '@deepseek-ai/dsh-client-ui-open-in-app',
+      `src/client-data/remote-workspace-guard.ts missing structured classifier tokens: ${wsGuardDataMissingTokens.join(', ')}`,
+    );
+  }
+  const remoteCssNoComments = remoteCss.replace(/\/\*[\s\S]*?\*\//g, '');
+  const hidesRemoteMenuItem = /\[data-context-menu\][\s\S]{0,120}?button\[role\s*=\s*["']menuitem["']\]\[data-zr-remote-hide-item\s*=\s*["']1["']\][\s\S]{0,80}?display\s*:\s*none/.test(remoteCssNoComments);
+  const hidesRemoteSubmenuItem = /\[data-submenu-layout\][\s\S]{0,120}?button\[role\s*=\s*["']menuitem["']\]\[data-zr-remote-hide-item\s*=\s*["']1["']\][\s\S]{0,80}?display\s*:\s*none/.test(remoteCssNoComments);
+  if (!hidesRemoteMenuItem || !hidesRemoteSubmenuItem) {
+    fail(
+      'REMOTE-WS-MEDIATION',
+      '@deepseek-ai/dsh-client-ui-context-menu',
+      'src/client/styles/remote-session.css.ts must hide button[role="menuitem"][data-zr-remote-hide-item="1"] under both [data-context-menu] and [data-submenu-layout]',
+    );
+  }
+
+  const expectModernCheckResources = isModernDsh04Plus(surface?.dshVersion)
+    || workspace.hasProjectFolderAttr === true
+    || workspace.callsCheckResources === true
+    || sessionPanel.callsCheckResources === true
+    || sessionPanel.callsUiWorkspaceEditProject === true;
+  if (expectModernCheckResources) {
+    const missingWsCheckSignals = [
+      ['hasProjectFolderAttr', workspace.hasProjectFolderAttr],
+      ['callsCheckResources', workspace.callsCheckResources],
+    ].filter(([, value]) => value !== true).map(([key, value]) => `${key}=${String(value)}`);
+    if (missingWsCheckSignals.length > 0) {
+      fail(
+        'REMOTE-CHECK-RESOURCES',
+        '@deepseek-ai/dsh-client-ui-workspace',
+        `host workspace checkResources contract drifted: ${missingWsCheckSignals.join(', ')}`,
+      );
+    }
+    const missingPanelCheckSignals = [
+      ['callsCheckResources', sessionPanel.callsCheckResources],
+      ['callsUiWorkspaceEditProject', sessionPanel.callsUiWorkspaceEditProject],
+    ].filter(([, value]) => value !== true).map(([key, value]) => `${key}=${String(value)}`);
+    if (missingPanelCheckSignals.length > 0) {
+      fail(
+        'REMOTE-CHECK-RESOURCES',
+        '@deepseek-ai/dsh-client-ui-session-panel',
+        `host session panel checkResources/editProject contract drifted: ${missingPanelCheckSignals.join(', ')}`,
+      );
+    }
+  }
+  const remoteCheckSource = source('effects/remote-check-resources.ts');
+  const remoteCheckMissingTokens = [
+    '[data-project-folder]',
+    'ws.model.remote',
+    'ws.checkResources',
+  ].filter((token) => !remoteCheckSource.includes(token));
+  const proxyDecl = /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Proxy\s*\(/.exec(remoteCheckSource);
+  const assignsProxiedRemote = proxyDecl !== null
+    && new RegExp(`\\.remote\\s*=\\s*(?!=)${escapeRegExp(proxyDecl[1])}\\b`).test(remoteCheckSource);
+  if (!assignsProxiedRemote) {
+    remoteCheckMissingTokens.push('model.remote Proxy assignment');
+  }
+  const modelCheckWrapperDecl = /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?(?:=\s*async\b|[\s\S]{0,200}?\b\1\s*=\s*async\b)/g;
+  const asyncWrapperVars = new Set();
+  for (const match of remoteCheckSource.matchAll(modelCheckWrapperDecl)) {
+    asyncWrapperVars.add(match[1]);
+  }
+  const assignsInlineModelCheck = /\bmodelObj\s*(?:\[\s*['"]checkResources['"]\s*\]|\.checkResources)\s*=\s*async\b/.test(remoteCheckSource);
+  const assignsWrappedModelCheck = [...asyncWrapperVars].some((varName) =>
+    new RegExp(`\\bmodelObj\\s*(?:\\[\\s*['"]checkResources['"]\\s*\\]|\\.checkResources)\\s*=\\s*(?!=)${escapeRegExp(varName)}\\b`).test(remoteCheckSource));
+  if (!assignsInlineModelCheck && !assignsWrappedModelCheck) {
+    remoteCheckMissingTokens.push('model.checkResources wrapper assignment');
+  }
+  if (!/\[\s*['"]checkResources['"]\s*\]\s*=\s*(?!=)|\.checkResources\s*=\s*(?!=)/.test(remoteCheckSource)) {
+    remoteCheckMissingTokens.push('checkResources wrapper assignment');
+  }
+  if (remoteCheckMissingTokens.length > 0) {
+    fail(
+      'REMOTE-CHECK-RESOURCES',
+      '@deepseek-ai/dsh-client-ui-workspace',
+      `src/client/effects/remote-check-resources.ts missing guard/wrapper wiring: ${remoteCheckMissingTokens.join(', ')}`,
+    );
+  }
+  if (!/(?<!\bfunction\s+)(?<![.\w$])installRemoteCheckResources\s*\(\s*ctx\b/.test(clientEntrySource)) {
+    fail(
+      'REMOTE-CHECK-RESOURCES',
+      '@deepseek-ai/dsh-client-ui-workspace',
+      'src/client/index.tsx must mount installRemoteCheckResources(ctx)',
+    );
   }
 
   return { ok: failures.length === 0, failures };

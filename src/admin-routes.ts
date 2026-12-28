@@ -181,6 +181,8 @@ export interface AdminHandlerOptions {
     registry: BridgeRegistry
     getConsent: () => Record<string, boolean>
     adaptedPlugins?: () => ReadonlySet<string>
+    reconcile?: () => void
+    getStagedVersion?: (plugin: string) => string | undefined
   }
 }
 
@@ -355,12 +357,17 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
   const dshVersion = options.getDshVersion?.()
   const localPlugins = options.pluginBridge !== undefined
     ? (() => {
+        options.pluginBridge.reconcile?.()
         const adapted = options.pluginBridge.adaptedPlugins?.() ?? new Set<string>()
-        return options.pluginBridge.registry.list().map((declaration) => ({
-          plugin: declaration.plugin,
-          version: declaration.version,
-          adapted: adapted.has(declaration.plugin),
-        }))
+        return options.pluginBridge.registry.list().map((declaration) => {
+          const stagedVersion = options.pluginBridge?.getStagedVersion?.(declaration.plugin)
+          return {
+            plugin: declaration.plugin,
+            version: declaration.version,
+            adapted: adapted.has(declaration.plugin),
+            ...(typeof stagedVersion === 'string' && stagedVersion !== '' ? { stagedVersion } : {}),
+          }
+        })
       })()
     : undefined
   const remoteEnvironmentsSupported = options.getRemoteEnvironmentsSupported?.()
@@ -836,14 +843,19 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
         } catch {
           consent = {}
         }
+        options.pluginBridge.reconcile?.()
         const adapted = options.pluginBridge.adaptedPlugins?.() ?? new Set<string>()
-        const plugins = options.pluginBridge.registry.list().map((declaration) => ({
-          plugin: declaration.plugin,
-          version: declaration.version,
-          hasServerScope: declaration.routes.some((route) => route.scope === 'server'),
-          consent: consent[declaration.plugin] === true,
-          adapted: adapted.has(declaration.plugin),
-        }))
+        const plugins = options.pluginBridge.registry.list().map((declaration) => {
+          const stagedVersion = options.pluginBridge?.getStagedVersion?.(declaration.plugin)
+          return {
+            plugin: declaration.plugin,
+            version: declaration.version,
+            hasServerScope: declaration.routes.some((route) => route.scope === 'server'),
+            consent: consent[declaration.plugin] === true,
+            adapted: adapted.has(declaration.plugin),
+            ...(typeof stagedVersion === 'string' && stagedVersion !== '' ? { stagedVersion } : {}),
+          }
+        })
         responseJson(res, 200, { ok: true, value: { plugins } })
         return
       }

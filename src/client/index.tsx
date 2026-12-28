@@ -58,6 +58,7 @@ import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
 import { installRemoteWorkspaceSidebar } from './effects/remote-workspace-sidebar.ts'
 import { installRemoteWorkspaceGuard } from './effects/remote-workspace-guard.ts'
+import { installRemoteCheckResources } from './effects/remote-check-resources.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import { createLocalWorkspaceApi, type LocalWorkspacesServiceLike } from '../client-data/workspace-manage.ts'
 import { WORKSPACE_MANAGE_CSS } from './styles/workspace-manage.css.ts'
@@ -76,6 +77,7 @@ import {
 import { createRemoteFileActions } from './remote-file-save.ts'
 import { DESKTOP_ONBOARDING_CSS, DesktopOnboardingPill } from './DesktopOnboardingPill.tsx'
 import { A11Y_TOKENS_CSS } from './styles/a11y-tokens.css.ts'
+import { NOTIFICATION_CSS } from './notifications/notification-css.ts'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -401,6 +403,16 @@ export function apply(ctx: ClientContext): void {
     }
   }, 'dsh-zen-remote: a11y tokens')
 
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = 'dsh-zen-remote-notifications'
+    tag.textContent = NOTIFICATION_CSS
+    document.head.appendChild(tag)
+    return () => {
+      tag.remove()
+    }
+  }, 'dsh-zen-remote: notification tokens and primitives')
+
   // 2.0.0 设置页：必须在桌面门之前注册——桌面端 App 里手机外壳整体不生效，
   // 但设置页必须生效（主服务端就是桌面端）。字典、设置页样式与设置表单服务
   // 的按需注入都在 registerSettingsPage 里（那个服务名绝不进顶层的 inject
@@ -500,6 +512,7 @@ export function apply(ctx: ClientContext): void {
   // / 节点端同样生效。
   installRemoteWorkspaceSidebar(ctx)
   installRemoteWorkspaceGuard(ctx)
+  installRemoteCheckResources(ctx)
   ctx.effect(() => {
     const tag = document.createElement('style')
     tag.dataset.plugin = 'dsh-zen-remote-workspace-manage'

@@ -10,6 +10,7 @@ import {
   evaluateClientHostContracts,
   extractDshHostSurface,
   resolveLocalDshAppAsar,
+  scanSurfaceFromRoot,
 } from '../scripts/extract-dsh-host-surface.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -266,6 +267,7 @@ function makeCleanSurface() {
   });
   Object.assign(packages['dsh-client-ui-workspace'], {
     slotsRendered: ['sidebar.workspaces.session.menu.item'],
+    dataAttrs: ['data-project-folder'],
   });
   Object.assign(packages['dsh-client-ui-plugin-manager'], {
     slotsRendered: ['plugins.row.config', 'plugins.bundle.config'],
@@ -285,6 +287,9 @@ function makeCleanSurface() {
     classSuffixes: ['_row', '_toolbar'],
     usesDirectBodyPortal: true,
   });
+  Object.assign(packages['dsh-client-ui-primitives'], {
+    dataAttrs: ['data-submenu-layout'],
+  });
   Object.assign(packages['dsh-client-ui-settings-general'], {
     dataAttrs: ['data-shortcut-modal'],
     dataAttrValues: { 'data-shortcut-modal': ['settings'] },
@@ -303,6 +308,8 @@ function makeCleanSurface() {
         hasAsideAttr: true,
         sections: ['background-jobs', 'environment', 'subagents'],
         activityAttrs: ['data-activity-row'],
+        callsCheckResources: true,
+        callsUiWorkspaceEditProject: true,
       },
       subagentHeader: {
         slotsRegistered: ['conversation.session.header.lineage'],
@@ -322,6 +329,21 @@ function makeCleanSurface() {
         usesPortal: true,
         rendersDataContextMenu: true,
         rendersRoleSeparator: true,
+        hasActiveTargetStore: true,
+        hasSubmenuLayoutAttr: true,
+      },
+      openInApp: {
+        hasFloatIcon: true,
+        hasRevealIcon: true,
+        hasCopyIcon: true,
+        hasApplicationIcon: true,
+        fileFloatBeforeReveal: true,
+      },
+      workspace: {
+        hasUiWorkspaceEditProject: true,
+        hasWorkspaceMenuIcons: true,
+        hasProjectFolderAttr: true,
+        callsCheckResources: true,
       },
       sessionLogExport: {
         hasCopyAction: true,
@@ -397,10 +419,48 @@ function writeCleanSourceFixture(root) {
     [
       'export const REMOTE_CSS = `',
       '[data-zr-remote-session="1"] [data-context-menu] button[role="menuitem"][data-zen-remote-export-item] { display: none !important; }',
+      '[data-context-menu] button[role="menuitem"][data-zr-remote-hide-item="1"] { display: none !important; }',
+      '[data-submenu-layout] button[role="menuitem"][data-zr-remote-hide-item="1"] { display: none !important; }',
       '`;',
       '',
     ].join('\n'),
   );
+  write(
+    'effects/remote-workspace-guard.ts',
+    [
+      "const REMOTE_WS_HIDDEN_ITEM_ATTR = 'data-zr-remote-hide-item';",
+      "const SUBMENU_PANEL_SELECTOR = '[data-submenu-layout]';",
+      "const ICON_SLOT = '[data-slot=\"contextMenu.icon\"][data-plugin]';",
+      "export function installRemoteWorkspaceGuard(ctx) { const active = ctx.get('contextMenus').active; const ws = ctx.get('uiWorkspace'); ws.editProject('w'); return [REMOTE_WS_HIDDEN_ITEM_ATTR, SUBMENU_PANEL_SELECTOR, ICON_SLOT, 'data-icon', active]; }",
+      '',
+    ].join('\n'),
+  );
+  write(
+    '../client-data/remote-workspace-guard.ts',
+    [
+      "const OPEN_IN_APP = '@deepseek-ai/dsh-client-ui-open-in-app';",
+      "const WORKSPACE = '@deepseek-ai/dsh-client-ui-workspace';",
+      "const TARGETS = ['workspace', 'directory', 'file', 'image', 'session', 'sessionHeader', 'url'];",
+      "const ICONS = ['dsw-icon-folder-open-outline', 'dsw-icon-copy-outline', 'dsw-icon-right-up-outline', 'dsw-icon-edit-outline', 'dsw-icon-trash-outline', 'dsw-icon-archive-outline'];",
+      'export function classify(meta) { return [OPEN_IN_APP, WORKSPACE, TARGETS, ICONS, meta.hasImageIcon, meta.seenRevealBefore]; }',
+      '',
+    ].join('\n'),
+  );
+  write(
+    'effects/remote-check-resources.ts',
+    [
+      'export function installRemoteCheckResources(ws) {',
+      "  if (document.querySelector('[data-project-folder]') !== null) return;",
+      '  const modelObj = ws.model;',
+      '  const proxiedRemote = new Proxy(ws.model.remote, {});',
+      '  modelObj.remote = proxiedRemote;',
+      "  modelObj['checkResources'] = async () => ({});",
+      "  if (typeof ws.checkResources === 'function') ws.checkResources = async () => undefined;",
+      '}',
+      '',
+    ].join('\n'),
+  );
+  write('index.tsx', 'export function apply(ctx) { installRemoteWorkspaceGuard(ctx); installRemoteCheckResources(ctx); }\n');
   write(
     'effects/remote-session.ts',
     [
@@ -519,10 +579,67 @@ test('L1: five upstream-breakage mutations are each caught on their exact seamId
   });
 });
 
+test('L1: 0.3.0-rc.5 snapshot passes with 0.4.0-only signals false and 0.4.0 upstream drift is caught', async (t) => {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-kmn71-'));
+  t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+  writeCleanSourceFixture(fixtureRoot);
+  const clean = makeCleanSurface();
+
+  const snapshotFallback = extractDshHostSurface({ appAsarPath: null, repoRoot });
+  const snapshotResult = evaluateClientHostContracts(snapshotFallback, repoRoot);
+  assert.equal(
+    snapshotResult.failures.length,
+    0,
+    `0.3.0-rc.5 snapshot must pass:\n${snapshotResult.failures.map((failure) => `${failure.seamId}: ${failure.message}`).join('\n')}`,
+  );
+
+  await t.test('open-in-app losing fileFloatBeforeReveal hits REMOTE-WS-MEDIATION', () => {
+    const surface = structuredClone(clean);
+    surface.signals.openInApp.fileFloatBeforeReveal = false;
+    const result = evaluateClientHostContracts(surface, fixtureRoot);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-open-in-app');
+  });
+
+  await t.test('open-in-app losing hasRevealIcon hits REMOTE-WS-MEDIATION', () => {
+    const surface = structuredClone(clean);
+    surface.signals.openInApp.hasRevealIcon = false;
+    const result = evaluateClientHostContracts(surface, fixtureRoot);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-open-in-app');
+  });
+
+  await t.test('EditProjectDialog dropping data-project-folder hits REMOTE-CHECK-RESOURCES', () => {
+    const surface = structuredClone(clean);
+    surface.signals.workspace.hasProjectFolderAttr = false;
+    const result = evaluateClientHostContracts(surface, fixtureRoot);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-CHECK-RESOURCES']);
+    assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-workspace');
+  });
+
+  await t.test('0.4.0-rc.1 contextMenu losing hasActiveTargetStore hits REMOTE-WS-MEDIATION', () => {
+    const surface = structuredClone(clean);
+    surface.dshVersion = '0.4.0-rc.1';
+    surface.signals.contextMenu.hasActiveTargetStore = false;
+    const result = evaluateClientHostContracts(surface, fixtureRoot);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-context-menu');
+  });
+});
+
 function copyRealClientSource(t) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-host-surface-real-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   cpSync(join(repoRoot, 'src', 'client'), join(root, 'src', 'client'), { recursive: true });
+  mkdirSync(join(root, 'src', 'client-data'), { recursive: true });
+  cpSync(
+    join(repoRoot, 'src', 'client-data', 'remote-workspace-guard.ts'),
+    join(root, 'src', 'client-data', 'remote-workspace-guard.ts'),
+  );
   return root;
 }
 
@@ -611,5 +728,269 @@ test('L1: real client source mutations each fail on their exact seamId', async (
     const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
     assert.equal(result.ok, false);
     assert.deepEqual(seamIds(result), ['REMOTE-EXPORT']);
+  });
+
+  await t.test('removing data-zr-remote-hide-item CSS rule hits REMOTE-WS-MEDIATION', (st) => {
+    const root = copyRealClientSource(st);
+    mutateRealClientFile(root, 'styles/remote-session.css.ts', (source) =>
+      source.replace(
+        /\[data-context-menu\] button\[role="menuitem"\]\[data-zr-remote-hide-item="1"\]\s*\{[^}]*\}/,
+        '',
+      ));
+    const result = evaluateClientHostContracts(surface, root);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+  });
+
+  await t.test('removing data-project-folder guard hits REMOTE-CHECK-RESOURCES', (st) => {
+    const root = copyRealClientSource(st);
+    mutateRealClientFile(root, 'effects/remote-check-resources.ts', (source) =>
+      source.replace(/\[data-project-folder\]/g, '[data-unrelated-folder]'));
+    const result = evaluateClientHostContracts(surface, root);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-CHECK-RESOURCES']);
+  });
+
+  await t.test('MF-14: deleting installRemoteWorkspaceGuard(ctx) from index.tsx hits REMOTE-WS-MEDIATION', (st) => {
+    const root = copyRealClientSource(st);
+    mutateRealClientFile(root, 'index.tsx', (source) =>
+      source.replace(/\n\s*installRemoteWorkspaceGuard\(ctx\)\n/, '\n'));
+    const result = evaluateClientHostContracts(surface, root);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+  });
+
+  await t.test('MF-14: deleting installRemoteCheckResources(ctx) from index.tsx hits REMOTE-CHECK-RESOURCES', (st) => {
+    const root = copyRealClientSource(st);
+    mutateRealClientFile(root, 'index.tsx', (source) =>
+      source.replace(/\n\s*installRemoteCheckResources\(ctx\)\n/, '\n'));
+    const result = evaluateClientHostContracts(surface, root);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-CHECK-RESOURCES']);
+  });
+
+  await t.test('MF-14: deleting remote = proxiedRemote assignment hits REMOTE-CHECK-RESOURCES', (st) => {
+    const root = copyRealClientSource(st);
+    mutateRealClientFile(root, 'effects/remote-check-resources.ts', (source) =>
+      source.replace(/\n\s*;\(modelObj as \{ remote: unknown \}\)\.remote = proxiedRemote\n/, '\n'));
+    const result = evaluateClientHostContracts(surface, root);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-CHECK-RESOURCES']);
+  });
+
+  await t.test('MF-14: deleting data-submenu-layout from guard or CSS hits REMOTE-WS-MEDIATION', (st) => {
+    const rootGuard = copyRealClientSource(st);
+    mutateRealClientFile(rootGuard, 'effects/remote-workspace-guard.ts', (source) =>
+      source.replace(/\[data-submenu-layout\]/g, '[data-other-submenu]'));
+    const guardResult = evaluateClientHostContracts(surface, rootGuard);
+    assert.equal(guardResult.ok, false);
+    assert.deepEqual(seamIds(guardResult), ['REMOTE-WS-MEDIATION']);
+
+    const rootCss = copyRealClientSource(st);
+    mutateRealClientFile(rootCss, 'styles/remote-session.css.ts', (source) =>
+      source.replace(
+        /\[data-submenu-layout\] button\[role="menuitem"\]\[data-zr-remote-hide-item="1"\]\s*\{[^}]*\}/,
+        '',
+      ));
+    const cssResult = evaluateClientHostContracts(surface, rootCss);
+    assert.equal(cssResult.ok, false);
+    assert.deepEqual(seamIds(cssResult), ['REMOTE-WS-MEDIATION']);
+  });
+
+  await t.test('MF-14: mutating host active: targetSource to active: opener sets hasActiveTargetStore false and hits REMOTE-WS-MEDIATION', (st) => {
+    const fakeRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-ctxmenu-'));
+    st.after(() => rmSync(fakeRoot, { recursive: true, force: true }));
+    const ctxSrcDir = join(fakeRoot, 'dsh-client-ui-context-menu', 'src', 'client');
+    mkdirSync(ctxSrcDir, { recursive: true });
+    const ctxMenuSource = [
+      'export function apply(ctx) {',
+      '  const targetSource = createSnapshotStore<ContextMenuTarget | null>(null);',
+      '  const opener = createSnapshotStore<string | null>(null);',
+      '  const cancel = () => { targetSource.set(null); opener.set(null); };',
+      '  const contextMenus: ContextMenus = {',
+      '    active: targetSource,',
+      '    opener,',
+      '    close: cancel,',
+      '  };',
+      '  function show(target) { targetSource.set(target); opener.set("btn"); }',
+      '  ctx.provide("contextMenus", contextMenus);',
+      '  return show;',
+      '}',
+      '',
+    ].join('\n');
+
+    writeFileSync(join(ctxSrcDir, 'index.ts'), ctxMenuSource, 'utf8');
+    const cleanScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-context-menu'], 'app.asar', '0.4.0-rc.1');
+    assert.equal(cleanScan.signals.contextMenu.hasActiveTargetStore, true);
+
+    const driftedSource = ctxMenuSource.replace('active: targetSource,', 'active: opener,');
+    assert.notEqual(driftedSource, ctxMenuSource);
+    writeFileSync(join(ctxSrcDir, 'index.ts'), driftedSource, 'utf8');
+    const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-context-menu'], 'app.asar', '0.4.0-rc.1');
+    assert.equal(driftedScan.signals.contextMenu.hasActiveTargetStore, false);
+
+    const surfaceCopy = structuredClone(surface);
+    surfaceCopy.dshVersion = '0.4.0-rc.1';
+    surfaceCopy.signals.contextMenu.hasActiveTargetStore = driftedScan.signals.contextMenu.hasActiveTargetStore;
+    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+  });
+
+  await t.test('R2-08a: deleting modelObj[checkResources] = wrappedModelCheck hits REMOTE-CHECK-RESOURCES', (st) => {
+    const root = copyRealClientSource(st);
+    mutateRealClientFile(root, 'effects/remote-check-resources.ts', (source) =>
+      source.replace(/\n\s*modelObj\['checkResources'\] = wrappedModelCheck\n/, '\n'));
+    const result = evaluateClientHostContracts(surface, root);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-CHECK-RESOURCES']);
+  });
+
+  await t.test('R2-08b: mutating open-in-app.float icon from IconRightUpOutlineRegular hits REMOTE-WS-MEDIATION', (st) => {
+    const fakeRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-openinapp-'));
+    st.after(() => rmSync(fakeRoot, { recursive: true, force: true }));
+    const srcDir = join(fakeRoot, 'dsh-client-ui-open-in-app', 'src', 'client');
+    mkdirSync(srcDir, { recursive: true });
+    const indexSource = [
+      'const icons = {',
+      "  'open-in-app.float': IconRightUpOutlineRegular,",
+      "  'open-in-app.reveal': IconFolderOpenOutlineRegular,",
+      "  'open-in-app.copy': IconCopyOutlineRegular,",
+      '};',
+      "export const app = { key: 'open-in-app.application' };",
+      'export { icons };',
+      '',
+    ].join('\n');
+    const menuSource = [
+      "const fileMenu = ['open-in-app.float', 'open-in-app.reveal', 'open-in-app.application'];",
+      'export const view = () => <><img alt="" /><IconRightUpOutlineRegular />{fileMenu}</>;',
+      '',
+    ].join('\n');
+    writeFileSync(join(srcDir, 'index.ts'), indexSource, 'utf8');
+    writeFileSync(join(srcDir, 'context-menus.tsx'), menuSource, 'utf8');
+
+    const cleanScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-open-in-app'], 'app.asar', '0.4.0-rc.1');
+    assert.equal(cleanScan.signals.openInApp.hasFloatIcon, true);
+
+    const driftedIndex = indexSource.replace(
+      "'open-in-app.float': IconRightUpOutlineRegular,",
+      "'open-in-app.float': IconFolderOpenOutlineRegular,",
+    );
+    assert.notEqual(driftedIndex, indexSource);
+    writeFileSync(join(srcDir, 'index.ts'), driftedIndex, 'utf8');
+    const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-open-in-app'], 'app.asar', '0.4.0-rc.1');
+    assert.equal(driftedScan.signals.openInApp.hasFloatIcon, false);
+
+    const surfaceCopy = structuredClone(surface);
+    surfaceCopy.dshVersion = '0.4.0-rc.1';
+    surfaceCopy.signals.openInApp = driftedScan.signals.openInApp;
+    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+  });
+
+  await t.test('R2-08c: removing rendered data-submenu-layout prop while keeping CSS/querySelector hits REMOTE-WS-MEDIATION', (st) => {
+    const fakeRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-submenu-'));
+    st.after(() => rmSync(fakeRoot, { recursive: true, force: true }));
+    const libDir = join(fakeRoot, 'dsh-client-ui-primitives', 'lib');
+    mkdirSync(libDir, { recursive: true });
+    const compiled = [
+      'const layout = panel.getAttribute("data-submenu-layout");',
+      'panel.removeAttribute("data-submenu-layout");',
+      'if (layout !== null) panel.setAttribute("data-submenu-layout", layout);',
+      'const css = ".submenu[data-submenu-layout=side]{top:0}";',
+      'export function SubmenuPanel(submenu) { return { "data-submenu-layout": submenu.measured ? "side" : undefined, css }; }',
+      '',
+    ].join('\n');
+    writeFileSync(join(libDir, 'client.js'), compiled, 'utf8');
+
+    const cleanScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-primitives'], 'app.asar', '0.4.0-rc.1');
+    assert.equal(cleanScan.signals.contextMenu.hasSubmenuLayoutAttr, true);
+
+    const driftedCompiled = compiled.replace('"data-submenu-layout": submenu.measured ? "side" : undefined, ', '');
+    assert.notEqual(driftedCompiled, compiled);
+    writeFileSync(join(libDir, 'client.js'), driftedCompiled, 'utf8');
+    const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-primitives'], 'app.asar', '0.4.0-rc.1');
+    assert.equal(driftedScan.signals.contextMenu.hasSubmenuLayoutAttr, false);
+
+    const surfaceCopy = structuredClone(surface);
+    surfaceCopy.dshVersion = '0.4.0-rc.1';
+    surfaceCopy.signals.contextMenu.hasSubmenuLayoutAttr = driftedScan.signals.contextMenu.hasSubmenuLayoutAttr;
+    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
+    assert.equal(result.ok, false);
+    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+  });
+
+  await t.test('R3-05: quoted CSS selectors and querySelector calls for data-submenu-layout without rendered prop hit REMOTE-WS-MEDIATION', (st) => {
+    const cases = [
+      {
+        label: 'unquoted CSS selector',
+        body: 'const css = ".submenu[data-submenu-layout=side]{top:0}"; export const view = css;',
+      },
+      {
+        label: 'single-quoted CSS selector',
+        body: 'const css = ".submenu[data-submenu-layout=\'side\']{top:0}"; export const view = css;',
+      },
+      {
+        label: 'double-quoted CSS selector',
+        body: 'const css = `.submenu[data-submenu-layout="side"]{top:0}`; export const view = css;',
+      },
+      {
+        label: 'querySelector calls',
+        body: [
+          'const a = panel.querySelector("[data-submenu-layout=\'side\']");',
+          'const b = panel.querySelector(\'[data-submenu-layout="page"]\');',
+          'export const found = [a, b];',
+        ].join('\n'),
+      },
+    ];
+
+    for (const item of cases) {
+      const fakeRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-r305-'));
+      st.after(() => rmSync(fakeRoot, { recursive: true, force: true }));
+      const libDir = join(fakeRoot, 'dsh-client-ui-primitives', 'lib');
+      mkdirSync(libDir, { recursive: true });
+      writeFileSync(join(libDir, 'client.js'), item.body, 'utf8');
+
+      const scanned = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-primitives'], 'app.asar', '0.4.0-rc.1');
+      assert.equal(
+        scanned.signals.contextMenu.hasSubmenuLayoutAttr,
+        false,
+        `${item.label} in compiled JS must not satisfy hasSubmenuLayoutAttr`,
+      );
+
+      const surfaceCopy = structuredClone(surface);
+      surfaceCopy.dshVersion = '0.4.0-rc.1';
+      surfaceCopy.signals.contextMenu.hasSubmenuLayoutAttr = scanned.signals.contextMenu.hasSubmenuLayoutAttr;
+      const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
+      assert.equal(result.ok, false, `${item.label} must fail contract check`);
+      assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    }
+
+    const fakeTsxRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-r305-tsx-'));
+    st.after(() => rmSync(fakeTsxRoot, { recursive: true, force: true }));
+    const srcDir = join(fakeTsxRoot, 'dsh-client-ui-primitives', 'src');
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(
+      join(srcDir, 'Submenu.tsx'),
+      [
+        'const css = ".submenu[data-submenu-layout=\'side\']{top:0}";',
+        'const el = document.querySelector("[data-submenu-layout=\'side\']");',
+        'const el2 = document.querySelector(\'[data-submenu-layout="page"]\');',
+        'export const Submenu = () => <div className={css}>{el}{el2}</div>;',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const tsxNegative = scanSurfaceFromRoot(fakeTsxRoot, ['dsh-client-ui-primitives'], 'app.asar', '0.4.0-rc.1');
+    assert.equal(tsxNegative.signals.contextMenu.hasSubmenuLayoutAttr, false);
+
+    writeFileSync(
+      join(srcDir, 'Submenu.tsx'),
+      'export const Submenu = ({ layout }: { layout?: string }) => <div data-submenu-layout={layout} />;\n',
+      'utf8',
+    );
+    const tsxPositive = scanSurfaceFromRoot(fakeTsxRoot, ['dsh-client-ui-primitives'], 'app.asar', '0.4.0-rc.1');
+    assert.equal(tsxPositive.signals.contextMenu.hasSubmenuLayoutAttr, true);
   });
 });
