@@ -1415,22 +1415,25 @@ export const HOME_CSS = `/* ---------- compat notices (<= 1023px) ---------- */
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    pointer-events: auto;
+    pointer-events: none;
   }
   [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-soft-wrap"],
   [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-hard-wrap"] {
     align-items: flex-end;
     width: 100%;
     min-height: 0;
+    pointer-events: none;
   }
   [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-pill"] {
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+    pointer-events: auto;
   }
   [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-banner"],
   [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-card"] {
     width: 100%;
     max-height: calc(100vh - 140px);
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+    pointer-events: auto;
   }
   [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-list"] {
     max-height: min(280px, calc(100vh - 220px));
