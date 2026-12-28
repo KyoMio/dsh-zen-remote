@@ -1,6 +1,7 @@
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
@@ -20,17 +21,13 @@ test('compat-policy: policy constants and adapter env key builder match the gene
     nextMinSupported: '0.3.0',
     nextMinTrigger: '0.5.0-rc',
   })
+  const compatManifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'compat-window.json'), 'utf8'))
+  const expectedManifestAdapters = Object.fromEntries(
+    Object.entries(compatManifest.adapters).map(([plugin, entry]) => [plugin, { plugin, ...entry }]),
+  )
   assert.deepEqual(DEFAULT_COMPAT_POLICY, {
     dsh: DSH_COMPAT_POLICY,
-    adapters: {
-      'dsh-better-sidebar': {
-        plugin: 'dsh-better-sidebar',
-        minSupported: '0.25.0',
-        sunsetBefore: '0.34.0',
-        nextMinSupported: '0.34.0',
-        nextMinTrigger: '0.5.0-rc',
-      },
-    },
+    adapters: expectedManifestAdapters,
   })
   assert.deepEqual(getAdapterCompatPolicy(DEFAULT_COMPAT_POLICY, 'dsh-better-sidebar'), {
     plugin: 'dsh-better-sidebar',
@@ -78,23 +75,30 @@ test('compat-policy: resolveCompatPolicy validates canonical and dsh-prefix shor
     ZR_COMPAT_BETTER_SIDEBAR_SUNSET: '0.36.0',
     ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN: '0.36.0',
   })
-  assert.deepEqual(sharedOnly, {
-    dsh: {
-      minSupported: '0.3.0',
-      sunsetBefore: '0.4.0',
-      nextMinSupported: '0.4.0',
-      nextMinTrigger: '0.6.0-rc',
-    },
-    adapters: {
-      'dsh-better-sidebar': {
-        plugin: 'dsh-better-sidebar',
-        minSupported: '0.34.0',
-        sunsetBefore: '0.36.0',
-        nextMinSupported: '0.36.0',
-        nextMinTrigger: '0.6.0-rc',
-      },
-    },
+  assert.deepEqual(sharedOnly.dsh, {
+    minSupported: '0.3.0',
+    sunsetBefore: '0.4.0',
+    nextMinSupported: '0.4.0',
+    nextMinTrigger: '0.6.0-rc',
   })
+  assert.deepEqual(sharedOnly.adapters['dsh-better-sidebar'], {
+    plugin: 'dsh-better-sidebar',
+    minSupported: '0.34.0',
+    sunsetBefore: '0.36.0',
+    nextMinSupported: '0.36.0',
+    nextMinTrigger: '0.6.0-rc',
+  })
+  assert.deepEqual(
+    Object.keys(sharedOnly.adapters).sort(),
+    Object.keys(DEFAULT_COMPAT_POLICY.adapters).sort(),
+  )
+  for (const [plugin, fallbackPolicy] of Object.entries(DEFAULT_COMPAT_POLICY.adapters)) {
+    if (plugin === 'dsh-better-sidebar') continue
+    assert.deepEqual(sharedOnly.adapters[plugin], {
+      ...fallbackPolicy,
+      nextMinTrigger: '0.6.0-rc',
+    })
+  }
 
   const canonicalOverridesLegacy = resolveCompatPolicy({
     ZR_COMPAT_BETTER_SIDEBAR_MIN: '0.30.0',
@@ -183,6 +187,12 @@ test('compat-policy: parseCompatPolicyBundle and compatPolicyEquals tolerate mal
     assert.deepEqual(parseCompatPolicyBundle(garbage), DEFAULT_COMPAT_POLICY)
   }
 
+  const fixedFallback = {
+    dsh: DEFAULT_COMPAT_POLICY.dsh,
+    adapters: {
+      'dsh-better-sidebar': DEFAULT_COMPAT_POLICY.adapters['dsh-better-sidebar'],
+    },
+  }
   const parsed = parseCompatPolicyBundle({
     dsh: {
       minSupported: '0.3.0',
@@ -211,7 +221,7 @@ test('compat-policy: parseCompatPolicyBundle and compatPolicyEquals tolerate mal
         nextMinSupported: '1.0.0',
       },
     },
-  })
+  }, fixedFallback)
   assert.deepEqual(parsed, {
     dsh: {
       minSupported: '0.3.0',
@@ -236,6 +246,55 @@ test('compat-policy: parseCompatPolicyBundle and compatPolicyEquals tolerate mal
       },
     },
   })
+
+  // Bidirectional mixed-version wire compatibility (M1):
+  // 1) New host serializes both `adapters` and declared legacy wire keys (`betterSidebar`) so old pages still read overrides.
+  const { resolveCompatPolicy, serializeCompatPolicyBundle } = await importCompat()
+  const overridden = resolveCompatPolicy({ ZR_COMPAT_BETTER_SIDEBAR_MIN: '0.34.1' })
+  const wireFromNewHost = serializeCompatPolicyBundle(overridden)
+  assert.equal(wireFromNewHost.adapters['dsh-better-sidebar'].minSupported, '0.34.1')
+  assert.equal(wireFromNewHost.betterSidebar.minSupported, '0.34.1')
+  assert.equal(wireFromNewHost.betterSidebar.plugin, 'dsh-better-sidebar')
+  assert.equal(Object.prototype.hasOwnProperty.call(overridden, 'betterSidebar'), false, 'in-memory bundle stays generic without legacy wire keys')
+
+  // 2) Old host emits `{ dsh, betterSidebar }` without `adapters`; new parser reads the legacy key into `adapters['dsh-better-sidebar']`.
+  const wireFromOldHost = {
+    dsh: overridden.dsh,
+    betterSidebar: {
+      plugin: 'dsh-better-sidebar',
+      minSupported: '0.34.1',
+      sunsetBefore: '0.34.1',
+      nextMinSupported: '0.34.1',
+      nextMinTrigger: '0.5.0-rc',
+    },
+  }
+  const parsedFromOldHost = parseCompatPolicyBundle(wireFromOldHost)
+  assert.equal(parsedFromOldHost.adapters['dsh-better-sidebar'].minSupported, '0.34.1')
+  assert.equal(parsedFromOldHost.adapters['dsh-better-sidebar'].sunsetBefore, '0.34.1')
+  assert.equal(Object.prototype.hasOwnProperty.call(parsedFromOldHost, 'betterSidebar'), false)
+
+  // 3) When both `adapters` and legacy wire key are present, canonical `adapters` wins.
+  const parsedCanonicalWins = parseCompatPolicyBundle({
+    dsh: overridden.dsh,
+    adapters: {
+      'dsh-better-sidebar': {
+        plugin: 'dsh-better-sidebar',
+        minSupported: '0.35.0',
+        sunsetBefore: '0.36.0',
+        nextMinSupported: '0.36.0',
+        nextMinTrigger: '0.6.0-rc',
+      },
+    },
+    betterSidebar: {
+      plugin: 'dsh-better-sidebar',
+      minSupported: '0.34.1',
+      sunsetBefore: '0.34.1',
+      nextMinSupported: '0.34.1',
+      nextMinTrigger: '0.5.0-rc',
+    },
+  })
+  assert.equal(parsedCanonicalWins.adapters['dsh-better-sidebar'].minSupported, '0.35.0')
+  assert.equal(parsedCanonicalWins.adapters['dsh-better-sidebar'].nextMinTrigger, '0.6.0-rc')
 
   assert.equal(compatPolicyEquals(undefined, undefined), true)
   assert.equal(compatPolicyEquals(DEFAULT_COMPAT_POLICY, undefined), false)

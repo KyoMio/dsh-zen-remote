@@ -2049,7 +2049,7 @@ test('virtual second adapter flows end-to-end through bridge status, warnings, w
       return new Response(JSON.stringify({
         ok: true,
         dshVersion: '0.4.0',
-        localPlugins: [{ plugin: virtualPlugin, version: '1.2.0', adapted: true }],
+        localPlugins: [],
         compatPolicy: multiPolicy,
         config: { values: { role: 'client' }, sources: {} },
         gateway: { running: false, devices: [], pairings: [] },
@@ -2060,7 +2060,7 @@ test('virtual second adapter flows end-to-end through bridge status, warnings, w
         state: 'online',
         dshVersion: '0.4.0',
         localDshVersion: '0.4.0',
-        localPlugins: [{ plugin: virtualPlugin, version: '1.2.0', adapted: true }],
+        localPlugins: [],
         compatPolicy: multiPolicy,
         servers: [{
           entryId: 'e1',
@@ -2133,12 +2133,70 @@ test('virtual second adapter flows end-to-end through bridge status, warnings, w
   try {
     await settingsRuntime.settle(renderSettings, 10)
     const tree = renderSettings()
-    const fullText = textOf(tree)
-    assert.match(fullText, /acme-virtual-adapter/, 'BridgeDiagnosticRow must render virtual 2nd adapter row')
-    assert.match(fullText, /1\.5\.0/, 'BridgeDiagnosticRow must render virtual 2nd adapter nextMinSupported')
-    assert.match(fullText, /0\.9\.0-rc/, 'BridgeDiagnosticRow must render virtual 2nd adapter nextMinTrigger')
+    const diagnosticRows = findAll(
+      tree,
+      (node) => node?.props?.['data-zen-remote'] === 'bridge-diagnostic-row',
+    )
+    const virtualRow = diagnosticRows.find((node) => node?.props?.['data-plugin'] === virtualPlugin)
+    assert.ok(virtualRow, 'BridgeDiagnosticRow must render a dedicated row for the virtual 2nd adapter')
+    const virtualRowText = textOf(virtualRow)
+    assert.match(virtualRowText, /acme-virtual-adapter/, 'virtual 2nd adapter row must render plugin name')
+    assert.match(virtualRowText, /1\.5\.0/, 'virtual 2nd adapter row must render its nextMinSupported')
+    assert.match(virtualRowText, /0\.9\.0-rc/, 'virtual 2nd adapter row must render its nextMinTrigger')
+
+    const unconfiguredRow = diagnosticRows.find((node) => node?.props?.['data-plugin'] === 'unconfigured-plugin')
+    assert.ok(unconfiguredRow, 'BridgeDiagnosticRow must render a row for unconfigured-plugin')
+    const unconfiguredRowText = textOf(unconfiguredRow)
+    assert.match(unconfiguredRowText, /unconfigured-plugin/)
+    assert.doesNotMatch(unconfiguredRowText, /0\.25\.0|0\.34\.0|0\.5\.0-rc|1\.0\.0|1\.5\.0|0\.9\.0-rc/, 'unconfigured plugin must not inherit any other plugin compat window')
+    assert.equal(findAll(unconfiguredRow, (node) => node?.type === 'p').length, 1, 'unconfigured plugin row must render only the status line without unsupported/sunset hints')
   } finally {
     settingsRuntime.cleanup()
     form.dispose()
   }
+})
+
+test('mixed old/new host and page compatPolicy wire payloads preserve hard blocking warnings in both directions (M1)', async () => {
+  const { resolveCompatPolicy, serializeCompatPolicyBundle, evaluateAdapterSupport } = await import('../src/compat-policy.ts')
+  const custom = resolveCompatPolicy({ ZR_COMPAT_BETTER_SIDEBAR_MIN: '0.34.1' })
+
+  // Direction A: Old host emits `{ dsh, betterSidebar }` without `adapters` -> new page parses remote-status & derives hard warning.
+  const oldHostBody = {
+    state: 'online',
+    localDshVersion: '0.4.0',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.34.1', adapted: true }],
+    compatPolicy: {
+      dsh: custom.dsh,
+      betterSidebar: custom.adapters['dsh-better-sidebar'],
+    },
+    servers: {
+      srv1: {
+        state: 'online',
+        serverName: 'OldHost',
+        dshVersion: '0.4.0',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        pluginBridge: [{
+          plugin: 'dsh-better-sidebar',
+          bridged: true,
+          localVersion: '0.34.1',
+          serverVersion: '0.34.0',
+          compatibility: 'patch-drift',
+        }],
+      },
+    },
+  }
+  const parsedFromOldHost = parseRemoteStatusBody(oldHostBody, 1_700_000_000_000)
+  assert.equal(parsedFromOldHost.servers.srv1.pluginBridge[0].serverSupport, 'unsupported')
+  const warningsFromOldHost = deriveCompatWarningsFromRemoteStatus(parsedFromOldHost)
+  assert.ok(
+    warningsFromOldHost.some((w) => w.severity === 'hard' && w.kind === 'remote_plugin_deprecated' && w.reason === 'unsupported' && w.plugin === 'dsh-better-sidebar' && w.nextMinSupported === '0.34.1'),
+    'new page reading old host response must preserve hard blocking warning',
+  )
+
+  // Direction B: New host serializes `{ dsh, adapters, betterSidebar }` -> old page reading only `raw.betterSidebar` still sees unsupported.
+  const wireFromNewHost = serializeCompatPolicyBundle(custom)
+  assert.ok(wireFromNewHost.betterSidebar && typeof wireFromNewHost.betterSidebar === 'object')
+  assert.equal(evaluateAdapterSupport('0.34.0', wireFromNewHost.betterSidebar), 'unsupported')
+  assert.equal(evaluateAdapterSupport('0.34.1', wireFromNewHost.betterSidebar), 'supported')
+  assert.equal(wireFromNewHost.betterSidebar.minSupported, '0.34.1')
 })

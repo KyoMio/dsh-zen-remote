@@ -11,6 +11,7 @@ import {
   VISUAL_VIEWPORT_TOP_VAR,
 } from '../src/client/effects/keyboard-avoid.ts'
 import { KEYBOARD_DEFAULTS, parseClientConfig } from '../src/client/client-config.ts'
+import { DEFAULT_COMPAT_POLICY } from '../src/compat-policy.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { createSnapshotStore, defineStore, workspaceTitleOf } from '../src/client/compat/store.ts'
@@ -378,6 +379,7 @@ test('keyboard-avoid geometry, safetyPad, composerLift, CSS _root transform targ
         nextMinTrigger: '0.6.0-rc',
       },
       adapters: {
+        ...DEFAULT_COMPAT_POLICY.adapters,
         'dsh-better-sidebar': {
           plugin: 'dsh-better-sidebar',
           minSupported: '0.34.0',

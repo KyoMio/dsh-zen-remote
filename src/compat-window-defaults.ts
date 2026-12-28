@@ -15,4 +15,7 @@ export const COMPAT_WINDOW_DEFAULTS = {
       nextMinTrigger: '0.5.0-rc',
     },
   },
+  legacyWireKeys: {
+    'dsh-better-sidebar': 'betterSidebar',
+  },
 } as const

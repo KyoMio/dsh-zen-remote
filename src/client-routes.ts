@@ -6,7 +6,7 @@ import type { AdminAdmission } from './admin-routes.js'
 import { classifyClaimResponse, classifyProbe, CLAIM_PATH, normalizeServerUrl, RELAY_PING_PATH } from './client-pairing.js'
 import type { ClaimOutcome, ProbeState } from './client-pairing.js'
 import { readFileConfig, resolveConfig, unwrapVolatile } from './config.js'
-import { resolveCompatPolicy } from './compat-policy.js'
+import { resolveCompatPolicy, serializeCompatPolicyBundle } from './compat-policy.js'
 import { assembleDebugReport } from './debug-report.js'
 import type { LogRingEntry } from './log-ring.js'
 import type { FetchRouteInterceptDiagnostics } from './fetch-route-intercept.js'
@@ -700,7 +700,7 @@ function diagnosticsDecorator(
       : undefined
   const localDshVersion = resolveDshVersion()
   const localPlugins = options.getLocalPlugins?.()
-  const compatPolicy = resolveCompatPolicy(process.env)
+  const compatPolicy = serializeCompatPolicyBundle(resolveCompatPolicy(process.env))
   return (body: Record<string, unknown>): Record<string, unknown> => {
     let next: Record<string, unknown> = {
       ...body,
@@ -1609,7 +1609,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           ...(localPluginsRaw !== undefined
             ? { localPlugins: localPluginsRaw.map((entry) => ({ plugin: entry.plugin, version: entry.version })) }
             : {}),
-          compatPolicy: resolveCompatPolicy(process.env),
+          compatPolicy: serializeCompatPolicyBundle(resolveCompatPolicy(process.env)),
         }
         const bridgeStatusesOf = (serverId: string | undefined, client: RelayClient): BridgeStatus[] =>
           options.getPluginBridgeStatusForServer?.(serverId, client) ?? []

@@ -167,7 +167,7 @@ function BridgeDiagnosticRow({
           })
           : undefined
   return (
-    <div>
+    <div data-zen-remote="bridge-diagnostic-row" data-plugin={row.plugin}>
       <p className="zr-settings-hint" data-invalid={hintKey !== undefined ? 'true' : undefined}>
         {withPrefix ? `${t('settings.bridge.title')} · ` : ''}
         {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} · {statusText}

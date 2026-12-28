@@ -258,9 +258,28 @@ export function resolveCompatPolicy(
   }
 }
 
+export function serializeCompatPolicyBundle(
+  bundle: CompatPolicyBundle,
+  legacyWireKeys: Readonly<Record<string, string>> = COMPAT_WINDOW_DEFAULTS.legacyWireKeys,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    dsh: bundle.dsh,
+    adapters: bundle.adapters,
+  }
+  for (const [plugin, wireKey] of Object.entries(legacyWireKeys)) {
+    if (wireKey === 'dsh' || wireKey === 'adapters' || !isSafePluginKey(wireKey)) continue
+    const adapterPolicy = getAdapterCompatPolicy(bundle, plugin)
+    if (adapterPolicy !== undefined) {
+      out[wireKey] = adapterPolicy
+    }
+  }
+  return out
+}
+
 export function parseCompatPolicyBundle(
   raw: unknown,
   fallback: CompatPolicyBundle = DEFAULT_COMPAT_POLICY,
+  legacyWireKeys: Readonly<Record<string, string>> = COMPAT_WINDOW_DEFAULTS.legacyWireKeys,
 ): CompatPolicyBundle {
   const normalizeFallbackAdapters = (): Record<string, AdapterCompatWindowPolicy> => {
     const out: Record<string, AdapterCompatWindowPolicy> = {}
@@ -280,6 +299,16 @@ export function parseCompatPolicyBundle(
   }
   const rawDsh = isPlainObject(raw.dsh) ? raw.dsh : undefined
   const rawAdapters = isPlainObject(raw.adapters) ? raw.adapters : undefined
+  const readLegacyRawEntry = (plugin: string): Record<string, unknown> | undefined => {
+    if (!Object.prototype.hasOwnProperty.call(legacyWireKeys, plugin)) return undefined
+    const wireKey = legacyWireKeys[plugin]
+    if (typeof wireKey !== 'string' || wireKey === 'dsh' || wireKey === 'adapters' || !isSafePluginKey(wireKey)) {
+      return undefined
+    }
+    return Object.prototype.hasOwnProperty.call(raw, wireKey) && isPlainObject(raw[wireKey])
+      ? raw[wireKey]
+      : undefined
+  }
   const dsh = normalizeWindowPolicy({
     minSupported: validSemverValue(rawDsh?.minSupported, fallback.dsh.minSupported),
     sunsetBefore: validSemverValue(rawDsh?.sunsetBefore, fallback.dsh.sunsetBefore),
@@ -288,11 +317,13 @@ export function parseCompatPolicyBundle(
   })
   const adapters: Record<string, AdapterCompatWindowPolicy> = {}
   for (const [plugin, fallbackPolicy] of Object.entries(fallback.adapters)) {
-    const rawEntry = rawAdapters !== undefined
+    const rawEntry = (
+      rawAdapters !== undefined
       && Object.prototype.hasOwnProperty.call(rawAdapters, plugin)
       && isPlainObject(rawAdapters[plugin])
-      ? rawAdapters[plugin]
-      : undefined
+        ? rawAdapters[plugin]
+        : undefined
+    ) ?? readLegacyRawEntry(plugin)
     const adapterWindow = normalizeWindowPolicy({
       minSupported: validSemverValue(rawEntry?.minSupported, fallbackPolicy.minSupported),
       sunsetBefore: validSemverValue(rawEntry?.sunsetBefore, fallbackPolicy.sunsetBefore),
@@ -304,26 +335,35 @@ export function parseCompatPolicyBundle(
       ...adapterWindow,
     }
   }
+  const parseExtraAdapterEntry = (plugin: string, rawValue: unknown): void => {
+    if (Object.prototype.hasOwnProperty.call(adapters, plugin)) return
+    if (!isSafePluginKey(plugin) || !isPlainObject(rawValue)) return
+    const minRaw = typeof rawValue.minSupported === 'string' ? rawValue.minSupported.trim() : ''
+    const sunsetRaw = typeof rawValue.sunsetBefore === 'string' ? rawValue.sunsetBefore.trim() : ''
+    const nextMinRaw = typeof rawValue.nextMinSupported === 'string' ? rawValue.nextMinSupported.trim() : ''
+    if (parseSemver(minRaw) === null || parseSemver(sunsetRaw) === null || parseSemver(nextMinRaw) === null) {
+      return
+    }
+    const adapterWindow = normalizeWindowPolicy({
+      minSupported: minRaw,
+      sunsetBefore: sunsetRaw,
+      nextMinSupported: nextMinRaw,
+      nextMinTrigger: validTriggerValue(rawValue.nextMinTrigger) ?? dsh.nextMinTrigger,
+    })
+    adapters[plugin] = {
+      plugin,
+      ...adapterWindow,
+    }
+  }
   if (rawAdapters !== undefined) {
     for (const [plugin, rawValue] of Object.entries(rawAdapters)) {
-      if (Object.prototype.hasOwnProperty.call(adapters, plugin)) continue
-      if (!isSafePluginKey(plugin) || !isPlainObject(rawValue)) continue
-      const minRaw = typeof rawValue.minSupported === 'string' ? rawValue.minSupported.trim() : ''
-      const sunsetRaw = typeof rawValue.sunsetBefore === 'string' ? rawValue.sunsetBefore.trim() : ''
-      const nextMinRaw = typeof rawValue.nextMinSupported === 'string' ? rawValue.nextMinSupported.trim() : ''
-      if (parseSemver(minRaw) === null || parseSemver(sunsetRaw) === null || parseSemver(nextMinRaw) === null) {
-        continue
-      }
-      const adapterWindow = normalizeWindowPolicy({
-        minSupported: minRaw,
-        sunsetBefore: sunsetRaw,
-        nextMinSupported: nextMinRaw,
-        nextMinTrigger: validTriggerValue(rawValue.nextMinTrigger) ?? dsh.nextMinTrigger,
-      })
-      adapters[plugin] = {
-        plugin,
-        ...adapterWindow,
-      }
+      parseExtraAdapterEntry(plugin, rawValue)
+    }
+  }
+  for (const plugin of Object.keys(legacyWireKeys)) {
+    const legacyRaw = readLegacyRawEntry(plugin)
+    if (legacyRaw !== undefined) {
+      parseExtraAdapterEntry(plugin, legacyRaw)
     }
   }
   return {

@@ -161,7 +161,45 @@ function readCompatWindowSection(section, label) {
   return ok ? out : null
 }
 
-function renderCompatWindowDefaults(dsh, adapters) {
+const RESERVED_DSH_ENV_VARS = [
+  ['ZR_COMPAT_DSH_MIN', 'reserved DSH env var (dsh.minSupported)'],
+  ['ZR_COMPAT_DSH_SUNSET', 'reserved DSH env var (dsh.sunsetBefore)'],
+  ['ZR_COMPAT_DSH_NEXT_MIN', 'reserved DSH env var (dsh.nextMinSupported)'],
+  ['ZR_COMPAT_NEXT_TRIGGER', 'reserved DSH env var (shared nextMinTrigger)'],
+  ['ZR_COMPAT_DSH_NEXT_TRIGGER', 'reserved DSH env var (dsh.nextMinTrigger)'],
+]
+
+const LEGACY_WIRE_KEY_RE = /^[A-Za-z][A-Za-z0-9_]*$/u
+
+function normalizeAdapterEnvSlug(plugin) {
+  return plugin
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/gu, '_')
+    .replace(/^_+|_+$/gu, '')
+}
+
+function adapterEnvEntriesForPlugin(plugin, slug) {
+  const canonicalPrefix = `ZR_COMPAT_ADAPTER_${slug}`
+  const entries = [
+    [`${canonicalPrefix}_MIN`, `adapters[${JSON.stringify(plugin)}].minSupported (canonical)`],
+    [`${canonicalPrefix}_SUNSET`, `adapters[${JSON.stringify(plugin)}].sunsetBefore (canonical)`],
+    [`${canonicalPrefix}_NEXT_MIN`, `adapters[${JSON.stringify(plugin)}].nextMinSupported (canonical)`],
+    [`${canonicalPrefix}_NEXT_TRIGGER`, `adapters[${JSON.stringify(plugin)}].nextMinTrigger (canonical)`],
+  ]
+  if (/^dsh-/iu.test(plugin.trim()) && slug.startsWith('DSH_') && slug.length > 4) {
+    const shortPrefix = `ZR_COMPAT_${slug.slice(4)}`
+    entries.push(
+      [`${shortPrefix}_MIN`, `adapters[${JSON.stringify(plugin)}].minSupported (legacy dsh- short name)`],
+      [`${shortPrefix}_SUNSET`, `adapters[${JSON.stringify(plugin)}].sunsetBefore (legacy dsh- short name)`],
+      [`${shortPrefix}_NEXT_MIN`, `adapters[${JSON.stringify(plugin)}].nextMinSupported (legacy dsh- short name)`],
+      [`${shortPrefix}_NEXT_TRIGGER`, `adapters[${JSON.stringify(plugin)}].nextMinTrigger (legacy dsh- short name)`],
+    )
+  }
+  return entries
+}
+
+function renderCompatWindowDefaults(dsh, adapters, legacyWireKeys) {
   const lines = [
     '// Auto-generated from compat-window.json by scripts/sync-doc-version.mjs. Do not edit manually.',
     'export const COMPAT_WINDOW_DEFAULTS = {',
@@ -189,6 +227,15 @@ function renderCompatWindowDefaults(dsh, adapters) {
     }
     lines.push('  },')
   }
+  if (legacyWireKeys.length === 0) {
+    lines.push('  legacyWireKeys: {},')
+  } else {
+    lines.push('  legacyWireKeys: {')
+    for (const [plugin, wireKey] of legacyWireKeys) {
+      lines.push(`    ${tsSingleQuote(plugin)}: ${tsSingleQuote(wireKey)},`)
+    }
+    lines.push('  },')
+  }
   lines.push('} as const', '')
   return lines.join('\n')
 }
@@ -212,6 +259,7 @@ if (existsSync(compatWindowPath)) {
     } else {
       const sortedPlugins = Object.keys(rawAdapters).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       const parsed = []
+      const seenEnvVars = new Map(RESERVED_DSH_ENV_VARS)
       let adaptersOk = true
       for (const plugin of sortedPlugins) {
         const trimmedPlugin = plugin.trim()
@@ -220,19 +268,77 @@ if (existsSync(compatWindowPath)) {
           adaptersOk = false
           continue
         }
+        const slug = normalizeAdapterEnvSlug(plugin)
+        if (slug === '') {
+          missing.push(`compat-window.json: adapters key ${JSON.stringify(plugin)} produces an empty env var slug`)
+          adaptersOk = false
+          continue
+        }
+        let envOk = true
+        for (const [envVar, desc] of adapterEnvEntriesForPlugin(plugin, slug)) {
+          const existing = seenEnvVars.get(envVar)
+          if (existing !== undefined) {
+            missing.push(`compat-window.json: env var collision on ${envVar} between ${existing} and ${desc}`)
+            adaptersOk = false
+            envOk = false
+          } else {
+            seenEnvVars.set(envVar, desc)
+          }
+        }
         const section = readCompatWindowSection(rawAdapters[plugin], `adapters[${JSON.stringify(plugin)}]`)
         if (section === null) {
           adaptersOk = false
           continue
         }
-        parsed.push([plugin, section])
+        if (envOk) {
+          parsed.push([plugin, section])
+        }
       }
       if (adaptersOk) {
         adapterEntries = parsed
       }
     }
-    if (dshWindow && adapterEntries !== null) {
-      const rendered = renderCompatWindowDefaults(dshWindow, adapterEntries)
+    let legacyWireKeyEntries = []
+    if (compatManifest?.legacyWireKeys !== undefined) {
+      const rawLegacy = compatManifest.legacyWireKeys
+      if (!rawLegacy || typeof rawLegacy !== 'object' || Array.isArray(rawLegacy)) {
+        missing.push('compat-window.json: legacyWireKeys must be an object when present')
+        legacyWireKeyEntries = null
+      } else {
+        const declaredPlugins = new Set(adapterEntries ? adapterEntries.map(([plugin]) => plugin) : [])
+        const sortedLegacyPlugins = Object.keys(rawLegacy).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        const seenWireKeys = new Map([
+          ['dsh', 'reserved top-level compatPolicy field "dsh"'],
+          ['adapters', 'reserved top-level compatPolicy field "adapters"'],
+        ])
+        let legacyOk = true
+        const parsedLegacy = []
+        for (const plugin of sortedLegacyPlugins) {
+          const wireKey = rawLegacy[plugin]
+          if (adapterEntries !== null && !declaredPlugins.has(plugin)) {
+            missing.push(`compat-window.json: legacyWireKeys[${JSON.stringify(plugin)}] references undeclared adapter`)
+            legacyOk = false
+            continue
+          }
+          if (typeof wireKey !== 'string' || wireKey.trim() !== wireKey || !LEGACY_WIRE_KEY_RE.test(wireKey)) {
+            missing.push(`compat-window.json: legacyWireKeys[${JSON.stringify(plugin)}] must be a valid identifier key`)
+            legacyOk = false
+            continue
+          }
+          const existingOwner = seenWireKeys.get(wireKey)
+          if (existingOwner !== undefined) {
+            missing.push(`compat-window.json: legacyWireKeys collision on ${JSON.stringify(wireKey)} between ${existingOwner} and legacyWireKeys[${JSON.stringify(plugin)}]`)
+            legacyOk = false
+            continue
+          }
+          seenWireKeys.set(wireKey, `legacyWireKeys[${JSON.stringify(plugin)}]`)
+          parsedLegacy.push([plugin, wireKey])
+        }
+        legacyWireKeyEntries = legacyOk ? parsedLegacy : null
+      }
+    }
+    if (dshWindow && adapterEntries !== null && legacyWireKeyEntries !== null) {
+      const rendered = renderCompatWindowDefaults(dshWindow, adapterEntries, legacyWireKeyEntries)
       const defaultsPath = join(root, compatDefaultsRel)
       const before = existsSync(defaultsPath) ? readFileSync(defaultsPath, 'utf8') : ''
       if (before !== rendered) {

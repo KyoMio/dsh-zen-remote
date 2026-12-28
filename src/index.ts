@@ -42,7 +42,7 @@ declare module '@deepseek-ai/cordis' {
 }
 import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
 import type { VapidSubjectStatus } from './config.js'
-import { resolveCompatPolicy } from './compat-policy.js'
+import { resolveCompatPolicy, serializeCompatPolicyBundle } from './compat-policy.js'
 import { safeNetworkInterfaces } from './network-interfaces.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
@@ -3927,7 +3927,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           ...clamped('keyboardSafetyPadPx', unwrapVolatile(config.keyboardSafetyPadPx) as number | undefined, 0, 200),
           ...(localDshVersion !== '' ? { localDshVersion } : {}),
           localPlugins: localPluginsSnapshot(),
-          compatPolicy: resolveCompatPolicy(process.env),
+          compatPolicy: serializeCompatPolicyBundle(resolveCompatPolicy(process.env)),
         })
       },
     }

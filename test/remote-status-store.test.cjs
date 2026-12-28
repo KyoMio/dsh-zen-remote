@@ -956,6 +956,7 @@ test('compat metadata in remote-status: parses dshVersion/localDshVersion/localP
 
 test('parseRemoteStatusBody parses compatPolicy, evaluates bridge support against it, and remoteStatusViewEquals dedupes policy changes', async () => {
   const { createRemoteStatusStore, parseRemoteStatusBody } = await importStore()
+  const { DEFAULT_COMPAT_POLICY } = require('../lib/compat-policy.js')
   const now = 1_700_000_000_000
   assert.equal(parseRemoteStatusBody({ state: 'online' }, now).compatPolicy, undefined)
   assert.equal(parseRemoteStatusBody({ state: 'online', compatPolicy: 'bad' }, now).compatPolicy, undefined)
@@ -963,6 +964,7 @@ test('parseRemoteStatusBody parses compatPolicy, evaluates bridge support agains
   const customPolicy = {
     dsh: { minSupported: '0.3.0', sunsetBefore: '0.4.0', nextMinSupported: '0.4.0', nextMinTrigger: '0.6.0-rc' },
     adapters: {
+      ...DEFAULT_COMPAT_POLICY.adapters,
       'dsh-better-sidebar': { plugin: 'dsh-better-sidebar', minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
     },
   }
