@@ -1174,12 +1174,14 @@ test('custom compatPolicy dynamically changes verdicts, triggers, snooze fingerp
       nextMinSupported: '0.4.0',
       nextMinTrigger: '0.6.0-rc',
     },
-    betterSidebar: {
-      plugin: 'dsh-better-sidebar',
-      minSupported: '0.34.0',
-      sunsetBefore: '0.36.0',
-      nextMinSupported: '0.36.0',
-      nextMinTrigger: '0.6.5-rc',
+    adapters: {
+      'dsh-better-sidebar': {
+        plugin: 'dsh-better-sidebar',
+        minSupported: '0.34.0',
+        sunsetBefore: '0.36.0',
+        nextMinSupported: '0.36.0',
+        nextMinTrigger: '0.6.5-rc',
+      },
     },
   }
 
@@ -1434,7 +1436,9 @@ test('MF-01..MF-04: remote adapter unsupported hard banner, MIN/SUNSET snooze re
   // MF-01: remote better-sidebar bridged via patch-drift below raised minSupported surfaces hard warning, session banner, and Settings diagnostic.
   const strictBsPolicy = {
     dsh: { minSupported: '0.2.1-alpha.2', sunsetBefore: '0.3.0', nextMinSupported: '0.3.0', nextMinTrigger: '0.5.0-rc' },
-    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.34.1', sunsetBefore: '0.34.1', nextMinSupported: '0.34.1', nextMinTrigger: '0.5.0-rc' },
+    adapters: {
+      'dsh-better-sidebar': { plugin: 'dsh-better-sidebar', minSupported: '0.34.1', sunsetBefore: '0.34.1', nextMinSupported: '0.34.1', nextMinTrigger: '0.5.0-rc' },
+    },
   }
   const remoteUnsupportedView = parseRemoteStatusBody({
     state: 'online',
@@ -1479,7 +1483,9 @@ test('MF-01..MF-04: remote adapter unsupported hard banner, MIN/SUNSET snooze re
   // MF-02: changing only minSupported or only sunsetBefore resets snoozed soft warnings.
   const basePolicy = {
     dsh: { minSupported: '0.2.1-alpha.2', sunsetBefore: '0.3.0', nextMinSupported: '0.3.0', nextMinTrigger: '0.5.0-rc' },
-    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.25.0', sunsetBefore: '0.34.0', nextMinSupported: '0.34.0', nextMinTrigger: '0.5.0-rc' },
+    adapters: {
+      'dsh-better-sidebar': { plugin: 'dsh-better-sidebar', minSupported: '0.25.0', sunsetBefore: '0.34.0', nextMinSupported: '0.34.0', nextMinTrigger: '0.5.0-rc' },
+    },
   }
   const initialSoft = deriveCompatWarnings({
     localDshVersion: '0.2.3',
@@ -1511,7 +1517,10 @@ test('MF-01..MF-04: remote adapter unsupported hard banner, MIN/SUNSET snooze re
     localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0' }],
     compatPolicy: {
       ...basePolicy,
-      betterSidebar: { ...basePolicy.betterSidebar, sunsetBefore: '0.33.5' },
+      adapters: {
+        ...basePolicy.adapters,
+        'dsh-better-sidebar': { ...basePolicy.adapters['dsh-better-sidebar'], sunsetBefore: '0.33.5' },
+      },
     },
   })
   assert.equal(
@@ -1772,7 +1781,9 @@ test('MF-03-R1: out-of-order client-config responses and initial connecting->con
 
   const softPolicy = {
     dsh: { minSupported: '0.2.1-alpha.2', sunsetBefore: '0.3.0', nextMinSupported: '0.3.0', nextMinTrigger: '0.5.0-rc' },
-    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.25.0', sunsetBefore: '0.34.0', nextMinSupported: '0.34.0', nextMinTrigger: '0.5.0-rc' },
+    adapters: {
+      'dsh-better-sidebar': { plugin: 'dsh-better-sidebar', minSupported: '0.25.0', sunsetBefore: '0.34.0', nextMinSupported: '0.34.0', nextMinTrigger: '0.5.0-rc' },
+    },
   }
   const hardPolicy = {
     ...softPolicy,
@@ -1942,4 +1953,264 @@ test('MF-03-R1: out-of-order client-config responses and initial connecting->con
       await runViewportScenario({ ...vp, mode })
     }
   }
+})
+
+test('virtual second adapter flows end-to-end through bridge status, warnings, warning copy fallback, and SettingsSection BridgeDiagnosticRow', async (t) => {
+  const virtualPlugin = 'acme-virtual-adapter'
+  const multiPolicy = {
+    dsh: {
+      minSupported: '0.2.1-alpha.2',
+      sunsetBefore: '0.3.0',
+      nextMinSupported: '0.3.0',
+      nextMinTrigger: '0.5.0-rc',
+    },
+    adapters: {
+      'dsh-better-sidebar': {
+        plugin: 'dsh-better-sidebar',
+        minSupported: '0.25.0',
+        sunsetBefore: '0.34.0',
+        nextMinSupported: '0.34.0',
+        nextMinTrigger: '0.5.0-rc',
+      },
+      [virtualPlugin]: {
+        plugin: virtualPlugin,
+        minSupported: '1.0.0',
+        sunsetBefore: '1.5.0',
+        nextMinSupported: '1.5.0',
+        nextMinTrigger: '0.9.0-rc',
+      },
+    },
+  }
+
+  const bridgeRows = derivePluginBridgeStatuses([
+    {
+      plugin: virtualPlugin,
+      bridged: true,
+      localVersion: '1.2.0',
+      serverVersion: '0.9.0',
+      compatibility: 'patch-drift',
+    },
+    {
+      plugin: 'unconfigured-plugin',
+      bridged: true,
+      localVersion: '0.1.0',
+      serverVersion: '0.1.0',
+    },
+  ], multiPolicy.adapters)
+  assert.equal(bridgeRows[0].localSupport, 'deprecated')
+  assert.equal(bridgeRows[0].serverSupport, 'unsupported')
+  assert.equal(bridgeRows[1].localSupport, undefined)
+  assert.equal(bridgeRows[1].serverSupport, undefined)
+
+  const warnings = deriveCompatWarnings({
+    localDshVersion: '0.4.0',
+    localPlugins: [
+      { plugin: virtualPlugin, version: '1.2.0', adapted: true },
+      { plugin: 'unconfigured-plugin', version: '0.1.0' },
+    ],
+    servers: [{
+      serverId: 'srv20001',
+      serverName: 'Lab',
+      state: 'online',
+      dshVersion: '0.4.0',
+      pluginBridge: bridgeRows,
+    }],
+    compatPolicy: multiPolicy,
+  })
+  const localVirtualWarn = warnings.find((w) => w.kind === 'plugin_deprecated' && w.plugin === virtualPlugin)
+  const remoteVirtualWarn = warnings.find((w) => w.kind === 'remote_plugin_deprecated' && w.plugin === virtualPlugin)
+  assert.ok(localVirtualWarn, 'virtual 2nd adapter local deprecated warning must be emitted')
+  assert.equal(localVirtualWarn.severity, 'soft')
+  assert.equal(localVirtualWarn.nextMinSupported, '1.5.0')
+  assert.equal(localVirtualWarn.nextMinTrigger, '0.9.0-rc')
+  assert.ok(remoteVirtualWarn, 'virtual 2nd adapter remote unsupported warning must be emitted')
+  assert.equal(remoteVirtualWarn.severity, 'hard')
+  assert.equal(remoteVirtualWarn.nextMinSupported, '1.0.0')
+
+  const enCopy = formatCompatWarningCopy(localVirtualWarn, makeTranslator(en))
+  assert.match(enCopy.title, /acme-virtual-adapter v1\.2\.0/)
+  assert.match(enCopy.detail, /v1\.5\.0/)
+  assert.match(enCopy.detail, /0\.9\.0-rc/)
+
+  // Missing plugin & missing thresholds fall back to localized compat.pluginFallback and '?'.
+  const fallbackCopyZh = formatCompatWarningCopy({
+    id: 'local:plugin:missing',
+    fingerprint: 'local:plugin:missing',
+    severity: 'soft',
+    kind: 'plugin_deprecated',
+    localVersion: '1.0.0',
+    canOpenPlugins: true,
+  }, makeTranslator(zh))
+  assert.match(fallbackCopyZh.title, /兼容插件/)
+  assert.match(fallbackCopyZh.detail, /v\?/)
+  const fallbackCopyEn = formatCompatWarningCopy({
+    id: 'local:plugin:missing',
+    fingerprint: 'local:plugin:missing',
+    severity: 'hard',
+    kind: 'plugin_deprecated',
+    localVersion: '0.9.0',
+    canOpenPlugins: true,
+  }, makeTranslator(en))
+  assert.match(fallbackCopyEn.title, /Plugin/)
+  assert.match(fallbackCopyEn.detail, /v\?/)
+
+  // SettingsSection BridgeDiagnosticRow renders virtual 2nd adapter window hints and stays silent for unconfigured plugins.
+  const savedFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = savedFetch })
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes('/admin/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        dshVersion: '0.4.0',
+        localPlugins: [],
+        compatPolicy: multiPolicy,
+        config: { values: { role: 'client' }, sources: {} },
+        gateway: { running: false, devices: [], pairings: [] },
+      }), { status: 200 })
+    }
+    if (u.includes('/client/status')) {
+      return new Response(JSON.stringify({
+        state: 'online',
+        dshVersion: '0.4.0',
+        localDshVersion: '0.4.0',
+        localPlugins: [],
+        compatPolicy: multiPolicy,
+        servers: [{
+          entryId: 'e1',
+          serverId: 'srv20001',
+          serverUrl: 'http://192.168.1.20:3088',
+          serverName: 'Lab',
+          displayName: 'Lab',
+          state: 'online',
+          dshVersion: '0.4.0',
+          pluginBridge: [
+            {
+              plugin: virtualPlugin,
+              bridged: true,
+              localVersion: '1.2.0',
+              serverVersion: '1.6.0',
+              compatibility: 'backend-identical',
+            },
+            {
+              plugin: 'unconfigured-plugin',
+              bridged: true,
+              localVersion: '0.1.0',
+              serverVersion: '0.1.0',
+            },
+          ],
+        }],
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const settingsRuntime = createHookRuntime({ expand: new Set(['SettingsSectionPage', 'BridgeDiagnosticRow']) })
+  const winSettings = {
+    setInterval: (...args) => globalThis.setInterval(...args),
+    clearInterval: (id) => globalThis.clearInterval(id),
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    confirm: () => true,
+    localStorage: makeMemoryStorage(),
+    location: { reload() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  const settingsMod = loadClientModule('./client/settings/SettingsSection.js', {
+    react: settingsRuntime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': {
+      Button: (p) => ({ type: 'Button', props: p }),
+      Switch: (p) => ({ type: 'Switch', props: p }),
+      SettingsValueField: (p) => ({ type: 'SettingsValueField', props: p }),
+      SettingsForm: (p) => ({ type: 'SettingsForm', props: p }),
+    },
+  }, winSettings)
+  const rowValue = { role: 'client' }
+  const form = new ZenRemoteSettingsForm({
+    getSnapshot: () => ({ status: 'ready', value: rowValue, base: {}, user: rowValue, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  })
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'client', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const renderSettings = () => settingsRuntime.render(() => settingsMod.SettingsSection({
+    view: 'detail',
+    config: form,
+    shares,
+    t: makeTranslator(en),
+  }))
+  try {
+    await settingsRuntime.settle(renderSettings, 10)
+    const tree = renderSettings()
+    const diagnosticRows = findAll(
+      tree,
+      (node) => node?.props?.['data-zen-remote'] === 'bridge-diagnostic-row',
+    )
+    const virtualRow = diagnosticRows.find((node) => node?.props?.['data-plugin'] === virtualPlugin)
+    assert.ok(virtualRow, 'BridgeDiagnosticRow must render a dedicated row for the virtual 2nd adapter')
+    const virtualRowText = textOf(virtualRow)
+    assert.match(virtualRowText, /acme-virtual-adapter/, 'virtual 2nd adapter row must render plugin name')
+    assert.match(virtualRowText, /1\.5\.0/, 'virtual 2nd adapter row must render its nextMinSupported')
+    assert.match(virtualRowText, /0\.9\.0-rc/, 'virtual 2nd adapter row must render its nextMinTrigger')
+
+    const unconfiguredRow = diagnosticRows.find((node) => node?.props?.['data-plugin'] === 'unconfigured-plugin')
+    assert.ok(unconfiguredRow, 'BridgeDiagnosticRow must render a row for unconfigured-plugin')
+    const unconfiguredRowText = textOf(unconfiguredRow)
+    assert.match(unconfiguredRowText, /unconfigured-plugin/)
+    assert.doesNotMatch(unconfiguredRowText, /0\.25\.0|0\.34\.0|0\.5\.0-rc|1\.0\.0|1\.5\.0|0\.9\.0-rc/, 'unconfigured plugin must not inherit any other plugin compat window')
+    assert.equal(findAll(unconfiguredRow, (node) => node?.type === 'p').length, 1, 'unconfigured plugin row must render only the status line without unsupported/sunset hints')
+  } finally {
+    settingsRuntime.cleanup()
+    form.dispose()
+  }
+})
+
+test('mixed old/new host and page compatPolicy wire payloads preserve hard blocking warnings in both directions (M1)', async () => {
+  const { resolveCompatPolicy, serializeCompatPolicyBundle, evaluateAdapterSupport } = await import('../src/compat-policy.ts')
+  const custom = resolveCompatPolicy({ ZR_COMPAT_BETTER_SIDEBAR_MIN: '0.34.1' })
+
+  // Direction A: Old host emits `{ dsh, betterSidebar }` without `adapters` -> new page parses remote-status & derives hard warning.
+  const oldHostBody = {
+    state: 'online',
+    localDshVersion: '0.4.0',
+    localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.34.1', adapted: true }],
+    compatPolicy: {
+      dsh: custom.dsh,
+      betterSidebar: custom.adapters['dsh-better-sidebar'],
+    },
+    servers: {
+      srv1: {
+        state: 'online',
+        serverName: 'OldHost',
+        dshVersion: '0.4.0',
+        bridgedPlugins: ['dsh-better-sidebar'],
+        pluginBridge: [{
+          plugin: 'dsh-better-sidebar',
+          bridged: true,
+          localVersion: '0.34.1',
+          serverVersion: '0.34.0',
+          compatibility: 'patch-drift',
+        }],
+      },
+    },
+  }
+  const parsedFromOldHost = parseRemoteStatusBody(oldHostBody, 1_700_000_000_000)
+  assert.equal(parsedFromOldHost.servers.srv1.pluginBridge[0].serverSupport, 'unsupported')
+  const warningsFromOldHost = deriveCompatWarningsFromRemoteStatus(parsedFromOldHost)
+  assert.ok(
+    warningsFromOldHost.some((w) => w.severity === 'hard' && w.kind === 'remote_plugin_deprecated' && w.reason === 'unsupported' && w.plugin === 'dsh-better-sidebar' && w.nextMinSupported === '0.34.1'),
+    'new page reading old host response must preserve hard blocking warning',
+  )
+
+  // Direction B: New host serializes `{ dsh, adapters, betterSidebar }` -> old page reading only `raw.betterSidebar` still sees unsupported.
+  const wireFromNewHost = serializeCompatPolicyBundle(custom)
+  assert.ok(wireFromNewHost.betterSidebar && typeof wireFromNewHost.betterSidebar === 'object')
+  assert.equal(evaluateAdapterSupport('0.34.0', wireFromNewHost.betterSidebar), 'unsupported')
+  assert.equal(evaluateAdapterSupport('0.34.1', wireFromNewHost.betterSidebar), 'supported')
+  assert.equal(wireFromNewHost.betterSidebar.minSupported, '0.34.1')
 })

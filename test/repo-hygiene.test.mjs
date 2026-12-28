@@ -274,6 +274,12 @@ test('sync-doc-version syncs compat-window.json to src/compat-window-defaults.ts
         nextMinTrigger: '0.6.0-rc',
       },
       adapters: {
+        'z-second-adapter': {
+          minSupported: '1.0.0',
+          sunsetBefore: '1.2.0',
+          nextMinSupported: '1.2.0',
+          nextMinTrigger: '0.6.0-rc',
+        },
         'dsh-better-sidebar': {
           minSupported: '0.25.0',
           sunsetBefore: '0.34.0',
@@ -299,8 +305,16 @@ test('sync-doc-version syncs compat-window.json to src/compat-window-defaults.ts
     assert.equal(syncRun.status, 0, syncRun.stderr || syncRun.stdout)
 
     const generated = readFileSync(join(dir, 'src', 'compat-window-defaults.ts'), 'utf8')
+    assert.match(generated, /Auto-generated from compat-window\.json/)
+    assert.match(generated, /adapters:\s*\{/)
+    assert.doesNotMatch(generated, /\bbetterSidebar\b/)
     assert.match(generated, /nextMinTrigger: '0\.6\.0-rc'/)
-    assert.match(generated, /plugin: 'dsh-better-sidebar'/)
+    assert.match(generated, /'dsh-better-sidebar':\s*\{\s*plugin: 'dsh-better-sidebar'/)
+    assert.match(generated, /'z-second-adapter':\s*\{\s*plugin: 'z-second-adapter'/)
+    assert.ok(
+      generated.indexOf("'dsh-better-sidebar':") < generated.indexOf("'z-second-adapter':"),
+      'adapters in src/compat-window-defaults.ts must be lexicographically sorted',
+    )
 
     const checkClean = spawnSync(process.execPath, [scriptPath, '--check'], {
       env: { ...process.env, ZR_SYNC_ROOT: dir },
@@ -308,12 +322,70 @@ test('sync-doc-version syncs compat-window.json to src/compat-window-defaults.ts
     })
     assert.equal(checkClean.status, 0, checkClean.stderr || checkClean.stdout)
 
-    writeFileSync(join(dir, 'compat-window.json'), JSON.stringify({ dsh: { minSupported: '' }, adapters: {} }))
-    const checkMalformed = spawnSync(process.execPath, [scriptPath, '--check'], {
+    const runSync = (args = []) => spawnSync(process.execPath, [scriptPath, ...args], {
       env: { ...process.env, ZR_SYNC_ROOT: dir },
       encoding: 'utf8',
     })
-    assert.notEqual(checkMalformed.status, 0, 'malformed compat-window.json must fail sync-doc-version')
+    const validWindow = {
+      minSupported: '1.0.0',
+      sunsetBefore: '1.2.0',
+      nextMinSupported: '1.2.0',
+      nextMinTrigger: '0.6.0-rc',
+    }
+    const validDsh = {
+      minSupported: '0.2.1-alpha.2',
+      sunsetBefore: '0.3.0',
+      nextMinSupported: '0.3.0',
+      nextMinTrigger: '0.6.0-rc',
+    }
+
+    writeFileSync(join(dir, 'compat-window.json'), JSON.stringify({ dsh: { minSupported: '' }, adapters: {} }))
+    const syncMalformed = runSync()
+    assert.notEqual(syncMalformed.status, 0, 'malformed compat-window.json must fail normal sync')
+    assert.match(syncMalformed.stderr, /compat-window\.json: dsh\./)
+
+    writeFileSync(join(dir, 'compat-window.json'), JSON.stringify({
+      dsh: validDsh,
+      adapters: { ' ': validWindow },
+    }))
+    const syncBadAdapterKey = runSync()
+    assert.notEqual(syncBadAdapterKey.status, 0, 'blank adapter key must fail normal sync (not merely --check drift)')
+    assert.match(syncBadAdapterKey.stderr, /adapters key " " must be a non-empty trimmed plugin id/)
+
+    // M2: env var collision checks (canonical, cross-field, DSH reserved, legacy-to-canonical, empty slug)
+    const collisionCases = [
+      {
+        label: 'scoped vs unscoped canonical collision',
+        adapters: { 'dsh-better-sidebar': validWindow, '@dsh/better-sidebar': validWindow },
+        pattern: /env var collision on ZR_COMPAT_ADAPTER_DSH_BETTER_SIDEBAR_MIN/,
+      },
+      {
+        label: 'cross-field NEXT_MIN vs MIN collision',
+        adapters: { 'dsh-notes': validWindow, 'dsh-notes-next': validWindow },
+        pattern: /env var collision on ZR_COMPAT_ADAPTER_DSH_NOTES_NEXT_MIN/,
+      },
+      {
+        label: 'legacy dsh- short name collides with reserved DSH env var',
+        adapters: { 'dsh-dsh': validWindow },
+        pattern: /env var collision on ZR_COMPAT_DSH_MIN/,
+      },
+      {
+        label: 'legacy dsh- short name collides with canonical adapter env var',
+        adapters: { 'dsh-adapter-foo': validWindow, foo: validWindow },
+        pattern: /env var collision on ZR_COMPAT_ADAPTER_FOO_MIN/,
+      },
+      {
+        label: 'punctuation-only plugin id produces empty env slug',
+        adapters: { '---': validWindow },
+        pattern: /produces an empty env var slug/,
+      },
+    ]
+    for (const { label, adapters, pattern } of collisionCases) {
+      writeFileSync(join(dir, 'compat-window.json'), JSON.stringify({ dsh: validDsh, adapters }))
+      const res = runSync()
+      assert.notEqual(res.status, 0, `${label}: normal sync must fail`)
+      assert.match(res.stderr, pattern, `${label}: stderr must identify the collision`)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

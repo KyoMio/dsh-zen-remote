@@ -349,7 +349,7 @@ function finiteOrUndefined(value: unknown): number | undefined {
 
 function deriveClientServerView(
   value: unknown,
-  adapterPolicy?: AdapterCompatWindowPolicy,
+  adapterPolicies?: Readonly<Record<string, AdapterCompatWindowPolicy>>,
 ): ClientServerView | undefined {
   const record = asRecord(value)
   const entryId = asStringSet(record.entryId)
@@ -365,7 +365,7 @@ function deriveClientServerView(
     nextRetryAt: finiteOrUndefined(record.nextRetryAt),
     lastError: asStringSet(record.lastError),
     compat: deriveCompatView(record.compat),
-    pluginBridge: derivePluginBridgeStatuses(record.pluginBridge, adapterPolicy),
+    pluginBridge: derivePluginBridgeStatuses(record.pluginBridge, adapterPolicies),
     ...(dshVersion !== '' ? { dshVersion } : {}),
   }
 }
@@ -437,9 +437,9 @@ export function deriveClientStatusView(body: ClientStatusBody): ClientConnection
   const compatPolicy = safe.compatPolicy !== undefined && isPlainObject(safe.compatPolicy)
     ? parseCompatPolicyBundle(safe.compatPolicy)
     : undefined
-  const adapterPolicy = compatPolicy?.betterSidebar
+  const adapterPolicies = compatPolicy?.adapters
   const servers = (Array.isArray(safe.servers) ? safe.servers : [])
-    .map((row) => deriveClientServerView(row, adapterPolicy))
+    .map((row) => deriveClientServerView(row, adapterPolicies))
     .filter((row): row is ClientServerView => row !== undefined)
   const maxServersRaw = finiteOrUndefined(safe.maxServers)
   const maxServers = maxServersRaw !== undefined && maxServersRaw >= 1 ? maxServersRaw : MAX_PAIRED_SERVERS
@@ -455,7 +455,7 @@ export function deriveClientStatusView(body: ClientStatusBody): ClientConnection
     deviceName: typeof safe.deviceName === 'string' ? safe.deviceName : '',
     intercept: deriveInterceptView(safe.intercept),
     compat: deriveCompatView(safe.compat),
-    pluginBridge: derivePluginBridgeStatuses(safe.pluginBridge, adapterPolicy),
+    pluginBridge: derivePluginBridgeStatuses(safe.pluginBridge, adapterPolicies),
     pluginRouteIntercept: derivePluginRouteInterceptView(safe.pluginRouteIntercept),
     uploadProbe: safe.serviceProbe !== null && typeof safe.serviceProbe === 'object'
       ? Object.freeze({ ...(safe.serviceProbe as Record<string, unknown>) })

@@ -69,4 +69,10 @@ module.exports = [
     file: 'src/adapters/dsh-better-sidebar/index.ts',
     marker: "path: '/sidebar/ws/sidechat'",
   },
+  {
+    id: 'compat-policy-legacy-wire-keys',
+    removeAtDsh: '0.3.0',
+    file: 'src/compat-policy.ts',
+    marker: 'export function serializeCompatPolicyBundle(',
+  },
 ]

@@ -677,6 +677,105 @@ function extractNonCommentCode(fileName, source) {
   return ts.createPrinter({ removeComments: true }).printFile(sourceFile)
 }
 
+function walkTsSourceFiles(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      walkTsSourceFiles(full, out)
+      continue
+    }
+    if (entry.isFile() && (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx'))) {
+      out.push(full)
+    }
+  }
+  return out
+}
+
+const ADAPTER_COUPLING_RE = /better[-_]?sidebar/i
+
+function scanAstForAdapterCoupling(fileName, source) {
+  const sourceFile = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true)
+  const isCssTs = fileName.endsWith('.css.ts')
+  const violations = []
+  const recordIfMatch = (node, rawText, kind) => {
+    const text = isCssTs ? rawText.replace(/\/\*[\s\S]*?\*\//g, '') : rawText
+    if (!ADAPTER_COUPLING_RE.test(text)) return
+    const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile))
+    violations.push(`${fileName}:${line + 1}:${character + 1} [${kind}] ${JSON.stringify(text.slice(0, 80))}`)
+  }
+  const visit = (node) => {
+    if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) {
+      recordIfMatch(node, node.text, 'Identifier')
+    } else if (
+      ts.isStringLiteralLike(node)
+      || ts.isTemplateHead(node)
+      || ts.isTemplateMiddle(node)
+      || ts.isTemplateTail(node)
+    ) {
+      recordIfMatch(node, node.text, 'Literal')
+    } else if (ts.isRegularExpressionLiteral(node)) {
+      recordIfMatch(node, node.getText(sourceFile), 'RegExp')
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sourceFile)
+  return violations
+}
+
+test('pluggable core: full-repo AST scan forbids hyphenated, camelCase, and constant adapter coupling outside adapter dirs', () => {
+  const allSrcFiles = walkTsSourceFiles(SRC)
+    .map((fullPath) => [path.relative(ROOT, fullPath).split(path.sep).join('/'), fullPath])
+    .sort(([a], [b]) => a.localeCompare(b))
+  assert.ok(allSrcFiles.length > 50, `expected full src/ walk to scan >50 files, got ${allSrcFiles.length}`)
+
+  const violations = []
+  for (const [rel, fullPath] of allSrcFiles) {
+    if (rel.startsWith('src/adapters/') || rel.startsWith('src/client/adapter-rules/')) continue
+    if (rel === 'src/compat-window-defaults.ts') continue
+    const source = fs.readFileSync(fullPath, 'utf8')
+    violations.push(...scanAstForAdapterCoupling(rel, source))
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `Core files outside src/adapters/ and src/client/adapter-rules/ must not reference adapter-specific names:\n  ${violations.join('\n  ')}`,
+  )
+
+  // Separately validate src/compat-window-defaults.ts as a pure compat-window.json sync manifest.
+  const defaultsRel = 'src/compat-window-defaults.ts'
+  const defaultsSource = fs.readFileSync(path.join(ROOT, defaultsRel), 'utf8')
+  const defaultsSf = ts.createSourceFile(defaultsRel, defaultsSource, ts.ScriptTarget.Latest, true)
+  assert.equal(defaultsSf.statements.length, 1, `${defaultsRel} must contain only a single exported COMPAT_WINDOW_DEFAULTS declaration`)
+  const stmt = defaultsSf.statements[0]
+  assert.ok(ts.isVariableStatement(stmt), `${defaultsRel} statement must be a variable declaration`)
+  const defaultViolations = []
+  const checkDefaultsAst = (node) => {
+    if (ts.isIdentifier(node) && ADAPTER_COUPLING_RE.test(node.text)) {
+      defaultViolations.push(`identifier ${node.text}`)
+    }
+    if (ts.isImportDeclaration(node) || ts.isCallExpression(node) || ts.isFunctionLike(node)) {
+      defaultViolations.push(`disallowed syntax kind ${ts.SyntaxKind[node.kind]}`)
+    }
+    ts.forEachChild(node, checkDefaultsAst)
+  }
+  checkDefaultsAst(defaultsSf)
+  assert.deepEqual(defaultViolations, [], `${defaultsRel} must be a pure config manifest with no adapter identifiers: ${defaultViolations.join(', ')}`)
+  const compatManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'compat-window.json'), 'utf8'))
+  for (const plugin of Object.keys(compatManifest.adapters)) {
+    assert.ok(defaultsSource.includes(`'${plugin}':`), `${defaultsRel} must contain synced adapter entry ${plugin}`)
+  }
+
+  // Negative self-tests: ensure AST guard catches camelCase, constant, hyphenated, and template forms while ignoring comments.
+  assert.ok(scanAstForAdapterCoupling('synthetic-fixture.ts', 'export const betterSidebar = 1').length > 0)
+  assert.ok(scanAstForAdapterCoupling('synthetic-fixture.ts', 'export const BETTER_SIDEBAR_COMPAT_POLICY = {}').length > 0)
+  assert.ok(scanAstForAdapterCoupling('synthetic-fixture.ts', "const id = 'dsh-better-sidebar'").length > 0)
+  assert.ok(scanAstForAdapterCoupling('synthetic-fixture.ts', 'const s = `x-${a}-better-sidebar`').length > 0)
+  assert.deepEqual(
+    scanAstForAdapterCoupling('synthetic-fixture.ts', '// betterSidebar BETTER_SIDEBAR_COMPAT_POLICY dsh-better-sidebar\nexport const clean = 1\n'),
+    [],
+  )
+})
+
 test('pluggable core: core server files contain no hardcoded sidebar literals', () => {
   const forbiddenLiterals = ['/sidebar/', 'better-sidebar', 'remote-open-unsupported', 'remote-clues-unsupported']
   const rawCheckedFiles = [

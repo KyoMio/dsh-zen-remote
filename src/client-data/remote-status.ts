@@ -125,12 +125,12 @@ export interface RemoteStatusSnapshot {
  * default — never a throw into the polling loop. */
 function parseServerStatusEntry(
   value: unknown,
-  adapterPolicy?: AdapterCompatWindowPolicy,
+  adapterPolicies?: Readonly<Record<string, AdapterCompatWindowPolicy>>,
 ): RemoteServerStatusView {
   const record = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
   const dshVersion = typeof record.dshVersion === 'string' && record.dshVersion !== '' ? record.dshVersion : undefined
   const pluginBridge = Array.isArray(record.pluginBridge)
-    ? derivePluginBridgeStatuses(record.pluginBridge, adapterPolicy)
+    ? derivePluginBridgeStatuses(record.pluginBridge, adapterPolicies)
     : undefined
   const capabilities = Array.isArray(record.capabilities)
     ? record.capabilities.filter((item): item is string => typeof item === 'string' && item !== '')
@@ -172,19 +172,19 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
   const compatPolicy = record.compatPolicy !== undefined && isPlainObject(record.compatPolicy)
     ? parseCompatPolicyBundle(record.compatPolicy)
     : undefined
-  const adapterPolicy = compatPolicy?.betterSidebar
+  const adapterPolicies = compatPolicy?.adapters
   const hasServersMap = Object.prototype.hasOwnProperty.call(record, 'servers') && isPlainObject(record.servers)
   const servers: Record<string, RemoteServerStatusView> = {}
   if (hasServersMap) {
     for (const [serverId, entry] of Object.entries(record.servers as Record<string, unknown>)) {
       if (serverId === '') continue
-      servers[serverId] = parseServerStatusEntry(entry, adapterPolicy)
+      servers[serverId] = parseServerStatusEntry(entry, adapterPolicies)
     }
   }
   const localDshVersion = typeof record.localDshVersion === 'string' && record.localDshVersion !== '' ? record.localDshVersion : undefined
   const localPlugins = parseLocalPlugins(record.localPlugins)
   return {
-    ...parseServerStatusEntry(record, adapterPolicy),
+    ...parseServerStatusEntry(record, adapterPolicies),
     closed,
     servers,
     hasServersMap,

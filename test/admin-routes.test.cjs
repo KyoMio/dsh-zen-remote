@@ -2593,7 +2593,7 @@ test('GET admin/status dynamically resolves ZR_COMPAT_* env overrides on local a
     assert.equal(body.compatPolicy.dsh.minSupported, '0.3.0')
     assert.equal(body.compatPolicy.dsh.sunsetBefore, '0.4.0')
     assert.equal(body.compatPolicy.dsh.nextMinTrigger, '0.6.0-rc')
-    assert.equal(body.compatPolicy.betterSidebar.nextMinTrigger, '0.6.5-rc')
+    assert.equal(body.compatPolicy.adapters['dsh-better-sidebar'].nextMinTrigger, '0.6.5-rc')
   }
 
   process.env.ZR_COMPAT_DSH_MIN = 'invalid-semver'

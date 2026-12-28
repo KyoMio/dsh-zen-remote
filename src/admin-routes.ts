@@ -3,7 +3,7 @@ import { request as httpRequest } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { classifyVapidSubject } from './config.js'
 import type { ConfigSource, VapidSubjectStatus, ZenRemoteConfig } from './config.js'
-import { resolveCompatPolicy } from './compat-policy.js'
+import { resolveCompatPolicy, serializeCompatPolicyBundle } from './compat-policy.js'
 import { responseJson, sameOriginPost } from './http.js'
 import { readJsonObjectBody } from './http-json-body.js'
 import type { BridgeRegistry } from './plugin-bridge.js'
@@ -389,7 +389,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ? (gatewayVapidSubject ?? fallbackVapid.vapidSubject)
     : (vapid?.vapidSubject ?? gatewayVapidSubject ?? fallbackVapid.vapidSubject)
   const responseConfig = viaGateway ? redactVapidConfig(config) : config
-  const compatPolicy = resolveCompatPolicy(process.env)
+  const compatPolicy = serializeCompatPolicyBundle(resolveCompatPolicy(process.env))
   responseJson(res, 200, {
     ok: true,
     gateway,

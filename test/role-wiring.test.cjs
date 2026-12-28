@@ -373,7 +373,7 @@ test('T16: client routes register on the client role (the host mounts the prefix
     const status = await request(port, { method: 'GET', path: `${CLIENT_PREFIX}/remote-status` })
     assert.equal(status.status, 200)
     const expectedHome = (() => { try { return fs.realpathSync.native(os.homedir()) } catch { return os.homedir() } })()
-    const { DEFAULT_COMPAT_POLICY } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'compat-policy.js')).href)
+    const { DEFAULT_COMPAT_POLICY, serializeCompatPolicyBundle } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'compat-policy.js')).href)
     const statusBody = JSON.parse(status.body)
     assert.equal(typeof statusBody.localDshVersion, 'string')
     assert.notEqual(statusBody.localDshVersion, '')
@@ -388,7 +388,7 @@ test('T16: client routes register on the client role (the host mounts the prefix
       hostPlatform: process.platform,
       localDshVersion: statusBody.localDshVersion,
       localPlugins: [],
-      compatPolicy: DEFAULT_COMPAT_POLICY,
+      compatPolicy: serializeCompatPolicyBundle(DEFAULT_COMPAT_POLICY),
     })
 
     const clientConfigRoute = hostRoutes.find((r) => r.path === index.CLIENT_CONFIG_ROUTE)
@@ -406,6 +406,7 @@ test('T16: client routes register on the client role (the host mounts the prefix
       const cfgBody = JSON.parse(cfgRes.body)
       assert.equal(cfgBody.compatPolicy.dsh.minSupported, '0.3.0')
       assert.equal(cfgBody.compatPolicy.dsh.nextMinTrigger, '0.6.0-rc')
+      assert.equal(cfgBody.compatPolicy.adapters['dsh-better-sidebar'].nextMinTrigger, '0.6.0-rc')
       assert.equal(cfgBody.compatPolicy.betterSidebar.nextMinTrigger, '0.6.0-rc')
     } finally {
       if (prevDshMin === undefined) delete process.env.ZR_COMPAT_DSH_MIN

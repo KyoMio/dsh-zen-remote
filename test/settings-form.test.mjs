@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { DEFAULT_COMPAT_POLICY } from '../src/compat-policy.ts'
 import {
   CLIENT_PEER_DISMISS_REVOKED_ROUTE,
   CLIENT_PEER_JOIN_ROUTE,
@@ -1629,7 +1630,10 @@ test('compat metadata: derivePluginBridgeStatuses, deriveClientStatusView, and d
 
   const customCompatPolicy = {
     dsh: { minSupported: '0.3.0', sunsetBefore: '0.4.0', nextMinSupported: '0.4.0', nextMinTrigger: '0.6.0-rc' },
-    betterSidebar: { plugin: 'dsh-better-sidebar', minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+    adapters: {
+      ...DEFAULT_COMPAT_POLICY.adapters,
+      'dsh-better-sidebar': { plugin: 'dsh-better-sidebar', minSupported: '0.34.0', sunsetBefore: '0.36.0', nextMinSupported: '0.36.0', nextMinTrigger: '0.6.0-rc' },
+    },
   }
   const customBridgeRows = derivePluginBridgeStatuses([
     {
@@ -1638,7 +1642,7 @@ test('compat metadata: derivePluginBridgeStatuses, deriveClientStatusView, and d
       localVersion: '0.35.0',
       serverVersion: '0.33.0',
     },
-  ], customCompatPolicy.betterSidebar)
+  ], customCompatPolicy.adapters)
   assert.equal(customBridgeRows[0].localSupport, 'deprecated')
   assert.equal(customBridgeRows[0].serverSupport, 'unsupported')
 

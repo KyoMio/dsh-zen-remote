@@ -379,8 +379,8 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `DO_NOT_TRACK` | 未设置 | 设为 `1`/`true` 时与 `ZR_TELEMETRY=0` 同样强制关闭全部匿名遥测 |
 | `ZR_OFFICIAL_PAIRING_ORIGIN` | （构建默认） | 运行期覆盖官方配对/遥测源地址；设为 `none` 或 `off` 时关闭官方配对源与匿名遥测上报 |
 | `ZR_COMPAT_DSH_MIN` / `ZR_COMPAT_DSH_SUNSET` / `ZR_COMPAT_DSH_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写 DSH 最低支持版本、退场预警阈值与下阶段最低支持版本（非法值回退默认，且按 `minSupported <= sunsetBefore <= nextMinSupported` 单调归一），实时生效并同步下发至前台兼容提示与设置页诊断 |
-| `ZR_COMPAT_BETTER_SIDEBAR_MIN` / `ZR_COMPAT_BETTER_SIDEBAR_SUNSET` / `ZR_COMPAT_BETTER_SIDEBAR_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写 `dsh-better-sidebar` 适配器的最低支持版本、退场预警阈值与下阶段最低支持版本（非法值回退默认，同按单调顺序归一） |
-| `ZR_COMPAT_NEXT_TRIGGER` / `ZR_COMPAT_DSH_NEXT_TRIGGER` / `ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER` | `0.5.0-rc` | 运行期覆写下一窗口触发版本文案（≤ 32 字符可见 ASCII，不含空白或控制符）；`ZR_COMPAT_NEXT_TRIGGER` 同时作用于两端，分目标变量优先 |
+| `ZR_COMPAT_ADAPTER_<UPPER_SLUG>_MIN` / `_SUNSET` / `_NEXT_MIN` | （`compat-window.json` 默认） | 运行期按 SemVer 覆写任意 `compat-window.json#adapters` 适配器的最低支持版本、退场预警阈值与下阶段最低支持版本（插件名转大写下划线，例如 `ZR_COMPAT_ADAPTER_DSH_BETTER_SIDEBAR_MIN`；以 `dsh-` 开头的插件同时按低优先级兼容短名变量如 `ZR_COMPAT_BETTER_SIDEBAR_*`；非法值回退默认，同按单调顺序归一） |
+| `ZR_COMPAT_NEXT_TRIGGER` / `ZR_COMPAT_DSH_NEXT_TRIGGER` / `ZR_COMPAT_ADAPTER_<UPPER_SLUG>_NEXT_TRIGGER` | `0.5.0-rc` | 运行期覆写下一窗口触发版本文案（≤ 32 字符可见 ASCII，不含空白或控制符）；`ZR_COMPAT_NEXT_TRIGGER` 同时作用于 DSH 与全部适配器，分目标变量优先（`dsh-` 前缀插件同时兼容低优先级短名变量如 `ZR_COMPAT_BETTER_SIDEBAR_NEXT_TRIGGER`） |
 
 除了环境变量，**推荐在 DSH「插件」页的设置区块里改配置**（完整字段见下表）；`~/.dsh/lan-gate.config.json` 作为旧配置仍然生效。每个字段的优先级是 **环境变量 > 插件行设置 > `lan-gate.config.json` > 默认值**，某层的值不合法时该层视为未设置（手写坏 `port: "abc"` 会露出文件层的端口，而不是报错）。文件键名 = 环境变量去掉前缀转小驼峰：
 
