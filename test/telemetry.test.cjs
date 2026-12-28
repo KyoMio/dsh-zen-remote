@@ -3217,6 +3217,11 @@ test('B-P1-3: same-day restarts preserve persisted pairing flags until delayed d
 test('schema: TELEMETRY_ERROR_CODES includes stage-specific UDP punch and WebRTC error codes', async () => {
   const schema = await import(libUrl('telemetry/schema.js'))
   const expectedCodes = [
+    'ws_handshake_timeout',
+    'ws_handshake_tls_error',
+    'ws_handshake_auth_failed',
+    'ws_handshake_protocol_error',
+    'ws_handshake_network_error',
     'stun_probe_failed',
     'punch_zero_candidates',
     'punch_symmetric_mismatch',

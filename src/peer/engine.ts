@@ -65,6 +65,7 @@ import type { RelayPool } from '../relay-pool.js'
 import { createPeerMountLifecycle } from './engine-mounts.js'
 import type { PeerOfflineRecord } from './engine-mounts.js'
 import { WsClient } from './ws-client.js'
+import { classifyWsHandshakeError } from './ws-error.js'
 import { PeerEdgeRelay, RelayLineReporter, relayLineKey } from './edge-relay.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
 import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/guidance.js'
@@ -207,6 +208,13 @@ export interface PeerEngineOptions {
     errorCode:
       | 'key_mismatch'
       | 'ws_handshake_failed'
+      | 'ws_handshake_timeout'
+      | 'ws_handshake_tls_error'
+      | 'ws_handshake_auth_failed'
+      | 'ws_handshake_protocol_error'
+      | 'ws_handshake_network_error'
+      | 'gateway_unavailable'
+      | 'rate_limited'
       | 'ws_keepalive_timeout'
       | 'ws_denied'
       | 'version_incompatible'
@@ -1231,7 +1239,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       client = new WsClient(`${net.gatewayWsUrl.replace(/\/+$/, '')}/peer/v1/ws`, {}, { maxPendingBytes: 16 * 1024 * 1024 })
     } catch (err) {
       log(`peer engine: ws dial failed: ${err instanceof Error ? err.message : String(err)}`)
-      try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_handshake_failed' }) } catch {}
+      try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: classifyWsHandshakeError(err) }) } catch {}
       gatewayState = 'offline'
       scheduleReconnect()
       return
@@ -1305,7 +1313,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     })
     client.on('error', (err) => {
       log(`peer engine: gateway ws error: ${err.message}`)
-      try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_handshake_failed' }) } catch {}
+      if (ws !== client) return
+      const errCode = typeof (err as { code?: unknown }).code === 'string' ? (err as { code: string }).code : ''
+      if (errCode === 'WS_KEEPALIVE_TIMEOUT') {
+        try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_keepalive_timeout' }) } catch {}
+        return
+      }
+      if (client.state !== 'connecting') return
+      try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: classifyWsHandshakeError(err) }) } catch {}
     })
   }
 
