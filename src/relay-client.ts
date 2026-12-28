@@ -408,6 +408,9 @@ export interface RelayClient {
   /** Stop the automatic reconnect machinery (plugin row teardown). Explicit
    * connect() calls still work, but no timer is armed again. */
   stop(): void
+  /** Trigger an immediate quiet handshake refresh while online (no-op when
+   * stopped or not online). */
+  refreshInfoNow(): void
   /** One invoke round-trip; resolves with the unwrapped `value`, throws
    * RelayError otherwise. A caller abort surfaces as `RelayError('aborted')`. */
   invoke(namespace: string, method: string, args: unknown, signal?: AbortSignal): Promise<unknown>
@@ -1170,6 +1173,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
    * marking headers are written per forward), so this is also how a rename
    * an admin made on the server reaches an otherwise-idle client.
    */
+  let infoRefreshSeq = 0
+
   async function refreshInfo(): Promise<void> {
     if (stopped || state !== 'online' || connectInFlight !== undefined) return
     const creds = currentCredentials()
@@ -1178,6 +1183,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     // if we are still the same online client (the credential digest catches
     // a re-pair to another server), and a name push that overlapped the
     // round-trip makes the answer's deviceName a PRE-push record.
+    const refreshSeq = ++infoRefreshSeq
     const digestAtStart = credentialsDigest
     const pushSeqAtStart = deviceNamePushSeq
     let payload: unknown
@@ -1198,7 +1204,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     } catch {
       return
     }
-    if (stopped || state !== 'online' || credentialsDigest !== digestAtStart) return
+    if (stopped || state !== 'online' || credentialsDigest !== digestAtStart || refreshSeq !== infoRefreshSeq) return
     if (!isRecord(payload) || payload.ok !== true || payload.relayProtocol !== RELAY_PROTOCOL) return
     // NAMES ONLY. serverId / dshVersion / fingerprints belong to the
     // real handshake (the compat verdict is computed there, on both maps
@@ -1268,6 +1274,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       ...(nextHostHome !== undefined ? { hostHome: nextHostHome } : {}),
     }
     notify()
+  }
+
+  function refreshInfoNow(): void {
+    if (stopped || state !== 'online') return
+    void refreshInfo()
   }
 
   function armInfoRefresh(): void {
@@ -2765,6 +2776,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     networkRestored,
     credentialsChanged,
     stop,
+    refreshInfoNow,
     invoke,
     fetchSessionSnapshot,
     unshare,

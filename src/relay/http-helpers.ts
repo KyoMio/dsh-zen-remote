@@ -126,6 +126,9 @@ export interface RelayPluginBridge {
    * Absent/empty — the pluggable default — and `v1/plugin` serves
    * cooperative declarations only, exactly as before. */
   adapters?: readonly NormalizedAdapter[]
+  /** Live adapter reader so runtime reconciliation swaps adapters without
+   * rebuilding the relay handler. Takes precedence over `adapters`. */
+  getAdapters?: () => readonly NormalizedAdapter[]
 }
 
 export type RelaySubHandler = (req: IncomingMessage, res: ServerResponse, pathname: string) => Promise<void> | false

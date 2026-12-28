@@ -671,11 +671,12 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
   index.apply(host.ctx, {})
   assert.deepEqual(
     host.listeners.map((l) => l.event),
+    // app-boot/config-reload reconciles plugin adapters before role wiring;
     // T33a adds the fresh-creation feed right behind the activity feed; T17b
     // adds the loader's volatile-update signal (the restart watcher's
     // immediate trigger) with the watcher effect.
-    ['webserver/request', 'session/event', 'agent/created', 'workspace/session-deleted', 'loader/volatile-update'],
-    'the host guards browser delegation, subscribes to session feeds and watches volatile updates',
+    ['app-boot/config-reload', 'webserver/request', 'session/event', 'agent/created', 'workspace/session-deleted', 'loader/volatile-update'],
+    'the host reconciles adapters on config reload, guards browser delegation, subscribes to session feeds and watches volatile updates',
   )
   assert.equal(typeof host.listeners[0].listener, 'function')
   // The sweeper is registered through ctx.effect, whose callback returns the
@@ -692,10 +693,11 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
   index.apply(client.ctx, { role: 'client' })
   assert.deepEqual(
     client.listeners.map((l) => l.event),
+    // app-boot/config-reload reconciles plugin adapters before role wiring;
     // T43 adds a second volatile-update listener: the relay credentials
     // watcher (registered in the client half, before the restart watcher's).
-    ['loader/volatile-update', 'loader/volatile-update'],
-    'the client role never subscribes the session feeds but watches volatile updates twice (restart watcher + relay credentials)',
+    ['app-boot/config-reload', 'loader/volatile-update', 'loader/volatile-update'],
+    'the client role reconciles adapters on config reload, never subscribes the session feeds, and watches volatile updates twice (restart watcher + relay credentials)',
   )
   assert.equal(typeof client.listeners[0].listener, 'function')
   // The client role has six effects: the PB-1 bridge registry disposal

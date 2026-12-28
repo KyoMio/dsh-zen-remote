@@ -176,7 +176,7 @@ export interface ClientHandlerOptions {
   getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined
   getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined
   getPluginBridgeStatus?: () => BridgeStatus[]
-  getLocalPlugins?: () => readonly { plugin: string; version: string; adapted?: boolean }[]
+  getLocalPlugins?: () => readonly { plugin: string; version: string; adapted?: boolean; stagedVersion?: string }[]
   remoteStatusOnly?: boolean
   onCurrentSession?: (read: CurrentSessionRead, reportedLang?: 'zh' | 'en') => void
   lang?: 'zh' | 'en' | (() => 'zh' | 'en') | undefined
@@ -712,6 +712,9 @@ function diagnosticsDecorator(
               plugin: entry.plugin,
               version: entry.version,
               ...(entry.adapted !== undefined ? { adapted: entry.adapted } : {}),
+              ...(typeof entry.stagedVersion === 'string' && entry.stagedVersion !== ''
+                ? { stagedVersion: entry.stagedVersion }
+                : {}),
             })),
           }
         : {}),
@@ -1533,12 +1536,13 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         if (pool !== undefined) {
           const body = await readJsonBody(req)
           const entryId = typeof body.entryId === 'string' && body.entryId !== '' ? body.entryId : undefined
-          if (entryId === undefined) {
+          const serverId = typeof body.serverId === 'string' && body.serverId !== '' ? body.serverId : undefined
+          if (entryId === undefined && serverId === undefined) {
             const started = await pool.reconnect()
             responseJson(res, 200, { ok: true, started })
             return
           }
-          const entry = pool.getByEntryId(entryId)
+          const entry = entryId !== undefined ? pool.getByEntryId(entryId) : pool.getByServerId(serverId!)
           if (entry === undefined) {
             responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'No such paired server' } })
             return
@@ -1607,7 +1611,15 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         const localMeta: Record<string, unknown> = {
           ...(localDshVersion !== '' ? { localDshVersion } : {}),
           ...(localPluginsRaw !== undefined
-            ? { localPlugins: localPluginsRaw.map((entry) => ({ plugin: entry.plugin, version: entry.version })) }
+            ? {
+                localPlugins: localPluginsRaw.map((entry) => ({
+                  plugin: entry.plugin,
+                  version: entry.version,
+                  ...(typeof entry.stagedVersion === 'string' && entry.stagedVersion !== ''
+                    ? { stagedVersion: entry.stagedVersion }
+                    : {}),
+                })),
+              }
             : {}),
           compatPolicy: resolveCompatPolicy(process.env),
         }

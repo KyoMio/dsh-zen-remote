@@ -36,6 +36,7 @@ import type {} from '@deepseek-ai/dsh-session'
 // restated locally to keep the ctx.on call typed.
 declare module '@deepseek-ai/cordis' {
   interface Events {
+    'app-boot/config-reload'(): void
     'loader/volatile-update'(paths: string[][]): void
     'workspace/session-deleted'(req: { readonly sessionIds?: readonly string[] } | undefined): void
   }
@@ -83,14 +84,14 @@ import type { FetchRouteInterceptDiagnostics, FetchRouteInterceptHandle, FetchRo
 import { checkWebServerShape, installPluginRouteIntercept } from './plugin-route-intercept.js'
 import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebServerShapeCheck } from './plugin-route-intercept.js'
 import {
-  normalizeAdapter,
   adapterOwnsRegistryEntry,
   validateBackendFiles,
   validateSurfaceExtractor,
   collectViaGatewayRefusals,
   collectRefusalTelemetry,
 } from './plugin-adapter-core.js'
-import type { NormalizedAdapter } from './plugin-adapter-core.js'
+import { createAdapterReconciler } from './adapter-reconciler.js'
+import type { AdapterReconciler, LocalPluginSnapshot } from './adapter-reconciler.js'
 import { ADAPTERS } from './adapters/index.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
 import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
@@ -1064,84 +1065,41 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   } catch (error) {
     logWarn('dsh-zen-remote: cannot provide the "zenRemote" service: %s', message(error))
   }
-  ctx.effect(() => () => {
-    if (bridgeRegistry === registry) bridgeRegistry = undefined
-  }, 'dsh-zen-remote: plugin bridge registry disposal')
-  // The adapters (PB-11): each one registers ONLY against its target's
-  // EXACT installed version, probed off the host's `pluginPackages` service
-  // (`packageOf(name, ctx.baseUrl)` — verified on 0.2.0-rc.2 to answer
-  // `{name, version, dir, …}` or undefined; any other shape, a missing
-  // service or a probe failure reads as "not installed" and the adapter
-  // stays out). PB-19 exception: a version OUTSIDE the list still registers
-  // when the installed build's wire-surface digest (extracted here from its
-  // lib/index.js, the wiring being the only place the feature touches the
-  // disk) is whitelisted in the adapter's `surfaces` table — a wire-identical
-  // patch release bridges without a zen-remote release, and every failure of
-  // the extraction is logged apart from the digest-mismatch refusal. A plugin
-  // that registers its OWN cooperative declaration always wins: the adapter
-  // yields at registration time (logged), and the runtime re-checks the
-  // registry digest on every request. Both roles run this loop — the registry
-  // entries drive the handshake table, the bridge verdicts and the settings
-  // listing on either side, while the returned array feeds the two request
-  // halves.
-  const adapters: NormalizedAdapter[] = []
-  {
-    const adapterWarn = (text: string): void => { logWarn('dsh-zen-remote adapter: %s', text) }
-    for (const adapter of ADAPTERS) {
-      try {
-        const holder = ctx as unknown as { get?: (name: string) => unknown; baseUrl?: string }
-        const packages = holder.get?.('pluginPackages') as { packageOf?: (specifier: string, parentURL: string) => unknown } | undefined
-        const found = packages?.packageOf?.(adapter.plugin, holder.baseUrl ?? '') as { version?: unknown; dir?: unknown } | undefined
-        const installedVersion = found !== null && typeof found === 'object' && typeof (found as { version?: unknown }).version === 'string'
-          ? (found as { version: string }).version
-          : undefined
-        if (installedVersion === undefined || installedVersion === '') {
-          adapterWarn(`${adapter.plugin}: target package (or its version) not found; not registered`)
-          continue
-        }
-        // PB-19: a version outside the adapter's list gets ONE more chance —
-        // its wire surface. Extract it, hash it, and let normalizeAdapter
-        // judge the digest against the adapter's `surfaces` table. Anything
-        // that goes wrong here leaves the digest undefined — the core then
-        // refuses as a plain unlisted version, and resolveAdapterSurfaceDigest
-        // warns WHY no digest was offered (no dir, unreadable file, invalid
-        // result, lost dispatch table), distinct from a digest that simply missed.
-        // PB-27: the digest is ALSO computed for LISTED versions when the
-        // adapter declares generation-gated (`requiresSurface`) routes —
-        // the gate needs the installed build's generation either way, and
-        // a listed version whose surface can no longer be extracted refuses
-        // closed inside normalizeAdapter rather than bridging half a table.
-        const unlisted = !adapter.versions.includes(installedVersion)
-        const surfaceDigest = resolveAdapterSurfaceDigest(adapter, installedVersion, found, adapterWarn)
-        const backendDigest = resolveAdapterBackendDigest(adapter, found, adapterWarn)
-        const normalized = normalizeAdapter(adapter, installedVersion, { surfaceDigest, backendDigest })
-        if (registry.get(normalized.plugin) !== undefined) {
-          adapterWarn(`${normalized.plugin}: the plugin registers its own bridge declaration; the adapter yields`)
-          continue
-        }
-        registry.registerNormalized(normalized.declaration)
-        adapters.push(normalized)
-        if (unlisted && surfaceDigest !== undefined) {
-          logInfo('dsh-zen-remote adapter: %s bridged by surface digest %s (version %s unlisted)', normalized.plugin, surfaceDigest, installedVersion)
-        } else {
-          logInfo('dsh-zen-remote adapter: %s adapted at version %s', normalized.plugin, installedVersion)
-        }
-      } catch (error) {
-        adapterWarn(`${adapter.plugin} refused: ${error instanceof Error ? error.message : String(error)}`)
+  let rowRelayPool: RelayPool | undefined
+  const reconciler: AdapterReconciler = createAdapterReconciler({
+    adapters: ADAPTERS,
+    registry,
+    getContext: () => ctx as unknown as { get?: (name: string) => unknown; baseUrl?: string },
+    resolveSurfaceDigest: resolveAdapterSurfaceDigest,
+    resolveBackendDigest: resolveAdapterBackendDigest,
+    logInfo,
+    logWarn,
+  })
+  reconciler.reconcileNow(true)
+  ctx.effect(() => {
+    let offConfigReload: (() => void) | undefined
+    try {
+      if (typeof ctx.on === 'function') {
+        const off = ctx.on('app-boot/config-reload', () => {
+          reconciler.reconcileNow(true)
+        })
+        if (typeof off === 'function') offConfigReload = off
       }
+    } catch {
     }
-  }
-  const localPluginsSnapshot = (): Array<{ plugin: string; version: string; adapted: boolean }> => {
-    const adapted = new Set(
-      adapters
-        .filter((adapter) => adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin)))
-        .map((adapter) => adapter.plugin),
-    )
-    return registry.list().map((declaration) => ({
-      plugin: declaration.plugin,
-      version: declaration.version,
-      adapted: adapted.has(declaration.plugin),
-    }))
+    const offRegistryChange = registry.onChange(() => {
+      rowRelayPool?.refreshHandshakes()
+    })
+    return () => {
+      offConfigReload?.()
+      offRegistryChange()
+      reconciler.dispose()
+      if (bridgeRegistry === registry) bridgeRegistry = undefined
+    }
+  }, 'dsh-zen-remote: plugin bridge registry disposal')
+  const localPluginsSnapshot = (): LocalPluginSnapshot[] => {
+    reconciler.reconcileNow()
+    return reconciler.getLocalPlugins()
   }
   // CU-3: the debug-report route's profile fact — read per call through the
   // reflection layer's store lookup (a composition without profileContext
@@ -2319,7 +2277,13 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       pluginBridge: {
         registry,
         getConsent: effectivePluginConsent,
-        adaptedPlugins: () => new Set(adapters.filter((adapter) => adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin))).map((adapter) => adapter.plugin)),
+        reconcile: () => { reconciler.reconcileNow() },
+        adaptedPlugins: () => new Set(
+          reconciler.getAdapters()
+            .filter((adapter) => adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin)))
+            .map((adapter) => adapter.plugin),
+        ),
+        getStagedVersion: (plugin: string) => reconciler.getStagedVersion(plugin),
       },
       getDshVersion: () => resolveDshVersion(),
       getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(), reflectNow),
@@ -2654,6 +2618,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             // through resolveConfig on the SAME row object (a volatile field,
             // read at use time per the hard constraint, never snapshotted).
             plugins: (device?: string) => {
+              reconciler.reconcileNow()
               const consent = pluginConsent(device)
               const table: Record<string, ServerPluginEntry> = {}
               for (const declaration of registry.list()) {
@@ -2679,7 +2644,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             registry,
             getConsent: pluginConsent,
             loopback: pluginLoopback,
-            adapters,
+            getAdapters: () => reconciler.getAdapters(),
             tunnel: createPluginTunnel({
               bridge: { registry, getConsent: pluginConsent, loopback: pluginLoopback },
               getTarget: getLoopbackTarget,
@@ -2915,6 +2880,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         }
       },
     })
+    rowRelayPool = relayPool
     clientRelayPool = relayPool
     // The peer role ALSO joins a virtual network — one engine owns the
     // gateway WS control link, the local TOFU anchoring, the punch/mux paths
@@ -3126,6 +3092,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       peerEngine?.stop()
       if (livePeerEngine === peerEngine) livePeerEngine = undefined
       relayPool.stop()
+      if (rowRelayPool === relayPool) rowRelayPool = undefined
       if (clientRelayPool === relayPool) clientRelayPool = undefined
     }, 'dsh-zen-remote: relay pool disposal')
     // The plugin bridge's live verdict (PB-2), per POOL ENTRY now (MS-5) — a
@@ -3136,8 +3103,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // (undefined until one succeeded — an old server reads server-too-old),
     // and `online` is that client's CURRENT state — so a registry change, a
     // fresh handshake or a link flip shows up at the very next read.
-    const pluginBridgeStatusFor = (serverId: string | undefined, client: RelayClient): BridgeStatus[] =>
-      compareBridges(registry.list(), client.handshakeInfo?.plugins, client.state === 'online')
+    const pluginBridgeStatusFor = (serverId: string | undefined, client: RelayClient): BridgeStatus[] => {
+      reconciler.reconcileNow()
+      return compareBridges(registry.list(), client.handshakeInfo?.plugins, client.state === 'online')
+    }
     // Device-name watch (T59 through MS-5's pool): the row's `serverName` is
     // this device's name, and a USER-committed change is broadcast to EVERY
     // paired server's gateway device table — one-way (MS decision: the
@@ -3593,7 +3562,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           return entry !== undefined ? pluginBridgeStatusFor(entry.serverId, entry.client) : []
         },
         getKnownRealIdsForServer: knownRealIdsForServer,
-        adapters,
+        getAdapters: () => reconciler.getAdapters(),
         // PB-12: the browser's currently open session — a VIRTUAL id means
         // a remote panel is the request's origin, the signal the adapter
         // routes' deny hooks read (better-sidebar's open.external carries

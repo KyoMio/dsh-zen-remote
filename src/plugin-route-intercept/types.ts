@@ -49,6 +49,9 @@ export interface InstallPluginRouteInterceptOptions {
   getKnownRealIdsForServer?: (serverId: string) => ReadonlySet<string> | undefined
   /** Optional list of normalized adapters for non-cooperative plugins. */
   adapters?: readonly NormalizedAdapter[]
+  /** Optional live adapter getter so runtime reconciliation updates active
+   * adapters without reinstalling the route interceptor. */
+  getAdapters?: () => readonly NormalizedAdapter[]
   /** Optional browser-reported current session id (used by `deny: true` routes). */
   getCurrentSession?: () => string | undefined
   /** Optional known real session ids (single-server face). */
