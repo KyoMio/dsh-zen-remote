@@ -1166,6 +1166,20 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   const noopAdmit: (req: IncomingMessage) => AdminAdmission = () => ({ peer: {} })
   const reflectNow = (): { get(name: string): unknown } | undefined =>
     (ctx as Context & { reflect?: { get(name: string): unknown } }).reflect
+  const dshVersionContext: { get: (name: string) => unknown } = {
+    get: (name: string) => {
+      try {
+        const direct = (ctx as Context & { get?: (key: string) => unknown }).get?.(name)
+        if (direct !== undefined) return direct
+      } catch {
+      }
+      try {
+        return reflectNow()?.get(name)
+      } catch {
+        return undefined
+      }
+    },
+  }
   let cliWizardHandler: CliRouteHandler | undefined
   let cliAdminHandler: CliRouteHandler | undefined
   let cliClientHandler: CliRouteHandler | undefined
@@ -1227,6 +1241,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let gatewayControl: { ensureStarted(opts?: { hosted?: boolean }): void; stop(): void; isRunning(): boolean } | undefined
   let watcherCheckNow: (() => void) | undefined
   const telemetryStateFile = join(home, 'zen-remote-state.json')
+  let cachedDshMinor = 'unknown'
   const mapWizardTunnelError = (reason: unknown): TelemetryErrorCode => {
     const msg = typeof reason === 'string' ? reason.toLowerCase() : ''
     if (msg.includes('dns') || msg === 'bad-domain') return 'dns_failed'
@@ -1306,9 +1321,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       const peerCount = livePeerEngine?.status().peers.length ?? 0
       const serverCount = clientRelayPool?.entries().length ?? 0
       const shareCount = servingShareCount?.() ?? 0
+      const resolvedDshMinor = normalizeDshMinor(resolveDshVersion(dshVersionContext))
+      if (resolvedDshMinor !== 'unknown') cachedDshMinor = resolvedDshMinor
       return {
         pluginVersion: normalizePluginVersion(pluginVersion),
-        dshMinor: normalizeDshMinor(resolveDshVersion()),
+        dshMinor: cachedDshMinor !== 'unknown' ? cachedDshMinor : resolvedDshMinor,
         platform: normalizePlatform(),
         arch: normalizeArch(),
         role: values.role,
@@ -2321,8 +2338,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         getConsent: effectivePluginConsent,
         adaptedPlugins: () => new Set(adapters.filter((adapter) => adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin))).map((adapter) => adapter.plugin)),
       },
-      getDshVersion: () => resolveDshVersion(),
-      getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(), reflectNow),
+      getDshVersion: () => resolveDshVersion(dshVersionContext),
+      getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(dshVersionContext), reflectNow),
       getHostedGuidance: () => currentHostedGuidance,
       getPeerStatus: () => servingPeerEngine?.status(),
       getVapidSubjectStatus: () => classifyVapidSubject({
@@ -2638,7 +2655,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             // SAME row object apply() received at every handshake — never
             // snapshotted from the resolveConfig call above.
             serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
-            dshVersion: resolveDshVersion(),
+            dshVersion: resolveDshVersion(dshVersionContext),
             // The server's interface fingerprints (T42): recomputed at EVERY
             // handshake, deliberately uncached — the typert loader registers
             // package by package asynchronously, so a client that
@@ -3900,7 +3917,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           return
         }
         const resolved = resolveConfig(config, readFileConfig(), process.env)
-        const localDshVersion = resolveDshVersion()
+        const localDshVersion = resolveDshVersion(dshVersionContext)
         responseJson(res, 200, {
           role: resolved.values.role,
           hideInactiveRemoteWorkspaces: resolved.values.hideInactiveRemoteWorkspaces,
