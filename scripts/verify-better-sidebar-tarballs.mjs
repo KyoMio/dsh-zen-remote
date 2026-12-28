@@ -25,6 +25,7 @@ const PLUGIN_SOURCES = [
   '/tmp/bs-versions/0.35.0/lib/index.js',
   '/tmp/bs-versions/0.35.1/lib/index.js',
   '/tmp/bs-versions/0.36.0/lib/index.js',
+  '/tmp/bs-versions/0.37.0/lib/index.js',
 ]
 
 const absent = PLUGIN_SOURCES.filter((p) => !fs.existsSync(p))
@@ -83,6 +84,7 @@ assert.equal(digestOf('0.34.0'), digestOf('0.34.1'))
 assert.equal(digestOf('0.34.1'), digestOf('0.35.0'))
 assert.equal(digestOf('0.35.0'), digestOf('0.35.1'))
 assert.notEqual(digestOf('0.35.1'), digestOf('0.36.0'))
+assert.equal(digestOf('0.36.0'), digestOf('0.37.0'))
 assert.notEqual(digestOf('0.34.0-alpha.4'), digestOf('0.34.0'))
 assert.notEqual(digestOf('0.33.0'), digestOf('0.34.0'))
 
@@ -100,10 +102,10 @@ assert.deepEqual(Object.keys(raw.surfaces).sort(), [...computed].sort())
 // PB-27: the generation gate — normalizeAdapter over each REAL build's own
 // digest must produce the pre-0.34 route table (no share routes) for the ten
 // old generations, and the 15-route table (the four gated share routes in)
-// for 0.34.0-alpha.0 alone. The byte-identity of the old tables against the
+// for every 0.34+ generation. The byte-identity of the old tables against the
 // pre-gate zen-remote is pinned in test/adapter-better-sidebar.test.cjs.
 const coreMod = await importLib('plugin-adapter-core.js')
-const SHARE_GENERATIONS = new Set(['0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0'])
+const SHARE_GENERATIONS = new Set(['0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0', '0.37.0'])
 for (const version of raw.versions) {
   const digest = digestOf(version)
   const normalized = coreMod.normalizeAdapter(raw, version, { surfaceDigest: digest })
