@@ -326,6 +326,53 @@ setInterval(() => {}, 1000)
   assert.equal(slowUnbounded.results[0].status, 'passed')
 })
 
+function createControlledTimers() {
+  let now = 0
+  let nextId = 1
+  const timers = new Map()
+  return {
+    setTimeoutImpl(fn, ms = 0) {
+      const id = nextId
+      nextId += 1
+      const entry = {
+        id,
+        fn,
+        dueAt: now + Math.max(0, Number(ms) || 0),
+        unref() {
+          return this
+        },
+      }
+      timers.set(id, entry)
+      return entry
+    },
+    clearTimeoutImpl(timer) {
+      if (timer !== null && typeof timer === 'object' && 'id' in timer) {
+        timers.delete(timer.id)
+      }
+    },
+    advance(ms) {
+      now += ms
+      while (true) {
+        let next = null
+        for (const entry of timers.values()) {
+          if (
+            entry.dueAt <= now
+            && (next === null || entry.dueAt < next.dueAt || (entry.dueAt === next.dueAt && entry.id < next.id))
+          ) {
+            next = entry
+          }
+        }
+        if (next === null) break
+        timers.delete(next.id)
+        next.fn()
+      }
+    },
+    pendingCount() {
+      return timers.size
+    },
+  }
+}
+
 test('runTestFiles kills surviving grandchildren when a file times out', async (t) => {
   const cleanup = createCleanupStack(t)
   const dir = makeTempDir(cleanup)
@@ -358,24 +405,72 @@ test('leaves grandchild running', async () => {
 })
 `)
 
-  const summary = await runTestFiles({
+  const timeoutMs = 400
+  const killGraceMs = 200
+  const timers = createControlledTimers()
+  const pidFile = join(dir, 'grandchild.pid')
+  let settledSummary = null
+
+  const summaryPromise = runTestFiles({
     files: ['tree.test.cjs'],
     concurrency: 1,
-    timeoutMs: 3000,
+    timeoutMs,
     extraArgs: [],
     cwd: dir,
-    killGraceMs: 500,
+    killGraceMs,
+    setTimeoutImpl: timers.setTimeoutImpl,
+    clearTimeoutImpl: timers.clearTimeoutImpl,
+  })
+  summaryPromise.then((res) => {
+    settledSummary = res
+  })
+  cleanup.add(async () => {
+    if (settledSummary === null) {
+      timers.advance(timeoutMs)
+      timers.advance(killGraceMs)
+      await summaryPromise
+    }
   })
 
-  const pid = Number(readFileSync(join(dir, 'grandchild.pid'), 'utf8'))
+  const startupBudgetMs = 15_000
+  const startupStartedAt = performance.now()
+  while (!existsSync(pidFile) && settledSummary === null && performance.now() - startupStartedAt < startupBudgetMs) {
+    await delay(25)
+  }
+
+  if (!existsSync(pidFile)) {
+    const elapsedMs = Math.round(performance.now() - startupStartedAt)
+    if (settledSummary === null) {
+      timers.advance(timeoutMs)
+      timers.advance(killGraceMs)
+      settledSummary = await summaryPromise
+    }
+    const result = settledSummary.results[0]
+    assert.fail(
+      `grandchild.pid was not published within ${elapsedMs}ms `
+      + `(status=${result?.status}, exitCode=${result?.exitCode}, signal=${result?.signal})\n`
+      + `stdout:\n${result?.stdout ?? ''}\nstderr:\n${result?.stderr ?? ''}`,
+    )
+  }
+
+  const pid = Number(readFileSync(pidFile, 'utf8').trim())
+  assert.ok(Number.isInteger(pid) && pid > 0, `expected valid grandchild pid, got ${pid}`)
   cleanup.add(() => {
     try {
       process.kill(pid, 'SIGKILL')
     } catch {}
   })
 
+  assert.equal(settledSummary, null, 'runner should not time out before controlled clock advances')
+  assert.equal(timers.pendingCount(), 1, 'runner timeout timer should be armed before advancing clock')
+
+  timers.advance(timeoutMs)
+  timers.advance(killGraceMs)
+  const summary = await summaryPromise
+
   assert.equal(summary.timedOut, 1)
   assert.equal(summary.results[0].status, 'timedOut')
+  assert.equal(timers.pendingCount(), 0)
   assert.equal(await waitForProcessGone(pid), true, `grandchild ${pid} should be terminated with the process tree`)
 })
 

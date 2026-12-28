@@ -343,6 +343,8 @@ function runSingleTestFile({
   env,
   onSpawn = null,
   onSettle = null,
+  setTimeoutImpl = setTimeout,
+  clearTimeoutImpl = clearTimeout,
 }) {
   return new Promise((resolveResult) => {
     const startedAt = performance.now()
@@ -388,11 +390,11 @@ function runSingleTestFile({
 
     const cleanupTimers = () => {
       if (timeoutTimer !== null) {
-        clearTimeout(timeoutTimer)
+        clearTimeoutImpl(timeoutTimer)
         timeoutTimer = null
       }
       if (killTimer !== null) {
-        clearTimeout(killTimer)
+        clearTimeoutImpl(killTimer)
         killTimer = null
       }
     }
@@ -437,18 +439,18 @@ function runSingleTestFile({
     })
 
     if (timeoutMs != null) {
-      timeoutTimer = setTimeout(() => {
+      timeoutTimer = setTimeoutImpl(() => {
         if (settled) return
         timedOut = true
         execution.terminate(platform === 'win32' ? 'SIGKILL' : 'SIGTERM')
         if (platform !== 'win32') {
-          killTimer = setTimeout(() => {
+          killTimer = setTimeoutImpl(() => {
             execution.terminate('SIGKILL')
           }, killGraceMs)
-          killTimer.unref()
+          killTimer?.unref?.()
         }
       }, timeoutMs)
-      timeoutTimer.unref()
+      timeoutTimer?.unref?.()
     }
   })
 }
@@ -465,6 +467,8 @@ export async function runTestFiles({
   env = process.env,
   onResult = null,
   handleSignals = true,
+  setTimeoutImpl = setTimeout,
+  clearTimeoutImpl = clearTimeout,
 } = {}) {
   const results = new Array(files.length)
   const requestedConcurrency = Number.isFinite(concurrency)
@@ -501,10 +505,10 @@ export async function runTestFiles({
     cancelExitCode = 128 + signalNumber
     terminateActive(platform === 'win32' ? 'SIGKILL' : 'SIGTERM')
     if (platform !== 'win32' && active.size > 0) {
-      cancelForceTimer = setTimeout(() => {
+      cancelForceTimer = setTimeoutImpl(() => {
         terminateActive('SIGKILL')
       }, killGraceMs)
-      cancelForceTimer.unref()
+      cancelForceTimer?.unref?.()
     }
     if (active.size === 0) {
       removeSignalHandlers()
@@ -542,6 +546,8 @@ export async function runTestFiles({
         onSettle: (execution) => {
           active.delete(execution)
         },
+        setTimeoutImpl,
+        clearTimeoutImpl,
       })
       results[index] = result
       if (cancelled) return
@@ -551,7 +557,7 @@ export async function runTestFiles({
 
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
   if (cancelForceTimer !== null) {
-    clearTimeout(cancelForceTimer)
+    clearTimeoutImpl(cancelForceTimer)
     cancelForceTimer = null
   }
   removeSignalHandlers()
