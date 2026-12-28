@@ -107,7 +107,9 @@ export class WsClient extends EventEmitter {
       ...(secure ? { rejectUnauthorized: true } : {}),
     })
     // Wall-clock deadline includes DNS/TCP/TLS, not only socket inactivity.
-    this.handshakeTimer = setTimeout(() => this.fail(new Error('ws client: handshake timeout')), handshakeTimeoutMs)
+    this.handshakeTimer = setTimeout(() => {
+      this.fail(Object.assign(new Error('ws client: handshake timeout'), { code: 'WS_HANDSHAKE_TIMEOUT' }))
+    }, handshakeTimeoutMs)
     this.handshakeTimer.unref?.()
     req.on('upgrade', (res, socket, head) => {
       if (this.state !== 'connecting') {
@@ -118,7 +120,7 @@ export class WsClient extends EventEmitter {
       const expect = createHash('sha1').update(`${key}${WS_MAGIC_GUID}`).digest('base64')
       if (res.headers.upgrade?.toLowerCase() !== 'websocket' || res.headers['sec-websocket-accept'] !== expect) {
         socket.destroy()
-        this.fail(new Error('ws client: invalid upgrade response'))
+        this.fail(Object.assign(new Error('ws client: invalid upgrade response'), { code: 'WS_PROTOCOL_ERROR' }))
         return
       }
       this.socket = socket
@@ -142,7 +144,7 @@ export class WsClient extends EventEmitter {
     req.on('response', (res) => {
       // 非 101：网关（或反代）拒绝升级——读完错误体让 socket 收尾。
       res.resume()
-      this.fail(new Error(`ws client: upgrade refused with status ${res.statusCode ?? '?'}`))
+      this.fail(Object.assign(new Error(`ws client: upgrade refused with status ${res.statusCode ?? '?'}`), { code: 'WS_UPGRADE_REFUSED', httpStatus: res.statusCode ?? 0 }))
     })
     req.on('error', (err) => this.fail(err))
     req.end()
@@ -206,7 +208,7 @@ export class WsClient extends EventEmitter {
       if (parsed.status === 'incomplete') break
       if (parsed.status === 'oversize') {
         this.parseQueue.clear()
-        this.fail(new Error('ws client: frame exceeds 64MiB'))
+        this.fail(Object.assign(new Error('ws client: frame exceeds 64MiB'), { code: 'WS_PROTOCOL_ERROR' }))
         return
       }
       const { fin, opcode, payload } = parsed.frame
@@ -303,7 +305,7 @@ export class WsClient extends EventEmitter {
     const deadlineMs = this.pingIntervalMs + this.pongTimeoutMs
     if (elapsed > deadlineMs) {
       this.emit('stall', elapsed)
-      this.fail(new Error('ws client: keepalive pong timeout'))
+      this.fail(Object.assign(new Error('ws client: keepalive pong timeout'), { code: 'WS_KEEPALIVE_TIMEOUT' }))
       return
     }
     try {
@@ -319,7 +321,7 @@ export class WsClient extends EventEmitter {
         const idleMs = performance.now() - this.lastActivityAt
         if (idleMs > this.pingIntervalMs + this.pongTimeoutMs) {
           this.emit('stall', idleMs)
-          this.fail(new Error('ws client: keepalive pong timeout'))
+          this.fail(Object.assign(new Error('ws client: keepalive pong timeout'), { code: 'WS_KEEPALIVE_TIMEOUT' }))
         }
       }, waitMs)
       this.pongTimer.unref?.()
