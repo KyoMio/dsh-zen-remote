@@ -1012,6 +1012,20 @@ test('HOME_CSS bounds compat-list internal scroll and anchors tablet-compat-wrap
   assert.match(tabletWrapMatch[1], /bottom:\s*auto;/)
   assert.match(tabletWrapMatch[1], /max-height:\s*calc\(100vh\s*-\s*96px\);/)
   assert.doesNotMatch(tabletWrapMatch[1], /bottom:\s*(?:calc\([^;]*16px|16px)/)
+  assert.match(tabletWrapMatch[1], /pointer-events:\s*none;/)
+  assert.doesNotMatch(tabletWrapMatch[1], /pointer-events:\s*auto;/)
+
+  const tabletInnerWrapMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-soft-wrap"\],\s*\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-hard-wrap"\]\s*\{([^}]*)\}/.exec(tabletBlock)
+  assert.ok(tabletInnerWrapMatch)
+  assert.match(tabletInnerWrapMatch[1], /pointer-events:\s*none;/)
+
+  const tabletPillMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-pill"\]\s*\{([^}]*)\}/.exec(tabletBlock)
+  assert.ok(tabletPillMatch)
+  assert.match(tabletPillMatch[1], /pointer-events:\s*auto;/)
+
+  const tabletBoxMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-banner"\],\s*\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-card"\]\s*\{([^}]*)\}/.exec(tabletBlock)
+  assert.ok(tabletBoxMatch)
+  assert.match(tabletBoxMatch[1], /pointer-events:\s*auto;/)
 
   const tabletListMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-list"\]\s*\{([^}]*)\}/.exec(tabletBlock)
   assert.ok(tabletListMatch)
