@@ -46,6 +46,7 @@
   var dc = null
   var dcBinaryEnabled = false
   var dcHelloSent = false
+  var dcReqCancelSupported = false
   var sessionId = null
   var pendingHttp = new Map() // id -> { resolve, reject, controller, writer }
   var pendingWs = new Map()   // id -> wrapper
@@ -157,6 +158,7 @@
     'heartbeat-timeout': true,
     'ping-send-failed': true,
     'req-send-err': true,
+    'req-cancel-unsupported': true,
     'ws-send-err': true,
     'dc-send-overflow': true,
     'direct-auth-rejected': true,
@@ -552,7 +554,7 @@
     }
   }
 
-  function waitForDcDrain(channel, signal) {
+  function waitForDcDrain(channel, signal, onCancel) {
     return new Promise(function (resolve, reject) {
       if (signal && signal.aborted) {
         reject(makeAbortError(signal))
@@ -588,6 +590,12 @@
           reject(err)
         }
       }
+      function cancelWaiter() {
+        if (settled) return
+        settled = true
+        cleanup()
+        removeDcDrainWaiter(waiter)
+      }
       if (signal && typeof signal.addEventListener === 'function') {
         onAbort = function () {
           if (settled) return
@@ -599,6 +607,7 @@
         signal.addEventListener('abort', onAbort, { once: true })
       }
       dcDrainWaiters.push(waiter)
+      if (typeof onCancel === 'function') onCancel(cancelWaiter)
       armDcDrainTimer(channel)
     })
   }
@@ -650,6 +659,7 @@
     pc = null
     dcBinaryEnabled = false
     dcHelloSent = false
+    dcReqCancelSupported = false
     var httpList = []
     pendingHttp.forEach(function (entry) { httpList.push(entry) })
     pendingHttp.clear()
@@ -657,6 +667,18 @@
       var entry = httpList[hi]
       if (typeof entry.cleanup === 'function') {
         try { entry.cleanup() } catch (e0) {}
+      }
+      if (entry.signal && entry.signal.aborted) {
+        var abortErr = makeAbortError(entry.signal)
+        entry.streamClosed = true
+        if (entry.started) {
+          var abortCtrl = entry.controller
+          entry.controller = null
+          try { abortCtrl && abortCtrl.error(abortErr) } catch (e) {}
+        } else {
+          try { entry.reject(abortErr) } catch (e) {}
+        }
+        continue
       }
       if (entry.started) {
         var entryCtrl = entry.controller
@@ -899,17 +921,19 @@
         }
       } catch (e) {}
       dcBinaryEnabled = canBin && ackSent
+      dcReqCancelSupported = msg.reqCancel === true
       return
     }
     if (t === 'helloAck') {
       if (!dcHelloSent) return
       dcBinaryEnabled = msg.v === BINARY_PROTOCOL_VERSION && msg.binary === true
+      dcReqCancelSupported = msg.reqCancel === true
       return
     }
     var id = msg.id
     if (t === 'res') {
       var h = pendingHttp.get(id)
-      if (!h) return
+      if (!h || h.started || h.streamClosed) return
       h.started = true
       var status = msg.status || 200
       if (status === 401 && h.path && (h.path.indexOf('/api/') === 0 ||
@@ -927,6 +951,8 @@
         start: function (controller) { h.controller = controller },
         cancel: function () {
           if (h.streamClosed) return
+          var wasChunkedUploadOpen = h.chunkedUploadOpen
+          h.chunkedUploadOpen = false
           h.streamClosed = true
           h.controller = null
           pendingHttp.delete(id)
@@ -936,6 +962,8 @@
           sendReqCancel(h.channel, id)
           if (h.authRejected && mode === 'direct') {
             fallbackToRoadB('direct-auth-rejected', true)
+          } else if (wasChunkedUploadOpen && !dcReqCancelSupported && mode === 'direct' && dc === h.channel) {
+            fallbackToRoadB('req-cancel-unsupported', true)
           }
         }
       })
@@ -1165,6 +1193,7 @@
     dc = channel
     dcBinaryEnabled = false
     dcHelloSent = false
+    dcReqCancelSupported = false
     clearDcOutbound('channel-replaced')
     try { channel.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD } catch (e) {}
 
@@ -1496,7 +1525,16 @@
         var channel = dc
         var firstFrameSent = false
         var onHttpAbort = null
+        var cancelDrainWaiter = null
+        function clearDrainWaiter() {
+          var cancelFn = cancelDrainWaiter
+          cancelDrainWaiter = null
+          if (typeof cancelFn === 'function') {
+            try { cancelFn() } catch (e) {}
+          }
+        }
         function cleanupSignal() {
+          clearDrainWaiter()
           if (signal && onHttpAbort && typeof signal.removeEventListener === 'function') {
             try { signal.removeEventListener('abort', onHttpAbort) } catch (e) {}
           }
@@ -1507,8 +1545,10 @@
           started: false,
           nonIdempotent: !isIdempotent,
           firstFrameSent: false,
+          chunkedUploadOpen: false,
           authRejected: false,
           streamClosed: false,
+          signal: signal || null,
           channel: channel,
           resolve: resolve,
           reject: reject,
@@ -1525,6 +1565,8 @@
 
         function abortPendingHttp() {
           if (!pendingHttp.has(id)) return
+          var wasChunkedUploadOpen = httpEntry.chunkedUploadOpen
+          httpEntry.chunkedUploadOpen = false
           pendingHttp.delete(id)
           cleanupSignal()
           httpEntry.streamClosed = true
@@ -1541,6 +1583,8 @@
           }
           if (httpEntry.authRejected && mode === 'direct') {
             fallbackToRoadB('direct-auth-rejected', true)
+          } else if (wasChunkedUploadOpen && !dcReqCancelSupported && mode === 'direct' && dc === channel) {
+            fallbackToRoadB('req-cancel-unsupported', true)
           }
         }
 
@@ -1553,6 +1597,7 @@
 
         function handleHttpSendError() {
           if (!pendingHttp.has(id)) return
+          httpEntry.chunkedUploadOpen = false
           pendingHttp.delete(id)
           cleanupSignal()
           if (dc === channel) {
@@ -1567,12 +1612,23 @@
         }
 
         function handleHttpDrainError() {
+          cancelDrainWaiter = null
           if (signal && signal.aborted) {
             abortPendingHttp()
             return
           }
           if (!pendingHttp.has(id)) return
           handleHttpSendError()
+        }
+
+        function waitHttpDrain(nextStep) {
+          clearDrainWaiter()
+          waitForDcDrain(channel, signal, function (cancelFn) {
+            cancelDrainWaiter = cancelFn
+          }).then(function () {
+            cancelDrainWaiter = null
+            nextStep()
+          }, handleHttpDrainError)
         }
 
         function sendHttpPayload(payload, markFirst) {
@@ -1609,13 +1665,14 @@
             }
             if (!startSent) {
               if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-                waitForDcDrain(channel, signal).then(sendNextHttpStep, handleHttpDrainError)
+                waitHttpDrain(sendNextHttpStep)
                 return
               }
               if (!sendHttpPayload(JSON.stringify({ t: 'reqStart', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs }), true)) {
                 return
               }
               startSent = true
+              httpEntry.chunkedUploadOpen = true
             }
             while (off < bodyBytes.length) {
               if (!pendingHttp.has(id)) return
@@ -1628,7 +1685,7 @@
                 return
               }
               if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-                waitForDcDrain(channel, signal).then(sendNextHttpStep, handleHttpDrainError)
+                waitHttpDrain(sendNextHttpStep)
                 return
               }
               var slice = bodyBytes.subarray(off, Math.min(bodyBytes.length, off + MAX_CHUNK_BYTES))
@@ -1644,10 +1701,12 @@
               return
             }
             if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-              waitForDcDrain(channel, signal).then(sendNextHttpStep, handleHttpDrainError)
+              waitHttpDrain(sendNextHttpStep)
               return
             }
-            sendHttpPayload(JSON.stringify({ t: 'reqEnd', id: id }), false)
+            if (sendHttpPayload(JSON.stringify({ t: 'reqEnd', id: id }), false)) {
+              httpEntry.chunkedUploadOpen = false
+            }
           }
           sendNextHttpStep()
         } else {
@@ -1662,7 +1721,7 @@
               return
             }
             if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-              waitForDcDrain(channel, signal).then(sendSingleHttp, handleHttpDrainError)
+              waitHttpDrain(sendSingleHttp)
               return
             }
             var bodyB64 = bodyBytes && bodyBytes.length > 0 ? bytesToB64(bodyBytes) : ''
