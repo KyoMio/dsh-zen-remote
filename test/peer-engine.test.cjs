@@ -731,20 +731,38 @@ test('PC-08b network-updated: rise, shrink+freed slot, min with local cap, idemp
 
 function makeGate(realSocket) {
   const pending = new Set()
+  let dropAll = false
+  let capturingPong = false
+  let capturedPongBuf = null
+  const clearPending = () => {
+    for (const timer of pending) clearTimeout(timer)
+    pending.clear()
+  }
   const gate = {
     pongDelayMs: PONG_DELAY_MS,
-    dropAll: false,
+    get dropAll() {
+      return dropAll
+    },
+    set dropAll(value) {
+      dropAll = Boolean(value)
+      if (dropAll) clearPending()
+    },
     dropPongs: false,
     dropFirstPing: true,
     onPing: null,
+    onPingDropped: null,
+    onPingPong: null,
     send(buf, offset, length, port, host, cb) {
       if (typeof length === 'string') {
         cb = port; host = length; port = offset; offset = 0; length = buf.length
       }
       const isPong = length >= 4 && buf[offset + 3] === PeerFrameType.PONG
-      if (gate.dropAll || (isPong && gate.dropPongs)) {
+      if (dropAll || (isPong && gate.dropPongs)) {
         if (typeof cb === 'function') cb()
         return
+      }
+      if (isPong && capturingPong && capturedPongBuf === null) {
+        capturedPongBuf = Buffer.from(buf.slice(offset, offset + length))
       }
       if (isPong && gate.pongDelayMs > 0) {
         const packet = Buffer.from(buf.slice(offset, offset + length))
@@ -752,7 +770,7 @@ function makeGate(realSocket) {
         const dstHost = host
         const timer = setTimeout(() => {
           pending.delete(timer)
-          if (!gate.dropAll) realSocket.send(packet, 0, packet.length, dstPort, dstHost)
+          if (!dropAll) realSocket.send(packet, 0, packet.length, dstPort, dstHost)
         }, gate.pongDelayMs)
         pending.add(timer)
         if (typeof cb === 'function') cb()
@@ -763,14 +781,31 @@ function makeGate(realSocket) {
     on(event, listener) {
       if (event !== 'message') return realSocket.on(event, listener)
       return realSocket.on('message', (buf, rinfo) => {
-        if (buf.length >= 4 && buf[3] === PeerFrameType.PING) {
+        if (dropAll) return
+        const isPing = buf.length >= 4 && buf[3] === PeerFrameType.PING
+        if (isPing) {
           if (gate.dropFirstPing) {
             gate.dropFirstPing = false
+            gate.onPingDropped?.(buf)
             return
           }
-          gate.onPing?.()
+          gate.onPing?.(buf)
         }
-        listener(buf, rinfo)
+        const captureThisPing = isPing && typeof gate.onPingPong === 'function'
+        if (captureThisPing) {
+          capturingPong = true
+          capturedPongBuf = null
+        }
+        try {
+          listener(buf, rinfo)
+        } finally {
+          if (captureThisPing) {
+            const pongBuf = capturedPongBuf
+            capturingPong = false
+            capturedPongBuf = null
+            if (pongBuf) gate.onPingPong?.(buf, pongBuf)
+          }
+        }
       })
     },
     once: (...args) => realSocket.once(...args),
@@ -780,8 +815,7 @@ function makeGate(realSocket) {
     ref: () => realSocket.ref(),
     bind: (...args) => realSocket.bind(...args),
     close() {
-      for (const timer of pending) clearTimeout(timer)
-      pending.clear()
+      clearPending()
       realSocket.close()
     },
   }
@@ -791,6 +825,7 @@ function makeGate(realSocket) {
 function makePingSniffer(realSocket, clock) {
   const sniff = {
     lastPingAt: -1,
+    lastPingBuf: null,
     pings: [],
     send(buf, offset, length, port, host, cb) {
       if (typeof length === 'string') {
@@ -798,6 +833,7 @@ function makePingSniffer(realSocket, clock) {
       }
       if (length >= 4 && buf[offset + 3] === PeerFrameType.PING) {
         sniff.lastPingAt = clock.now()
+        sniff.lastPingBuf = Buffer.from(buf.slice(offset, offset + length))
         sniff.pings.push({ port, host, at: sniff.lastPingAt })
       }
       realSocket.send(buf, offset, length, port, host, cb)
@@ -878,15 +914,9 @@ async function buildRttPair(tOrCleanup, { cap, rttCap, engineOptions, welcomeExt
   const stateFileA = path.join(home, 'a-state.json')
   const socketA = await openUdp()
   const sniffA = makePingSniffer(socketA, clock)
-  let pongCount = 0
+  let targetPongBuf = null
+  let targetPongArrived = false
   let pongWaiter = null
-  socketA.on('message', (buf) => {
-    if (buf.length >= 4 && buf[3] === PeerFrameType.PONG) {
-      pongCount += 1
-      const w = pongWaiter
-      if (w) { pongWaiter = null; w() }
-    }
-  })
   const identityA = ensurePeerIdentity(stateFileA)
   const socketB = await openUdp()
   const gateB = makeGate(socketB)
@@ -970,6 +1000,20 @@ async function buildRttPair(tOrCleanup, { cap, rttCap, engineOptions, welcomeExt
     })
   }
   engine.resumeFromState()
+  // Register after engine.resumeFromState() so PeerPunchManager handles each
+  // PONG (updating onRttSample and engine state) before sample() wakes up.
+  socketA.on('message', (buf) => {
+    if (
+      targetPongBuf !== null &&
+      buf.length >= 4 &&
+      buf[3] === PeerFrameType.PONG &&
+      buf.equals(targetPongBuf)
+    ) {
+      targetPongArrived = true
+      const w = pongWaiter
+      if (w) { pongWaiter = null; w() }
+    }
+  })
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
 
   const peerOf = () => engine.status().peers.find((peer) => peer.nodeId === identityB.nodeId)
@@ -980,27 +1024,58 @@ async function buildRttPair(tOrCleanup, { cap, rttCap, engineOptions, welcomeExt
     await waitFor(() => peerOf()?.path === 'relay', 'A onDirectLost applied')
   }
 
-  // Event-gated sample(): advanceUntil stops at the exact PING tick with 0ms overshoot.
+  // Event-gated sample(): advanceUntil stops at the exact PING tick with 0ms overshoot,
+  // then pairs the exact PING bytes sent by A with the synchronous PONG bytes emitted by B.
   const sample = async (rtt) => {
     assert.ok(rtt < KEEPALIVE_MS, 'scripted rtt must stay under one keepalive interval')
+    if (mgrB.peerState(identityA.nodeId)?.state === 'punching') {
+      await waitFor(() => mgrB.peerState(identityA.nodeId)?.state === 'direct', 'B direct ready', 500)
+    }
     for (let attempt = 0; attempt < 4; attempt++) {
-      const pongsBefore = pongCount
       const before = sniffA.lastPingAt
-      let pingSeen = false
-      gateB.onPing = () => { pingSeen = true }
       clock.advanceUntil(() => sniffA.lastPingAt !== before, KEEPALIVE_MS * 2)
       assert.ok(sniffA.lastPingAt !== before, 'keepalive ping sent')
-      await waitFor(() => pingSeen, 'B receives PING', 500)
-      gateB.onPing = null
+      const expectedPingBuf = sniffA.lastPingBuf
+      assert.ok(Buffer.isBuffer(expectedPingBuf), 'keepalive ping bytes captured')
+
+      let pingSeen = false
+      let pingDropped = false
+      targetPongBuf = null
+      targetPongArrived = false
+      pongWaiter = null
+
+      gateB.onPingDropped = (pingBuf) => {
+        if (pingBuf.equals(expectedPingBuf)) pingDropped = true
+      }
+      gateB.onPingPong = (pingBuf, pongBuf) => {
+        if (!pingBuf.equals(expectedPingBuf)) return
+        targetPongBuf = pongBuf
+        pingSeen = true
+      }
+      try {
+        await waitFor(() => pingSeen || pingDropped, 'B receives PING', 500)
+      } finally {
+        gateB.onPingDropped = null
+        gateB.onPingPong = null
+      }
+      if (pingDropped) {
+        targetPongBuf = null
+        targetPongArrived = false
+        continue
+      }
       const delta = sniffA.lastPingAt + rtt - clock.now()
       if (delta > 0) clock.advance(delta)
-      if (pongCount === pongsBefore) {
+      if (!targetPongArrived) {
         await new Promise((resolve, reject) => {
           const tmr = setTimeout(() => { pongWaiter = null; reject(new Error('pong timeout')) }, 500)
           pongWaiter = () => { clearTimeout(tmr); resolve() }
         }).catch(() => {})
       }
-      if (pongCount > pongsBefore) return
+      const matched = targetPongArrived
+      targetPongBuf = null
+      targetPongArrived = false
+      pongWaiter = null
+      if (matched) return
     }
     assert.fail('the delayed PONG after 4 keepalive ticks')
   }
@@ -8567,6 +8642,9 @@ test('addressWatch NIC change consumes selfLanReanchorEpoch so later unrelated r
   env.clock.advanceUntil(() => env.peerOf().path === 'relay', KEEPALIVE_MS * 4, 250)
   assert.equal(env.peerOf().path, 'relay', 'B demoted to relay with 30s cooldown')
   const demotedAt = env.clock.now()
+
+  // Drain any in-flight loopback PINGs emitted during the outage while dropAll is still true.
+  await sleep(20)
 
   // Restore UDP and deliver an endpoint-unchanged punch-coordinate while relay hold is active.
   env.gateB.dropAll = false
