@@ -1494,16 +1494,43 @@
       stats.roadBRequests += 1
       return NativeFetch(input, init)
     }
+    if (init && typeof init === 'object') {
+      fallbackInit = Object.assign({}, init)
+      if (init.headers != null) {
+        if (typeof Headers === 'function' && init.headers instanceof Headers) {
+          fallbackInit.headers = new Headers(init.headers)
+        } else if (Array.isArray(init.headers)) {
+          fallbackInit.headers = init.headers.map(function (entry) {
+            return Array.isArray(entry) ? entry.slice() : entry
+          })
+        } else if (typeof init.headers.forEach === 'function') {
+          var copiedHeaders = {}
+          init.headers.forEach(function (v, k) { copiedHeaders[k] = v })
+          fallbackInit.headers = copiedHeaders
+        } else if (typeof init.headers === 'object') {
+          fallbackInit.headers = Object.assign({}, init.headers)
+        }
+      }
+      if ('signal' in init) {
+        fallbackInit.signal = init.signal
+      }
+      if ('method' in init) {
+        fallbackInit.method = init.method
+      }
+      if ('body' in init) {
+        fallbackInit.body = init.body
+      }
+    }
     if (init && init.body != null) {
       if (typeof init.body === 'string') {
         bodyPromise = Promise.resolve(getTextEncoder().encode(init.body))
       } else if (init.body instanceof Uint8Array) {
         var copiedUint8 = init.body.slice()
-        fallbackInit = Object.assign({}, init, { body: copiedUint8 })
+        fallbackInit.body = copiedUint8
         bodyPromise = Promise.resolve(copiedUint8)
       } else if (init.body instanceof ArrayBuffer) {
         var copiedAb = new Uint8Array(init.body.slice(0))
-        fallbackInit = Object.assign({}, init, { body: copiedAb.buffer })
+        fallbackInit.body = copiedAb.buffer
         bodyPromise = Promise.resolve(copiedAb)
       } else {
         stats.roadBRequests += 1

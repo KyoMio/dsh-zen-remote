@@ -10920,6 +10920,95 @@ test('direct-client.js (M5/R2-M1): chunked upload capability gating preserves co
   }
 })
 
+test('direct-client.js (R3-M1): reusing RequestInit across concurrent string chunked uploads routed to Road B preserves per-request body, signal, method, and headers', async () => {
+  for (const scenario of ['old-bridge', 'delayed-hello']) {
+    const roadBRequests = []
+    const resolvers = new Map()
+    const h = createDirectClientHarness({
+      roadBResponder: (url, init) => {
+        const entry = {
+          url: String(url),
+          method: init?.method || null,
+          body: init?.body,
+          signal: init?.signal || null,
+          headers: init?.headers ? { ...init.headers } : null,
+        }
+        roadBRequests.push(entry)
+        return new Promise((resolve, reject) => {
+          const fail = () => reject(Object.assign(new Error(`road-b-aborted:${entry.url}`), { name: 'AbortError' }))
+          if (init?.signal?.aborted) { fail(); return }
+          init?.signal?.addEventListener('abort', fail, { once: true })
+          resolvers.set(entry.url, () => {
+            init?.signal?.removeEventListener('abort', fail)
+            resolve({ ok: true, status: 200, text: async () => `ok:${entry.url}` })
+          })
+        })
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    if (scenario === 'old-bridge') {
+      dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: true }) })
+    }
+    dc.sent.length = 0
+
+    const acA = new AbortController()
+    const acB = new AbortController()
+    const bodyA = 'A'.repeat(20000)
+    const bodyB = 'B'.repeat(20000)
+    const sharedHeaders = { 'x-req': 'A' }
+    const init = {
+      method: 'POST',
+      body: bodyA,
+      signal: acA.signal,
+      headers: sharedHeaders,
+    }
+
+    // Same synchronous turn: reuse and mutate init + init.headers for the second chunked POST.
+    const firstP = h.fakeWindow.fetch('/api/A', init)
+    init.method = 'PUT'
+    init.body = bodyB
+    init.signal = acB.signal
+    sharedHeaders['x-req'] = 'B'
+    const secondP = h.fakeWindow.fetch('/api/B', init)
+
+    await h.flush()
+    assert.equal(roadBRequests.length, 2, `${scenario}: both chunked string uploads must route to Road B`)
+    assert.equal(
+      dc.sent.filter((x) => typeof x === 'string').some((s) => JSON.parse(s).t === 'reqStart'),
+      false,
+      `${scenario}: must NOT send reqStart over Direct`,
+    )
+    if (scenario === 'delayed-hello') {
+      const helloMsgs = dc.sent
+        .filter((x) => typeof x === 'string')
+        .map((s) => JSON.parse(s))
+        .filter((m) => m.t === 'hello' && m.reqCancel === true)
+      assert.equal(helloMsgs.length, 1, 'delayed-hello: client sends proactive hello once')
+    }
+
+    const reqA = roadBRequests.find((r) => r.url === '/api/A')
+    const reqB = roadBRequests.find((r) => r.url === '/api/B')
+    assert.ok(reqA && reqB)
+    assert.equal(reqA.method, 'POST', `${scenario}: /api/A keeps original method`)
+    assert.equal(reqA.body, bodyA, `${scenario}: /api/A must send body A, not mutated body B`)
+    assert.equal(reqA.signal, acA.signal, `${scenario}: /api/A must keep signal A, not mutated signal B`)
+    assert.deepEqual(reqA.headers, { 'x-req': 'A' }, `${scenario}: /api/A keeps snapshotted headers`)
+
+    assert.equal(reqB.method, 'PUT', `${scenario}: /api/B uses updated method`)
+    assert.equal(reqB.body, bodyB, `${scenario}: /api/B sends body B`)
+    assert.equal(reqB.signal, acB.signal, `${scenario}: /api/B uses signal B`)
+    assert.deepEqual(reqB.headers, { 'x-req': 'B' }, `${scenario}: /api/B uses updated headers`)
+
+    // Aborting B must ONLY abort /api/B; /api/A must stay alive and resolve cleanly.
+    acB.abort()
+    await assert.rejects(() => secondP, (err) => err && err.name === 'AbortError', `${scenario}: /api/B aborts on b.abort()`)
+    resolvers.get('/api/A')()
+    const resA = await firstP
+    assert.equal(await resA.text(), 'ok:/api/A', `${scenario}: /api/A must not be aborted by b.abort()`)
+  }
+})
+
 test('HostedDirectBridge (M6): early 413 response cleans up unfinished reqInStreams, destroys proxyReq, ignores late reqChunk, and allows clean ID reuse', async () => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const received413Chunks = []
