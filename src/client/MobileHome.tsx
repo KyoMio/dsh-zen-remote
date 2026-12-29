@@ -1672,6 +1672,18 @@ export function MobileHome({
     }
   }, [hostConnBannerVisible])
 
+  const installPlatform = showPwaInstallGuide
+    ? detectPwaInstallPlatform(
+        typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        hasDeferredInstallPrompt,
+        typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
+      )
+    : 'other-mobile'
+  const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
+  useEffect(() => {
+    if (!offerCopyLink) linkCopy.reset()
+  }, [offerCopyLink, linkCopy.reset])
+
   if (!phone) {
     if (tablet) {
       const tabletConn = bannerState !== null && bannerText !== null ? (
@@ -1733,18 +1745,7 @@ export function MobileHome({
       && canManageRemoteServer(remoteStatusView, row.display.serverId)
   }
 
-  const installPlatform = showPwaInstallGuide
-    ? detectPwaInstallPlatform(
-        typeof navigator !== 'undefined' ? navigator.userAgent : '',
-        hasDeferredInstallPrompt,
-        typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
-      )
-    : 'other-mobile'
-  const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
   const currentUrl = typeof window !== 'undefined' ? window.location.href : ''
-  useEffect(() => {
-    if (!offerCopyLink) linkCopy.reset()
-  }, [offerCopyLink, linkCopy.reset])
   const copyCurrentLink = async (): Promise<void> => {
     const url = currentUrl
     if (!url) return

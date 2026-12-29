@@ -596,3 +596,213 @@ test('MobileHome: PWA install guide copy failure surfaces neutral alert, safely 
   const homeCssSrc = readFileSync(new URL('../src/client/styles/home.css.ts', import.meta.url), 'utf8')
   assert.match(homeCssSrc, /\[data-mobile-nav="pwa-install-copy-hint"\]\[data-tone="error"\]/)
 })
+
+test('MobileHome: crossing 768px breakpoint in both directions on the same mounted instance keeps hook count/order invariant and resets copy state', async (t) => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  const savedLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const savedHistory = Object.getOwnPropertyDescriptor(globalThis, 'history')
+  const savedIsSecureContext = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext')
+  const savedFetch = globalThis.fetch
+  const runtimes = []
+  t.after(() => {
+    for (const rt of runtimes) rt.cleanup()
+    const restore = (key, desc) => {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else delete globalThis[key]
+    }
+    restore('window', savedWindow)
+    restore('document', savedDocument)
+    restore('navigator', savedNavigator)
+    restore('location', savedLocation)
+    restore('localStorage', savedLocalStorage)
+    restore('history', savedHistory)
+    restore('isSecureContext', savedIsSecureContext)
+    globalThis.fetch = savedFetch
+  })
+
+  const runBreakpointScenario = async (initialWidth, widthsToVisit, { exerciseCopyError = false } = {}) => {
+    let viewportWidth = initialWidth
+    const mqlEntries = []
+    const evaluateQuery = (q) => {
+      const s = String(q)
+      if (s.includes('max-width: 767px')) return viewportWidth <= 767
+      if (s.includes('min-width: 768px') && s.includes('max-width: 1023px')) {
+        return viewportWidth >= 768 && viewportWidth <= 1023
+      }
+      return false
+    }
+    const localData = new Map()
+    const localStore = {
+      getItem: (k) => (localData.has(k) ? localData.get(k) : null),
+      setItem: (k, v) => { localData.set(k, String(v)) },
+      removeItem: (k) => { localData.delete(k) },
+    }
+    const navStub = {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) MicroMessenger/8.0.40',
+      maxTouchPoints: 5,
+      onLine: true,
+      clipboard: {
+        writeText: () => Promise.reject(new Error('denied')),
+      },
+    }
+    const docStub = {
+      referrer: '',
+      visibilityState: 'visible',
+      documentElement: { dataset: { lanDevice: '1' } },
+      body: { appendChild: (n) => n, removeChild: (n) => n },
+      head: { appendChild() {}, querySelector: () => null },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      activeElement: null,
+      createElement: () => ({
+        value: '',
+        readOnly: false,
+        style: {},
+        setAttribute() {},
+        focus() {},
+        select() {},
+        setSelectionRange() {},
+      }),
+      execCommand: () => false,
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    const windowStub = {
+      __DSH_PWA__: { viaGateway: true },
+      get innerWidth() { return viewportWidth },
+      location: {
+        href: 'https://pwa.example.test/?session=s1',
+        origin: 'https://pwa.example.test',
+        protocol: 'https:',
+        pathname: '/',
+        search: '?session=s1',
+        hash: '',
+        reload() {},
+      },
+      matchMedia: (q) => {
+        const listeners = new Set()
+        const entry = {
+          query: q,
+          get matches() { return evaluateQuery(q) },
+          addEventListener(type, fn) { if (type === 'change') listeners.add(fn) },
+          removeEventListener(type, fn) { if (type === 'change') listeners.delete(fn) },
+          notify() {
+            const matches = evaluateQuery(q)
+            for (const fn of [...listeners]) fn({ matches, media: q })
+          },
+        }
+        mqlEntries.push(entry)
+        return entry
+      },
+      localStorage: localStore,
+      navigator: navStub,
+      document: docStub,
+      history: { pushState() {}, replaceState() {}, back() {} },
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout: (...args) => globalThis.setTimeout(...args),
+      clearTimeout: (id) => globalThis.clearTimeout(id),
+      setInterval: (...args) => globalThis.setInterval(...args),
+      clearInterval: (id) => globalThis.clearInterval(id),
+    }
+    Object.defineProperty(globalThis, 'window', { value: windowStub, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'document', { value: docStub, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'navigator', { value: navStub, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'localStorage', { value: localStore, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'history', { value: windowStub.history, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true, writable: true })
+    globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) })
+
+    const runtime = createHookRuntime()
+    runtimes.push(runtime)
+    let expectedHooks = null
+    let currentRenderHooks = []
+    const strictReact = {}
+    for (const [name, fn] of Object.entries(runtime.react)) {
+      strictReact[name] = typeof fn === 'function'
+        ? (...args) => {
+            currentRenderHooks.push(name)
+            return fn(...args)
+          }
+        : fn
+    }
+
+    const mods = loadClientModules({ home: './client/MobileHome.js' }, {
+      react: strictReact,
+      'react/jsx-runtime': makeJsxRuntime(),
+      '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+    }, windowStub)
+
+    const storeState = { view: 'home', workspace: 'all' }
+    const props = {
+      useStore: (sel) => sel(storeState),
+      useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+      useWorkspaces: (sel) => sel({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+      useSessionPendingInteraction: (sel) => sel(new Map()),
+      useConnectionState: (sel) => sel('connected'),
+      actions: { filter() {}, show(v) { storeState.view = v } },
+      openSession() {},
+      startSession() {},
+      downloadSessionLog() {},
+      archiveSession: async () => {},
+      openPluginsPanel() {},
+      t: (key) => zh[key] ?? key,
+    }
+
+    let tree = null
+    const renderStrict = () => {
+      currentRenderHooks = []
+      tree = runtime.render(mods.home.MobileHome, props)
+      if (expectedHooks === null) {
+        expectedHooks = [...currentRenderHooks]
+      } else {
+        if (currentRenderHooks.length < expectedHooks.length) {
+          throw new Error(`Rendered fewer hooks than expected (${currentRenderHooks.length} < ${expectedHooks.length}) at ${viewportWidth}px`)
+        }
+        if (currentRenderHooks.length > expectedHooks.length) {
+          throw new Error(`Rendered more hooks than during the previous render (${currentRenderHooks.length} > ${expectedHooks.length}) at ${viewportWidth}px`)
+        }
+        assert.deepEqual(currentRenderHooks, expectedHooks, `hook order changed at ${viewportWidth}px`)
+      }
+      return tree
+    }
+    const flush = async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await Promise.resolve()
+        renderStrict()
+      }
+    }
+    const resizeTo = async (nextWidth) => {
+      viewportWidth = nextWidth
+      for (const entry of mqlEntries) entry.notify()
+      await flush()
+    }
+
+    await flush()
+    if (exerciseCopyError) {
+      const copyBtn = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-copy')
+      copyBtn.props.onClick()
+      await flush()
+      const hint = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-copy-hint')
+      assert.equal(hint.props['data-tone'], 'error')
+    }
+
+    for (const width of widthsToVisit) {
+      await resizeTo(width)
+    }
+
+    if (exerciseCopyError) {
+      const hintAfterReturn = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-copy-hint')
+      assert.equal(hintAfterReturn.props['data-tone'], undefined, 'leaving phone breakpoint resets stale copy error')
+    }
+  }
+
+  // Phone -> Tablet/Desktop -> Phone (390 -> 844 -> 1200 -> 767 -> 768 -> 767)
+  await runBreakpointScenario(390, [844, 1200, 767, 768, 767], { exerciseCopyError: true })
+  // Tablet/Desktop -> Phone -> Tablet (844 -> 390 -> 768 -> 767 -> 768)
+  await runBreakpointScenario(844, [390, 768, 767, 768])
+})
