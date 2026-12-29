@@ -1741,3 +1741,249 @@ test('0.4.0-alpha.2 documentHeaderShareAvailable forwards hostId to actions.stat
     ['sess-1', '/ws/legacy.pdf'],
   ])
 })
+
+test('collectRemoteFile: multi-chunk Blob windows return exact bytes and advance offsets cleanly', async () => {
+  const { collectRemoteFile } = await import('../src/client/remote-file-save.ts')
+  const bytes = new Uint8Array([10, 20, 30, 40, 50, 60, 70])
+  const calls = []
+  const read = async ({ offset, length }) => {
+    calls.push({ offset, length })
+    const slice = bytes.subarray(offset, offset + length)
+    return {
+      ok: true,
+      value: {
+        data: new Blob([slice], { type: 'application/octet-stream' }),
+        eof: offset + slice.byteLength >= bytes.byteLength,
+      },
+    }
+  }
+  const out = await collectRemoteFile(read, 3)
+  assert.ok(out instanceof Uint8Array)
+  assert.deepEqual([...out], [10, 20, 30, 40, 50, 60, 70])
+  assert.deepEqual(calls, [
+    { offset: 0, length: 3 },
+    { offset: 3, length: 3 },
+    { offset: 6, length: 3 },
+  ])
+})
+
+test('collectRemoteFile: empty Blob returns 0-byte Uint8Array', async () => {
+  const { collectRemoteFile } = await import('../src/client/remote-file-save.ts')
+  const eofOut = await collectRemoteFile(async () => ({
+    ok: true,
+    value: { data: new Blob([]), eof: true },
+  }), 4)
+  assert.ok(eofOut instanceof Uint8Array)
+  assert.equal(eofOut.byteLength, 0)
+
+  let nonEofReads = 0
+  const zeroLimitOut = await collectRemoteFile(async () => {
+    nonEofReads += 1
+    return { ok: true, value: { data: new Blob([]), eof: false } }
+  }, 4, 0)
+  assert.ok(zeroLimitOut instanceof Uint8Array)
+  assert.equal(zeroLimitOut.byteLength, 0)
+  assert.equal(nonEofReads, 1)
+})
+
+test('collectRemoteFile: mixed Uint8Array and Blob chunks concatenate exact bytes', async () => {
+  const { collectRemoteFile } = await import('../src/client/remote-file-save.ts')
+  const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+  const calls = []
+  const read = async ({ offset, length }) => {
+    const idx = calls.length
+    calls.push({ offset, length })
+    const slice = bytes.subarray(offset, offset + length)
+    const data = idx % 2 === 0 ? slice : new Blob([slice])
+    return { ok: true, value: { data, eof: offset + slice.byteLength >= bytes.byteLength } }
+  }
+  const out = await collectRemoteFile(read, 2)
+  assert.deepEqual([...out], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+  assert.deepEqual(calls, [
+    { offset: 0, length: 2 },
+    { offset: 2, length: 2 },
+    { offset: 4, length: 2 },
+    { offset: 6, length: 2 },
+    { offset: 8, length: 2 },
+  ])
+})
+
+test('collectRemoteFile: Blob exceeding maxBytes throws RemoteFileTooLargeError', async () => {
+  const { collectRemoteFile, RemoteFileTooLargeError } = await import('../src/client/remote-file-save.ts')
+  const requests = []
+  await assert.rejects(
+    () => collectRemoteFile(async ({ offset, length }) => {
+      requests.push({ offset, length })
+      return { ok: true, value: { data: new Blob([new Uint8Array(length).fill(5)]), eof: false } }
+    }, 4, 10),
+    (error) => error instanceof RemoteFileTooLargeError
+      && error.code === 'workspace-file/too-large'
+      && error.limit === 10,
+  )
+  assert.deepEqual(requests, [
+    { offset: 0, length: 4 },
+    { offset: 4, length: 4 },
+    { offset: 8, length: 2 },
+  ])
+
+  let singleChunkReads = 0
+  await assert.rejects(
+    () => collectRemoteFile(async () => {
+      singleChunkReads += 1
+      return { ok: true, value: { data: new Blob([new Uint8Array(20)]), eof: true } }
+    }, 20, 10),
+    (error) => error instanceof RemoteFileTooLargeError && error.limit === 10,
+  )
+  assert.equal(singleChunkReads, 1)
+
+  await assert.rejects(
+    () => collectRemoteFile(async () => ({
+      ok: true,
+      value: { data: new Blob([new Uint8Array([1])]), eof: true },
+    }), 4, 0),
+    (error) => error instanceof RemoteFileTooLargeError && error.limit === 0,
+  )
+})
+
+test('collectRemoteFile: invalid chunks throw workspace-file/invalid-chunk instead of silently returning 0 bytes', async () => {
+  const { collectRemoteFile } = await import('../src/client/remote-file-save.ts')
+  const badTypedArray = Object.create(Uint8Array.prototype)
+  Object.defineProperty(badTypedArray, 'byteLength', { value: Number.NaN })
+  const badBlob = Object.create(Blob.prototype)
+  Object.defineProperty(badBlob, 'size', { value: -1 })
+
+  for (const invalid of [null, undefined, {}, 'raw-string', 42, new ArrayBuffer(4), badTypedArray, badBlob]) {
+    await assert.rejects(
+      () => collectRemoteFile(async () => ({
+        ok: true,
+        value: { data: invalid, eof: true },
+      }), 4),
+      (error) => error instanceof Error && error.message === 'workspace-file/invalid-chunk',
+    )
+  }
+})
+
+test('createRemoteFileActions: download and share handle Blob chunks and downgrade when exceeding WEB_SHARE_MAX_BYTES', async () => {
+  const { createRemoteFileActions, DOWNLOAD_CHUNK_BYTES, WEB_SHARE_MAX_BYTES } = await import('../src/client/remote-file-save.ts')
+
+  const payload = new TextEncoder().encode('%PDF-1.4 multi-chunk-blob-payload')
+  const splitAt = 12
+  const readCalls = []
+  const blobFiles = {
+    async stat() {
+      return { ok: true, value: { absolutePath: '/ws/report.pdf', bytes: payload.byteLength } }
+    },
+    async readBytes(_sessionId, _target, options) {
+      const offset = options.range?.offset ?? 0
+      readCalls.push(offset)
+      if (offset === 0) {
+        return {
+          ok: true,
+          value: { data: new Blob([payload.subarray(0, splitAt)], { type: 'application/octet-stream' }), eof: false },
+        }
+      }
+      return {
+        ok: true,
+        value: { data: new Blob([payload.subarray(offset)], { type: 'application/octet-stream' }), eof: true },
+      }
+    },
+  }
+
+  const savedBlobs = []
+  const sharedFiles = []
+  const doc = fakeDocument()
+  const actions = createRemoteFileActions(makeClientCtx(blobFiles), {
+    window: { __DSH_PWA__: {} },
+    document: doc,
+    navigator: {
+      userAgent: IOS_UA,
+      maxTouchPoints: 5,
+      canShare: () => true,
+      share: async (data) => {
+        sharedFiles.push(...data.files)
+      },
+    },
+    createObjectURL: (blob) => {
+      savedBlobs.push(blob)
+      return `blob:test-${savedBlobs.length}`
+    },
+    revokeObjectURL: () => {},
+  })
+
+  const downloadOutcome = await actions.download('zr~aaaa1111~s1', '/ws/report.pdf')
+  assert.equal(downloadOutcome, 'downloaded')
+  assert.equal(savedBlobs.length, 1)
+  assert.equal(savedBlobs[0].type, 'application/pdf')
+  assert.equal(savedBlobs[0].size, payload.byteLength)
+  assert.deepEqual(new Uint8Array(await savedBlobs[0].arrayBuffer()), payload)
+  assert.equal(doc.anchors[0].download, 'report.pdf')
+  assert.equal(doc.anchors[0].href, 'blob:test-1')
+  assert.deepEqual(readCalls, [0, splitAt])
+
+  readCalls.length = 0
+  const shareOutcome = await actions.share('zr~aaaa1111~s1', '/ws/report.pdf')
+  assert.equal(shareOutcome, 'shared')
+  assert.equal(sharedFiles.length, 1)
+  assert.ok(sharedFiles[0] instanceof File)
+  assert.equal(sharedFiles[0].name, 'report.pdf')
+  assert.equal(sharedFiles[0].type, 'application/pdf')
+  assert.equal(sharedFiles[0].size, payload.byteLength)
+  assert.deepEqual(new Uint8Array(await sharedFiles[0].arrayBuffer()), payload)
+  assert.deepEqual(readCalls, [0, splitAt])
+  actions.dispose()
+
+  const blobChunk = new Blob([new Uint8Array(DOWNLOAD_CHUNK_BYTES)])
+  const oversizeRequests = []
+  const ticketCalls = []
+  const oversizeDoc = fakeDocument()
+  const oversizeActions = createRemoteFileActions(makeClientCtx({
+    stat: async () => ({ ok: true, value: { absolutePath: '/ws/growing.pdf', bytes: 1024 } }),
+    readBytes: async (_sessionId, _target, options) => {
+      oversizeRequests.push({ offset: options.range.offset, length: options.range.length })
+      return { ok: true, value: { data: blobChunk, eof: false } }
+    },
+  }), {
+    window: { __DSH_PWA__: {} },
+    document: oversizeDoc,
+    navigator: {
+      userAgent: IOS_UA,
+      maxTouchPoints: 5,
+      canShare: () => true,
+      share: async () => { throw new Error('over-limit Blob file must not reach navigator.share') },
+    },
+    fetch: async (url) => {
+      ticketCalls.push(url)
+      return new Response(JSON.stringify({ ok: true, ticket: 'blob-oversize-ticket' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    },
+    createObjectURL: () => 'blob:unused',
+    revokeObjectURL: () => {},
+  })
+  const downgradeOutcome = await oversizeActions.share('local-session', '/ws/growing.pdf')
+  assert.equal(downgradeOutcome, 'downloaded')
+  assert.equal(oversizeRequests.length, WEB_SHARE_MAX_BYTES / DOWNLOAD_CHUNK_BYTES)
+  assert.deepEqual(ticketCalls, ['/_dsh/zen-remote/file-ticket'])
+  assert.equal(oversizeDoc.anchors[0].href, '/_dsh/zen-remote/file-download?ticket=blob-oversize-ticket')
+  oversizeActions.dispose()
+
+  let invalidObjectUrlCalls = 0
+  const invalidActions = createRemoteFileActions(makeClientCtx({
+    readBytes: async () => ({ ok: true, value: { data: {}, eof: true } }),
+  }), {
+    window: {},
+    document: fakeDocument(),
+    createObjectURL: () => {
+      invalidObjectUrlCalls += 1
+      return 'blob:must-not-run'
+    },
+    revokeObjectURL: () => {},
+  })
+  await assert.rejects(
+    () => invalidActions.download('zr~aaaa1111~s1', '/ws/bad.pdf'),
+    (error) => error instanceof Error && error.message === 'workspace-file/invalid-chunk',
+  )
+  assert.equal(invalidObjectUrlCalls, 0)
+  invalidActions.dispose()
+})

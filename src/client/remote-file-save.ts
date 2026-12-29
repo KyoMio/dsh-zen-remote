@@ -76,11 +76,18 @@ const BLINK_SHARE_EXTENSIONS: ReadonlySet<string> = new Set([
  * answering the same bytes forever) hanging the button in `busy`. */
 const MAX_DOWNLOAD_CHUNKS = 2048
 
+type RemoteByteChunk = Uint8Array | Blob
+
 export type RemoteByteWindow =
-  | { ok: true; value: { data: Uint8Array; eof: boolean } }
+  | { ok: true; value: { data: RemoteByteChunk; eof: boolean } }
   | { ok: false; error: { code?: string; details?: { limit?: number } } }
 
 export type RemoteByteRead = (range: { offset: number; length: number }) => Promise<RemoteByteWindow>
+
+interface CollectedRemoteFileParts {
+  readonly parts: readonly RemoteByteChunk[]
+  readonly totalBytes: number
+}
 
 export interface ShareNavigatorLike {
   readonly userAgent?: string
@@ -245,6 +252,69 @@ export function downloadPathFromCard(button: DownloadCardNode | null): string | 
   return title === undefined || title === '' ? undefined : title
 }
 
+function measureByteChunk(chunk: unknown): { readonly part: RemoteByteChunk; readonly byteLength: number } {
+  if (chunk instanceof Uint8Array && Number.isSafeInteger(chunk.byteLength) && chunk.byteLength >= 0) {
+    return { part: chunk, byteLength: chunk.byteLength }
+  }
+  if (typeof Blob === 'function' && chunk instanceof Blob && Number.isSafeInteger(chunk.size) && chunk.size >= 0) {
+    return { part: chunk, byteLength: chunk.size }
+  }
+  throw new Error('workspace-file/invalid-chunk')
+}
+
+async function collectRemoteFileParts(
+  read: RemoteByteRead,
+  chunkBytes = DOWNLOAD_CHUNK_BYTES,
+  maxBytes?: number,
+): Promise<CollectedRemoteFileParts> {
+  const limit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0
+    ? Math.floor(maxBytes)
+    : undefined
+  const parts: RemoteByteChunk[] = []
+  let offset = 0
+  let size = Math.max(1, Math.floor(chunkBytes))
+  let hasChunk = false
+  for (;;) {
+    if (parts.length >= MAX_DOWNLOAD_CHUNKS) throw new Error('workspace-file/too-many-chunks')
+    let length = size
+    if (limit !== undefined) {
+      const remaining = limit - offset
+      if (remaining <= 0) {
+        if (!hasChunk && limit === 0) {
+          length = 1
+        } else {
+          throw new RemoteFileTooLargeError(limit)
+        }
+      } else {
+        length = Math.min(size, remaining)
+      }
+    }
+    const result = await read({ offset, length })
+    if (!result.ok) {
+      const hostLimit = result.error.details?.limit
+      if (
+        result.error.code === 'workspace-file/too-large' &&
+        typeof hostLimit === 'number' &&
+        Number.isSafeInteger(hostLimit) &&
+        hostLimit > 0 &&
+        hostLimit < length
+      ) {
+        size = hostLimit
+        continue
+      }
+      throw new Error(result.error.code === undefined ? 'workspace-file/read-failed' : result.error.code)
+    }
+    const { part, byteLength } = measureByteChunk(result.value.data)
+    if (limit !== undefined && offset + byteLength > limit) throw new RemoteFileTooLargeError(limit)
+    if (byteLength > 0) parts.push(part)
+    offset += byteLength
+    hasChunk = true
+    if (result.value.eof || byteLength === 0) break
+    if (limit !== undefined && offset >= limit) throw new RemoteFileTooLargeError(limit)
+  }
+  return { parts, totalBytes: offset }
+}
+
 /**
  * Read one file window by window and return its complete bytes.
  *
@@ -264,58 +334,15 @@ export async function collectRemoteFile(
   chunkBytes = DOWNLOAD_CHUNK_BYTES,
   maxBytes?: number,
 ): Promise<Uint8Array> {
-  const limit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0
-    ? Math.floor(maxBytes)
-    : undefined
-  const chunks: Uint8Array[] = []
-  let offset = 0
-  let size = Math.max(1, Math.floor(chunkBytes))
-  let hasChunk = false
-  for (;;) {
-    if (chunks.length >= MAX_DOWNLOAD_CHUNKS) throw new Error('workspace-file/too-many-chunks')
-    let length = size
-    if (limit !== undefined) {
-      const remaining = limit - offset
-      if (remaining <= 0) {
-        if (!hasChunk && limit === 0) {
-          length = 1
-        } else {
-          throw new RemoteFileTooLargeError(limit)
-        }
-      } else {
-        length = Math.min(size, remaining)
-      }
-    }
-    const result = await read({ offset, length })
-    if (!result.ok) {
-      const limit = result.error.details?.limit
-      if (
-        result.error.code === 'workspace-file/too-large' &&
-        typeof limit === 'number' &&
-        Number.isSafeInteger(limit) &&
-        limit > 0 &&
-        limit < length
-      ) {
-        size = limit
-        continue
-      }
-      throw new Error(result.error.code === undefined ? 'workspace-file/read-failed' : result.error.code)
-    }
-    const data = result.value.data
-    if (limit !== undefined && offset + data.byteLength > limit) throw new RemoteFileTooLargeError(limit)
-    chunks.push(data)
-    offset += data.byteLength
-    hasChunk = true
-    if (result.value.eof || data.byteLength === 0) break
-    if (limit !== undefined && offset >= limit) throw new RemoteFileTooLargeError(limit)
-  }
-  let total = 0
-  for (const chunk of chunks) total += chunk.byteLength
-  const out = new Uint8Array(total)
+  const { parts, totalBytes } = await collectRemoteFileParts(read, chunkBytes, maxBytes)
+  const out = new Uint8Array(totalBytes)
   let at = 0
-  for (const chunk of chunks) {
-    out.set(chunk, at)
-    at += chunk.byteLength
+  for (const part of parts) {
+    const bytes = part instanceof Uint8Array
+      ? part
+      : new Uint8Array(await part.arrayBuffer())
+    out.set(bytes, at)
+    at += bytes.byteLength
   }
   return out
 }
@@ -557,9 +584,9 @@ function anchorInto(doc: Document | undefined, href: string, fileName: string): 
   if (typeof anchor.remove === 'function') anchor.remove()
 }
 
-function saveBytes(data: Uint8Array, path: string, doc: Document | undefined, env: RemoteFileActionEnv): void {
+function saveBlob(parts: readonly RemoteByteChunk[], path: string, doc: Document | undefined, env: RemoteFileActionEnv): void {
   const fileName = downloadFileNameOf(path)
-  const blob = new Blob([data as unknown as BlobPart], { type: mimeTypeForFileName(fileName) })
+  const blob = new Blob(parts as unknown as BlobPart[], { type: mimeTypeForFileName(fileName) })
   const createUrl = env.createObjectURL ?? ((value: Blob) => URL.createObjectURL(value))
   const revokeUrl = env.revokeObjectURL ?? ((value: string) => URL.revokeObjectURL(value))
   const url = createUrl(blob)
@@ -728,15 +755,15 @@ function statRemoteFile(
   return invokeWorkspaceFile(ctx, files, sessionId, path, hostId, (target) => statMethod.call(files, sessionId, target, undefined))
 }
 
-function readWholeRemoteFile(
+function readWholeRemoteFileParts(
   ctx: ClientContext,
   files: RemoteFilesFace,
   sessionId: SessionId,
   path: string,
   hostId: string | undefined,
   maxBytes?: number,
-): Promise<Uint8Array> {
-  return collectRemoteFile(
+): Promise<CollectedRemoteFileParts> {
+  return collectRemoteFileParts(
     (range) => invokeWorkspaceFile(ctx, files, sessionId, path, hostId, (target) => files.readBytes(sessionId, target, { range }, undefined)),
     DOWNLOAD_CHUNK_BYTES,
     maxBytes,
@@ -867,8 +894,8 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
       }
     }
     if (files === undefined) throw new Error('remote-unavailable')
-    const data = await readWholeRemoteFile(ctx, files, sessionId, path, effectiveHostId)
-    saveBytes(data, path, doc, env)
+    const collected = await readWholeRemoteFileParts(ctx, files, sessionId, path, effectiveHostId)
+    saveBlob(collected.parts, path, doc, env)
     return 'downloaded'
   }
 
@@ -919,10 +946,10 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
         return download(sessionId, path, hostId)
       }
     }
-    let data: Uint8Array
+    let collected: CollectedRemoteFileParts
     try {
       const currentHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
-      data = await readWholeRemoteFile(ctx, files, sessionId, path, currentHostId, WEB_SHARE_MAX_BYTES)
+      collected = await readWholeRemoteFileParts(ctx, files, sessionId, path, currentHostId, WEB_SHARE_MAX_BYTES)
     } catch (error) {
       if (error instanceof RemoteFileTooLargeError
         || (error instanceof Error && error.message === 'workspace-file/too-large')) {
@@ -930,8 +957,8 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
       }
       throw error
     }
-    if (data.byteLength > WEB_SHARE_MAX_BYTES) return download(sessionId, path, hostId)
-    const file = new File([data as unknown as BlobPart], fileName, { type: shareMimeTypeForFileName(fileName) })
+    if (collected.totalBytes > WEB_SHARE_MAX_BYTES) return download(sessionId, path, hostId)
+    const file = new File(collected.parts as unknown as BlobPart[], fileName, { type: shareMimeTypeForFileName(fileName) })
     if (nav !== undefined && typeof nav.canShare === 'function') {
       let allowed = false
       try {
