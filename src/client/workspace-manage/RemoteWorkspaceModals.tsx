@@ -239,6 +239,7 @@ export function RemoteWorkspaceModals({
   const wasManageableRef = useRef(false)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const deleteFollowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const restoreFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const requestRef = useRef<WorkspaceManageRequest | null>(request)
   requestRef.current = request
   const editDraftRef = useRef<WorkspaceEditDraft | null>(editDraft)
@@ -343,7 +344,13 @@ export function RemoteWorkspaceModals({
         }
       }
       if (typeof queueMicrotask === 'function') queueMicrotask(restore)
-      else setTimeout(restore, 0)
+      else {
+        if (restoreFocusTimerRef.current !== null) clearTimeout(restoreFocusTimerRef.current)
+        restoreFocusTimerRef.current = setTimeout(() => {
+          restoreFocusTimerRef.current = null
+          restore()
+        }, 0)
+      }
     }
   }, [abortInFlightNetwork, clearDeleteFollowTimer, focusHeaderTrigger])
 
@@ -465,6 +472,10 @@ export function RemoteWorkspaceModals({
     abortInFlightNetwork()
     clearDeleteFollowTimer()
     clearToastTimer()
+    if (restoreFocusTimerRef.current !== null) {
+      clearTimeout(restoreFocusTimerRef.current)
+      restoreFocusTimerRef.current = null
+    }
   }, [abortInFlightNetwork, clearDeleteFollowTimer, clearToastTimer])
 
   const isHeaderMenuOpen = headerMenuAnchor !== null
@@ -703,10 +714,12 @@ export function RemoteWorkspaceModals({
       const first = menu?.querySelector?.('[role="menuitem"]') as { focus?: () => void } | null | undefined
       if (typeof first?.focus === 'function') first.focus()
     }
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined
     if (typeof queueMicrotask === 'function') queueMicrotask(focusFirst)
-    else setTimeout(focusFirst, 0)
+    else fallbackTimer = setTimeout(focusFirst, 0)
     return () => {
       cancelled = true
+      if (fallbackTimer !== undefined) clearTimeout(fallbackTimer)
     }
   }, [headerMenuVisible, headerMenuItemsKey, headerMenuSingle])
 

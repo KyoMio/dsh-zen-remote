@@ -126,6 +126,7 @@ import {
 import { NS } from '../locales.ts'
 import { clientConfig, notifyClientConfigChanged } from '../client-config.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { useCopyFeedback } from '../use-copy-feedback.ts'
 import { FormError, StatusNotice, useAnnouncer } from '../LiveRegion.tsx'
 import {
   OPEN_WIZARD_EVENT,
@@ -435,14 +436,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const lanAutoVerifiedRef = useRef(false)
   const verifyOpSeqRef = useRef(0)
   const startVerificationRef = useRef<() => Promise<void>>(async () => {})
-  const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
-  const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
+  const hostedUrlCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
+  const hostedTicketCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
   const [hostedWebPair, setHostedWebPair] = useState<{ code: string; expiresAt: number } | null>(null)
   const [hostedWebPairBusy, setHostedWebPairBusy] = useState(false)
   const [hostedWebPairFailed, setHostedWebPairFailed] = useState(false)
   const hostedWebPairSeqRef = useRef(0)
   const hostedOverviewErrorSeqRef = useRef(0)
-  const [hostedWebPairCopied, setHostedWebPairCopied] = useState(false)
+  const hostedWebPairCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
   const [hostedAutoApproveBusy, setHostedAutoApproveBusy] = useState(false)
   const [hostedActionBusyId, setHostedActionBusyId] = useState<string | null>(null)
   const [, setVersionDismissTick] = useState(0)
@@ -2125,7 +2126,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   > => {
     if (hostedTicketBusy || disabled) return { kind: 'ignored' }
     setHostedTicketBusy(true)
-    setHostedTicketCopied(false)
+    hostedTicketCopy.reset()
     try {
       const response = await fetch(ADMIN_HOSTED_TICKET_ROUTE, {
         method: 'POST',
@@ -2297,7 +2298,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const seq = ++hostedWebPairSeqRef.current
     const errorSeq = ++hostedOverviewErrorSeqRef.current
     setHostedWebPairBusy(true)
-    setHostedWebPairCopied(false)
+    hostedWebPairCopy.reset()
     setHostedWebPairFailed(false)
     setHostedTicketFailed(false)
     try {
@@ -3549,16 +3550,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       type="button"
                       className="zr-wizard-linkBtn"
                       onClick={() => {
-                        void copyTextToClipboard(overviewReadyUrl).then((ok) => {
-                          if (ok) {
-                            setHostedUrlCopied(true)
-                            announce(t('wizard.card.copied'))
-                            setTimeout(() => setHostedUrlCopied(false), 1800)
-                          }
-                        })
+                        void hostedUrlCopy.copy(overviewReadyUrl)
                       }}
                     >
-                      {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
+                      {hostedUrlCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                     </button>
                   </div>
                   <p className="zr-wizard-hint">
@@ -3612,16 +3607,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           type="button"
                           className="zr-wizard-btn"
                           onClick={() => {
-                            void copyTextToClipboard(hostedWebPair.code).then((ok) => {
-                              if (ok) {
-                                setHostedWebPairCopied(true)
-                                announce(t('wizard.card.copied'))
-                                setTimeout(() => setHostedWebPairCopied(false), 1800)
-                              }
-                            })
+                            void hostedWebPairCopy.copy(hostedWebPair.code)
                           }}
                         >
-                          {hostedWebPairCopied ? t('wizard.card.copied') : t('wizard.card.copy')}
+                          {hostedWebPairCopy.copied ? t('wizard.card.copied') : t('wizard.card.copy')}
                         </button>
                       </div>
                       <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.pwaPairCodeHint')}</p>
@@ -6263,16 +6252,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       type="button"
                       className="zr-wizard-btn zr-wizard-btnPrimary"
                       onClick={() => {
-                        void copyTextToClipboard(activeHostedTicketModal.loginUrl).then((ok) => {
-                          if (ok) {
-                            setHostedTicketCopied(true)
-                            announce(t('wizard.card.copied'))
-                            setTimeout(() => setHostedTicketCopied(false), 1800)
-                          }
-                        })
+                        void hostedTicketCopy.copy(activeHostedTicketModal.loginUrl)
                       }}
                     >
-                      {hostedTicketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
+                      {hostedTicketCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
                     </button>
                   </div>
                 </div>

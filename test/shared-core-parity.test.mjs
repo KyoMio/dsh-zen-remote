@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { Module } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -365,5 +366,245 @@ test('plugin and gateway fs-atomic helpers agree on win32 transient rename retry
     const payload = Buffer.from([1, 2, 3, 4, 255])
     mod.atomicWriteFileSync(binFile, payload, { mode: 0o600 })
     assert.deepEqual(readFileSync(binFile), payload, `${label}: atomicWriteFileSync binary`)
+  }
+})
+
+async function pluginClientModule(file) {
+  const source = readFileSync(path.join(REPO_ROOT, 'src', 'client', file), 'utf8')
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+}
+
+test('plugin and gateway clipboard helpers agree on isSecureContext, dialog[open] fallback, and shouldContinue', async () => {
+  const pluginClipboard = await pluginClientModule('clipboard.ts')
+  const gatewayClipboard = await gatewayModule('web/clipboard.ts')
+
+  for (const [label, mod] of [['plugin', pluginClipboard], ['gateway', gatewayClipboard]]) {
+    assert.equal(await mod.copyTextToClipboard(''), false, `${label}: rejects empty text`)
+
+    let preCheckWrites = 0
+    assert.equal(
+      await mod.copyTextToClipboard('abc', {
+        shouldContinue: () => false,
+        navigator: { clipboard: { writeText: async () => { preCheckWrites += 1 } } },
+      }),
+      false,
+      `${label}: aborts before writeText when shouldContinue is false`,
+    )
+    assert.equal(preCheckWrites, 0, `${label}: must not touch clipboard when shouldContinue is false`)
+
+    let postCheckExecCalls = 0
+    let continueFlag = true
+    assert.equal(
+      await mod.copyTextToClipboard('abc', {
+        shouldContinue: () => continueFlag,
+        navigator: {
+          clipboard: {
+            writeText: async () => {
+              continueFlag = false
+              throw new Error('denied')
+            },
+          },
+        },
+        document: {
+          body: { appendChild() {}, removeChild() {} },
+          createElement() {
+            throw new Error('must not create textarea after shouldContinue turns false')
+          },
+          execCommand() {
+            postCheckExecCalls += 1
+            return true
+          },
+        },
+      }),
+      false,
+      `${label}: aborts fallback when shouldContinue flips false during async writeText`,
+    )
+    assert.equal(postCheckExecCalls, 0, `${label}: no execCommand after cancellation`)
+
+    let secureWriteCalled = false
+    const dialogNodes = []
+    const bodyNodes = []
+    const dialogEl = {
+      appendChild(node) { dialogNodes.push(node); return node },
+      removeChild(node) { dialogNodes.pop(); return node },
+    }
+    const bodyEl = {
+      appendChild(node) { bodyNodes.push(node); return node },
+      removeChild(node) { bodyNodes.pop(); return node },
+    }
+    let copiedInDialog = ''
+    let activeRestored = false
+    const ok = await mod.copyTextToClipboard('secret-code', {
+      isSecureContext: false,
+      navigator: {
+        clipboard: {
+          writeText: async () => { secureWriteCalled = true },
+        },
+      },
+      document: {
+        body: bodyEl,
+        activeElement: {
+          focus() { activeRestored = true },
+          closest(sel) { return sel === 'dialog[open]' ? dialogEl : null },
+        },
+        createElement() {
+          return {
+            value: '',
+            readOnly: false,
+            style: { position: '', top: '', left: '', opacity: '', pointerEvents: '' },
+            setAttribute() {},
+            focus() {},
+            select() {},
+            setSelectionRange() {},
+          }
+        },
+        execCommand(cmd) {
+          assert.equal(cmd, 'copy')
+          copiedInDialog = dialogNodes[0]?.value ?? ''
+          return dialogNodes.length === 1 && bodyNodes.length === 0
+        },
+      },
+    })
+    assert.equal(ok, true, `${label}: mounts fallback textarea in dialog[open] when isSecureContext is false`)
+    assert.equal(secureWriteCalled, false, `${label}: skips navigator.clipboard when isSecureContext is false`)
+    assert.equal(copiedInDialog, 'secret-code', `${label}: copies exact text via dialog[open] textarea`)
+    assert.equal(dialogNodes.length, 0, `${label}: removes fallback textarea from dialog[open]`)
+    assert.equal(activeRestored, true, `${label}: restores focus to previous activeElement`)
+  }
+})
+
+test('plugin and gateway useCopyFeedback hooks guard unmount, monotonic attempts, and timer cleanup', async (t) => {
+  const savedSetTimeout = globalThis.setTimeout
+  const savedClearTimeout = globalThis.clearTimeout
+  const timers = new Map()
+  let nextTimerId = 1
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextTimerId++
+    timers.set(id, { fn, ms })
+    return id
+  }
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id)
+  }
+  t.after(() => {
+    timers.clear()
+    globalThis.setTimeout = savedSetTimeout
+    globalThis.clearTimeout = savedClearTimeout
+  })
+
+  for (const [label, relPath] of [
+    ['plugin', 'src/client/use-copy-feedback.ts'],
+    ['gateway', 'gateway-server/src/web/use-copy-feedback.ts'],
+  ]) {
+    timers.clear()
+    let hookStates = []
+    let hookIndex = 0
+    let cleanups = []
+    let mounted = false
+    const fakeReact = {
+      useState(init) {
+        const idx = hookIndex++
+        if (!(idx in hookStates)) hookStates[idx] = typeof init === 'function' ? init() : init
+        const set = (next) => {
+          hookStates[idx] = typeof next === 'function' ? next(hookStates[idx]) : next
+        }
+        return [hookStates[idx], set]
+      },
+      useRef(init) {
+        const idx = hookIndex++
+        if (!(idx in hookStates)) hookStates[idx] = { current: init }
+        return hookStates[idx]
+      },
+      useCallback(fn) { return fn },
+      useEffect(fn) {
+        if (!mounted) {
+          mounted = true
+          const cleanup = fn()
+          if (typeof cleanup === 'function') cleanups.push(cleanup)
+        }
+      },
+    }
+
+    const pendingCopies = []
+    const mockClipboard = {
+      copyTextToClipboard(text, opts) {
+        return new Promise((resolve) => {
+          pendingCopies.push({ text, opts, resolve })
+        })
+      },
+    }
+
+    const absPath = path.join(REPO_ROOT, relPath)
+    const source = readFileSync(absPath, 'utf8')
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
+      fileName: absPath,
+    })
+    const mod = new Module(absPath)
+    mod.require = (id) => {
+      if (id === 'react') return fakeReact
+      if (id.includes('clipboard')) return mockClipboard
+      throw new Error(`unexpected import ${id}`)
+    }
+    mod._compile(outputText, absPath)
+    const { useCopyFeedback } = mod.exports
+
+    let copiedCount = 0
+    const render = () => {
+      hookIndex = 0
+      return useCopyFeedback({ resetMs: 1800, onCopied: () => { copiedCount += 1 } })
+    }
+
+    // Attempt 1 starts, then Attempt 2 supersedes Attempt 1 before Attempt 1 resolves.
+    let handle = render()
+    const p1 = handle.copy('first')
+    const p2 = render().copy('second')
+    assert.equal(pendingCopies.length, 2, `${label}: both copy attempts issued`)
+    assert.equal(pendingCopies[0].opts.shouldContinue(), false, `${label}: superseded attempt shouldContinue is false`)
+    assert.equal(pendingCopies[1].opts.shouldContinue(), true, `${label}: latest attempt shouldContinue is true`)
+
+    pendingCopies[0].resolve(true)
+    assert.equal(await p1, false, `${label}: stale attempt result is discarded`)
+    assert.equal(render().copied, false, `${label}: stale attempt does not flip copied`)
+
+    pendingCopies[1].resolve(true)
+    assert.equal(await p2, true, `${label}: latest attempt succeeds`)
+    handle = render()
+    assert.equal(handle.copied, true, `${label}: sets copied=true`)
+    assert.equal(handle.failed, false, `${label}: sets failed=false`)
+    assert.equal(copiedCount, 1, `${label}: invokes onCopied once`)
+    assert.equal(timers.size, 1, `${label}: schedules exactly one reset timer`)
+
+    // Timer firing resets copied to false.
+    const [[timerId, entry]] = [...timers.entries()]
+    assert.equal(entry.ms, 1800, `${label}: uses configured resetMs`)
+    timers.delete(timerId)
+    entry.fn()
+    assert.equal(render().copied, false, `${label}: timer resets copied to false`)
+
+    // Failed copy sets failed=true and leaves no timer.
+    const p3 = render().copy('third')
+    pendingCopies[2].resolve(false)
+    assert.equal(await p3, false, `${label}: returns false on copy failure`)
+    handle = render()
+    assert.equal(handle.copied, false)
+    assert.equal(handle.failed, true, `${label}: sets failed=true on failure`)
+    assert.equal(timers.size, 0, `${label}: no timer on failure`)
+
+    // Unmount cancels active timer and invalidates in-flight shouldContinue.
+    const p4 = render().copy('fourth')
+    pendingCopies[3].resolve(true)
+    await p4
+    assert.equal(timers.size, 1, `${label}: active timer before unmount`)
+    const p5 = render().copy('fifth')
+    assert.equal(pendingCopies[4].opts.shouldContinue(), true)
+    for (const fn of cleanups) fn()
+    assert.equal(timers.size, 0, `${label}: unmount clears pending timer`)
+    assert.equal(pendingCopies[4].opts.shouldContinue(), false, `${label}: unmount invalidates in-flight shouldContinue`)
+    pendingCopies[4].resolve(true)
+    assert.equal(await p5, false, `${label}: post-unmount resolution is ignored`)
   }
 })

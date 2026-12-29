@@ -81,7 +81,7 @@ import type {
   ZenRemoteSettingsForm,
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
-import { copyTextToClipboard } from '../clipboard.ts'
+import { useCopyFeedback } from '../use-copy-feedback.ts'
 import { FormError, useAnnouncer } from '../LiveRegion.tsx'
 import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
@@ -498,10 +498,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     active: telemetryModalOpen,
     onEscape: () => setTelemetryModalOpen(false),
   })
-  const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
+  const hostedUrlCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
   const [hostedTicketFailed, setHostedTicketFailed] = useState(false)
-  const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
+  const hostedTicketCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
   const [hostedTicketBox, setHostedTicketBox] = useState<HostedSuccessTicket | null>(null)
   const hostedTicketSeqRef = useRef(0)
 
@@ -1102,9 +1102,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }, [rowInvalidKey, config])
 
   const refreshTimers = useRef<number[]>([])
+  const debugRevokeTimers = useRef<Array<{ timer: number; url: string }>>([])
   useEffect(() => () => {
     for (const timer of refreshTimers.current) window.clearTimeout(timer)
     refreshTimers.current = []
+    for (const entry of debugRevokeTimers.current) {
+      window.clearTimeout(entry.timer)
+      URL.revokeObjectURL(entry.url)
+    }
+    debugRevokeTimers.current = []
   }, [])
 
   const localOps = localOpsAllowed(data)
@@ -1186,7 +1192,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       document.body.appendChild(anchor)
       anchor.click()
       anchor.remove()
-      window.setTimeout(() => { URL.revokeObjectURL(url) }, 0)
+      const entry = { timer: 0, url }
+      entry.timer = window.setTimeout(() => {
+        debugRevokeTimers.current = debugRevokeTimers.current.filter((item) => item !== entry)
+        URL.revokeObjectURL(url)
+      }, 0)
+      debugRevokeTimers.current.push(entry)
       showDebugToast(t('settings.debug.done'), false)
     } catch {
       showDebugToast(t('settings.debug.fail'), true)
@@ -2294,7 +2305,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     const scopeNetworkId = hostedGateway?.networkId === undefined ? undefined : expectedNetId
                     const seq = ++hostedTicketSeqRef.current
                     setHostedTicketBusy(true)
-                    setHostedTicketCopied(false)
+                    hostedTicketCopy.reset()
                     setHostedTicketFailed(false)
                     void fetch(ADMIN_HOSTED_TICKET_ROUTE, {
                       method: 'POST',
@@ -2351,16 +2362,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   variant="ghost"
                   size="sm"
                   onClick={() => {
-                    void copyTextToClipboard(effectiveHostedReadyUrl).then((ok) => {
-                      if (ok) {
-                        setHostedUrlCopied(true)
-                        announce(t('wizard.card.copied'))
-                        window.setTimeout(() => setHostedUrlCopied(false), 1800)
-                      }
-                    })
+                    void hostedUrlCopy.copy(effectiveHostedReadyUrl)
                   }}
                 >
-                  {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
+                  {hostedUrlCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                 </Button>
               </div>
               <FormError className="zr-settings-hint" data-invalid="true">
@@ -2382,16 +2387,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     variant="ghost"
                     size="sm"
                     onClick={() => {
-                      void copyTextToClipboard(activeHostedTicketBox.loginUrl).then((ok) => {
-                        if (ok) {
-                          setHostedTicketCopied(true)
-                          announce(t('wizard.card.copied'))
-                          window.setTimeout(() => setHostedTicketCopied(false), 1800)
-                        }
-                      })
+                      void hostedTicketCopy.copy(activeHostedTicketBox.loginUrl)
                     }}
                   >
-                    {hostedTicketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
+                    {hostedTicketCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
                   </Button>
                 </div>
               )}

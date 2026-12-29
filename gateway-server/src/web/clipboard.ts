@@ -43,6 +43,7 @@ export interface CopyDocumentLike {
 }
 
 export interface CopyEnvironment {
+  shouldContinue?: () => boolean;
   isSecureContext?: boolean;
   navigator?: {
     clipboard?: {
@@ -74,11 +75,24 @@ function resolveCopyContainer(doc: CopyDocumentLike): CopyContainerLike | null {
 
 export async function copyTextToClipboard(
   text: string,
-  env: CopyEnvironment = globalThis as unknown as CopyEnvironment,
+  env?: CopyEnvironment,
 ): Promise<boolean> {
-  if (typeof text !== 'string') return false;
+  if (typeof text !== 'string' || text.length === 0) return false;
+  const shouldContinue = env?.shouldContinue;
+  if (shouldContinue !== undefined && !shouldContinue()) return false;
 
-  const clipboard = env.isSecureContext === false ? undefined : env.navigator?.clipboard;
+  const globalEnv = globalThis as unknown as CopyEnvironment;
+  const isSecureContext = env !== undefined && 'isSecureContext' in env
+    ? env.isSecureContext
+    : globalEnv.isSecureContext;
+  const nav = env !== undefined && 'navigator' in env
+    ? env.navigator
+    : globalEnv.navigator;
+  const doc = env !== undefined && 'document' in env
+    ? env.document
+    : globalEnv.document;
+
+  const clipboard = isSecureContext === false ? undefined : nav?.clipboard;
   if (clipboard !== undefined && clipboard !== null && typeof clipboard.writeText === 'function') {
     try {
       await clipboard.writeText.call(clipboard, text);
@@ -88,7 +102,8 @@ export async function copyTextToClipboard(
     }
   }
 
-  const doc = env.document;
+  if (shouldContinue !== undefined && !shouldContinue()) return false;
+
   if (
     doc === undefined ||
     doc === null ||
@@ -102,18 +117,20 @@ export async function copyTextToClipboard(
   if (container === null) return false;
 
   const previousActive = doc.activeElement ?? null;
-  const textarea = doc.createElement('textarea');
-  textarea.value = text;
-  textarea.readOnly = true;
-  textarea.setAttribute('aria-hidden', 'true');
-  textarea.style.position = 'fixed';
-  textarea.style.top = '0';
-  textarea.style.left = '0';
-  textarea.style.opacity = '0';
-  textarea.style.pointerEvents = 'none';
-
-  container.appendChild(textarea);
+  let textarea: CopyTextareaLike | null = null;
   try {
+    textarea = doc.createElement('textarea');
+    textarea.value = text;
+    textarea.readOnly = true;
+    textarea.setAttribute('readonly', '');
+    textarea.setAttribute('aria-hidden', 'true');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '0';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+
+    container.appendChild(textarea);
     textarea.focus({ preventScroll: true });
     textarea.select();
     textarea.setSelectionRange?.(0, text.length);
@@ -121,10 +138,12 @@ export async function copyTextToClipboard(
   } catch {
     return false;
   } finally {
-    try {
-      container.removeChild(textarea);
-    } catch {
-      // ignore detached node
+    if (textarea !== null) {
+      try {
+        container.removeChild(textarea);
+      } catch {
+        // ignore detached node
+      }
     }
     try {
       previousActive?.focus?.({ preventScroll: true });

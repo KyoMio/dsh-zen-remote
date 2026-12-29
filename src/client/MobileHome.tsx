@@ -43,6 +43,7 @@ import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
 import { compatWarningPresentation, formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
 import { NoticeIcon } from './notifications/NoticeIcon.tsx'
+import { useCopyFeedback } from './use-copy-feedback.ts'
 import { setHostConnBannerVisible } from './notifications/banner-arbiter.ts'
 import {
   canManageRemoteServer,
@@ -652,7 +653,7 @@ export function MobileHome({
   )
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
-  const [linkCopied, setLinkCopied] = useState(false)
+  const linkCopy = useCopyFeedback({ resetMs: 2000 })
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
   const [localCompatConfig, setLocalCompatConfig] = useState<{
     readonly localDshVersion?: string
@@ -1247,22 +1248,42 @@ export function MobileHome({
   // ancestor un-hide below no longer has anything to reveal). Hence the
   // menu fallback; both paths keep the label-free, structure-free
   // "dispatch a click on the official control" approach.
+  const settingsProbeCleanupRef = useRef<(() => void) | null>(null)
+  const clearSettingsProbe = useCallback((): void => {
+    const stop = settingsProbeCleanupRef.current
+    settingsProbeCleanupRef.current = null
+    stop?.()
+  }, [])
+  useEffect(() => clearSettingsProbe, [clearSettingsProbe])
+
   const openSettings = (): void => {
+    clearSettingsProbe()
     const verifyModalOpened = (detail: string): void => {
       if (document.querySelector(SETTINGS_MODAL_SELECTOR) !== null) return
       if (typeof MutationObserver !== 'function' || document.body === null) return
       let settled = false
-      const done = (ok: boolean): void => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const stop = (): void => {
         if (settled) return
         settled = true
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
         observer.disconnect()
+        if (settingsProbeCleanupRef.current === stop) settingsProbeCleanupRef.current = null
+      }
+      const done = (ok: boolean): void => {
+        if (settled) return
+        stop()
         if (!ok) reportContractDegraded('HOME-SETTINGS', detail)
       }
       const observer = new MutationObserver(() => {
         if (document.querySelector(SETTINGS_MODAL_SELECTOR) !== null) done(true)
       })
       observer.observe(document.body, { childList: true, subtree: true })
-      setTimeout(() => done(document.querySelector(SETTINGS_MODAL_SELECTOR) !== null), 1000)
+      settingsProbeCleanupRef.current = stop
+      timer = setTimeout(() => done(document.querySelector(SETTINGS_MODAL_SELECTOR) !== null), 1000)
     }
 
     if (openSettingsDirect?.() === true) {
@@ -1306,10 +1327,20 @@ export function MobileHome({
       return
     }
     let settled = false
-    const finish = (outcome: 'clicked' | 'missing' | 'timeout'): void => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const stop = (): void => {
       if (settled) return
       settled = true
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
       observer.disconnect()
+      if (settingsProbeCleanupRef.current === stop) settingsProbeCleanupRef.current = null
+    }
+    const finish = (outcome: 'clicked' | 'missing' | 'timeout'): void => {
+      if (settled) return
+      stop()
       if (outcome === 'missing') reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu-item')
       else if (outcome === 'timeout') reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu')
     }
@@ -1318,7 +1349,8 @@ export function MobileHome({
       if (state !== 'pending') finish(state)
     })
     observer.observe(document.body, { childList: true, subtree: true })
-    setTimeout(() => finish('timeout'), 1000)
+    settingsProbeCleanupRef.current = stop
+    timer = setTimeout(() => finish('timeout'), 1000)
   }
 
   const connectionBanner = resolveMobileConnectionBanner({
@@ -1688,34 +1720,7 @@ export function MobileHome({
   const copyCurrentLink = async (): Promise<void> => {
     const url = currentUrl
     if (!url) return
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(url)
-        setLinkCopied(true)
-        setTimeout(() => setLinkCopied(false), 2000)
-        return
-      }
-    } catch (err) {
-      void err
-    }
-    try {
-      const input = document.createElement('textarea')
-      input.value = url
-      input.setAttribute('readonly', '')
-      input.style.position = 'fixed'
-      input.style.opacity = '0'
-      document.body.appendChild(input)
-      input.select()
-      input.setSelectionRange(0, url.length)
-      const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
-      input.remove()
-      if (ok) {
-        setLinkCopied(true)
-        setTimeout(() => setLinkCopied(false), 2000)
-      }
-    } catch (err) {
-      void err
-    }
+    await linkCopy.copy(url)
   }
   const triggerNativeInstall = async (): Promise<void> => {
     if (typeof window === 'undefined') return
@@ -1810,7 +1815,7 @@ export function MobileHome({
             aria-label={t('pwaInstallEntry')}
             title={t('pwaInstallEntry')}
             onClick={() => {
-              setLinkCopied(false)
+              linkCopy.reset()
               setInstallGuideOpen(true)
             }}
           >
@@ -2166,7 +2171,7 @@ export function MobileHome({
                   data-mobile-nav="pwa-install-copy"
                   onClick={() => void copyCurrentLink()}
                 >
-                  {linkCopied ? t('pwaInstallCopied') : t('pwaInstallCopyLink')}
+                  {linkCopy.copied ? t('pwaInstallCopied') : t('pwaInstallCopyLink')}
                 </button>
                 <p data-mobile-nav="pwa-install-copy-hint">{t('pwaInstallCopyHint')}</p>
               </div>

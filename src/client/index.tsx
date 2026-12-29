@@ -229,10 +229,15 @@ const REMOTE_SESSION_OPEN_TIMEOUT_MS = 8_000
  */
 function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): void; dispose(): void } {
   let cancelPending: (() => void) | undefined
+  let deferredOpenTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
   let seq = 0
   const cancel = (): void => {
     seq += 1
+    if (deferredOpenTimer !== undefined) {
+      clearTimeout(deferredOpenTimer)
+      deferredOpenTimer = undefined
+    }
     const stop = cancelPending
     cancelPending = undefined
     stop?.()
@@ -306,6 +311,7 @@ function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): v
     const scheduleOpen = (ui: UiWorkspaceLike): void => {
       finish()
       const invoke = (): void => {
+        deferredOpenTimer = undefined
         if (disposed || mySeq !== seq) return
         try {
           ui.openSession(id)
@@ -314,7 +320,7 @@ function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): v
         }
       }
       if (typeof queueMicrotask === 'function') queueMicrotask(invoke)
-      else setTimeout(invoke, 0)
+      else deferredOpenTimer = setTimeout(invoke, 0)
     }
     const onUpdate = (): void => {
       if (done || disposed || mySeq !== seq) return

@@ -12,7 +12,7 @@
 import { useEffect, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
-import { copyTextToClipboard } from '../clipboard';
+import { useCopyFeedback } from '../use-copy-feedback';
 import { FormError } from './LiveRegion';
 import { ConsoleApiError } from '../store/console-store';
 import type {
@@ -1228,7 +1228,7 @@ export function UpdateSettingsSection(props: {
   } = props;
   const [checking, setChecking] = useState(false);
   const [toggleBusy, setToggleBusy] = useState(false);
-  const [copiedCommand, setCopiedCommand] = useState(false);
+  const upgradeCmdCopy = useCopyFeedback({ resetMs: 1800 });
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const summary = updateView ?? runtime?.update ?? null;
@@ -1267,10 +1267,7 @@ export function UpdateSettingsSection(props: {
   };
 
   const handleCopyCommand = async (): Promise<void> => {
-    if (await copyTextToClipboard(upgradeCommand)) {
-      setCopiedCommand(true);
-      setTimeout(() => setCopiedCommand(false), 1800);
-    }
+    await upgradeCmdCopy.copy(upgradeCommand);
   };
 
   const currentVersionLabel = summary?.currentVersion ? `v${summary.currentVersion}` : '—';
@@ -1406,7 +1403,7 @@ export function UpdateSettingsSection(props: {
                   void handleCopyCommand();
                 }}
               >
-                {copiedCommand ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
+                {upgradeCmdCopy.copied ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
               </button>
             </div>
           </div>

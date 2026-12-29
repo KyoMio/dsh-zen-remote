@@ -83,6 +83,7 @@
 | `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移与前景版本兼容提醒药丸入口（可关闭与暂缓，挂载到宿主侧栏底部操作槽位 `sidebar.footer.action`） |
 | `src/client/compat-warning-copy.ts` | 版本退场与插件版本偏移前台文案格式化单源，供桌面药丸、远程会话横幅、手机/平板首页与设置页诊断共用 |
 | `src/client/visibility-polling.ts` | 共享可见性感知单飞轮询与时钟原语（`isDocumentVisible` / `useSingleFlight` / `useVisibilityPolling` / `useVisibilityClock`）：隐藏标签页暂停定时器、切回前台单飞补拉并在途去重，供 `DesktopOnboardingPill`、`GatewayWizard` 与 `SettingsSection` 共用 |
+| `src/client/use-copy-feedback.ts` | 客户端剪贴板复制反馈 Hook 单源（`useCopyFeedback`）：封装 `copyTextToClipboard`、`mountedRef` 卸载守卫、单调递增 `attemptRef` 防并发竞态、单句柄 `timerRef` 清理及 `copied`/`failed` 状态；`gateway-server/src/web/use-copy-feedback.ts` 与其保持一致（护栏 ㉓） |
 | `src/client/a11y/useFocusTrap.ts` | 模态对话框栈感知焦点陷阱 Hook 与可聚焦元素查询工具：仅栈顶陷阱接管 Tab/Shift+Tab 与 Escape，支持忙碌锁抑制与关闭后焦点恢复 |
 | `src/client/a11y/ModalDialog.tsx` | 原地渲染的无障碍模态对话框包装器（无 `react-dom` portal）：统一 `role="dialog"`、`aria-modal="true"`、`closeDisabled` 自动映射 `aria-busy="true"`、必需可访问名称与 `useFocusTrap` |
 | `src/client/LiveRegion.tsx` | 共享 ARIA 实时区域原语（`FormError` / `StatusNotice` / `useAnnouncer`）：持久挂载 `role="alert"` 与 `role="status"` 容器、内联 `.sr-only` 样式保桌面 `>=1024px` 零全局样式副作用、重复同文案先清空后下一帧回填；纯文本签名逻辑与 `gateway-server/src/web/components/LiveRegion.tsx` 由 `test/live-region-parity.test.mjs` 对齐 |

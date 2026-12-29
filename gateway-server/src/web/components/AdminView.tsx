@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 
-import { copyTextToClipboard } from '../clipboard';
+import { useCopyFeedback } from '../use-copy-feedback';
 import { FormError } from './LiveRegion';
 import { formatBytes, formatRate } from '../format';
 import { LOCALE_STORAGE_KEY, resolveLocale } from '../i18n/locales';
@@ -385,7 +385,7 @@ export function AdminView(props: AdminViewProps) {
   const [restartingVersion, setRestartingVersion] = useState<string | null>(null);
   const [restartTimedOut, setRestartTimedOut] = useState(false);
   const [updateActionError, setUpdateActionError] = useState<string | null>(null);
-  const [copiedUpgradeCmd, setCopiedUpgradeCmd] = useState(false);
+  const upgradeCmdCopy = useCopyFeedback({ resetMs: 1800 });
   const restartPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -487,11 +487,8 @@ export function AdminView(props: AdminViewProps) {
   }, [client, onRefreshRuntime]);
 
   const handleCopyBannerCommand = useCallback(async (cmd: string): Promise<void> => {
-    if (await copyTextToClipboard(cmd)) {
-      setCopiedUpgradeCmd(true);
-      setTimeout(() => setCopiedUpgradeCmd(false), 1800);
-    }
-  }, []);
+    await upgradeCmdCopy.copy(cmd);
+  }, [upgradeCmdCopy.copy]);
 
   const anySliceError =
     adminError.runtime !== null ||
@@ -623,7 +620,7 @@ export function AdminView(props: AdminViewProps) {
                     void handleCopyBannerCommand(upgradeCmd);
                   }}
                 >
-                  {copiedUpgradeCmd ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
+                  {upgradeCmdCopy.copied ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
                 </button>
               </div>
             </div>

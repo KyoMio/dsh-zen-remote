@@ -5987,3 +5987,289 @@ test('㉒ compat-window.json, DEFAULT_COMPAT_POLICY, engines/peerDependencies fl
   })
   assert.deepEqual(offenders, [], `compat sunset guardrail failed:\n  ${offenders.join('\n  ')}`)
 })
+
+// ---------------------------------------------------------------------------
+// ㉓ 剪贴板封装单源与 TSX 定时器句柄收口护栏：
+//    1. 扫描 src/client/ 与 gateway-server/src/web/，禁止在 clipboard.ts 之外
+//       直接使用 navigator.clipboard 或 document.execCommand('copy')，统一走
+//       copyTextToClipboard / useCopyFeedback（覆盖非安全上下文与 dialog[open]）。
+//    2. 扫描 .tsx 文件，禁止丢弃返回值的裸 ExpressionStatement setTimeout /
+//       window.setTimeout 调用，必须保存句柄在卸载时清理或使用 useCopyFeedback。
+// ---------------------------------------------------------------------------
+const CLIPBOARD_HELPER_FILES = new Set([
+  'src/client/clipboard.ts',
+  'gateway-server/src/web/clipboard.ts',
+])
+
+const TIMER_GLOBAL_NAMES = new Set(['window', 'globalThis', 'self'])
+
+function isNavigatorExpression(expr) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined) return false
+  if (ts.isIdentifier(cur) && cur.text === 'navigator') return true
+  if (ts.isPropertyAccessExpression(cur) && cur.name.text === 'navigator') {
+    const base = unwrapParens(cur.expression)
+    return base !== undefined && ts.isIdentifier(base) && TIMER_GLOBAL_NAMES.has(base.text)
+  }
+  return false
+}
+
+function isDirectClipboardAccess(node) {
+  if (ts.isPropertyAccessExpression(node) && node.name.text === 'clipboard') {
+    return isNavigatorExpression(node.expression)
+  }
+  if (
+    ts.isElementAccessExpression(node)
+    && node.argumentExpression !== undefined
+    && ts.isStringLiteral(node.argumentExpression)
+    && node.argumentExpression.text === 'clipboard'
+  ) {
+    return isNavigatorExpression(node.expression)
+  }
+  return false
+}
+
+function isExecCommandCopyCall(node) {
+  if (!ts.isCallExpression(node) || node.arguments.length < 1) return false
+  const firstArg = unwrapParens(node.arguments[0])
+  if (firstArg === undefined || !ts.isStringLiteral(firstArg) || firstArg.text.toLowerCase() !== 'copy') {
+    return false
+  }
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined) return false
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'execCommand') return true
+  if (
+    ts.isElementAccessExpression(callee)
+    && callee.argumentExpression !== undefined
+    && ts.isStringLiteral(callee.argumentExpression)
+    && callee.argumentExpression.text === 'execCommand'
+  ) {
+    return true
+  }
+  return false
+}
+
+function scanDirectClipboardViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (CLIPBOARD_HELPER_FILES.has(file)) continue
+    const sf = getCachedSourceFile(file, text)
+    const helperPath = file.startsWith('gateway-server/')
+      ? 'gateway-server/src/web/clipboard.ts'
+      : 'src/client/clipboard.ts'
+    const visit = (node) => {
+      if (isDirectClipboardAccess(node)) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止直接访问 navigator.clipboard：`
+          + `非安全上下文（HTTP 局域网）下为 undefined 且易绕过模态层回退。请改用 ${helperPath} 的 copyTextToClipboard 或 useCopyFeedback。`,
+        )
+      } else if (isExecCommandCopyCall(node)) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止直接调用 document.execCommand('copy')：`
+          + `模态 dialog[open] 下挂 document.body 会静默失效。请改用 ${helperPath} 的 copyTextToClipboard 或 useCopyFeedback。`,
+        )
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function isSetTimeoutCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined) return false
+  if (ts.isIdentifier(callee) && callee.text === 'setTimeout') return true
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'setTimeout') {
+    const base = unwrapParens(callee.expression)
+    return base !== undefined && ts.isIdentifier(base) && TIMER_GLOBAL_NAMES.has(base.text)
+  }
+  if (
+    ts.isElementAccessExpression(callee)
+    && callee.argumentExpression !== undefined
+    && ts.isStringLiteral(callee.argumentExpression)
+    && callee.argumentExpression.text === 'setTimeout'
+  ) {
+    const base = unwrapParens(callee.expression)
+    return base !== undefined && ts.isIdentifier(base) && TIMER_GLOBAL_NAMES.has(base.text)
+  }
+  return false
+}
+
+function isDiscardedExpression(node) {
+  let cur = node
+  while (cur.parent !== undefined) {
+    const parent = cur.parent
+    if (ts.isExpressionStatement(parent)) return true
+    if (
+      ts.isParenthesizedExpression(parent)
+      || ts.isVoidExpression(parent)
+      || ts.isNonNullExpression(parent)
+      || ts.isAsExpression(parent)
+    ) {
+      cur = parent
+      continue
+    }
+    if (ts.isConditionalExpression(parent) && (parent.whenTrue === cur || parent.whenFalse === cur)) {
+      cur = parent
+      continue
+    }
+    if (ts.isBinaryExpression(parent)) {
+      const op = parent.operatorToken.kind
+      if (
+        op === ts.SyntaxKind.CommaToken
+        || ((op === ts.SyntaxKind.AmpersandAmpersandToken
+          || op === ts.SyntaxKind.BarBarToken
+          || op === ts.SyntaxKind.QuestionQuestionToken)
+          && parent.right === cur)
+      ) {
+        cur = parent
+        continue
+      }
+    }
+    return false
+  }
+  return false
+}
+
+function scanUntrackedSetTimeoutViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (!file.endsWith('.tsx')) continue
+    const sf = getCachedSourceFile(file, text)
+    const visit = (node) => {
+      if (isSetTimeoutCall(node) && isDiscardedExpression(node)) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止在 TSX 中丢弃 setTimeout 句柄：`
+          + `未追踪定时器在组件卸载或重复点击时会泄漏并触发过期状态更新。请存入 ref 并在 unmount 清理，或改用 useCopyFeedback。`,
+        )
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+test('㉓ clipboard access is centralized in clipboard.ts / useCopyFeedback', () => {
+  const clipboardNegatives = [
+    {
+      file: 'src/client/MobileHome.tsx',
+      text: 'export async function copy(url: string) { await navigator.clipboard?.writeText(url) }\n',
+    },
+    {
+      file: 'src/client/MobileHome.tsx',
+      text: "export function copy() { return document.execCommand('copy') }\n",
+    },
+    {
+      file: 'gateway-server/src/web/components/AdminView.tsx',
+      text: 'export async function copy(text: string) { await window.navigator.clipboard.writeText(text) }\n',
+    },
+    {
+      file: 'gateway-server/src/web/components/AdminView.tsx',
+      text: "export function copy() { return document['execCommand']('copy') }\n",
+    },
+  ]
+  const clipboardHits = scanDirectClipboardViolations(clipboardNegatives)
+  assert.equal(
+    clipboardHits.length,
+    clipboardNegatives.length,
+    `expected clipboard scanner to reject every direct clipboard/execCommand call: ${JSON.stringify(clipboardHits)}`,
+  )
+  for (const msg of clipboardHits) {
+    assert.ok(msg.includes('copyTextToClipboard'), 'clipboard error must name copyTextToClipboard: ' + msg)
+    assert.ok(msg.includes('useCopyFeedback'), 'clipboard error must name useCopyFeedback: ' + msg)
+  }
+  assert.deepEqual(
+    scanDirectClipboardViolations([
+      {
+        file: 'src/client/clipboard.ts',
+        text: "export async function copy(v: string) { await navigator.clipboard.writeText(v); document.execCommand('copy') }\n",
+      },
+      {
+        file: 'gateway-server/src/web/clipboard.ts',
+        text: "export async function copy(v: string) { await navigator.clipboard.writeText(v); document.execCommand('copy') }\n",
+      },
+      {
+        file: 'src/client/MobileHome.tsx',
+        text: "import { useCopyFeedback } from './use-copy-feedback.ts'\nexport function C() { return useCopyFeedback() }\n",
+      },
+    ]),
+    [],
+    'clipboard helpers and useCopyFeedback callers must pass',
+  )
+
+  const uiFiles = [
+    ...srcFiles.filter((f) => f.startsWith('src/client/')),
+    ...gatewaySrcFiles.filter((f) => f.startsWith('gateway-server/src/web/')),
+  ]
+  const uiInputs = uiFiles.map((file) => ({ file, text: read(file) }))
+  const clipboardOffenders = scanDirectClipboardViolations(uiInputs)
+  assert.deepEqual(
+    clipboardOffenders,
+    [],
+    '发现绕过 clipboard 封装的裸剪贴板调用：\n  ' + clipboardOffenders.join('\n  '),
+  )
+})
+
+test('㉓ TSX files never discard setTimeout handles', () => {
+  const timerNegatives = [
+    {
+      file: 'src/client/MobileHome.tsx',
+      text: 'export function f() { setTimeout(() => {}, 2000) }\n',
+    },
+    {
+      file: 'src/client/settings/SettingsSection.tsx',
+      text: 'export function f() { window.setTimeout(() => {}, 1800) }\n',
+    },
+    {
+      file: 'gateway-server/src/web/components/AdminView.tsx',
+      text: 'export function f(ok: boolean) { if (ok) globalThis.setTimeout(() => {}, 1800) }\n',
+    },
+    {
+      file: 'src/client/wizard/PeerSuccess.tsx',
+      text: 'export function f() { void setTimeout(() => {}, 1800) }\n',
+    },
+  ]
+  const timerHits = scanUntrackedSetTimeoutViolations(timerNegatives)
+  assert.equal(
+    timerHits.length,
+    timerNegatives.length,
+    `expected timer scanner to reject every discarded setTimeout in TSX: ${JSON.stringify(timerHits)}`,
+  )
+  for (const msg of timerHits) {
+    assert.ok(msg.includes('ref'), 'timer error must mention storing handle in a ref: ' + msg)
+    assert.ok(msg.includes('useCopyFeedback'), 'timer error must mention useCopyFeedback: ' + msg)
+  }
+  assert.deepEqual(
+    scanUntrackedSetTimeoutViolations([
+      {
+        file: 'src/client/MobileHome.tsx',
+        text: 'export function f(ref: { current: unknown }) { ref.current = setTimeout(() => {}, 1000); const id = window.setTimeout(() => {}, 500); return id }\n',
+      },
+      {
+        file: 'src/client/wizard/GatewayWizard.tsx',
+        text: 'export async function sleep() { await new Promise((resolve) => setTimeout(resolve, 350)) }\n',
+      },
+      {
+        file: ['src', 'client', 'effects', 'helper.ts'].join('/'),
+        text: 'export function f() { setTimeout(() => {}, 0) }\n',
+      },
+    ]),
+    [],
+    'tracked timer handles, Promise sleep arrows, and non-TSX files must pass',
+  )
+
+  const uiFiles = [
+    ...srcFiles.filter((f) => f.startsWith('src/client/')),
+    ...gatewaySrcFiles.filter((f) => f.startsWith('gateway-server/src/web/')),
+  ]
+  const uiInputs = uiFiles.map((file) => ({ file, text: read(file) }))
+  const timerOffenders = scanUntrackedSetTimeoutViolations(uiInputs)
+  assert.deepEqual(
+    timerOffenders,
+    [],
+    '发现 TSX 中丢弃返回值的未追踪 setTimeout 调用：\n  ' + timerOffenders.join('\n  '),
+  )
+})
