@@ -1940,6 +1940,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     </div>
                   </div>
                 )}
+                {peerView.clockSkew === true && (
+                  <p className="zr-settings-hint" data-invalid="true" style={{ paddingTop: 4 }}>
+                    {t('wizard.peer.clockSkewBanner')}
+                  </p>
+                )}
                 {peerView.gatewayState === 'authorized' && peerView.relayQuotaExhausted === true && (
                   <p className="zr-settings-hint" data-invalid="true" style={{ paddingTop: 4 }}>
                     {t('wizard.peer.relayQuotaExhaustedBanner')}

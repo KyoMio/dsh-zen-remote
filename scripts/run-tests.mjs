@@ -291,6 +291,9 @@ function normalizeOutputChunk(chunk) {
 function childTestEnv(env) {
   const nextEnv = { ...env }
   delete nextEnv.NODE_TEST_CONTEXT
+  if (nextEnv.ZR_TEST_ALLOW_TELEMETRY !== '1') {
+    nextEnv.ZR_TELEMETRY = '0'
+  }
   return nextEnv
 }
 

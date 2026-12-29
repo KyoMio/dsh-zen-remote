@@ -129,6 +129,7 @@ export interface PeerEngineStatus {
   nodeId: string
   gatewayState: PeerGatewayState
   deniedReason?: string | null
+  clockSkew: boolean
   pauseReason?: 'member' | 'quota' | null
   relayQuotaExhausted?: boolean
   revokedNotice?: PeerRevokedNotice | null
@@ -155,6 +156,7 @@ export interface PeerEnginePunchTimings {
   punchWindowMs?: number
   reprobeIntervalMs?: number
   reprobeInitialDelaysMs?: readonly [number, number]
+  reprobeBackoffMs?: readonly number[]
   keepAliveMs?: number
   keepAliveLostFrames?: number
   fastConfirmDelayMs?: number
@@ -217,6 +219,7 @@ export interface PeerEngineOptions {
       | 'rate_limited'
       | 'ws_keepalive_timeout'
       | 'ws_denied'
+      | 'ws_clock_skew'
       | 'version_incompatible'
       | 'punch_timeout'
       | 'stun_probe_failed'
@@ -231,6 +234,11 @@ export interface PeerEngineOptions {
       | 'direct_lost'
       | 'quota_exceeded'
   }) => void
+  onTelemetryMetric?: (ev:
+    | { metricKey: 'peer_stun'; dimension: 'ok' | 'partial' | 'fail' }
+    | { metricKey: 'peer_punch'; dimension: 'direct_lan' | 'direct_p2p' | 'fallback_relay' }
+    | { metricKey: 'peer_ws'; dimension: 'connected' | 'handshake_failed' }
+  ) => void
 }
 
 export interface PeerEngineLeaveResult {
@@ -277,6 +285,7 @@ interface MemberRec {
   directDemoteReason: PeerDirectDemoteReason | null
   lastDirectDemoteReason: PeerDirectDemoteDetailReason | null
   punchCycleOpen: boolean
+  initialPunchMetricReported: boolean
   directActive: boolean
   directMissedPings: number
   lastConnSeq: number | null
@@ -339,6 +348,8 @@ const DIRECT_STABLE_RESET_MS = 120_000
 const EDGE_HEALTH_INTERVAL_MS = 1_500
 const STUN_KEEP_FRESH_MS = 60_000
 const STUN_LOSS_REFRESH_COOLDOWN_MS = 2_500
+const STUN_FAIL_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 300_000] as const
+const CLOCK_SKEW_BACKOFF_MS = [60_000, 120_000, 300_000, 600_000] as const
 
 const resolvePositiveMs = (value: unknown, fallback: number): number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback
@@ -599,8 +610,31 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let stunProbedAtEpoch = -1
   let nextStunRefreshAt = 0
   let nextStunKeepFreshAt = 0
+  let stunFailStreak = 0
+  let stunHealthState: 'init' | 'ok' | 'partial' | 'failing' = 'init'
   let stunProbeFlight: StunProbeFlight | null = null
   let lastLossStunProbeAt: number | null = null
+  const resetStunRetryBackoff = (): void => {
+    stunFailStreak = 0
+  }
+  const resetStunEpoch = (): void => {
+    stunFailStreak = 0
+    stunHealthState = 'init'
+  }
+  const recordStunFailure = (): void => {
+    punchCounters.stunFailures += 1
+    stunFailStreak += 1
+    const backoffMs = STUN_FAIL_BACKOFF_MS[Math.min(stunFailStreak - 1, STUN_FAIL_BACKOFF_MS.length - 1)]!
+    const nextDue = clock.now() + Math.max(backoffMs, options.stunProbeTimeoutMs ?? 2000)
+    nextStunRefreshAt = nextDue
+    nextStunKeepFreshAt = Math.max(nextStunKeepFreshAt, nextDue)
+    const transitionedToFailing = stunHealthState !== 'failing'
+    stunHealthState = 'failing'
+    if (transitionedToFailing) {
+      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'stun_probe_failed' }) } catch {}
+      try { options.onTelemetryMetric?.({ metricKey: 'peer_stun', dimension: 'fail' }) } catch {}
+    }
+  }
   const cancelStunProbeFlight = (): void => {
     const flight = stunProbeFlight
     stunProbeFlight = null
@@ -611,6 +645,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let wsReconnectTimer: unknown = null
   let incompatibleRetryTimer: unknown = null
   let wsAuthTimer: unknown = null
+  let clockSkewDetected = false
+  let clockSkewStreak = 0
+  let wsAttemptMetricEmitted = false
+  const emitWsAttemptMetric = (dimension: 'connected' | 'handshake_failed'): void => {
+    if (wsAttemptMetricEmitted) return
+    wsAttemptMetricEmitted = true
+    try { options.onTelemetryMetric?.({ metricKey: 'peer_ws', dimension }) } catch {}
+  }
   const goneGraceTimers = new Map<string, unknown>()
   const clearGoneGrace = (nodeId: string): void => {
     const key = nodeId.toLowerCase()
@@ -894,6 +936,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       lastSelfLanKey = cur
       selfLanReanchorEpoch += 1
       cancelStunProbeFlight()
+      resetStunEpoch()
       lastLossStunProbeAt = null
       if (gatewayState === 'authorized') {
         syncReportedLanEndpoints(nets)
@@ -921,6 +964,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.directDemoted = false
     member.directDemoteReason = null
     member.directActive = false
+    member.initialPunchMetricReported = false
     member.directMissedPings = 0
     member.lastArqWindow = null
     member.lastArqInitialWindow = null
@@ -1053,6 +1097,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         directDemoteReason: null,
         lastDirectDemoteReason: null,
         punchCycleOpen: false,
+        initialPunchMetricReported: false,
         directActive: false,
         directMissedPings: 0,
         lastConnSeq: null,
@@ -1234,12 +1279,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     networkId = net.networkId
     gatewayState = 'connecting'
+    wsAttemptMetricEmitted = false
     let client: WsClient
     try {
       client = new WsClient(`${net.gatewayWsUrl.replace(/\/+$/, '')}/peer/v1/ws`, {}, { maxPendingBytes: 16 * 1024 * 1024 })
     } catch (err) {
       log(`peer engine: ws dial failed: ${err instanceof Error ? err.message : String(err)}`)
       try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: classifyWsHandshakeError(err) }) } catch {}
+      emitWsAttemptMetric('handshake_failed')
       gatewayState = 'offline'
       scheduleReconnect()
       return
@@ -1248,6 +1295,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     let authTimedOut = false
     client.on('open', () => {
       if (ws !== client) return
+      resetStunEpoch()
       if (wsClosedAfterOpen) {
         wsClosedAfterOpen = false
         selfWsReanchorEpoch += 1
@@ -1261,6 +1309,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         gatewayState = 'offline'
         log('peer engine: gateway authentication timeout')
         try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_keepalive_timeout' }) } catch {}
+        emitWsAttemptMetric('handshake_failed')
         client.close(1000, 'authentication timeout')
       }, wsAuthTimeoutMs)
     })
@@ -1321,14 +1370,20 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
       if (client.state !== 'connecting') return
       try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: classifyWsHandshakeError(err) }) } catch {}
+      emitWsAttemptMetric('handshake_failed')
     })
   }
 
   const scheduleReconnect = (): void => {
     if (stopped || !wsReconnectable || wsReconnectTimer !== null) return
-    const baseDelay = Math.min(wsBase * 2 ** wsAttempt, wsMax)
+    const isClockSkew = clockSkewDetected && clockSkewStreak > 0
+    const baseDelay = isClockSkew
+      ? CLOCK_SKEW_BACKOFF_MS[Math.min(clockSkewStreak - 1, CLOCK_SKEW_BACKOFF_MS.length - 1)]!
+      : Math.min(wsBase * 2 ** wsAttempt, wsMax)
     const delay = options.clock === undefined
-      ? Math.max(50, Math.round(baseDelay * (0.7 + Math.random() * 0.3)))
+      ? (isClockSkew
+          ? Math.round(baseDelay * (1 + Math.random() * 0.2))
+          : Math.max(50, Math.round(baseDelay * (0.7 + Math.random() * 0.3))))
       : baseDelay
     wsAttempt += 1
     wsReconnectTimer = clock.setTimeout(() => {
@@ -1404,6 +1459,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
       wsHadOpen = true
       wsAttempt = 0
+      clockSkewDetected = false
+      clockSkewStreak = 0
       clearAuthDeadline()
       deniedReason = null
       hasReceivedWelcome = true
@@ -1479,6 +1536,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           scheduleAddressWatch()
         }
         gatewayState = 'authorized'
+        emitWsAttemptMetric('connected')
         deniedReason = null
         pauseReason = null
         relayQuotaExhausted = message['relayQuotaExhausted'] === true
@@ -1632,6 +1690,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         deniedReason = reason
         wsReconnectable = true
         gatewayState = 'offline'
+        if (reason === 'timestamp out of range') {
+          clockSkewDetected = true
+          clockSkewStreak += 1
+          if (clockSkewStreak === 1) {
+            try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_clock_skew' }) } catch {}
+          }
+        }
         for (const existingId of [...members.keys()]) memberGone(existingId)
         log(`peer engine: gateway transient denial (${reason}) — retaining credentials for retry`)
         try { ws?.close() } catch {}
@@ -1933,8 +1998,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
               stunProbeLatencyMs = Math.max(0, clock.now() - probeStartedAt)
               if (natType === null) natType = 'unknown'
             }
-            punchCounters.stunFailures += 1
-            try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'stun_probe_failed' }) } catch {}
+            recordStunFailure()
           }
           return
         }
@@ -1947,8 +2011,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         stunProbeStatus = status
         stunProbeLatencyMs = latencyMs
         if (status === 'timeout' || status === 'error') {
-          punchCounters.stunFailures += 1
-          try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'stun_probe_failed' }) } catch {}
+          recordStunFailure()
+        } else {
+          const prevHealth = stunHealthState
+          stunFailStreak = 0
+          stunHealthState = status
+          nextStunRefreshAt = clock.now() + Math.max(15_000, options.stunProbeTimeoutMs ?? 2000)
+          if (prevHealth !== status) {
+            try { options.onTelemetryMetric?.({ metricKey: 'peer_stun', dimension: status }) } catch {}
+          }
         }
         const prevNat = natType
         if (result.natType !== 'unknown' || natType === null) natType = result.natType
@@ -1972,8 +2043,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         }
         stunProbeStatus = 'error'
         stunProbeLatencyMs = null
-        punchCounters.stunFailures += 1
-        try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'stun_probe_failed' }) } catch {}
+        recordStunFailure()
         if (natType === null) natType = 'unknown'
       })
       .finally(() => {
@@ -2134,6 +2204,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (member.punchCycleOpen) {
       member.punchCycleOpen = false
       punchCounters.punchSuccesses += 1
+      if (!member.initialPunchMetricReported) {
+        member.initialPunchMetricReported = true
+        try {
+          options.onTelemetryMetric?.({
+            metricKey: 'peer_punch',
+            dimension: info.mode === 'lan' ? 'direct_lan' : 'direct_p2p',
+          })
+        } catch {}
+      }
     }
     if (forceRelayFromGateway) {
       punch?.dropPeer(nodeId)
@@ -2184,7 +2263,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     updateDirectMode(member, info.mode)
   }
 
-  const onPunchFallback = (nodeId: string, reason: PunchFallbackReason = 'hello-timeout'): void => {
+  const onPunchFallback = (
+    nodeId: string,
+    reason: PunchFallbackReason = 'hello-timeout',
+    meta?: { isReprobe: boolean; isIdleRevival: boolean },
+  ): void => {
     const member = members.get(nodeId)
     if (member !== undefined) member.punchCycleOpen = false
     punchCounters.punchFallbacks += 1
@@ -2210,7 +2293,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       errorCode = 'punch_hello_timeout'
     }
     log(`peer engine: punch fallback ${nodeId} (window expired) reason=${errorCode}`)
-    try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode }) } catch {}
+    const isBackgroundRetry = meta?.isReprobe === true || meta?.isIdleRevival === true
+    if (!isBackgroundRetry) {
+      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode }) } catch {}
+      if (member === undefined || !member.initialPunchMetricReported) {
+        if (member !== undefined) member.initialPunchMetricReported = true
+        try { options.onTelemetryMetric?.({ metricKey: 'peer_punch', dimension: 'fallback_relay' }) } catch {}
+      }
+    }
     if (member === undefined) return
     member.path = 'relay'
     applyArqProfile(member, 'relay', true)
@@ -2456,6 +2546,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const onSocketRecovered = (family: 4 | 6): void => {
     cancelStunProbeFlight()
+    resetStunEpoch()
     lastLossStunProbeAt = null
     if (stopped || gatewayState !== 'authorized') return
     syncReportedLanEndpoints()
@@ -2504,8 +2595,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       ...(injectedSocket !== undefined ? { socket: injectedSocket } : { bindHost: '0.0.0.0' }),
       enableIpv6: options.punch?.enableIpv6 ?? true,
       clock,
-      reprobeInitialDelaysMs: [3_000, 8_000],
-      reprobeIntervalMs: 25_000,
       fastConfirmDelayMs,
       ...(options.punch?.pingRetryDelayMs === undefined && fastConfirmDelayMs > 0
         ? { pingRetryDelayMs: Math.min(1_500, Math.floor(keepAliveMs * 0.4)) }
@@ -2670,6 +2759,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     connEpoch += 1
     nextStunRefreshAt = 0
     nextStunKeepFreshAt = 0
+    resetStunEpoch()
+    clockSkewDetected = false
+    clockSkewStreak = 0
+    wsAttemptMetricEmitted = false
     cancelStunProbeFlight()
     lastLossStunProbeAt = null
     natType = null
@@ -2880,6 +2973,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
     reprobePunch() {
       if (!stopped && ws === null && readPeerNetwork(stateFile) !== undefined && (gatewayState === 'paused' || gatewayState === 'offline')) {
+        if (wsReconnectTimer !== null) {
+          clock.clearTimeout(wsReconnectTimer)
+          wsReconnectTimer = null
+        }
         wsAttempt = 0
         wsReconnectable = true
         connectWs()
@@ -2887,6 +2984,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (edgeRelayEnabled) edgeRelay.refresh()
       if (stopped || forceRelayFromGateway) return
       if (gatewayState === 'authorized') {
+        resetStunRetryBackoff()
         const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
         runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
         repunchEligiblePeers({ resetHold: true })
@@ -2966,6 +3064,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         nodeId: identity.nodeId,
         gatewayState,
         deniedReason,
+        clockSkew: clockSkewDetected,
         ...(pauseReason !== null ? { pauseReason } : {}),
         ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
         revokedNotice: readPeerRevokedNotice(stateFile) ?? null,
@@ -3022,6 +3121,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       clearAuthDeadline()
       clearAllPendingPunchTimers()
       deniedReason = null
+      clockSkewDetected = false
+      clockSkewStreak = 0
       pauseReason = null
       relayQuotaExhausted = false
       edgeRelay.reset()

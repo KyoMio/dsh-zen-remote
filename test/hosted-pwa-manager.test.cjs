@@ -495,3 +495,437 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   assert.equal(reloadCalls[1].vapidSubject, '', 'empty assignment vapidSubject clears any stale hosted fallback')
   assert.deepEqual(reloadCalls[1].stunServers, validStunServers)
 })
+
+test('HostedPwaManager emits structured telemetry errors for 5xx, network error, local reload failure, and cert failure', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  const runCase = async ({ fetchImpl, localPort = 31234 }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-tele-'))
+    cleanup.rmTempDir(home)
+    const errors = []
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-tele', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => localPort,
+      getHostedSecret: () => 'sec',
+      pollIntervalMs: 10,
+      fetchImpl,
+      onTelemetryError: (ev) => errors.push(ev),
+    })
+    cleanup.add(() => mgr.stop())
+    await mgr.syncOnce()
+    mgr.stop()
+    return errors
+  }
+
+  // 1. Gateway HTTP 503 -> gateway_unavailable with httpStatus: 503
+  const err503 = await runCase({
+    fetchImpl: async () => new Response('upstream down', { status: 503 }),
+  })
+  assert.deepEqual(err503, [{ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable', httpStatus: 503 }])
+
+  // 2. Gateway fetch network throw -> network_error
+  const errNet = await runCase({
+    fetchImpl: async () => { throw new Error('ECONNREFUSED') },
+  })
+  assert.deepEqual(errNet, [{ subsystem: 'hosted_pwa', errorCode: 'network_error' }])
+
+  // 3. Local reload-cert failure -> hosted_local_reload_failed (NOT gateway_unavailable)
+  const errLocal = await runCase({
+    localPort: null,
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'gateway-tls',
+            routeId: 'route-local',
+            generation: 1,
+            fqdn: 'local.example.test',
+          },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  assert.deepEqual(errLocal, [{ subsystem: 'hosted_pwa', errorCode: 'hosted_local_reload_failed' }])
+
+  // 4. Cert order status === 'failed' -> hosted_cert_failed
+  const errCert = await runCase({
+    fetchImpl: async (url) => {
+      const p = new URL(url).pathname
+      if (p === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'tls-passthrough',
+            routeId: 'route-cert',
+            fqdn: 'cert.example.test',
+            homeRelayId: 'edge-1',
+            leaseUntil: Date.now() + 3600_000,
+          },
+        })
+      }
+      if (p === '/api/v1/hosted-pwa/certificate-orders') {
+        return Response.json({
+          ok: true,
+          data: {
+            order: {
+              orderId: 'ord-fail',
+              routeId: 'route-cert',
+              fqdn: 'cert.example.test',
+              status: 'failed',
+              certId: null,
+              certPem: null,
+              expiresAt: null,
+              error: 'dns validation failed',
+            },
+          },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  assert.deepEqual(errCert, [{ subsystem: 'hosted_pwa', errorCode: 'hosted_cert_failed' }])
+
+  // 5. Cert order still validating after 20 poll budget -> ZERO hosted_cert_failed (normal slow issuance)
+  const errPending = await runCase({
+    fetchImpl: async (url) => {
+      const p = new URL(url).pathname
+      if (p === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'tls-passthrough',
+            routeId: 'route-slow',
+            fqdn: 'slow.example.test',
+            homeRelayId: 'edge-1',
+            leaseUntil: Date.now() + 3600_000,
+          },
+        })
+      }
+      if (p === '/api/v1/hosted-pwa/certificate-orders' || p.startsWith('/api/v1/hosted-pwa/certificate-orders/')) {
+        return Response.json({
+          ok: true,
+          data: {
+            order: {
+              orderId: 'ord-slow',
+              routeId: 'route-slow',
+              fqdn: 'slow.example.test',
+              status: 'validating',
+              certId: null,
+              certPem: null,
+              expiresAt: null,
+            },
+          },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  assert.deepEqual(errPending, [], 'pending/validating cert past poll budget must not emit hosted_cert_failed')
+
+  // 6. Grant redeem HTTP 503 -> emits gateway_unavailable (503) and returns reason=gateway-unavailable (no bogus invalid-grant)
+  const grantHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-grant503-'))
+  cleanup.rmTempDir(grantHome)
+  const grantErrors = []
+  const grantMgr = new HostedPwaManager({
+    dshHome: grantHome,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-g', relayId: 'edge-1', generation: 1 }),
+    getLocalGatewayPort: () => 31234,
+    getHostedSecret: () => 'sec',
+    fetchImpl: async () => new Response('down', { status: 503 }),
+    onTelemetryError: (ev) => grantErrors.push(ev),
+  })
+  cleanup.add(() => grantMgr.stop())
+  const redeemRes = await grantMgr.redeemGrant('tok-123', 'route-g')
+  assert.deepEqual(redeemRes, { ok: false, reason: 'gateway-unavailable' })
+  assert.deepEqual(grantErrors, [{ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable', httpStatus: 503 }])
+
+  // 7. Grant redeem fetch network throw -> emits network_error and returns reason=network-error (does NOT reject)
+  grantErrors.length = 0
+  const grantNetMgr = new HostedPwaManager({
+    dshHome: grantHome,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-g', relayId: 'edge-1', generation: 1 }),
+    getLocalGatewayPort: () => 31234,
+    getHostedSecret: () => 'sec',
+    fetchImpl: async () => { throw new Error('ECONNRESET') },
+    onTelemetryError: (ev) => grantErrors.push(ev),
+  })
+  cleanup.add(() => grantNetMgr.stop())
+  const redeemNetRes = await grantNetMgr.redeemGrant('tok-net', 'route-g')
+  assert.deepEqual(redeemNetRes, { ok: false, reason: 'network-error' })
+  assert.deepEqual(grantErrors, [{ subsystem: 'hosted_pwa', errorCode: 'network_error' }])
+
+  // 8. Grant redeem body read abort -> emits network_error and returns reason=network-error (does NOT reject)
+  grantErrors.length = 0
+  const grantBodyMgr = new HostedPwaManager({
+    dshHome: grantHome,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-g', relayId: 'edge-1', generation: 1 }),
+    getLocalGatewayPort: () => 31234,
+    getHostedSecret: () => 'sec',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => { throw new Error('aborted body stream') },
+    }),
+    onTelemetryError: (ev) => grantErrors.push(ev),
+  })
+  cleanup.add(() => grantBodyMgr.stop())
+  const redeemBodyRes = await grantBodyMgr.redeemGrant('tok-body', 'route-g')
+  assert.deepEqual(redeemBodyRes, { ok: false, reason: 'network-error' })
+  assert.deepEqual(grantErrors, [{ subsystem: 'hosted_pwa', errorCode: 'network_error' }])
+})
+
+test('index /_dsh/zen-remote/hosted/redeem-grant returns HTTP 503 on gateway-unavailable/network-error and 403 on invalid-grant', async (t) => {
+  const http = require('node:http')
+  const index = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href)
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const cleanup = createCleanupStack(t)
+
+  const origRedeem = HostedPwaManager.prototype.redeemGrant
+  let nextRedeemResult = { ok: false, reason: 'gateway-unavailable' }
+  HostedPwaManager.prototype.redeemGrant = async function () {
+    return nextRedeemResult
+  }
+  cleanup.add(() => { HostedPwaManager.prototype.redeemGrant = origRedeem })
+
+  const prevHome = process.env.DSH_HOME
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-grant-route-'))
+  process.env.DSH_HOME = home
+  const routes = []
+  const effects = []
+  const plugins = []
+  const services = {
+    logger: { warn() {}, info() {}, debug() {} },
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    connection: { admit: () => ({ peer: {} }) },
+  }
+  const scoped = (deps, cb) => {
+    if (!deps.every((dep) => services[dep] !== undefined)) return
+    cb({
+      get: (name) => services[name],
+      reflect: { get: (name) => services[name] },
+      inject: scoped,
+      effect: (fn) => {
+        const stop = fn()
+        if (typeof stop === 'function') effects.push(stop)
+        return stop
+      },
+      webServer: services.webServer,
+      connection: services.connection,
+    })
+  }
+  const ctx = {
+    plugin: (module, config) => { plugins.push({ module, config }) },
+    provide: () => () => {},
+    on: () => () => {},
+    inject: (deps, cb) => scoped(deps, cb),
+    effect: (fn) => {
+      const stop = fn()
+      if (typeof stop === 'function') effects.push(stop)
+    },
+    get: (name) => services[name],
+    reflect: { get: (name) => services[name] },
+    logger: { warn() {}, info() {}, debug() {} },
+  }
+  cleanup.add(() => {
+    for (const stop of effects) { try { stop() } catch {} }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  index.apply(ctx, { role: 'peer' })
+  const route = routes.find((r) => r.path === '/_dsh/zen-remote/hosted')
+  const gateway = plugins.find((p) => p.module.name === 'dsh-zen-remote-gateway')
+  assert.ok(route && gateway)
+
+  const server = http.createServer((req, res) => { void route.handler(req, res) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
+  const port = server.address().port
+
+  const postGrant = (grant) => new Promise((resolve, reject) => {
+    const payload = JSON.stringify({ grant, routeId: 'route-1' })
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: `${route.path}/redeem-grant`,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+        'x-zen-remote-hosted-secret': gateway.config.hostedSecret,
+      },
+    }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }))
+    })
+    req.on('error', reject)
+    req.end(payload)
+  })
+
+  nextRedeemResult = { ok: false, reason: 'gateway-unavailable' }
+  const r503a = await postGrant('tok-503')
+  assert.equal(r503a.status, 503)
+  assert.deepEqual(r503a.body, { ok: false, reason: 'gateway-unavailable' })
+
+  nextRedeemResult = { ok: false, reason: 'network-error' }
+  const r503b = await postGrant('tok-net')
+  assert.equal(r503b.status, 503)
+  assert.deepEqual(r503b.body, { ok: false, reason: 'network-error' })
+
+  nextRedeemResult = { ok: false, reason: 'invalid-grant' }
+  const r403 = await postGrant('tok-bad')
+  assert.equal(r403.status, 403)
+  assert.deepEqual(r403.body, { ok: false, reason: 'invalid-grant' })
+})
+
+test('HostedPwaManager R3-1 & R3-2: readiness network failure schedules retry, and FQDN change cert network failure aborts without loading stale old-FQDN cert', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  // R3-1: gateway-tls readiness PUT throws network error -> syncOnce returns null & schedules 300ms retry that succeeds!
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-r3-ready-'))
+    cleanup.rmTempDir(home)
+    let readinessCalls = 0
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-r3', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31234,
+      getHostedSecret: () => 'sec',
+      fetchImpl: async (url) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'gateway-tls',
+              routeId: 'route-r3',
+              generation: 1,
+              fqdn: 'r3.example.test',
+            },
+          })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/routes/route-r3/readiness') {
+          readinessCalls += 1
+          if (readinessCalls === 1) throw new Error('ECONNRESET')
+          return Response.json({ ok: true })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+    const first = await mgr.syncOnce()
+    assert.equal(first, null, 'readiness network error must abort syncOnce and schedule retry')
+    assert.equal(readinessCalls, 1)
+    // Wait for scheduled 300ms retry to run and succeed
+    await new Promise((r) => setTimeout(r, 450))
+    mgr.stop()
+    assert.ok(readinessCalls >= 2, `expected scheduled readiness retry after network error, got ${readinessCalls} call(s)`)
+  }
+
+  // R3-2: FQDN changes from old.example.test to new.example.test while a real old-FQDN cert is on disk
+  // at ensureHostedKeyMaterial(home)'s exact certPath/metaPath; cert order/poll network failure or HTTP 503
+  // must NEVER reload the stale old-FQDN cert or PUT readiness!
+  const { ensureHostedKeyMaterial } = await import(CSR_URL)
+  for (const failStage of ['order', 'poll', 'order-503']) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), `zr-r3-fqdn-${failStage}-`))
+    cleanup.rmTempDir(home)
+    const mat = ensureHostedKeyMaterial(home)
+    const oldCertPem = makeTestCert(home, 'old.example.test')
+    fs.writeFileSync(mat.certPath, oldCertPem)
+    fs.writeFileSync(mat.metaPath, JSON.stringify({
+      fqdn: 'old.example.test',
+      certId: 'cert-old',
+      ariId: null,
+      expiresAt: new Date(Date.now() + 60 * 86400_000).toISOString(),
+    }))
+    const reloadedMat = ensureHostedKeyMaterial(home)
+    assert.ok(reloadedMat.certPem !== null, 'fixture must load stale old-FQDN cert from real certPath')
+    assert.equal(reloadedMat.fqdn, 'old.example.test', 'fixture must load old FQDN from real metaPath')
+
+    let reloadCalled = 0
+    let readinessCalled = 0
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-fqdn', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31234,
+      getHostedSecret: () => 'sec',
+      pollIntervalMs: 10,
+      fetchImpl: async (url) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalled += 1
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'tls-passthrough',
+              routeId: 'route-new',
+              fqdn: 'new.example.test',
+              homeRelayId: 'edge-1',
+              leaseUntil: Date.now() + 3600_000,
+            },
+          })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/certificate-orders') {
+          if (failStage === 'order') throw new Error('ECONNRESET')
+          if (failStage === 'order-503') return new Response('gateway unavailable', { status: 503 })
+          return Response.json({
+            ok: true,
+            data: {
+              order: {
+                orderId: 'ord-r3',
+                routeId: 'route-new',
+                fqdn: 'new.example.test',
+                status: 'validating',
+                certId: null,
+                certPem: null,
+                expiresAt: null,
+              },
+            },
+          })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/certificate-orders/ord-r3') {
+          throw new Error('ECONNRESET')
+        }
+        if (u.pathname.endsWith('/readiness')) {
+          readinessCalled += 1
+          return Response.json({ ok: true })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+    const out = await mgr.syncOnce()
+    mgr.stop()
+    if (failStage === 'order' || failStage === 'poll') {
+      assert.equal(out, null, `cert ${failStage} network failure must abort syncOnce`)
+    }
+    assert.equal(reloadCalled, 0, `cert ${failStage} failure must NEVER reload stale old-FQDN cert`)
+    assert.equal(readinessCalled, 0, `cert ${failStage} failure must NEVER report ready:true with stale old-FQDN cert`)
+  }
+})

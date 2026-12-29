@@ -2384,9 +2384,20 @@ test('R2 P1 #12 & counter coalescing: rapid increments coalesce to 1 write, stop
   const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-up-'))
   const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-tele-ws-'))
   const prevHome = process.env.DSH_HOME
+  const prevZrTelemetry = process.env.ZR_TELEMETRY
+  const prevNodeTestContext = process.env.NODE_TEST_CONTEXT
+  const savedFetch = globalThis.fetch
   const disposers = []
   try {
     process.env.DSH_HOME = hostDir
+    delete process.env.ZR_TELEMETRY
+    delete process.env.NODE_TEST_CONTEXT
+    globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith('/api/v1/telemetry/events')) {
+        return new Response('{}', { status: 202 })
+      }
+      return await savedFetch(url, init)
+    }
     const hostStateFile = path.join(hostDir, 'zen-remote-state.json')
     stateStore.markTelemetryPrompted(hostStateFile, true)
     const routes = []
@@ -2461,8 +2472,13 @@ test('R2 P1 #12 & counter coalescing: rapid increments coalesce to 1 write, stop
     while (disposers.length > 0) {
       try { disposers.pop()() } catch {}
     }
+    globalThis.fetch = savedFetch
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
+    if (prevZrTelemetry === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = prevZrTelemetry
+    if (prevNodeTestContext === undefined) delete process.env.NODE_TEST_CONTEXT
+    else process.env.NODE_TEST_CONTEXT = prevNodeTestContext
     fs.rmSync(hostDir, { recursive: true, force: true })
     fs.rmSync(workspaceDir, { recursive: true, force: true })
   }
@@ -2743,8 +2759,12 @@ test('R3 P0 #1: real host-wired opt-out survives row revision conflict across re
   }
 
   const prevHome = process.env.DSH_HOME
+  const prevZrTelemetry = process.env.ZR_TELEMETRY
+  const prevNodeTestContext = process.env.NODE_TEST_CONTEXT
   try {
     process.env.DSH_HOME = hostDir
+    delete process.env.ZR_TELEMETRY
+    delete process.env.NODE_TEST_CONTEXT
     stateStore.markTelemetryPrompted(stateFile, true)
     stateStore.ensureTelemetrySalt(stateFile)
     globalThis.fetch = async (url, init) => {
@@ -2839,6 +2859,10 @@ test('R3 P0 #1: real host-wired opt-out survives row revision conflict across re
     globalThis.fetch = savedFetch
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
+    if (prevZrTelemetry === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = prevZrTelemetry
+    if (prevNodeTestContext === undefined) delete process.env.NODE_TEST_CONTEXT
+    else process.env.NODE_TEST_CONTEXT = prevNodeTestContext
     fs.rmSync(hostDir, { recursive: true, force: true })
   }
 })
@@ -3237,8 +3261,114 @@ test('schema: TELEMETRY_ERROR_CODES includes stage-specific UDP punch and WebRTC
     'webrtc_ice_failed',
     'webrtc_dc_error',
     'webrtc_dc_closed',
+    'webrtc_dc_disconnected',
+    'ws_clock_skew',
+    'hosted_local_reload_failed',
   ]
   for (const code of expectedCodes) {
     assert.ok(schema.TELEMETRY_ERROR_CODES.includes(code), `missing TELEMETRY_ERROR_CODES entry: ${code}`)
+  }
+  assert.equal(schema.TELEMETRY_ERROR_CODES.length, 74)
+  assert.equal(
+    schema.TELEMETRY_ERROR_CODES[schema.TELEMETRY_ERROR_CODES.indexOf('ws_denied') + 1],
+    'ws_clock_skew',
+  )
+  assert.equal(
+    schema.TELEMETRY_ERROR_CODES[schema.TELEMETRY_ERROR_CODES.indexOf('hosted_splice_failed') + 1],
+    'hosted_local_reload_failed',
+  )
+  assert.equal(
+    schema.TELEMETRY_ERROR_CODES[schema.TELEMETRY_ERROR_CODES.indexOf('webrtc_dc_closed') + 1],
+    'webrtc_dc_disconnected',
+  )
+})
+
+test('schema & client: metric events validate strictly, coalesce in queue, cap at 1000, and respect opt-out', async () => {
+  const { schema, client, stateStore } = await loadTelemetry()
+
+  assert.deepEqual(schema.TELEMETRY_METRIC_KEYS, ['peer_stun', 'peer_punch', 'hosted_webrtc', 'peer_ws'])
+  assert.deepEqual(schema.TELEMETRY_METRIC_DIMENSIONS, {
+    peer_stun: ['ok', 'partial', 'fail'],
+    peer_punch: ['direct_lan', 'direct_p2p', 'fallback_relay'],
+    hosted_webrtc: ['connected', 'failed'],
+    peer_ws: ['connected', 'handshake_failed'],
+  })
+
+  for (const key of schema.TELEMETRY_METRIC_KEYS) {
+    for (const dim of schema.TELEMETRY_METRIC_DIMENSIONS[key]) {
+      const parsed = schema.parseTelemetryBatch(validBatch(schema, {
+        type: 'metric',
+        metricKey: key,
+        dimension: dim,
+        count: 3,
+        pluginVersion: '3.1.12',
+        dshMinor: '0.4',
+      }))
+      assert.ok(parsed !== null, `expected valid metric ${key}:${dim}`)
+      assert.equal(parsed.events[0].type, 'metric')
+      assert.equal(parsed.events[0].metricKey, key)
+      assert.equal(parsed.events[0].dimension, dim)
+      assert.equal(parsed.events[0].count, 3)
+    }
+  }
+
+  // Reject mismatched dimension, unknown key, out-of-range count, non-integer count, and bad version
+  const badEvents = [
+    { type: 'metric', metricKey: 'peer_stun', dimension: 'connected', count: 1, pluginVersion: '3.1.12', dshMinor: '0.4' },
+    { type: 'metric', metricKey: 'unknown_key', dimension: 'ok', count: 1, pluginVersion: '3.1.12', dshMinor: '0.4' },
+    { type: 'metric', metricKey: 'peer_stun', dimension: 'ok', count: 0, pluginVersion: '3.1.12', dshMinor: '0.4' },
+    { type: 'metric', metricKey: 'peer_stun', dimension: 'ok', count: 1001, pluginVersion: '3.1.12', dshMinor: '0.4' },
+    { type: 'metric', metricKey: 'peer_stun', dimension: 'ok', count: 1.5, pluginVersion: '3.1.12', dshMinor: '0.4' },
+    { type: 'metric', metricKey: 'peer_stun', dimension: 'ok', count: 1, pluginVersion: '3.1.12', dshMinor: '0.4', extra: 'x' },
+    { type: 'metric', metricKey: 'peer_stun', dimension: 'ok', count: 1, pluginVersion: 'not-semver', dshMinor: '0.4' },
+    { type: 'metric', metricKey: 'peer_stun', dimension: 'ok', count: 1, pluginVersion: '3.1.12', dshMinor: 'bad' },
+  ]
+  for (const ev of badEvents) {
+    assert.equal(schema.parseTelemetryBatch(validBatch(schema, ev)), null, `expected reject for ${JSON.stringify(ev)}`)
+  }
+
+  // Client coalescing, 1000 cap, flush cadence, and opt-out gating
+  const { dir, stateFile } = makeTempState('zr-tele-metric-')
+  try {
+    stateStore.markTelemetryPrompted(stateFile, true)
+    const fake = makeFakeClock(Date.parse('2026-12-20T00:00:00Z'))
+    const posted = []
+    let enabled = true
+    const tc = client.createTelemetryClient({
+      stateFile,
+      env: {},
+      officialOrigin: 'https://pairing.example.com',
+      getEnabled: () => enabled,
+      getSnapshot: () => sampleSnapshot({ pluginVersion: '3.1.12', dshMinor: '0.4' }),
+      fetchImpl: async (_url, init) => {
+        posted.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response('{}', { status: 202 })
+      },
+      clock: fake.clock,
+      initialHeartbeatDelayMs: 60 * 60_000,
+      flushIntervalMs: 5_000,
+    })
+    tc.start()
+
+    tc.recordMetric({ metricKey: 'peer_stun', dimension: 'ok' })
+    tc.recordMetric({ metricKey: 'peer_stun', dimension: 'ok', count: 4 })
+    tc.recordMetric({ metricKey: 'peer_punch', dimension: 'direct_p2p', count: 600 })
+    tc.recordMetric({ metricKey: 'peer_punch', dimension: 'direct_p2p', count: 700 })
+    tc.recordMetric({ metricKey: 'peer_ws', dimension: 'connected', count: 0 })
+
+    assert.equal(tc.preview().pendingCount, 2, 'identical (metricKey, dimension) entries coalesce in queue')
+    await fake.advanceBy(5_000)
+    assert.equal(posted.length, 1)
+    assert.deepEqual(posted[0].events, [
+      { type: 'metric', metricKey: 'peer_stun', dimension: 'ok', count: 5, pluginVersion: '3.1.12', dshMinor: '0.4' },
+      { type: 'metric', metricKey: 'peer_punch', dimension: 'direct_p2p', count: 1000, pluginVersion: '3.1.12', dshMinor: '0.4' },
+    ])
+
+    enabled = false
+    tc.recordMetric({ metricKey: 'hosted_webrtc', dimension: 'connected' })
+    assert.equal(tc.preview().pendingCount, 0, 'recordMetric stays silent when telemetry is disabled')
+    tc.stop()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

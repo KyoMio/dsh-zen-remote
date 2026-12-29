@@ -870,6 +870,7 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     nodeId: status.nodeId,
     gatewayState: status.gatewayState,
     ...(typeof status.deniedReason === 'string' && status.deniedReason !== '' ? { deniedReason: status.deniedReason } : {}),
+    ...(status.clockSkew === true ? { clockSkew: true } : {}),
     ...(status.pauseReason === 'member' || status.pauseReason === 'quota' ? { pauseReason: status.pauseReason } : {}),
     ...(status.relayQuotaExhausted === true ? { relayQuotaExhausted: true } : {}),
     ...(status.revokedNotice !== undefined && status.revokedNotice !== null ? { revokedNotice: status.revokedNotice } : {}),

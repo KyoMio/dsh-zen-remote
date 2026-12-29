@@ -126,6 +126,7 @@ export const TELEMETRY_ERROR_CODES = [
   'ws_handshake_network_error',
   'ws_keepalive_timeout',
   'ws_denied',
+  'ws_clock_skew',
   'punch_timeout',
   'stun_probe_failed',
   'punch_zero_candidates',
@@ -141,12 +142,14 @@ export const TELEMETRY_ERROR_CODES = [
   'hosted_cert_failed',
   'hosted_grant_failed',
   'hosted_splice_failed',
+  'hosted_local_reload_failed',
   'webrtc_failed',
   'webrtc_signal_failed',
   'webrtc_ice_timeout',
   'webrtc_ice_failed',
   'webrtc_dc_error',
   'webrtc_dc_closed',
+  'webrtc_dc_disconnected',
   'shape_mismatch',
   'bridge_refused',
   'bridge_not_consented',
@@ -163,6 +166,32 @@ export const TELEMETRY_ERROR_CODES = [
   'config_invalid',
 ] as const
 export type TelemetryErrorCode = (typeof TELEMETRY_ERROR_CODES)[number]
+
+export const TELEMETRY_METRIC_KEYS = [
+  'peer_stun',
+  'peer_punch',
+  'hosted_webrtc',
+  'peer_ws',
+] as const
+export type TelemetryMetricKey = (typeof TELEMETRY_METRIC_KEYS)[number]
+
+export const TELEMETRY_METRIC_DIMENSIONS = {
+  peer_stun: ['ok', 'partial', 'fail'],
+  peer_punch: ['direct_lan', 'direct_p2p', 'fallback_relay'],
+  hosted_webrtc: ['connected', 'failed'],
+  peer_ws: ['connected', 'handshake_failed'],
+} as const
+export type TelemetryMetricDimension<K extends TelemetryMetricKey = TelemetryMetricKey> =
+  (typeof TELEMETRY_METRIC_DIMENSIONS)[K][number]
+
+export interface TelemetryMetricEvent {
+  type: 'metric'
+  metricKey: TelemetryMetricKey
+  dimension: TelemetryMetricDimension
+  count: number
+  pluginVersion: string
+  dshMinor: string
+}
 
 export interface TelemetryHeartbeatFlags {
   pushEnabled: boolean
@@ -230,7 +259,11 @@ export interface TelemetryErrorEvent {
   role: TelemetryRole
 }
 
-export type TelemetryEvent = TelemetryHeartbeatEvent | TelemetrySetupStepEvent | TelemetryErrorEvent
+export type TelemetryEvent =
+  | TelemetryHeartbeatEvent
+  | TelemetrySetupStepEvent
+  | TelemetryErrorEvent
+  | TelemetryMetricEvent
 
 export interface TelemetryBatch {
   schemaVersion: 1
@@ -438,6 +471,29 @@ function parseErrorEvent(raw: Record<string, unknown>): TelemetryErrorEvent | nu
   }
 }
 
+function parseMetricEvent(raw: Record<string, unknown>): TelemetryMetricEvent | null {
+  if (!hasAllowedKeys(
+    raw,
+    ['type', 'metricKey', 'dimension', 'count', 'pluginVersion', 'dshMinor'],
+  )) return null
+
+  if (!isEnumValue(raw.metricKey, TELEMETRY_METRIC_KEYS)) return null
+  const allowedDimensions = TELEMETRY_METRIC_DIMENSIONS[raw.metricKey] as readonly string[]
+  if (!isEnumValue(raw.dimension, allowedDimensions)) return null
+  if (!isIntIn(raw.count, 1, 1000)) return null
+  if (!isValidPluginVersion(raw.pluginVersion)) return null
+  if (!isValidDshMinor(raw.dshMinor)) return null
+
+  return {
+    type: 'metric',
+    metricKey: raw.metricKey,
+    dimension: raw.dimension as TelemetryMetricDimension,
+    count: raw.count,
+    pluginVersion: normalizePluginVersion(raw.pluginVersion),
+    dshMinor: normalizeDshMinor(raw.dshMinor),
+  }
+}
+
 export function parseTelemetryBatch(input: unknown): TelemetryBatch | null {
   if (!isStrictPlainObject(input)) return null
   if (!hasAllowedKeys(input, ['schemaVersion', 'installHash', 'events'])) return null
@@ -453,6 +509,7 @@ export function parseTelemetryBatch(input: unknown): TelemetryBatch | null {
     if (item.type === 'heartbeat') parsed = parseHeartbeatEvent(item)
     else if (item.type === 'setup_step') parsed = parseSetupStepEvent(item)
     else if (item.type === 'error') parsed = parseErrorEvent(item)
+    else if (item.type === 'metric') parsed = parseMetricEvent(item)
     if (parsed === null) return null
     events.push(parsed)
   }

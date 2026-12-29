@@ -489,6 +489,7 @@ export interface PeerStatusView {
   gatewayState: string
   identityError?: string | undefined
   deniedReason?: string | undefined
+  clockSkew?: boolean | undefined
   pauseReason?: 'member' | 'quota' | undefined
   relayQuotaExhausted?: boolean | undefined
   networkId: string | undefined
@@ -757,12 +758,14 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
   }) : undefined
   const pauseReason = safe.pauseReason === 'member' || safe.pauseReason === 'quota' ? safe.pauseReason : undefined
   const relayQuotaExhausted = safe.relayQuotaExhausted === true
+  const clockSkew = safe.clockSkew === true
   return {
     configured: safe.configured === true,
     nodeId: asStringSet(safe.nodeId),
     gatewayState: typeof safe.gatewayState === 'string' && safe.gatewayState !== '' ? safe.gatewayState : 'unconfigured',
     identityError: asStringSet(safe.identityError) || undefined,
     deniedReason: asStringSet(safe.deniedReason) || undefined,
+    ...(clockSkew ? { clockSkew: true } : {}),
     ...(pauseReason !== undefined ? { pauseReason } : {}),
     ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
     networkId: asStringSet(safe.networkId) || undefined,

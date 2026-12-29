@@ -273,6 +273,7 @@ export function PeerOAuthPairing({
   const [creating, setCreating] = useState(false)
   const [admissionMode, setAdmissionMode] = useState<'both' | 'manual'>('both')
   const [pending, setPending] = useState(false)
+  const [clockSkew, setClockSkew] = useState(false)
   const [preview, setPreview] = useState<RelayProbe[] | null>(null)
   const [preferredRelayId, setPreferredRelayId] = useState<string | null>(null)
   const [retest, setRetest] = useState(0)
@@ -536,6 +537,7 @@ export function PeerOAuthPairing({
           }
           if (status?.gatewayState === 'revoked' || status?.gatewayState === 'incompatible' || status?.gatewayState === 'paused' || status?.gatewayState === 'mismatch') throw new Error('denied')
           setPending(status?.gatewayState === 'pending-approval')
+          setClockSkew(status?.clockSkew === true)
         }
         if (Date.now() >= deadline) throw new Error('expired')
         interval = setTimeout(() => void poll(), 1000)
@@ -679,6 +681,7 @@ export function PeerOAuthPairing({
         preferredRelayId,
       })
       setPending(false)
+      setClockSkew(false)
       setStage('joining')
     })
   }, [onNetworkContextChange, preferredRelayId, run, selected, stage])
@@ -1073,6 +1076,11 @@ export function PeerOAuthPairing({
             <span className="zr-wizard-spinner" aria-hidden="true" />
             <span>{pending ? (t('wizard.peer.pairing.pending')) : (t('wizard.peer.pairing.connecting'))}</span>
           </div>
+          {clockSkew && (
+            <p className="zr-wizard-notice" data-tone="warn" role="status">
+              {t('wizard.peer.clockSkewBanner')}
+            </p>
+          )}
           {actionsRef === undefined && (
             <div>
               <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>{t('wizard.peer.pairing.cancel')}</button>
