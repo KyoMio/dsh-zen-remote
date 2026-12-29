@@ -75,4 +75,10 @@ module.exports = [
     file: 'src/compat-policy.ts',
     marker: 'export function serializeCompatPolicyBundle(',
   },
+  {
+    id: 'dsh-pre041-agent-preset-label-block',
+    removeAtDsh: '0.4.1-alpha.1',
+    file: 'src/client/styles/layout.css.ts',
+    marker: '[class$="_label"]:has(> svg):not(:has([class$="_name"]))',
+  },
 ]
