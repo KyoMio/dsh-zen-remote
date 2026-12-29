@@ -120,15 +120,15 @@ ${buildLightNotificationTokens('  ')}
 
 .zr-u-toast {
   position: fixed;
-  top: calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 82px);
-  left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);
+  top: calc(env(safe-area-inset-top, 0px) + 82px);
+  left: 50%;
   transform: translateX(-50%);
   z-index: 2147483000;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   box-sizing: border-box;
-  max-width: min(460px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  max-width: min(460px, calc(100vw - 32px));
   padding: 8px 14px;
   border-radius: var(--dsw-radius-md, 12px);
   border: 1px solid var(--zr-n-toast-border, rgba(255, 255, 255, 0.12));
@@ -138,6 +138,14 @@ ${buildLightNotificationTokens('  ')}
   font: 12.5px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   pointer-events: none;
   animation: zrToastIn 0.16s ease-out;
+}
+
+@media (max-width: 1023px) {
+  .zr-u-toast {
+    top: calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 82px);
+    left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);
+    max-width: min(460px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  }
 }
 
 .zr-u-toast-icon {

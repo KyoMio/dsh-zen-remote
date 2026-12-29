@@ -190,21 +190,51 @@ test('NOTIFICATION_CSS declares body-scoped light/dark tokens, real DSH warn tok
   assert.match(NOTIFICATION_CSS, /@media \(forced-colors: active\)/)
 
   const toastRule = /\.zr-u-toast\s*\{([^}]*)\}/.exec(NOTIFICATION_CSS)
-  assert.ok(toastRule, 'NOTIFICATION_CSS must define .zr-u-toast')
+  assert.ok(toastRule, 'NOTIFICATION_CSS must define global .zr-u-toast')
   assert.match(
     toastRule[1],
+    /top:\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*82px\);/,
+    'global .zr-u-toast must preserve desktop top geometry',
+  )
+  assert.match(
+    toastRule[1],
+    /left:\s*50%;/,
+    'global .zr-u-toast must preserve desktop left: 50% geometry',
+  )
+  assert.match(
+    toastRule[1],
+    /max-width:\s*min\(460px,\s*calc\(100vw\s*-\s*32px\)\);/,
+    'global .zr-u-toast must preserve desktop max-width geometry',
+  )
+  assert.doesNotMatch(
+    toastRule[1],
+    /--mnav-sat|--mnav-vvt|safe-area-inset-left|safe-area-inset-right/,
+    'global .zr-u-toast must not apply mobile safe-area or visual-viewport overrides on desktop >=1024px',
+  )
+
+  const mobileToastBlock = /@media\s*\(max-width:\s*1023px\)\s*\{\s*\.zr-u-toast\s*\{([^}]*)\}\s*\}/.exec(NOTIFICATION_CSS)
+  assert.ok(mobileToastBlock, 'NOTIFICATION_CSS must scope mobile .zr-u-toast geometry overrides to @media (max-width: 1023px)')
+  assert.match(
+    mobileToastBlock[1],
     /top:\s*calc\(var\(--mnav-sat,\s*env\(safe-area-inset-top,\s*0px\)\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\s*\+\s*82px\);/,
-    '.zr-u-toast must reuse --mnav-sat and add --mnav-vvt visual viewport offset',
+    'mobile .zr-u-toast must reuse --mnav-sat and add --mnav-vvt visual viewport offset',
   )
   assert.match(
-    toastRule[1],
+    mobileToastBlock[1],
     /left:\s*calc\(50%\s*\+\s*\(env\(safe-area-inset-left,\s*0px\)\s*-\s*env\(safe-area-inset-right,\s*0px\)\)\s*\/\s*2\);/,
-    '.zr-u-toast must center within asymmetric horizontal safe-area insets',
+    'mobile .zr-u-toast must center within asymmetric horizontal safe-area insets',
   )
   assert.match(
-    toastRule[1],
+    mobileToastBlock[1],
     /max-width:\s*min\(460px,\s*calc\(100vw\s*-\s*32px\s*-\s*env\(safe-area-inset-left,\s*0px\)\s*-\s*env\(safe-area-inset-right,\s*0px\)\)\);/,
-    '.zr-u-toast max-width must subtract left and right safe-area insets',
+    'mobile .zr-u-toast max-width must subtract left and right safe-area insets',
+  )
+
+  const outsideMobileToast = NOTIFICATION_CSS.replace(mobileToastBlock[0], '')
+  assert.doesNotMatch(
+    outsideMobileToast,
+    /--mnav-sat|--mnav-vvt|safe-area-inset-left|safe-area-inset-right/,
+    'mobile toast safe-area and visual-viewport rules must not leak outside @media (max-width: 1023px)',
   )
 })
 

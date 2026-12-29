@@ -1552,8 +1552,9 @@ test('unified header-height and overlay-top clearance tokens align session-conn-
     assert.match(rule, /box-sizing:\s*border-box;/, `${label} session-conn-banner must declare box-sizing: border-box`)
   }
 
+  const tabletBlock = HOME_CSS.slice(tabletStart)
   const tabletCompatCoexist = ruleBody(
-    HOME_CSS.slice(tabletStart),
+    tabletBlock,
     '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"]',
     'HOME_CSS tablet session-conn-banner + tablet-compat-wrap',
   )
@@ -1564,9 +1565,29 @@ test('unified header-height and overlay-top clearance tokens align session-conn-
   )
   assert.match(
     tabletCompatCoexist,
-    /max-height:\s*calc\(100vh\s*-\s*142px\);/,
-    'tablet-compat-wrap must tighten max-height when stacked below session-conn-banner',
+    /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*var\(--mnav-overlay-top\)\s*-\s*var\(--mnav-sab,\s*0px\)\s*-\s*62px\);/,
+    'tablet-compat-wrap must bound max-height by visual viewport height, top occupancy, and bottom safe area when coexisting',
   )
+  const tabletCompatCoexistPill = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-pill"]',
+    'HOME_CSS tablet coexistence compat-pill',
+  )
+  assert.match(tabletCompatCoexistPill, /flex:\s*0 0 auto;/, 'coexistence compat-pill must not shrink')
+  const tabletCompatCoexistCard = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-card"]',
+    'HOME_CSS tablet coexistence compat-card',
+  )
+  assert.match(tabletCompatCoexistCard, /flex:\s*0 1 auto;/, 'coexistence compat-card must allow shrinking inside bounded wrapper')
+  assert.match(tabletCompatCoexistCard, /max-height:\s*none;/, 'coexistence compat-card must defer height cap to bounded wrapper')
+  assert.match(tabletCompatCoexistCard, /overflow-y:\s*auto;/, 'coexistence compat-card must keep actions reachable when viewport is ultra-short')
+  const tabletCompatCoexistList = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-list"]',
+    'HOME_CSS tablet coexistence compat-list',
+  )
+  assert.match(tabletCompatCoexistList, /max-height:\s*280px;/, 'coexistence compat-list must cap growth without stale 100vh subtraction')
 
   const agentTeamsFloater = ruleBody(
     COMPAT_CSS,
