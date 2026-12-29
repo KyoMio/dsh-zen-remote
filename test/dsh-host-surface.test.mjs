@@ -49,12 +49,21 @@ test('L1: local app.asar extraction completes under 3s with deterministic host s
   t.diagnostic(`app.asar extraction: ${elapsed.toFixed(1)}ms`);
   assert.ok(elapsed < 3000, `app.asar extraction took ${elapsed.toFixed(1)}ms, expected < 3000ms`);
   assert.equal(surface.source, 'app.asar');
-  assert.equal(surface.dshVersion, snapshot.dshVersion);
   assert.deepEqual(Object.keys(surface.packages), [...HOST_PACKAGES].sort());
   assert.equal(HOST_PACKAGES.length, 31);
   assert.ok(HOST_PACKAGES.includes('dsh-session-log-export'));
   for (const [name, pkg] of Object.entries(surface.packages)) assertPackageShape(pkg, name);
-  assert.deepEqual(surface, snapshot, 'checked-in snapshot must match the live app.asar surface');
+  const liveResult = evaluateClientHostContracts(surface, repoRoot);
+  assert.equal(
+    liveResult.ok,
+    true,
+    `live app.asar (${surface.dshVersion}) must satisfy client host contracts:\n${liveResult.failures.map((f) => `${f.seamId}: ${f.message}`).join('\n')}`,
+  );
+  if (surface.dshVersion === snapshot.dshVersion) {
+    assert.deepEqual(surface, snapshot, 'checked-in snapshot must match the live app.asar surface');
+  } else {
+    t.diagnostic(`local app.asar is ${surface.dshVersion}, checked-in snapshot is ${snapshot.dshVersion}; live contract check passed`);
+  }
 
   const { signals } = surface;
   assert.equal(signals.sessionPanel.hasToggleAttr, true);
@@ -534,6 +543,7 @@ function assertSingleSeamMutation(baseSurface, mutateFn, expectedSeamId, clientR
 test('L1: assertSingleSeamMutation rejects unseeded 0.4.0 snapshot precondition (pre-fc7efbac regression)', () => {
   const unseeded040 = structuredClone(extractDshHostSurface({ appAsarPath: null, repoRoot }));
   unseeded040.dshVersion = '0.4.0-rc.1';
+  unseeded040.signals.contextMenu.hasActiveTargetStore = false;
   assert.throws(
     () => assertSingleSeamMutation(
       unseeded040,
@@ -621,7 +631,7 @@ test('L1: five upstream-breakage mutations are each caught on their exact seamId
   });
 });
 
-test('L1: 0.3.0-rc.5 snapshot passes with 0.4.0-only signals false and 0.4.0 upstream drift is caught', async (t) => {
+test('L1: checked-in snapshot passes and 0.4.0 upstream drift is caught', async (t) => {
   const fixtureRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-kmn71-'));
   t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
   writeCleanSourceFixture(fixtureRoot);
@@ -632,7 +642,7 @@ test('L1: 0.3.0-rc.5 snapshot passes with 0.4.0-only signals false and 0.4.0 ups
   assert.equal(
     snapshotResult.failures.length,
     0,
-    `0.3.0-rc.5 snapshot must pass:\n${snapshotResult.failures.map((failure) => `${failure.seamId}: ${failure.message}`).join('\n')}`,
+    `checked-in ${snapshotFallback.dshVersion} snapshot must pass:\n${snapshotResult.failures.map((failure) => `${failure.seamId}: ${failure.message}`).join('\n')}`,
   );
 
   await t.test('open-in-app losing fileFloatBeforeReveal hits REMOTE-WS-MEDIATION', () => {

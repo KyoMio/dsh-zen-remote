@@ -364,8 +364,12 @@ test('computeFingerprints: the dev closure pins the canonicalized session hash',
     '0.3.0-rc.4': 'r:47f66b2f491b',
     // 0.3.0-rc.5: canonicalized session remote surface unchanged from rc.4 (still 21 endpoints).
     '0.3.0-rc.5': 'r:47f66b2f491b',
+    // 0.4.0-rc.2 (byte-identical to 0.4.0-rc.1): still 21 endpoints; dropped
+    // session/page and session/search, added session/resumeQueue and
+    // session/searchStream.
+    '0.4.0-rc.2': 'r:a678f96fc9bb',
   }
-  const ENDPOINTS = { '0.2.2-alpha.2': 27, '0.2.2-alpha.3': 27, '0.2.2-rc.1': 27, '0.2.2-rc.2': 27, '0.2.2-rc.3': 27, '0.2.2-rc.4': 27, '0.2.2-rc.5': 27, '0.2.3-alpha.4': 21, '0.3.0-alpha.1': 21, '0.3.0-rc.1': 21, '0.3.0-rc.4': 21, '0.3.0-rc.5': 21 }
+  const ENDPOINTS = { '0.2.2-alpha.2': 27, '0.2.2-alpha.3': 27, '0.2.2-rc.1': 27, '0.2.2-rc.2': 27, '0.2.2-rc.3': 27, '0.2.2-rc.4': 27, '0.2.2-rc.5': 27, '0.2.3-alpha.4': 21, '0.3.0-alpha.1': 21, '0.3.0-rc.1': 21, '0.3.0-rc.4': 21, '0.3.0-rc.5': 21, '0.4.0-rc.2': 21 }
   const { version } = require('../node_modules/@deepseek-ai/dsh-api-session-controller/package.json')
   assert.ok(PINS[version], `no session pin for dsh-api-session-controller ${version}: diff its typert.remote-client.js against the last pinned version, then record the new hash`)
   const remote = await import('../node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js')

@@ -687,7 +687,7 @@ const workspaceClient = (() => {
 function createUiModel() {
   const model = new workspaceClient.ClientWorkspaceModel({})
   const apply = (frame) => {
-    if (frame.type === 'baseline' || frame.type === 'replace') model.replaceBaseline(frame.value)
+    if (frame.type === 'baseline' || frame.type === 'replace') model.replaceBaseline({ environments: [], ...frame.value })
     else if (frame.type === 'upsert') model.upsertView(frame.workspace)
     else if (frame.type === 'remove') model.removeView(frame.workspaceId)
     else if (frame.type === 'order') model.replaceOrder(frame.workspaceIds)
