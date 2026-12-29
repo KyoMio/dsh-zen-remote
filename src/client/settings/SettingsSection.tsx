@@ -741,12 +741,19 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     )
     ? hostedTicketBox
     : null
+  const activeHostedTicketLoginUrl = activeHostedTicketBox?.loginUrl ?? null
   useEffect(() => {
     hostedTicketSeqRef.current += 1
     setHostedTicketBusy(false)
     setHostedTicketBox(null)
     setHostedTicketFailed(false)
-  }, [clientRole, peerRole, peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
+    hostedUrlCopy.reset()
+    hostedTicketCopy.reset()
+  }, [clientRole, peerRole, peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl, hostedUrlCopy.reset, hostedTicketCopy.reset])
+
+  useEffect(() => {
+    hostedTicketCopy.reset()
+  }, [activeHostedTicketLoginUrl, hostedTicketCopy.reset])
 
   useEffect(() => () => {
     hostedTicketSeqRef.current += 1
@@ -2334,6 +2341,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                           const responseRouteId = typeof body.routeId === 'string' && body.routeId !== '' ? body.routeId : null
                           if (expectedNetId && responseNetId !== null && responseNetId !== expectedNetId) return
                           if (expectedRouteId && responseRouteId !== null && responseRouteId !== expectedRouteId) return
+                          hostedTicketCopy.reset()
                           setHostedTicketBox({
                             loginUrl: body.loginUrl,
                             qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 5, margin: 3 }),
@@ -2391,7 +2399,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   <Button
                     variant="ghost"
                     size="sm"
+                    disabled={hostedTicketBusy}
                     onClick={() => {
+                      if (hostedTicketBusy) return
                       void hostedTicketCopy.copy(activeHostedTicketBox.loginUrl)
                     }}
                   >

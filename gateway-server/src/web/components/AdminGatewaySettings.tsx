@@ -1228,12 +1228,33 @@ export function UpdateSettingsSection(props: {
   } = props;
   const [checking, setChecking] = useState(false);
   const [toggleBusy, setToggleBusy] = useState(false);
-  const upgradeCmdCopy = useCopyFeedback({ resetMs: 1800 });
   const upgradeCmdCodeRef = useRef<HTMLElement | null>(null);
+  const upgradeCmdCopy = useCopyFeedback({
+    resetMs: 1800,
+    onCopyFailed: () => {
+      const codeEl = upgradeCmdCodeRef.current;
+      if (codeEl === null || codeEl.isConnected === false) return;
+      try {
+        const selection = window.getSelection?.();
+        if (selection) {
+          selection.removeAllRanges();
+          const range = document.createRange();
+          range.selectNodeContents(codeEl);
+          selection.addRange(range);
+        }
+      } catch {
+        // 忽略受限环境下的选区操作异常
+      }
+    },
+  });
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const summary = updateView ?? runtime?.update ?? null;
   const upgradeCommand = updateView?.upgradeCommand ?? 'docker compose pull && docker compose up -d';
+
+  useEffect(() => {
+    upgradeCmdCopy.reset();
+  }, [upgradeCommand, upgradeCmdCopy.reset]);
 
   const handleToggleAutoUpdate = async (): Promise<void> => {
     if (toggleBusy) return;
@@ -1268,20 +1289,7 @@ export function UpdateSettingsSection(props: {
   };
 
   const handleCopyCommand = async (): Promise<void> => {
-    const ok = await upgradeCmdCopy.copy(upgradeCommand);
-    if (!ok) {
-      try {
-        const selection = window.getSelection?.();
-        if (selection && upgradeCmdCodeRef.current !== null) {
-          selection.removeAllRanges();
-          const range = document.createRange();
-          range.selectNodeContents(upgradeCmdCodeRef.current);
-          selection.addRange(range);
-        }
-      } catch {
-        // 忽略受限环境下的选区操作异常
-      }
-    }
+    await upgradeCmdCopy.copy(upgradeCommand);
   };
 
   const currentVersionLabel = summary?.currentVersion ? `v${summary.currentVersion}` : '—';
@@ -1422,7 +1430,7 @@ export function UpdateSettingsSection(props: {
             </div>
             {upgradeCmdCopy.failed && (
               <p className="form-error" role="alert">
-                {t('common.secretCopyFailed')}
+                {t('admin.updateCommandCopyFailed')}
               </p>
             )}
           </div>

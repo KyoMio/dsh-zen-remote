@@ -26,15 +26,20 @@ export interface WizardCardProps {
   copyLabel: string
   copiedLabel: string
   copyFailedLabel?: string
+  onCopyFailed?: () => void
   closeLabel: string
   primaryAction?: ReactNode
   onClose: () => void
 }
 
-export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, copyFailedLabel, closeLabel, primaryAction, onClose }: WizardCardProps): ReactNode {
+export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, copyFailedLabel, onCopyFailed, closeLabel, primaryAction, onClose }: WizardCardProps): ReactNode {
   const titleId = useId()
   const { announce, announcer } = useAnnouncer()
-  const copyFeedback = useCopyFeedback({ resetMs: 2000, onCopied: () => announce(copiedLabel) })
+  const copyFeedback = useCopyFeedback({
+    resetMs: 2000,
+    onCopied: () => announce(copiedLabel),
+    onCopyFailed,
+  })
 
   useEffect(() => {
     copyFeedback.reset()

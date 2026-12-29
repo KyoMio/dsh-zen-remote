@@ -653,8 +653,30 @@ export function MobileHome({
   )
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
-  const linkCopy = useCopyFeedback({ resetMs: 2000 })
   const pwaInstallUrlInputRef = useRef<HTMLInputElement | null>(null)
+  const suppressNextPwaUrlFocusSelectRef = useRef(false)
+  const selectPwaInstallUrlInput = useCallback((input: HTMLInputElement | null, focusInput = false): void => {
+    if (input === null || input.isConnected === false) return
+    try {
+      if (focusInput) {
+        suppressNextPwaUrlFocusSelectRef.current = true
+        input.focus?.()
+      }
+      input.select?.()
+    } catch {
+      // Ignore selection errors in restricted WebViews.
+    } finally {
+      if (focusInput) {
+        suppressNextPwaUrlFocusSelectRef.current = false
+      }
+    }
+  }, [])
+  const linkCopy = useCopyFeedback({
+    resetMs: 2000,
+    onCopyFailed: () => {
+      selectPwaInstallUrlInput(pwaInstallUrlInputRef.current, true)
+    },
+  })
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
   const [localCompatConfig, setLocalCompatConfig] = useState<{
     readonly localDshVersion?: string
@@ -1410,12 +1432,13 @@ export function MobileHome({
     setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
   }, [linkCopy.reset])
   const dismissPwaInstall = useCallback((): void => {
+    linkCopy.reset()
     if (hasLayer(PWA_INSTALL_LAYER)) {
       popLayer(PWA_INSTALL_LAYER)
       return
     }
     closePwaInstallState()
-  }, [closePwaInstallState])
+  }, [closePwaInstallState, linkCopy.reset])
   useEffect(() => {
     if (showPwaInstallGuide && !hasLayer(SESSION_LAYER) && !isPwaAuthLost()) {
       pushLayer({
@@ -1719,21 +1742,13 @@ export function MobileHome({
     : 'other-mobile'
   const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
   const currentUrl = typeof window !== 'undefined' ? window.location.href : ''
+  useEffect(() => {
+    if (!offerCopyLink) linkCopy.reset()
+  }, [offerCopyLink, linkCopy.reset])
   const copyCurrentLink = async (): Promise<void> => {
     const url = currentUrl
     if (!url) return
-    const ok = await linkCopy.copy(url)
-    if (!ok) {
-      try {
-        const input = pwaInstallUrlInputRef.current
-        if (input !== null) {
-          input.focus?.()
-          input.select?.()
-        }
-      } catch {
-        // Ignore selection errors in restricted WebViews.
-      }
-    }
+    await linkCopy.copy(url)
   }
   const triggerNativeInstall = async (): Promise<void> => {
     if (typeof window === 'undefined') return
@@ -2178,7 +2193,10 @@ export function MobileHome({
                   readOnly
                   value={currentUrl}
                   aria-label={t('pwaInstallBrowserLabel')}
-                  onFocus={(event) => event.currentTarget.select()}
+                  onFocus={(event) => {
+                    if (suppressNextPwaUrlFocusSelectRef.current) return
+                    selectPwaInstallUrlInput(event.currentTarget, false)
+                  }}
                 />
                 <button
                   type="button"

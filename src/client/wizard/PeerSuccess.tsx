@@ -150,13 +150,19 @@ export function PeerSuccess({
     ? hostedTicket
     : null
 
+  const showFallbackUrl = readyUrl !== null && activeTicket === null
+
   useEffect(() => {
     ticketCopy.reset()
-  }, [activeTicket?.loginUrl, ticketCopy.reset])
+  }, [activeTicket?.loginUrl, status.networkId, activeRouteId, ticketCopy.reset])
+
+  useEffect(() => {
+    if (hostedTicketBusy === true) ticketCopy.reset()
+  }, [hostedTicketBusy, ticketCopy.reset])
 
   useEffect(() => {
     urlCopy.reset()
-  }, [readyUrl, urlCopy.reset])
+  }, [readyUrl, showFallbackUrl, status.networkId, activeRouteId, urlCopy.reset])
 
   useEffect(() => {
     if (!ticketMatches || hostedTicket === null || hostedTicket === undefined || hostedTicket.expiresAt <= Date.now()) return
@@ -243,7 +249,9 @@ export function PeerSuccess({
                 <button
                   type="button"
                   className="zr-wizard-btn zr-wizard-btnPrimary"
+                  disabled={hostedTicketBusy === true}
                   onClick={() => {
+                    if (hostedTicketBusy === true) return
                     void ticketCopy.copy(activeTicket.loginUrl)
                   }}
                 >

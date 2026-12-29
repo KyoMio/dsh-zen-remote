@@ -385,8 +385,25 @@ export function AdminView(props: AdminViewProps) {
   const [restartingVersion, setRestartingVersion] = useState<string | null>(null);
   const [restartTimedOut, setRestartTimedOut] = useState(false);
   const [updateActionError, setUpdateActionError] = useState<string | null>(null);
-  const upgradeCmdCopy = useCopyFeedback({ resetMs: 1800 });
   const bannerCmdCodeRef = useRef<HTMLElement | null>(null);
+  const upgradeCmdCopy = useCopyFeedback({
+    resetMs: 1800,
+    onCopyFailed: () => {
+      const codeEl = bannerCmdCodeRef.current;
+      if (codeEl === null || codeEl.isConnected === false) return;
+      try {
+        const selection = window.getSelection?.();
+        if (selection) {
+          selection.removeAllRanges();
+          const range = document.createRange();
+          range.selectNodeContents(codeEl);
+          selection.addRange(range);
+        }
+      } catch {
+        // 忽略受限环境下的选区操作异常
+      }
+    },
+  });
   const restartPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -488,20 +505,7 @@ export function AdminView(props: AdminViewProps) {
   }, [client, onRefreshRuntime]);
 
   const handleCopyBannerCommand = useCallback(async (cmd: string): Promise<void> => {
-    const ok = await upgradeCmdCopy.copy(cmd);
-    if (!ok) {
-      try {
-        const selection = window.getSelection?.();
-        if (selection && bannerCmdCodeRef.current !== null) {
-          selection.removeAllRanges();
-          const range = document.createRange();
-          range.selectNodeContents(bannerCmdCodeRef.current);
-          selection.addRange(range);
-        }
-      } catch {
-        // 忽略受限环境下的选区操作异常
-      }
-    }
+    await upgradeCmdCopy.copy(cmd);
   }, [upgradeCmdCopy.copy]);
 
   const anySliceError =
@@ -549,6 +553,10 @@ export function AdminView(props: AdminViewProps) {
 
   const updateSummary = updateView ?? runtime?.update ?? null;
   const upgradeCmd = updateView?.upgradeCommand ?? 'docker compose pull && docker compose up -d';
+
+  useEffect(() => {
+    upgradeCmdCopy.reset();
+  }, [upgradeCmd, upgradeCmdCopy.reset]);
 
   return (
     <section className="admin-view">
@@ -639,7 +647,7 @@ export function AdminView(props: AdminViewProps) {
               </div>
               {upgradeCmdCopy.failed && (
                 <p className="form-error" role="alert">
-                  {t('common.secretCopyFailed')}
+                  {t('admin.updateCommandCopyFailed')}
                 </p>
               )}
             </div>

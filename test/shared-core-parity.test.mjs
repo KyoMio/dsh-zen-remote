@@ -553,9 +553,14 @@ test('plugin and gateway useCopyFeedback hooks guard unmount, monotonic attempts
     const { useCopyFeedback } = mod.exports
 
     let copiedCount = 0
+    let failedCount = 0
     const render = () => {
       hookIndex = 0
-      return useCopyFeedback({ resetMs: 1800, onCopied: () => { copiedCount += 1 } })
+      return useCopyFeedback({
+        resetMs: 1800,
+        onCopied: () => { copiedCount += 1 },
+        onCopyFailed: () => { failedCount += 1 },
+      })
     }
 
     // Attempt 1 starts, then Attempt 2 supersedes Attempt 1 before Attempt 1 resolves.
@@ -569,6 +574,7 @@ test('plugin and gateway useCopyFeedback hooks guard unmount, monotonic attempts
     pendingCopies[0].resolve(true)
     assert.equal(await p1, false, `${label}: stale attempt result is discarded`)
     assert.equal(render().copied, false, `${label}: stale attempt does not flip copied`)
+    assert.equal(failedCount, 0, `${label}: stale attempt does not trigger onCopyFailed`)
 
     pendingCopies[1].resolve(true)
     assert.equal(await p2, true, `${label}: latest attempt succeeds`)
@@ -576,6 +582,7 @@ test('plugin and gateway useCopyFeedback hooks guard unmount, monotonic attempts
     assert.equal(handle.copied, true, `${label}: sets copied=true`)
     assert.equal(handle.failed, false, `${label}: sets failed=false`)
     assert.equal(copiedCount, 1, `${label}: invokes onCopied once`)
+    assert.equal(failedCount, 0, `${label}: successful copy does not invoke onCopyFailed`)
     assert.equal(timers.size, 1, `${label}: schedules exactly one reset timer`)
 
     // Timer firing resets copied to false.
@@ -585,26 +592,37 @@ test('plugin and gateway useCopyFeedback hooks guard unmount, monotonic attempts
     entry.fn()
     assert.equal(render().copied, false, `${label}: timer resets copied to false`)
 
-    // Failed copy sets failed=true and leaves no timer.
+    // Failed copy sets failed=true, invokes onCopyFailed once, and leaves no timer.
     const p3 = render().copy('third')
     pendingCopies[2].resolve(false)
     assert.equal(await p3, false, `${label}: returns false on copy failure`)
     handle = render()
     assert.equal(handle.copied, false)
     assert.equal(handle.failed, true, `${label}: sets failed=true on failure`)
+    assert.equal(failedCount, 1, `${label}: invokes onCopyFailed once on active failure`)
     assert.equal(timers.size, 0, `${label}: no timer on failure`)
+
+    // Resetting while an attempt is in-flight suppresses onCopyFailed even if it resolves false.
+    const pReset = render().copy('reset-target')
+    render().reset()
+    assert.equal(pendingCopies[3].opts.shouldContinue(), false, `${label}: reset invalidates in-flight shouldContinue`)
+    pendingCopies[3].resolve(false)
+    assert.equal(await pReset, false, `${label}: reset attempt resolves false`)
+    assert.equal(render().failed, false, `${label}: reset attempt does not flip failed`)
+    assert.equal(failedCount, 1, `${label}: reset attempt does not trigger onCopyFailed`)
 
     // Unmount cancels active timer and invalidates in-flight shouldContinue.
     const p4 = render().copy('fourth')
-    pendingCopies[3].resolve(true)
+    pendingCopies[4].resolve(true)
     await p4
     assert.equal(timers.size, 1, `${label}: active timer before unmount`)
     const p5 = render().copy('fifth')
-    assert.equal(pendingCopies[4].opts.shouldContinue(), true)
+    assert.equal(pendingCopies[5].opts.shouldContinue(), true)
     for (const fn of cleanups) fn()
     assert.equal(timers.size, 0, `${label}: unmount clears pending timer`)
-    assert.equal(pendingCopies[4].opts.shouldContinue(), false, `${label}: unmount invalidates in-flight shouldContinue`)
-    pendingCopies[4].resolve(true)
+    assert.equal(pendingCopies[5].opts.shouldContinue(), false, `${label}: unmount invalidates in-flight shouldContinue`)
+    pendingCopies[5].resolve(false)
     assert.equal(await p5, false, `${label}: post-unmount resolution is ignored`)
+    assert.equal(failedCount, 1, `${label}: post-unmount failure does not trigger onCopyFailed`)
   }
 })

@@ -208,13 +208,259 @@ test('Unit 5: allowRemoteWorkspaceManage and remoteWorkspaceRoots render in host
   assert.ok(wizardSrc.includes("t('settings.invalidWorkspaceRoots')"))
 })
 
-test('SettingsSection surfaces visible error hints when hostedUrlCopy or hostedTicketCopy fails', () => {
-  assert.match(
-    source,
-    /\{hostedUrlCopy\.failed && \(\s*<p className="zr-settings-hint" data-invalid="true" role="alert">\s*\{t\('wizard\.card\.copyFailed'\)\}\s*<\/p>\s*\)\}/,
+test('SettingsSection: hosted URL & ticket copy handle failure, retry, network-switch reset, and regeneration disable/reset', async (t) => {
+  const {
+    createHookRuntime,
+    findAll,
+    findOne,
+    loadClientModule,
+    makeJsxRuntime,
+    textOf,
+  } = await import('./helpers/client-bundle-harness.mjs')
+  const { ZenRemoteSettingsForm } = await import('../src/client-data/settings-form.ts')
+  const { zh } = await import('../src/client/locales.ts')
+
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedIsSecureContext = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext')
+  const savedFetch = globalThis.fetch
+  let runtime = null
+  let form = null
+  t.after(() => {
+    form?.dispose()
+    runtime?.cleanup()
+    const restore = (key, desc) => {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else delete globalThis[key]
+    }
+    restore('document', savedDocument)
+    restore('navigator', savedNavigator)
+    restore('isSecureContext', savedIsSecureContext)
+    globalThis.fetch = savedFetch
+  })
+
+  let clipboardShouldSucceed = false
+  let execCommandCalls = 0
+  const copiedTexts = []
+  Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      clipboard: {
+        writeText: async (text) => {
+          copiedTexts.push(text)
+          if (!clipboardShouldSucceed) throw new Error('clipboard denied')
+        },
+      },
+    },
+    configurable: true,
+    writable: true,
+  })
+  const docStub = {
+    visibilityState: 'visible',
+    body: { appendChild(n) { return n }, removeChild(n) { return n } },
+    activeElement: null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+    createElement(tag) {
+      if (tag === 'textarea') {
+        return {
+          value: '',
+          readOnly: false,
+          style: { position: '', top: '', left: '', opacity: '', pointerEvents: '' },
+          setAttribute() {},
+          focus() {},
+          select() {},
+          setSelectionRange() {},
+        }
+      }
+      return { style: {}, setAttribute() {} }
+    },
+    execCommand(cmd) {
+      if (cmd === 'copy') execCommandCalls += 1
+      return false
+    },
+  }
+  Object.defineProperty(globalThis, 'document', { value: docStub, configurable: true, writable: true })
+
+  let currentNetworkId = 'net-A'
+  let ticketDeferred = null
+  const makeDeferred = () => {
+    let resolve
+    const promise = new Promise((r) => { resolve = r })
+    return { promise, resolve }
+  }
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target.endsWith('/admin/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        gatewayReachable: true,
+        viaGateway: false,
+        gateway: {
+          devices: [],
+          hosted: {
+            enabled: true,
+            ready: true,
+            networkId: currentNetworkId,
+            routeId: `route-${currentNetworkId}`,
+            fqdn: `d-${currentNetworkId}.example.test`,
+          },
+        },
+        config: { values: { role: 'peer' }, sources: {} },
+      }), { status: 200 })
+    }
+    if (target.endsWith('/client/peer/status')) {
+      return new Response(JSON.stringify({
+        configured: true,
+        nodeId: 'n1',
+        gatewayState: 'authorized',
+        networkId: currentNetworkId,
+        gatewayOrigin: 'https://self.example.test',
+        peers: [],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/admin/hosted-ticket')) {
+      ticketDeferred = makeDeferred()
+      return await ticketDeferred.promise
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 })
+  }
+
+  runtime = createHookRuntime({ expand: new Set(['SettingsSectionPage']) })
+  const localData = new Map()
+  const intervals = new Map()
+  let nextIntervalId = 1
+  const win = {
+    setInterval: (fn) => {
+      const id = nextIntervalId++
+      intervals.set(id, fn)
+      return id
+    },
+    clearInterval: (id) => { intervals.delete(id) },
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    confirm: () => true,
+    localStorage: {
+      getItem: (k) => (localData.has(k) ? localData.get(k) : null),
+      setItem: (k, v) => { localData.set(k, String(v)) },
+      removeItem: (k) => { localData.delete(k) },
+    },
+    location: { reload() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  const mod = loadClientModule('./client/settings/SettingsSection.js', {
+    react: runtime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': {
+      Button: 'Button',
+      Switch: 'Switch',
+      SettingsValueField: 'SettingsValueField',
+      SettingsForm: 'SettingsForm',
+    },
+  }, win)
+
+  const rowValue = { role: 'peer' }
+  form = new ZenRemoteSettingsForm({
+    getSnapshot: () => ({ status: 'ready', value: rowValue, base: {}, user: rowValue, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  })
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'peer', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const render = () => runtime.render(() => {
+    const rootEl = mod.SettingsSection({
+      view: 'full',
+      runtime: { status: 'ready', writable: true },
+      config: form,
+      shares,
+      t: (key) => zh[key] ?? key,
+    })
+    return rootEl.type(rootEl.props)
+  })
+
+  await runtime.settle(render, 10)
+  let tree = render()
+  const isBtn = (n) => (n.type === 'button' || n.type === 'Button') && typeof n.props?.onClick === 'function'
+  const findBtn = (label) => findOne(tree, (n) => isBtn(n) && textOf(n) === label)
+  const copyErrorHints = () => findAll(
+    tree,
+    (n) => n.props?.className === 'zr-settings-hint' && n.props?.['data-invalid'] === 'true' && n.props?.role === 'alert' && textOf(n) === zh['wizard.card.copyFailed'],
   )
-  assert.match(
-    source,
-    /\{hostedTicketCopy\.failed && \(\s*<p className="zr-settings-hint" data-invalid="true" role="alert">\s*\{t\('wizard\.card\.copyFailed'\)\}\s*<\/p>\s*\)\}/,
+
+  // 1) Hosted URL copy failure shows error alert (and actually runs execCommand fallback).
+  const urlCopyBtn = findBtn(zh['wizard.peer.pwaCopyUrl'])
+  assert.ok(urlCopyBtn, 'SettingsSection renders hosted URL copy button')
+  urlCopyBtn.props.onClick()
+  await runtime.settle(render, 10)
+  tree = render()
+  assert.equal(execCommandCalls, 1)
+  assert.equal(copyErrorHints().length, 1, 'SettingsSection renders error hint when hostedUrlCopy fails')
+
+  // 2) Minting a hosted ticket and clicking ticket copy when clipboard fails shows ticket error hint.
+  const mintBtn = findBtn(zh['wizard.peer.pwaDirectQr'])
+  assert.ok(mintBtn)
+  mintBtn.props.onClick()
+  await runtime.settle(render, 6)
+  ticketDeferred.resolve(new Response(JSON.stringify({
+    ok: true,
+    loginUrl: 'https://d-net-A.example.test/lan-gate/hosted/redeem?ticket=t1',
+    expiresAt: Date.now() + 60_000,
+    networkId: 'net-A',
+    routeId: 'route-net-A',
+  }), { status: 200 }))
+  await runtime.settle(render, 10)
+  tree = render()
+  const ticketBox = () => findOne(tree, (n) => n.props?.['data-zen-remote'] === 'settings-hosted-ticket')
+  assert.ok(ticketBox(), 'hosted ticket box renders')
+  const ticketCopyBtn = () => findOne(
+    ticketBox(),
+    (n) => isBtn(n) && (textOf(n) === zh['wizard.peer.pwaTicketCopy'] || textOf(n) === zh['wizard.card.copied']),
   )
+  ticketCopyBtn().props.onClick()
+  await runtime.settle(render, 10)
+  tree = render()
+  assert.equal(copiedTexts.at(-1), 'https://d-net-A.example.test/lan-gate/hosted/redeem?ticket=t1')
+  const ticketErrors = () => findAll(
+    ticketBox(),
+    (n) => n.props?.className === 'zr-settings-hint' && n.props?.['data-invalid'] === 'true' && n.props?.role === 'alert' && textOf(n) === zh['wizard.card.copyFailed'],
+  )
+  assert.equal(ticketErrors().length, 1, 'SettingsSection renders error hint when hostedTicketCopy fails')
+
+  // 3) Retry succeeds -> copied state; then regenerate ticket -> copy button disabled during busy and reset when new ticket arrives (M3).
+  clipboardShouldSucceed = true
+  ticketCopyBtn().props.onClick()
+  await runtime.settle(render, 10)
+  tree = render()
+  assert.equal(ticketErrors().length, 0)
+  assert.equal(textOf(ticketCopyBtn()), zh['wizard.card.copied'])
+
+  findBtn(zh['wizard.peer.pwaDirectQr']).props.onClick()
+  await runtime.settle(render, 6)
+  tree = render()
+  assert.equal(ticketCopyBtn().props.disabled, true, 'old ticket copy button is disabled while regenerating')
+  ticketDeferred.resolve(new Response(JSON.stringify({
+    ok: true,
+    loginUrl: 'https://d-net-A.example.test/lan-gate/hosted/redeem?ticket=t2',
+    expiresAt: Date.now() + 60_000,
+    networkId: 'net-A',
+    routeId: 'route-net-A',
+  }), { status: 200 }))
+  await runtime.settle(render, 10)
+  tree = render()
+  assert.equal(textOf(ticketCopyBtn()), zh['wizard.peer.pwaTicketCopy'], 'new ticket must not show stale copied state')
+  assert.equal(ticketCopyBtn().props.disabled, false)
+
+  // 4) Switching network resets hostedUrlCopy error feedback (M4).
+  assert.equal(copyErrorHints().length, 1, 'hostedUrlCopy error still active on net-A')
+  currentNetworkId = 'net-B'
+  for (const fn of [...intervals.values()]) fn()
+  await runtime.settle(render, 12)
+  tree = render()
+  assert.equal(copyErrorHints().length, 0, 'switching from net-A to net-B clears stale hostedUrlCopy error')
 })
