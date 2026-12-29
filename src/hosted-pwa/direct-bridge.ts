@@ -5,6 +5,7 @@ import { ChunkedByteQueue } from '../chunked-byte-queue.js'
 import { isExcludedVirtualInterface, safeNetworkInterfaces } from '../network-interfaces.js'
 export { isExcludedVirtualInterface } from '../network-interfaces.js'
 import { encodeRfc6455Frame, readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
+import { createAttemptMetricGuard } from '../timer-primitives.js'
 import {
   hasSharedTurnIceServer,
   normalizeIceServerList,
@@ -508,7 +509,7 @@ interface DirectSession {
   pcDisconnected: boolean
   gatherTimedOut: boolean
   everOpened: boolean
-  metricEmitted: boolean
+  metricGuard: ReturnType<typeof createAttemptMetricGuard<'connected' | 'failed'>>
   /** One terminal PC/DC telemetry event per session; late callbacks stay silent. */
   telemetryEmitted: boolean
   /** A datachannel closed cleanly (screen lock, tab close, idle) before signaling finished. */
@@ -620,9 +621,7 @@ export class HostedDirectBridge {
   }
 
   #emitSessionMetric(session: DirectSession, dimension: 'connected' | 'failed'): void {
-    if (session.metricEmitted) return
-    session.metricEmitted = true
-    try { this.opts.onTelemetryMetric?.({ metricKey: 'hosted_webrtc', dimension }) } catch {}
+    session.metricGuard.emit(dimension)
   }
 
   #recordCallbackError(stage: string): void {
@@ -879,7 +878,9 @@ export class HostedDirectBridge {
       pcDisconnected: false,
       gatherTimedOut: false,
       everOpened: false,
-      metricEmitted: false,
+      metricGuard: createAttemptMetricGuard<'connected' | 'failed'>((dimension) => {
+        this.opts.onTelemetryMetric?.({ metricKey: 'hosted_webrtc', dimension })
+      }),
       telemetryEmitted: false,
       closedCleanly: false,
     }

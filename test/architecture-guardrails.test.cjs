@@ -7182,3 +7182,241 @@ test('㉕ every GatewayStore method (except close) is covered in gateway-server/
       + offenders.join('\n  '),
   )
 })
+
+// ---------------------------------------------------------------------------
+// ㉖ 定时器槽位多路复用 AST 护栏：
+//    扫描 src/ 与 gateway-server/src/ 中所有类：若同一个 /Timer$/ 字段
+//    （如 this.retryTimer 或 this.#retryTimer）在 >= 2 个不同的类方法体中
+//    被赋值为 setTimeout(...)（含 clock.setTimeout(...) 及同方法内局部句柄转发），
+//    则判定为单槽复用（例如 TunnelDuplex 将信用恢复与发包重试混用同一 retryTimer）。
+//    单一专用 schedule* 辅助方法供多方法调用仅计 1 处写入，合法放行。
+// ---------------------------------------------------------------------------
+function isAnySetTimeoutCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined) return false
+  if (ts.isIdentifier(callee) && callee.text === 'setTimeout') return true
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'setTimeout') return true
+  if (
+    ts.isElementAccessExpression(callee)
+    && callee.argumentExpression !== undefined
+    && ts.isStringLiteral(callee.argumentExpression)
+    && callee.argumentExpression.text === 'setTimeout'
+  ) {
+    return true
+  }
+  return false
+}
+
+function timerFieldNameFromLhs(lhs) {
+  const target = unwrapParens(lhs)
+  if (target === undefined) return null
+  if (ts.isPropertyAccessExpression(target)) {
+    const obj = unwrapParens(target.expression)
+    if (obj === undefined || obj.kind !== ts.SyntaxKind.ThisKeyword) return null
+    const name = target.name.text
+    return /Timer$/.test(name) ? name : null
+  }
+  if (
+    ts.isElementAccessExpression(target)
+    && target.argumentExpression !== undefined
+    && ts.isStringLiteral(target.argumentExpression)
+  ) {
+    const obj = unwrapParens(target.expression)
+    if (obj === undefined || obj.kind !== ts.SyntaxKind.ThisKeyword) return null
+    const name = target.argumentExpression.text
+    return /Timer$/.test(name) ? name : null
+  }
+  return null
+}
+
+function classMemberLabel(member, idx) {
+  if (ts.isConstructorDeclaration(member)) return 'constructor'
+  if (member.name !== undefined) {
+    const text = getPropertyNameText(member.name)
+    if (text !== null) return text
+    if (ts.isPrivateIdentifier(member.name)) return member.name.text
+  }
+  return `member#${idx}`
+}
+
+function scanMultiplexedTimerFields(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const sf = getCachedSourceFile(file, text)
+    const inspectClass = (classNode) => {
+      const className = classNode.name?.text ?? '<anonymous class>'
+      // fieldName -> Map<methodName, firstLine>
+      const writersByField = new Map()
+      for (const [idx, member] of classNode.members.entries()) {
+        let bodyNode = null
+        if (
+          ts.isMethodDeclaration(member)
+          || ts.isConstructorDeclaration(member)
+          || ts.isGetAccessorDeclaration(member)
+          || ts.isSetAccessorDeclaration(member)
+        ) {
+          bodyNode = member.body ?? null
+        } else if (
+          ts.isPropertyDeclaration(member)
+          && member.initializer !== undefined
+          && (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer))
+        ) {
+          bodyNode = member.initializer.body
+        }
+        if (bodyNode === null) continue
+        const methodName = classMemberLabel(member, idx)
+        const timeoutVars = new Set()
+        const collectTimeoutVars = (node) => {
+          if (ts.isClassLike(node)) return
+          if (
+            ts.isVariableDeclaration(node)
+            && ts.isIdentifier(node.name)
+            && node.initializer !== undefined
+            && isAnySetTimeoutCall(unwrapParens(node.initializer))
+          ) {
+            timeoutVars.add(node.name.text)
+          }
+          ts.forEachChild(node, collectTimeoutVars)
+        }
+        collectTimeoutVars(bodyNode)
+
+        const visitMember = (node) => {
+          if (ts.isClassLike(node)) return
+          if (
+            ts.isBinaryExpression(node)
+            && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+          ) {
+            const fieldName = timerFieldNameFromLhs(node.left)
+            if (fieldName !== null) {
+              const rhs = unwrapParens(node.right)
+              const writesTimeout = rhs !== undefined && (
+                isAnySetTimeoutCall(rhs)
+                || (ts.isIdentifier(rhs) && timeoutVars.has(rhs.text))
+              )
+              if (writesTimeout) {
+                let methods = writersByField.get(fieldName)
+                if (methods === undefined) {
+                  methods = new Map()
+                  writersByField.set(fieldName, methods)
+                }
+                if (!methods.has(methodName)) methods.set(methodName, lineOf(sf, node))
+              }
+            }
+          }
+          ts.forEachChild(node, visitMember)
+        }
+        visitMember(bodyNode)
+      }
+
+      for (const [fieldName, methods] of writersByField) {
+        if (methods.size < 2) continue
+        const entries = [...methods.entries()].map(([m, ln]) => `${m} (L${ln})`).join(', ')
+        offenders.push(
+          `${file}:${[...methods.values()][0]} ${className}.${fieldName} is assigned setTimeout(...) across ${methods.size} methods [${entries}]. `
+          + `Split dedicated timer fields (or use createTimerSlot) per behavior instead of multiplexing one *Timer slot across multiple methods.`,
+        )
+      }
+    }
+
+    const visitAll = (node) => {
+      if (ts.isClassLike(node)) inspectClass(node)
+      ts.forEachChild(node, visitAll)
+    }
+    ts.forEachChild(sf, visitAll)
+  }
+  return offenders
+}
+
+test('㉖ class *Timer fields are never multiplexed across >= 2 distinct methods', () => {
+  // Negative fixtures: pre-f2a499ea TunnelDuplex multiplexing retryTimer,
+  // private #retryTimer multiplexing, and local-variable indirection.
+  const preF2a499eaSnippet = `
+    class TunnelDuplex {
+      private retryTimer: NodeJS.Timeout | null = null
+      private scheduleOrEmitCredit(delayMs: number) {
+        this.retryTimer = setTimeout(() => { this.retryTimer = null }, delayMs)
+      }
+      private flushOut() {
+        this.retryTimer = setTimeout(() => { this.retryTimer = null }, 50)
+      }
+    }
+  `
+  const privateMultiplexSnippet = `
+    class Worker {
+      #retryTimer: ReturnType<typeof setTimeout> | null = null
+      armA() {
+        const handle = setTimeout(() => {}, 100)
+        this.#retryTimer = handle
+      }
+      armB() {
+        this.#retryTimer = globalThis.setTimeout(() => {}, 200)
+      }
+    }
+  `
+  const negHits = scanMultiplexedTimerFields([
+    { file: 'gateway-server/src/pwa-tunnel/tunnel-proxy.ts', text: preF2a499eaSnippet },
+    { file: 'fixture-worker.ts', text: privateMultiplexSnippet },
+  ])
+  assert.equal(negHits.length, 2, `expected both multiplexed *Timer fixtures to fail: ${JSON.stringify(negHits)}`)
+  for (const hit of negHits) {
+    assert.ok(
+      hit.includes('Split dedicated timer fields (or use createTimerSlot) per behavior instead of multiplexing one *Timer slot across multiple methods.'),
+      hit,
+    )
+  }
+
+  // When git history is present, also verify against the real pre-f2a499ea tunnel-proxy.ts revision.
+  const preFixProbe = spawnSync('git', ['show', 'f2a499ea^:gateway-server/src/pwa-tunnel/tunnel-proxy.ts'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  })
+  if (preFixProbe.status === 0 && typeof preFixProbe.stdout === 'string' && preFixProbe.stdout.length > 0) {
+    const histHits = scanMultiplexedTimerFields([
+      { file: 'gateway-server/src/pwa-tunnel/tunnel-proxy.ts', text: preFixProbe.stdout },
+    ])
+    assert.equal(histHits.length, 1, `expected real pre-f2a499ea tunnel-proxy.ts to trigger 1 violation: ${JSON.stringify(histHits)}`)
+    assert.ok(histHits[0].includes('TunnelDuplex.retryTimer'), histHits[0])
+    assert.ok(histHits[0].includes('scheduleOrEmitCredit') && histHits[0].includes('flushOut'), histHits[0])
+  }
+
+  // Positive fixtures: split fields (post-f2a499ea), single schedule* helper called from multiple methods,
+  // and null-clearing across multiple methods must all pass.
+  const allowedSnippet = `
+    class GoodTunnel {
+      private creditRetryTimer: NodeJS.Timeout | null = null
+      private outRetryTimer: NodeJS.Timeout | null = null
+      private idleTimer: NodeJS.Timeout | null = null
+      scheduleOrEmitCredit() {
+        this.creditRetryTimer = setTimeout(() => { this.creditRetryTimer = null }, 50)
+      }
+      flushOut() {
+        this.outRetryTimer = setTimeout(() => { this.outRetryTimer = null }, 50)
+      }
+      private scheduleIdle(ms: number) {
+        this.idleTimer = setTimeout(() => { this.idleTimer = null }, ms)
+      }
+      onRead() { this.scheduleIdle(1000) }
+      onWrite() { this.scheduleIdle(1000) }
+      clearTimers() {
+        this.creditRetryTimer = null
+        this.outRetryTimer = null
+        this.idleTimer = null
+      }
+    }
+  `
+  assert.deepEqual(
+    scanMultiplexedTimerFields([{ file: 'fixture-good-tunnel.ts', text: allowedSnippet }]),
+    [],
+    'split *Timer fields, single-writer schedule* helpers, and cleanup nulling must pass',
+  )
+
+  const scanInputs = [...srcFiles, ...gatewaySrcFiles].map((file) => ({ file, text: read(file) }))
+  const offenders = scanMultiplexedTimerFields(scanInputs)
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现被多个方法复用的类 *Timer 字段：\n  ' + offenders.join('\n  '),
+  )
+})

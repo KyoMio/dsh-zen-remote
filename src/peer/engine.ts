@@ -72,6 +72,7 @@ import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/gu
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 import { safeNetworkInterfaces } from '../network-interfaces.js'
 import type { NetworkInterfacesDict } from '../network-interfaces.js'
+import { computeBackoffDelay, createAttemptMetricGuard, createTimerSlot } from '../timer-primitives.js'
 
 export type PeerGatewayState =
   | 'unconfigured'
@@ -624,8 +625,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const recordStunFailure = (): void => {
     punchCounters.stunFailures += 1
     stunFailStreak += 1
-    const backoffMs = STUN_FAIL_BACKOFF_MS[Math.min(stunFailStreak - 1, STUN_FAIL_BACKOFF_MS.length - 1)]!
-    const nextDue = clock.now() + Math.max(backoffMs, options.stunProbeTimeoutMs ?? 2000)
+    const backoffMs = computeBackoffDelay(STUN_FAIL_BACKOFF_MS, stunFailStreak, {
+      minMs: options.stunProbeTimeoutMs ?? 2000,
+      jitter: 'none',
+    })
+    const nextDue = clock.now() + backoffMs
     nextStunRefreshAt = nextDue
     nextStunKeepFreshAt = Math.max(nextStunKeepFreshAt, nextDue)
     const transitionedToFailing = stunHealthState !== 'failing'
@@ -642,16 +646,24 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
   let ws: WsClient | null = null
   let wsAttempt = 0
-  let wsReconnectTimer: unknown = null
-  let incompatibleRetryTimer: unknown = null
+  const wsReconnectSlot = createTimerSlot(() => {
+    if (!stopped) connectWs()
+  }, clock)
+  const incompatibleRetrySlot = createTimerSlot(() => {
+    if (!stopped && gatewayState === 'incompatible') {
+      wsReconnectable = true
+      gatewayState = 'offline'
+      connectWs()
+    }
+  }, clock)
   let wsAuthTimer: unknown = null
   let clockSkewDetected = false
   let clockSkewStreak = 0
-  let wsAttemptMetricEmitted = false
+  const wsAttemptMetric = createAttemptMetricGuard<'connected' | 'handshake_failed'>((dimension) => {
+    options.onTelemetryMetric?.({ metricKey: 'peer_ws', dimension })
+  })
   const emitWsAttemptMetric = (dimension: 'connected' | 'handshake_failed'): void => {
-    if (wsAttemptMetricEmitted) return
-    wsAttemptMetricEmitted = true
-    try { options.onTelemetryMetric?.({ metricKey: 'peer_ws', dimension }) } catch {}
+    wsAttemptMetric.emit(dimension)
   }
   const goneGraceTimers = new Map<string, unknown>()
   const clearGoneGrace = (nodeId: string): void => {
@@ -1279,7 +1291,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     networkId = net.networkId
     gatewayState = 'connecting'
-    wsAttemptMetricEmitted = false
+    wsAttemptMetric.reset()
     let client: WsClient
     try {
       client = new WsClient(`${net.gatewayWsUrl.replace(/\/+$/, '')}/peer/v1/ws`, {}, { maxPendingBytes: 16 * 1024 * 1024 })
@@ -1375,21 +1387,21 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const scheduleReconnect = (): void => {
-    if (stopped || !wsReconnectable || wsReconnectTimer !== null) return
+    if (stopped || !wsReconnectable || wsReconnectSlot.isScheduled()) return
     const isClockSkew = clockSkewDetected && clockSkewStreak > 0
-    const baseDelay = isClockSkew
-      ? CLOCK_SKEW_BACKOFF_MS[Math.min(clockSkewStreak - 1, CLOCK_SKEW_BACKOFF_MS.length - 1)]!
-      : Math.min(wsBase * 2 ** wsAttempt, wsMax)
-    const delay = options.clock === undefined
-      ? (isClockSkew
-          ? Math.round(baseDelay * (1 + Math.random() * 0.2))
-          : Math.max(50, Math.round(baseDelay * (0.7 + Math.random() * 0.3))))
-      : baseDelay
+    const delay = isClockSkew
+      ? computeBackoffDelay(CLOCK_SKEW_BACKOFF_MS, clockSkewStreak, {
+          minMs: CLOCK_SKEW_BACKOFF_MS[0],
+          jitter: options.clock === undefined ? 'upward' : 'none',
+        })
+      : (() => {
+          const baseDelay = Math.min(wsBase * 2 ** wsAttempt, wsMax)
+          return options.clock === undefined
+            ? Math.max(50, Math.round(baseDelay * (0.7 + Math.random() * 0.3)))
+            : baseDelay
+        })()
     wsAttempt += 1
-    wsReconnectTimer = clock.setTimeout(() => {
-      wsReconnectTimer = null
-      if (!stopped) connectWs()
-    }, delay)
+    wsReconnectSlot.schedule(delay)
   }
 
   const handleControl = (message: Record<string, unknown>): void => {
@@ -1662,16 +1674,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         mounts.clearOfflinePeers(true)
         log(`peer engine: gateway version incompatible (${reason}) — retrying in 5m`)
         try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'version_incompatible' }) } catch {}
-        if (incompatibleRetryTimer !== null) clock.clearTimeout(incompatibleRetryTimer)
-        incompatibleRetryTimer = clock.setTimeout(() => {
-          incompatibleRetryTimer = null
-          if (!stopped && gatewayState === 'incompatible') {
-            wsReconnectable = true
-            gatewayState = 'offline'
-            connectWs()
-          }
-        }, 5 * 60_000)
-        ;(incompatibleRetryTimer as { unref?: () => void } | undefined)?.unref?.()
+        incompatibleRetrySlot.schedule(5 * 60_000, { unref: true })
         try { ws?.close() } catch {}
         return
       }
@@ -2094,13 +2097,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     sendControl({ type: 'path-report', peers: currentPeerPaths() })
   }
 
-  const pathReportArmed = { timer: null as unknown }
+  const pathReportDebounceSlot = createTimerSlot(() => {
+    sendPathReport()
+  }, clock)
   const schedulePathReport = (): void => {
-    if (stopped || pathReportArmed.timer !== null) return
-    pathReportArmed.timer = clock.setTimeout(() => {
-      pathReportArmed.timer = null
-      sendPathReport()
-    }, 200)
+    if (stopped) return
+    pathReportDebounceSlot.scheduleIfIdle(200)
   }
 
   const armPathReport = (): void => {
@@ -2714,14 +2716,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     members.clear()
     mounts.clearOfflinePeers(true)
-    if (wsReconnectTimer !== null) {
-      clock.clearTimeout(wsReconnectTimer)
-      wsReconnectTimer = null
-    }
-    if (incompatibleRetryTimer !== null) {
-      clock.clearTimeout(incompatibleRetryTimer)
-      incompatibleRetryTimer = null
-    }
+    wsReconnectSlot.cancel()
+    incompatibleRetrySlot.cancel()
     for (const timer of goneGraceTimers.values()) clock.clearTimeout(timer)
     goneGraceTimers.clear()
     if (pathReportTimer !== null) {
@@ -2732,10 +2728,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       clock.clearTimeout(edgeHealthTimer)
       edgeHealthTimer = null
     }
-    if (pathReportArmed.timer !== null) {
-      clock.clearTimeout(pathReportArmed.timer)
-      pathReportArmed.timer = null
-    }
+    pathReportDebounceSlot.cancel()
     wsReconnectable = false
     wsHadOpen = false
     wsClosedAfterOpen = false
@@ -2762,7 +2755,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     resetStunEpoch()
     clockSkewDetected = false
     clockSkewStreak = 0
-    wsAttemptMetricEmitted = false
+    wsAttemptMetric.reset()
     cancelStunProbeFlight()
     lastLossStunProbeAt = null
     natType = null
@@ -2973,10 +2966,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
     reprobePunch() {
       if (!stopped && ws === null && readPeerNetwork(stateFile) !== undefined && (gatewayState === 'paused' || gatewayState === 'offline')) {
-        if (wsReconnectTimer !== null) {
-          clock.clearTimeout(wsReconnectTimer)
-          wsReconnectTimer = null
-        }
+        wsReconnectSlot.cancel()
         wsAttempt = 0
         wsReconnectable = true
         connectWs()
@@ -3130,10 +3120,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       for (const member of [...members.values()]) unmountPeer(member, false)
       members.clear()
       mounts.clearOfflinePeers(false)
-      if (wsReconnectTimer !== null) {
-        clock.clearTimeout(wsReconnectTimer)
-        wsReconnectTimer = null
-      }
+      wsReconnectSlot.dispose()
       if (pathReportTimer !== null) {
         clock.clearTimeout(pathReportTimer)
         pathReportTimer = null
@@ -3142,14 +3129,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         clock.clearTimeout(edgeHealthTimer)
         edgeHealthTimer = null
       }
-      if (pathReportArmed.timer !== null) {
-        clock.clearTimeout(pathReportArmed.timer)
-        pathReportArmed.timer = null
-      }
-      if (incompatibleRetryTimer !== null) {
-        clock.clearTimeout(incompatibleRetryTimer)
-        incompatibleRetryTimer = null
-      }
+      pathReportDebounceSlot.dispose()
+      incompatibleRetrySlot.dispose()
       for (const timer of goneGraceTimers.values()) clock.clearTimeout(timer)
       goneGraceTimers.clear()
       cancelStunProbeFlight()

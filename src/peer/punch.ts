@@ -55,6 +55,7 @@ import { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFr
 import type { PeerFrameHeader } from './wire.js'
 import { isExcludedVirtualInterface, safeNetworkInterfaces } from '../network-interfaces.js'
 import type { NetworkInterfacesDict } from '../network-interfaces.js'
+import { createTimerSlot } from '../timer-primitives.js'
 
 const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
@@ -1135,14 +1136,16 @@ export class PeerPunchManager {
   private lastSocketRecoverAt: number | null = null
   private recoveringSocket = false
   private primarySocketBound = false
-  private socketRetryTimer: unknown = null
+  private readonly primaryCooldownSlot: ReturnType<typeof createTimerSlot>
+  private readonly primaryBindRetrySlot: ReturnType<typeof createTimerSlot>
   private socketRetryAttempt = 0
   private socket6: DgramSocket | null = null
   private ownsSocket6 = false
   private lastSocket6RecoverAt: number | null = null
   private recoveringSocket6 = false
   private ipv6SocketBound = false
-  private socket6RetryTimer: unknown = null
+  private readonly ipv6CooldownSlot: ReturnType<typeof createTimerSlot>
+  private readonly ipv6BindRetrySlot: ReturnType<typeof createTimerSlot>
   private socket6RetryAttempt = 0
   private readonly readInterfaces: (() => NetworkInterfacesDict) | undefined
   private readonly pingRetryDelayMs: number
@@ -1194,6 +1197,24 @@ export class PeerPunchManager {
     }
     this.clock = options.clock ?? realClock
     this.readInterfaces = options.interfaces
+    this.primaryCooldownSlot = createTimerSlot(() => {
+      if (this.closed || !this.recoveringSocket) return
+      this.lastSocketRecoverAt = this.clock.now()
+      this.createReplacementPrimarySocket()
+    }, this.clock)
+    this.primaryBindRetrySlot = createTimerSlot(() => {
+      if (this.closed || !this.recoveringSocket) return
+      this.createReplacementPrimarySocket()
+    }, this.clock)
+    this.ipv6CooldownSlot = createTimerSlot(() => {
+      if (this.closed || !this.recoveringSocket6) return
+      this.lastSocket6RecoverAt = this.clock.now()
+      this.createReplacementIpv6Socket()
+    }, this.clock)
+    this.ipv6BindRetrySlot = createTimerSlot(() => {
+      if (this.closed || !this.recoveringSocket6) return
+      this.createReplacementIpv6Socket()
+    }, this.clock)
 
     let initialPrimary: DgramSocket
     if (options.socket) {
@@ -1392,12 +1413,7 @@ export class PeerPunchManager {
       ? SOCKET_RECOVER_COOLDOWN_MS - (now - this.lastSocketRecoverAt)
       : 0
     if (remaining > 0) {
-      this.socketRetryTimer = this.clock.setTimeout(() => {
-        this.socketRetryTimer = null
-        if (this.closed || !this.recoveringSocket) return
-        this.lastSocketRecoverAt = this.clock.now()
-        this.createReplacementPrimarySocket()
-      }, remaining)
+      this.primaryCooldownSlot.schedule(remaining)
       return
     }
     this.lastSocketRecoverAt = now
@@ -1470,20 +1486,15 @@ export class PeerPunchManager {
   }
 
   private schedulePrimaryRetry(): void {
-    if (this.closed || this.socketRetryTimer !== null) return
+    if (this.closed || this.primaryCooldownSlot.isScheduled() || this.primaryBindRetrySlot.isScheduled()) return
     const delay = socketRetryDelayMs(this.socketRetryAttempt)
     this.socketRetryAttempt += 1
-    this.socketRetryTimer = this.clock.setTimeout(() => {
-      this.socketRetryTimer = null
-      if (this.closed || !this.recoveringSocket) return
-      this.createReplacementPrimarySocket()
-    }, delay)
+    this.primaryBindRetrySlot.schedule(delay)
   }
 
   private clearSocketRetryTimer(): void {
-    if (this.socketRetryTimer === null) return
-    this.clock.clearTimeout(this.socketRetryTimer)
-    this.socketRetryTimer = null
+    this.primaryCooldownSlot.cancel()
+    this.primaryBindRetrySlot.cancel()
   }
 
   private beginIpv6Recovery(): void {
@@ -1500,12 +1511,7 @@ export class PeerPunchManager {
       ? SOCKET_RECOVER_COOLDOWN_MS - (now - this.lastSocket6RecoverAt)
       : 0
     if (remaining > 0) {
-      this.socket6RetryTimer = this.clock.setTimeout(() => {
-        this.socket6RetryTimer = null
-        if (this.closed || !this.recoveringSocket6) return
-        this.lastSocket6RecoverAt = this.clock.now()
-        this.createReplacementIpv6Socket()
-      }, remaining)
+      this.ipv6CooldownSlot.schedule(remaining)
       return
     }
     this.lastSocket6RecoverAt = now
@@ -1578,20 +1584,15 @@ export class PeerPunchManager {
   }
 
   private scheduleSocket6Retry(): void {
-    if (this.closed || this.socket6RetryTimer !== null) return
+    if (this.closed || this.ipv6CooldownSlot.isScheduled() || this.ipv6BindRetrySlot.isScheduled()) return
     const delay = socketRetryDelayMs(this.socket6RetryAttempt)
     this.socket6RetryAttempt += 1
-    this.socket6RetryTimer = this.clock.setTimeout(() => {
-      this.socket6RetryTimer = null
-      if (this.closed || !this.recoveringSocket6) return
-      this.createReplacementIpv6Socket()
-    }, delay)
+    this.ipv6BindRetrySlot.schedule(delay)
   }
 
   private clearSocket6RetryTimer(): void {
-    if (this.socket6RetryTimer === null) return
-    this.clock.clearTimeout(this.socket6RetryTimer)
-    this.socket6RetryTimer = null
+    this.ipv6CooldownSlot.cancel()
+    this.ipv6BindRetrySlot.cancel()
   }
 
   /** The primary socket moved to a new local port: sessions bound to the
@@ -2026,8 +2027,10 @@ export class PeerPunchManager {
   close(): void {
     if (this.closed) return
     this.closed = true
-    this.clearSocketRetryTimer()
-    this.clearSocket6RetryTimer()
+    this.primaryCooldownSlot.dispose()
+    this.primaryBindRetrySlot.dispose()
+    this.ipv6CooldownSlot.dispose()
+    this.ipv6BindRetrySlot.dispose()
     for (const session of this.sessions.values()) this.clearSessionTimers(session)
     this.sessions.clear()
     const primary = this.socket

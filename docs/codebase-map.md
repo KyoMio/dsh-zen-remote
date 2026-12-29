@@ -70,6 +70,7 @@
 | `src/official-pairing-origin.ts` | 官方配对源解析（`ZR_OFFICIAL_PAIRING_ORIGIN` 覆写，`none`/`off` 关闭）；公开仓文档不展开默认值 |
 | `src/owner-peer.ts` | DSH 0.2.1-alpha.3 起为插件自身网关调用解析 owner Peer（缓存 `createPeer`，回退 `browserPeer`） |
 | `src/plain-object.ts` | host 侧 `isPlainObject` 唯一实现；`isRecord` 只是调用方别名，其他模块不得重复定义（护栏 ⑭） |
+| `src/timer-primitives.ts` | 零依赖共享定时器槽位与退避/单次计数原语：`createTimerSlot`（单回调绑定防多行为复用同一 `*Timer` 槽位）、`computeBackoffDelay`（严格向上抖动保证不跌破下限）与 `createAttemptMetricGuard`（单次结算尝试遥测计数），供 `src/peer/` 与 `src/hosted-pwa/` 共用（护栏 ㉖） |
 | `src/shared/events-forward-guard.ts` | `$events` 转发帧白名单守卫单源（`isEventId` / `isForwardableWaterfall` / `isForwardableCancel` / `parseForwardableSessionEmit`），供 `src/intercept.ts` 与 `src/relay/stream-route.ts` 共用 |
 | `src/chunked-byte-queue.ts` | 共享分块字节队列：`ChunkedByteQueue` 维护队头游标与阈值压缩，支持零拷贝单块切片、跨块 `peekHeader`/`indexOf` 与按需线性拼接 |
 | `src/rfc6455-frame-parser.ts` | 零依赖共享 RFC 6455 帧编解码器：提供单次分配 + 4096B 池化掩码 + 32 位字长 XOR 的统一帧编码（`encodeRfc6455Frame`），以及基于 `ChunkedByteQueue` 的流式帧解析（仅窥探 2/4/10 字节帧头、超限即拒、32 位字长解掩码，支持调用方上限、`includeRaw` 与 `copyPayload`），供 `src/hosted-pwa/direct-bridge.ts`、`src/peer/ws-client.ts` 与 `src/plugin-tunnel.ts` 共用 |
