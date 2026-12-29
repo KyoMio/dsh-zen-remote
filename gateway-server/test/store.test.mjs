@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import ts from 'typescript';
 
 import { resolveGatewayConfig } from '../dist/config.js';
 import {
@@ -3574,4 +3575,68 @@ describe('SqliteStore flushMemberTelemetry statement preparation bounds', () => 
     assert.equal(await store.getMonthlyRelayUsage(owner2.id, '2026-12'), 90);
     assert.equal(await store.sumCumulativeRelayBytes(), 1880);
   });
+});
+
+function findUncoveredGatewayStoreMethods(typesText, contractText) {
+  const typesSf = ts.createSourceFile('types.ts', typesText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const declared = [];
+  ts.forEachChild(typesSf, (node) => {
+    if (!ts.isInterfaceDeclaration(node) || node.name.text !== 'GatewayStore') return;
+    const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+    if (!mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return;
+    for (const member of node.members) {
+      if (
+        (ts.isMethodSignature(member)
+          || (ts.isPropertySignature(member) && member.type !== undefined && ts.isFunctionTypeNode(member.type)))
+        && member.name !== undefined
+        && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))
+      ) {
+        declared.push(member.name.text);
+      }
+    }
+  });
+  assert.ok(declared.length > 0, 'expected export interface GatewayStore methods in gateway-server/src/store/types.ts');
+
+  const contractSf = ts.createSourceFile('store-contract.mjs', contractText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const invoked = new Set();
+  const unwrap = (expr) => {
+    let cur = expr;
+    while (cur && (ts.isParenthesizedExpression(cur) || ts.isNonNullExpression(cur))) cur = cur.expression;
+    return cur;
+  };
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression);
+      if (callee && ts.isPropertyAccessExpression(callee)) {
+        const recv = unwrap(callee.expression);
+        if (recv && ts.isIdentifier(recv) && recv.text === 'store') {
+          invoked.add(callee.name.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(contractSf, visit);
+
+  return declared.filter((name) => name !== 'close' && !invoked.has(name));
+}
+
+test('GatewayStore dual-backend contract coverage AST gate', () => {
+  const typesPath = path.join(import.meta.dirname, '..', 'src', 'store', 'types.ts');
+  const contractPath = path.join(import.meta.dirname, 'helpers', 'store-contract.mjs');
+  const typesText = fs.readFileSync(typesPath, 'utf8');
+  const contractText = fs.readFileSync(contractPath, 'utf8');
+
+  const syntheticTypes = typesText.replace('close(): Promise<void>;', 'fooBar(): Promise<void>;\n  close(): Promise<void>;');
+  assert.ok(
+    findUncoveredGatewayStoreMethods(syntheticTypes, contractText).includes('fooBar'),
+    'AST coverage gate must detect a synthetic uncovered GatewayStore.fooBar() method',
+  );
+
+  const uncovered = findUncoveredGatewayStoreMethods(typesText, contractText);
+  assert.deepEqual(
+    uncovered,
+    [],
+    `Uncovered GatewayStore methods missing from gateway-server/test/helpers/store-contract.mjs (add dual-backend contract tests to prevent SqliteStore/PgStore drift): ${uncovered.join(', ')}`,
+  );
 });

@@ -6786,3 +6786,123 @@ test('㉔ DSH 0.4 colon-namespaced Cordis service keys are always paired ahead o
     '发现未与 DSH 0.4 冒号服务键配对的旧 Cordis 服务键查找：\n  ' + offenders.join('\n  '),
   )
 })
+
+// ---------------------------------------------------------------------------
+// ㉕ GatewayStore 双后端契约覆盖护栏：
+//    解析 gateway-server/src/store/types.ts 中的 export interface GatewayStore，
+//    确保除 close() 外的每一个存储方法都在 gateway-server/test/helpers/store-contract.mjs
+//    中被真实调用并覆盖，防止 SqliteStore 与 PgStore 各自演进产生行为漂移。
+// ---------------------------------------------------------------------------
+const GATEWAY_STORE_CONTRACT_EXCLUDED = new Set(['close'])
+
+function extractGatewayStoreMethods(typesText, fileName = 'gateway-server/src/store/types.ts') {
+  const sf = ts.createSourceFile(fileName, typesText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  let found = false
+  const methods = []
+  ts.forEachChild(sf, (node) => {
+    if (!ts.isInterfaceDeclaration(node) || node.name.text !== 'GatewayStore') return
+    const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined
+    if (!mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return
+    found = true
+    for (const member of node.members) {
+      if (
+        (ts.isMethodSignature(member)
+          || (ts.isPropertySignature(member) && member.type !== undefined && ts.isFunctionTypeNode(member.type)))
+        && member.name !== undefined
+      ) {
+        const name = getPropertyNameText(member.name)
+        if (name !== null) methods.push(name)
+      }
+    }
+  })
+  return { found, methods }
+}
+
+function extractContractInvokedStoreMethods(contractText, fileName = 'gateway-server/test/helpers/store-contract.mjs') {
+  const sf = ts.createSourceFile(fileName, contractText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const invoked = new Set()
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (callee !== undefined && ts.isPropertyAccessExpression(callee)) {
+        const recv = unwrapParens(callee.expression)
+        if (recv !== undefined && ts.isIdentifier(recv) && recv.text === 'store') {
+          invoked.add(callee.name.text)
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(sf, visit)
+  return invoked
+}
+
+function scanGatewayStoreContractCoverage({ typesText, contractText, excludedMethods = GATEWAY_STORE_CONTRACT_EXCLUDED }) {
+  const { found, methods } = extractGatewayStoreMethods(typesText)
+  if (!found || methods.length === 0) {
+    return ['无法在 gateway-server/src/store/types.ts 中解析出 export interface GatewayStore 的方法列表。']
+  }
+  const invoked = extractContractInvokedStoreMethods(contractText)
+  const offenders = []
+  for (const method of methods) {
+    if (excludedMethods.has(method)) continue
+    if (!invoked.has(method)) {
+      offenders.push(
+        `GatewayStore.${method}() 未在 gateway-server/test/helpers/store-contract.mjs 中被调用覆盖：`
+        + `新增或既有存储方法必须进入双后端契约测试，防止 SqliteStore 与 PgStore 实现漂移。`,
+      )
+    }
+  }
+  return offenders
+}
+
+test('㉕ every GatewayStore method (except close) is covered in gateway-server/test/helpers/store-contract.mjs', () => {
+  const realTypesText = read('gateway-server/src/store/types.ts')
+  const realContractText = read('gateway-server/test/helpers/store-contract.mjs')
+
+  // Negative fixture: synthetic GatewayStore method missing from store-contract.mjs must fail RED.
+  const syntheticTypes = realTypesText.replace(
+    'close(): Promise<void>;',
+    'fooBar(): Promise<void>;\n  close(): Promise<void>;',
+  )
+  assert.notEqual(syntheticTypes, realTypesText, 'negative fixture must inject fooBar() into GatewayStore')
+  const syntheticHits = scanGatewayStoreContractCoverage({
+    typesText: syntheticTypes,
+    contractText: realContractText,
+  })
+  assert.ok(
+    syntheticHits.some((msg) => msg.includes('GatewayStore.fooBar()')),
+    `expected synthetic GatewayStore.fooBar() to be flagged: ${JSON.stringify(syntheticHits)}`,
+  )
+  const fooBarMsg = syntheticHits.find((msg) => msg.includes('GatewayStore.fooBar()'))
+  assert.ok(fooBarMsg.includes('gateway-server/test/helpers/store-contract.mjs'), fooBarMsg)
+  assert.ok(fooBarMsg.includes('SqliteStore') && fooBarMsg.includes('PgStore'), fooBarMsg)
+
+  // Negative fixture: comments or non-store receivers must not satisfy contract coverage.
+  const decoyHits = scanGatewayStoreContractCoverage({
+    typesText: 'export interface GatewayStore { fooBar(): Promise<void>; close(): Promise<void>; }\n',
+    contractText: '// store.fooBar()\nexport function registerStoreContractSuite() { otherObj.fooBar() }\n',
+  })
+  assert.equal(decoyHits.length, 1, `decoy comment/non-store call must not pass: ${JSON.stringify(decoyHits)}`)
+
+  // Positive fixture: explicit store.fooBar() call passes; close() is excluded.
+  assert.deepEqual(
+    scanGatewayStoreContractCoverage({
+      typesText: 'export interface GatewayStore { fooBar(): Promise<void>; close(): Promise<void>; }\n',
+      contractText: 'export function registerStoreContractSuite() { return store.fooBar() }\n',
+    }),
+    [],
+    'covered GatewayStore method and excluded close() must pass',
+  )
+
+  const offenders = scanGatewayStoreContractCoverage({
+    typesText: realTypesText,
+    contractText: realContractText,
+  })
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现未被双后端契约套件覆盖的 GatewayStore 方法（请补齐 gateway-server/test/helpers/store-contract.mjs）：\n  '
+      + offenders.join('\n  '),
+  )
+})
