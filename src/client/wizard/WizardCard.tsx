@@ -13,11 +13,11 @@
  * establishes a containing block that could clip it.
  */
 
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId } from 'react'
 import type { ReactNode } from 'react'
 import { ModalDialog } from '../a11y/ModalDialog.tsx'
-import { copyTextToClipboard } from '../clipboard.ts'
 import { useAnnouncer } from '../LiveRegion.tsx'
+import { useCopyFeedback } from '../use-copy-feedback.ts'
 
 export interface WizardCardProps {
   title: string
@@ -25,31 +25,24 @@ export interface WizardCardProps {
   copyText?: string | null
   copyLabel: string
   copiedLabel: string
+  copyFailedLabel?: string
   closeLabel: string
   primaryAction?: ReactNode
   onClose: () => void
 }
 
-export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, closeLabel, primaryAction, onClose }: WizardCardProps): ReactNode {
-  const [copied, setCopied] = useState(false)
-  const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, copyFailedLabel, closeLabel, primaryAction, onClose }: WizardCardProps): ReactNode {
   const titleId = useId()
   const { announce, announcer } = useAnnouncer()
+  const copyFeedback = useCopyFeedback({ resetMs: 2000, onCopied: () => announce(copiedLabel) })
 
   useEffect(() => {
-    return () => {
-      if (copiedTimer.current !== undefined) clearTimeout(copiedTimer.current)
-    }
-  }, [])
+    copyFeedback.reset()
+  }, [copyText, copyFeedback.reset])
 
   const copy = async (): Promise<void> => {
     if (copyText === undefined || copyText === null || copyText === '') return
-    if (await copyTextToClipboard(copyText)) {
-      setCopied(true)
-      announce(copiedLabel)
-      if (copiedTimer.current !== undefined) clearTimeout(copiedTimer.current)
-      copiedTimer.current = setTimeout(() => setCopied(false), 2000)
-    }
+    await copyFeedback.copy(copyText)
   }
 
   return (
@@ -66,10 +59,15 @@ export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, 
       <div className="zr-wizard-cardBody">
         {children}
       </div>
+      {copyFeedback.failed ? (
+        <p className="zr-wizard-notice" data-tone="error" role="alert">
+          {copyFailedLabel ?? 'Copy failed. Select and copy the text above manually.'}
+        </p>
+      ) : null}
       <div className="zr-wizard-cardActions">
         <button type="button" className="zr-wizard-btn" onClick={onClose}>{closeLabel}</button>
         {copyText !== undefined && copyText !== null && copyText !== '' ? (
-          <button type="button" className="zr-wizard-btn" onClick={() => { void copy() }}>{copied ? copiedLabel : copyLabel}</button>
+          <button type="button" className="zr-wizard-btn" onClick={() => { void copy() }}>{copyFeedback.copied ? copiedLabel : copyLabel}</button>
         ) : null}
         {primaryAction}
       </div>

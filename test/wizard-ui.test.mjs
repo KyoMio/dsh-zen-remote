@@ -10060,3 +10060,171 @@ test('PeerOAuthPairing skips execCommand fallback when stale copy rejects after 
   assert.equal(copyTimers.length, timersBeforeUnmount, 'stale rejection after unmount must not schedule timers')
 })
 
+test('Clipboard copy failure feedback: WizardCard, PeerSuccess, and GatewayWizard render visible error notices and clear on retry', async (t) => {
+  const savedNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedSecureDesc = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext')
+  let clipboardShouldSucceed = false
+  Object.defineProperty(globalThis, 'isSecureContext', {
+    value: true,
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      clipboard: {
+        writeText: async () => {
+          if (!clipboardShouldSucceed) throw new Error('clipboard denied')
+        },
+      },
+    },
+    configurable: true,
+    writable: true,
+  })
+  t.after(() => {
+    if (savedNavigatorDesc) Object.defineProperty(globalThis, 'navigator', savedNavigatorDesc)
+    else delete globalThis.navigator
+    if (savedSecureDesc) Object.defineProperty(globalThis, 'isSecureContext', savedSecureDesc)
+    else delete globalThis.isSecureContext
+  })
+
+  const installFallbackDeny = () => {
+    globalThis.document.execCommand = () => false
+  }
+
+  // 1. WizardCard (runtime): failure displays error notice, retry clears it, changing copyText resets it.
+  let currentCopyText = 'server { listen 443; }'
+  const hCard = createComponentHarness(t, {
+    entry: './client/wizard/WizardCard.js',
+    render(mod) {
+      return mod.WizardCard({
+        title: 'Reverse Proxy',
+        children: 'snippet',
+        copyText: currentCopyText,
+        copyLabel: zh['wizard.card.copy'],
+        copiedLabel: zh['wizard.card.copied'],
+        copyFailedLabel: zh['wizard.card.copyFailed'],
+        closeLabel: zh['wizard.card.close'],
+        onClose() {},
+      })
+    },
+  })
+  installFallbackDeny()
+  await hCard.settle()
+  const cardCopyBtn = () => hCard.collectNodes(
+    hCard.getTree(),
+    (n) => n.type === 'button' && (hCard.textOf(n) === zh['wizard.card.copy'] || hCard.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  const cardErrorNotices = () => hCard.collectNodes(
+    hCard.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hCard.textOf(n) === zh['wizard.card.copyFailed'],
+  )
+
+  assert.equal(cardErrorNotices().length, 0)
+  cardCopyBtn().props.onClick()
+  await hCard.settle()
+  assert.equal(cardErrorNotices().length, 1, 'WizardCard renders visible error notice when copy fails')
+  assert.equal(hCard.textOf(cardCopyBtn()), zh['wizard.card.copy'])
+
+  // Switching snippet text (e.g. nginx -> caddy tab) clears stale failure notice.
+  currentCopyText = 'example.com { reverse_proxy 127.0.0.1:3080 }'
+  await hCard.settle()
+  assert.equal(cardErrorNotices().length, 0, 'WizardCard clears failure notice when copyText changes')
+
+  // Failing again then retrying with clipboard succeeding clears error and shows copied label.
+  cardCopyBtn().props.onClick()
+  await hCard.settle()
+  assert.equal(cardErrorNotices().length, 1)
+  clipboardShouldSucceed = true
+  cardCopyBtn().props.onClick()
+  await hCard.settle()
+  assert.equal(cardErrorNotices().length, 0, 'WizardCard clears error notice after successful retry')
+  assert.equal(hCard.textOf(cardCopyBtn()), zh['wizard.card.copied'])
+  hCard.dispose()
+
+  // 2. PeerSuccess (runtime): both ticketCopy and urlCopy render error notice on failure and clear on retry.
+  clipboardShouldSucceed = false
+  let currentTicket = {
+    loginUrl: 'https://d-neta.example.test/lan-gate/hosted/redeem?ticket=t1',
+    qrDataUrl: null,
+    expiresAt: Date.now() + 60_000,
+    readyUrl: 'https://d-neta.example.test',
+    networkId: 'net-1',
+    routeId: 'route-1',
+  }
+  const hSuccess = createComponentHarness(t, {
+    entry: './client/wizard/PeerSuccess.js',
+    render(mod) {
+      return mod.PeerSuccess({
+        t: (key) => zh[key] ?? key,
+        status: {
+          configured: true,
+          nodeId: 'n1',
+          networkId: 'net-1',
+          networkName: 'MyNet',
+          gatewayState: 'authorized',
+          peers: [],
+          relayEdgeProbes: [],
+        },
+        hostedStatus: { enabled: true, routeId: 'route-1' },
+        hostedStatusNetworkId: 'net-1',
+        hostedPresentation: { readyUrl: 'https://d-neta.example.test' },
+        hostedTicket: currentTicket,
+        hostedTicketBusy: false,
+        hostedTicketFailed: false,
+      })
+    },
+  })
+  installFallbackDeny()
+  await hSuccess.settle()
+  const successErrorNotices = () => hSuccess.collectNodes(
+    hSuccess.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hSuccess.textOf(n) === zh['wizard.card.copyFailed'],
+  )
+  const ticketCopyBtn = () => hSuccess.collectNodes(
+    hSuccess.getTree(),
+    (n) => n.type === 'button' && (hSuccess.textOf(n) === zh['wizard.peer.pwaTicketCopy'] || hSuccess.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  ticketCopyBtn().props.onClick()
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 1, 'PeerSuccess renders error notice when ticketCopy fails')
+
+  clipboardShouldSucceed = true
+  ticketCopyBtn().props.onClick()
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 0, 'PeerSuccess clears error notice when ticketCopy succeeds on retry')
+  assert.equal(hSuccess.textOf(ticketCopyBtn()), zh['wizard.card.copied'])
+
+  // Fallback URL branch (no activeTicket): urlCopy failure and retry.
+  clipboardShouldSucceed = false
+  currentTicket = null
+  await hSuccess.settle()
+  const urlCopyBtn = () => hSuccess.collectNodes(
+    hSuccess.getTree(),
+    (n) => n.type === 'button' && (hSuccess.textOf(n) === zh['wizard.peer.pwaCopyUrl'] || hSuccess.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  urlCopyBtn().props.onClick()
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 1, 'PeerSuccess renders error notice when urlCopy fails')
+
+  clipboardShouldSucceed = true
+  urlCopyBtn().props.onClick()
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 0, 'PeerSuccess clears error notice when urlCopy succeeds on retry')
+  assert.equal(hSuccess.textOf(urlCopyBtn()), zh['wizard.card.copied'])
+  hSuccess.dispose()
+
+  // 3. GatewayWizard & ProxyCard contract: all 4 wizard copy hooks consume .failed and ProxyCard passes copyFailedLabel.
+  const wizardSrc = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  const proxyCardSrc = readFileSync(new URL('../src/client/wizard/cards/ProxyCard.tsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(wizardSrc, /copyTextToClipboard/, 'GatewayWizard delegates desktop copy to useCopyFeedback')
+  for (const handle of ['hostedUrlCopy', 'hostedWebPairCopy', 'hostedTicketCopy', 'desktopCopy']) {
+    assert.match(
+      wizardSrc,
+      new RegExp(`\\{${handle}\\.failed\\s*\\?[\\s\\S]*?zr-wizard-notice[\\s\\S]*?data-tone="error"[\\s\\S]*?wizard\\.card\\.copyFailed`),
+      `GatewayWizard renders visible error notice for ${handle}.failed`,
+    )
+  }
+  assert.match(proxyCardSrc, /copyFailedLabel=\{t\('wizard\.card\.copyFailed'\)\}/)
+})
+
+

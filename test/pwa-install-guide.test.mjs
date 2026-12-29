@@ -203,6 +203,7 @@ test('zh and en locale key sets stay symmetric and carry the install guide / pus
     'pwaInstallContinueHint',
     'pwaInstallCopyLink',
     'pwaInstallCopied',
+    'pwaInstallCopyFailed',
     'pwaInstallWebviewHint',
     'pwaInstallIosAltStep1',
     'pwaInstallFirefoxStep1',
@@ -350,4 +351,16 @@ test('MobileHome: pwa-install-sheet joins history-nav with one-direction dismiss
   assert.match(mobileHomeSrc, /if \(hasLayer\(PWA_INSTALL_LAYER\)\) \{\s*popLayer\(PWA_INSTALL_LAYER\)/)
   assert.match(mobileHomeSrc, /if \(showPwaInstallGuide && !hasLayer\(SESSION_LAYER\) && !isPwaAuthLost\(\)\) \{\s*pushLayer\(\{\s*id: PWA_INSTALL_LAYER/)
   assert.match(mobileHomeSrc, /if \(view === 'home' && hasLayer\(PWA_INSTALL_LAYER\) && !hasLayer\(SESSION_LAYER\)\) \{\s*popLayer\(PWA_INSTALL_LAYER\)/)
+})
+
+test('MobileHome: PWA install guide link copy surfaces visible error, selects readonly URL input on failure, and resets on close', () => {
+  const mobileHomeSrc = readFileSync(new URL('../src/client/MobileHome.tsx', import.meta.url), 'utf8')
+  const homeCssSrc = readFileSync(new URL('../src/client/styles/home.css.ts', import.meta.url), 'utf8')
+
+  assert.match(mobileHomeSrc, /const pwaInstallUrlInputRef = useRef<HTMLInputElement \| null>\(null\)/)
+  assert.match(mobileHomeSrc, /ref=\{pwaInstallUrlInputRef\}[\s\S]*?data-mobile-nav="pwa-install-url"/)
+  assert.match(mobileHomeSrc, /const ok = await linkCopy\.copy\(url\)[\s\S]*?if \(!ok\)[\s\S]*?pwaInstallUrlInputRef\.current[\s\S]*?\.select\?\.\(\)/)
+  assert.match(mobileHomeSrc, /data-mobile-nav="pwa-install-copy-hint"[\s\S]*?data-tone=\{linkCopy\.failed \? 'error' : undefined\}[\s\S]*?role=\{linkCopy\.failed \? 'alert' : undefined\}[\s\S]*?linkCopy\.failed \? t\('pwaInstallCopyFailed'\) : t\('pwaInstallCopyHint'\)/)
+  assert.match(mobileHomeSrc, /const closePwaInstallState = useCallback\(\(\): void => \{\s*linkCopy\.reset\(\)/)
+  assert.match(homeCssSrc, /\[data-mobile-nav="pwa-install-copy-hint"\]\[data-tone="error"\]/)
 })

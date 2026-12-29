@@ -46,6 +46,12 @@ dialog[data-zen-remote="legacy-gateway-modal"] .zr-lgw-cmd-row {
   gap: 8px;
   margin-bottom: 16px;
 }
+dialog[data-zen-remote="legacy-gateway-modal"] p.zr-lgw-copy-error {
+  margin: -8px 0 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+}
 dialog[data-zen-remote="legacy-gateway-modal"] code {
   flex: 1;
   min-width: 0;
@@ -261,13 +267,49 @@ export function mountLegacyGatewayUpgradePrompt(
       cmdRow.className = 'zr-lgw-cmd-row'
       const code = doc.createElement('code')
       code.textContent = UPGRADE_COMMAND
+      const copyError = doc.createElement('p')
+      copyError.className = 'zr-lgw-copy-error'
+      copyError.setAttribute?.('role', 'alert')
+      copyError.hidden = true
       const copyBtn = doc.createElement('button')
       copyBtn.type = 'button'
       copyBtn.className = 'zr-lgw-primary'
-      copyBtn.textContent = dict['legacyGatewayModal.copy'] ?? 'Copy'
+      const copyDefaultLabel = dict['legacyGatewayModal.copy'] ?? 'Copy'
+      copyBtn.textContent = copyDefaultLabel
+      let copyAttempt = 0
       copyBtn.addEventListener('click', () => {
-        void copyTextToClipboard(UPGRADE_COMMAND).then((ok) => {
-          if (ok) copyBtn.textContent = dict['legacyGatewayModal.copied'] ?? 'Copied'
+        const attempt = ++copyAttempt
+        copyError.hidden = true
+        copyError.textContent = ''
+        const isAttemptActive = (): boolean => !disposed && mountedDialog === dialog && copyAttempt === attempt
+        void copyTextToClipboard(UPGRADE_COMMAND, { shouldContinue: isAttemptActive }).then((ok) => {
+          if (!isAttemptActive()) return
+          if (ok) {
+            copyError.hidden = true
+            copyError.textContent = ''
+            copyBtn.textContent = dict['legacyGatewayModal.copied'] ?? 'Copied'
+            return
+          }
+          copyBtn.textContent = copyDefaultLabel
+          copyError.textContent = dict['legacyGatewayModal.copyFailed'] ?? 'Auto-copy blocked. Select and copy the command above manually.'
+          copyError.hidden = false
+          try {
+            const selection = typeof window !== 'undefined' ? window.getSelection?.() : null
+            const docWithRange = doc as unknown as { createRange?: Document['createRange'] }
+            const createRange = typeof docWithRange.createRange === 'function'
+              ? docWithRange.createRange.bind(docWithRange)
+              : typeof document !== 'undefined' && typeof document.createRange === 'function'
+                ? document.createRange.bind(document)
+                : undefined
+            if (selection && createRange !== undefined) {
+              selection.removeAllRanges()
+              const range = createRange()
+              range.selectNodeContents(code)
+              selection.addRange(range)
+            }
+          } catch {
+            // Ignore selection errors in restricted WebViews.
+          }
         })
       })
       cmdRow.appendChild?.(code)
@@ -308,6 +350,7 @@ export function mountLegacyGatewayUpgradePrompt(
       dialog.appendChild?.(body)
       dialog.appendChild?.(cmdLabel)
       dialog.appendChild?.(cmdRow)
+      dialog.appendChild?.(copyError)
       dialog.appendChild?.(actions)
 
       dialog.addEventListener('cancel', (ev) => {

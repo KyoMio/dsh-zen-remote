@@ -654,6 +654,7 @@ export function MobileHome({
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
   const linkCopy = useCopyFeedback({ resetMs: 2000 })
+  const pwaInstallUrlInputRef = useRef<HTMLInputElement | null>(null)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
   const [localCompatConfig, setLocalCompatConfig] = useState<{
     readonly localDshVersion?: string
@@ -1404,9 +1405,10 @@ export function MobileHome({
     manualOpen: installGuideOpen,
   })
   const closePwaInstallState = useCallback((): void => {
+    linkCopy.reset()
     setInstallGuideOpen(false)
     setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
-  }, [])
+  }, [linkCopy.reset])
   const dismissPwaInstall = useCallback((): void => {
     if (hasLayer(PWA_INSTALL_LAYER)) {
       popLayer(PWA_INSTALL_LAYER)
@@ -1720,7 +1722,18 @@ export function MobileHome({
   const copyCurrentLink = async (): Promise<void> => {
     const url = currentUrl
     if (!url) return
-    await linkCopy.copy(url)
+    const ok = await linkCopy.copy(url)
+    if (!ok) {
+      try {
+        const input = pwaInstallUrlInputRef.current
+        if (input !== null) {
+          input.focus?.()
+          input.select?.()
+        }
+      } catch {
+        // Ignore selection errors in restricted WebViews.
+      }
+    }
   }
   const triggerNativeInstall = async (): Promise<void> => {
     if (typeof window === 'undefined') return
@@ -2160,6 +2173,7 @@ export function MobileHome({
             {offerCopyLink && (
               <div data-mobile-nav="pwa-install-switch">
                 <input
+                  ref={pwaInstallUrlInputRef}
                   data-mobile-nav="pwa-install-url"
                   readOnly
                   value={currentUrl}
@@ -2173,7 +2187,13 @@ export function MobileHome({
                 >
                   {linkCopy.copied ? t('pwaInstallCopied') : t('pwaInstallCopyLink')}
                 </button>
-                <p data-mobile-nav="pwa-install-copy-hint">{t('pwaInstallCopyHint')}</p>
+                <p
+                  data-mobile-nav="pwa-install-copy-hint"
+                  data-tone={linkCopy.failed ? 'error' : undefined}
+                  role={linkCopy.failed ? 'alert' : undefined}
+                >
+                  {linkCopy.failed ? t('pwaInstallCopyFailed') : t('pwaInstallCopyHint')}
+                </p>
               </div>
             )}
             <div data-mobile-nav="pwa-install-note">{t('pwaInstallContinueHint')}</div>

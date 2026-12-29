@@ -126,7 +126,6 @@ import {
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
 import { clientConfig, notifyClientConfigChanged } from '../client-config.ts'
-import { copyTextToClipboard } from '../clipboard.ts'
 import { useCopyFeedback } from '../use-copy-feedback.ts'
 import { FormError, StatusNotice, useAnnouncer } from '../LiveRegion.tsx'
 import {
@@ -421,7 +420,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [desktopPairFailed, setDesktopPairFailed] = useState(false)
   const desktopPairAction = useLatestAsyncAction([modalOpen, step, pairTarget, wizardRole])
   const clientUnpairAction = useLatestAsyncAction([modalOpen, step, pairTarget, wizardRole])
-  const [desktopCopied, setDesktopCopied] = useState(false)
+  const desktopCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
   const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
   const [hostedGuidance, setHostedGuidance] = useState<HostedPwaGuidance | null>(null)
   const [hostedTicketModal, setHostedTicketModal] = useState<HostedSuccessTicket | null>(null)
@@ -1759,7 +1758,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const runDesktopPair = async (): Promise<void> => {
     const attempt = desktopPairAction.begin()
     setDesktopPairBusy(true)
-    setDesktopCopied(false)
+    desktopCopy.reset()
     setDesktopPairFailed(false)
     try {
       const response = await fetch(ADMIN_PAIR_ROUTE, {
@@ -1807,10 +1806,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const copyDesktopInfo = async (): Promise<void> => {
     if (desktopPairing === undefined) return
     const text = t('wizard.desktop.copiedText', { address: resolvedHostEndpoint, code: desktopPairing.code })
-    if (await copyTextToClipboard(text)) {
-      setDesktopCopied(true)
-      announce(t('wizard.card.copied'))
-    }
+    await desktopCopy.copy(text)
   }
 
   const runClientClaim = async (): Promise<void> => {
@@ -3554,6 +3550,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       {hostedUrlCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                     </button>
                   </div>
+                  {hostedUrlCopy.failed ? (
+                    <p className="zr-wizard-notice" data-tone="error" role="alert">
+                      {t('wizard.card.copyFailed')}
+                    </p>
+                  ) : null}
                   <p className="zr-wizard-hint">
                     {allDevices.length > 0
                       ? t('wizard.overview.devicesSummary', { web: String(webDeviceCount), desktop: String(desktopDevices.length) })
@@ -3611,6 +3612,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           {hostedWebPairCopy.copied ? t('wizard.card.copied') : t('wizard.card.copy')}
                         </button>
                       </div>
+                      {hostedWebPairCopy.failed ? (
+                        <p className="zr-wizard-notice" data-tone="error" role="alert">
+                          {t('wizard.card.copyFailed')}
+                        </p>
+                      ) : null}
                       <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.pwaPairCodeHint')}</p>
                     </div>
                   ) : null}
@@ -4888,10 +4894,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                 disabled={disabled}
                                 onClick={() => { void copyDesktopInfo() }}
                               >
-                                {desktopCopied ? t('wizard.card.copied') : t('wizard.desktop.copyInfo')}
+                                {desktopCopy.copied ? t('wizard.card.copied') : t('wizard.desktop.copyInfo')}
                               </button>
                             ) : null}
                           </div>
+                          {desktopCopy.failed ? (
+                            <p className="zr-wizard-notice" data-tone="error" role="alert">
+                              {t('wizard.card.copyFailed')}
+                            </p>
+                          ) : null}
                           <FormError className="zr-wizard-notice" data-tone="error">
                             {desktopPairFailed ? t('wizard.peer.actionFailed') : null}
                           </FormError>
@@ -6256,6 +6267,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       {hostedTicketCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
                     </button>
                   </div>
+                  {hostedTicketCopy.failed ? (
+                    <p className="zr-wizard-notice" data-tone="error" role="alert">
+                      {t('wizard.card.copyFailed')}
+                    </p>
+                  ) : null}
                 </div>
               </div>
             </div>

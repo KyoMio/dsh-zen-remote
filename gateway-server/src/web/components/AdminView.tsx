@@ -386,6 +386,7 @@ export function AdminView(props: AdminViewProps) {
   const [restartTimedOut, setRestartTimedOut] = useState(false);
   const [updateActionError, setUpdateActionError] = useState<string | null>(null);
   const upgradeCmdCopy = useCopyFeedback({ resetMs: 1800 });
+  const bannerCmdCodeRef = useRef<HTMLElement | null>(null);
   const restartPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -487,7 +488,20 @@ export function AdminView(props: AdminViewProps) {
   }, [client, onRefreshRuntime]);
 
   const handleCopyBannerCommand = useCallback(async (cmd: string): Promise<void> => {
-    await upgradeCmdCopy.copy(cmd);
+    const ok = await upgradeCmdCopy.copy(cmd);
+    if (!ok) {
+      try {
+        const selection = window.getSelection?.();
+        if (selection && bannerCmdCodeRef.current !== null) {
+          selection.removeAllRanges();
+          const range = document.createRange();
+          range.selectNodeContents(bannerCmdCodeRef.current);
+          selection.addRange(range);
+        }
+      } catch {
+        // 忽略受限环境下的选区操作异常
+      }
+    }
   }, [upgradeCmdCopy.copy]);
 
   const anySliceError =
@@ -612,7 +626,7 @@ export function AdminView(props: AdminViewProps) {
                 {t('admin.updateBannerPullRequired', { version: `v${updateSummary.latestVersion}` })}
               </p>
               <div className="update-banner-cmd">
-                <code className="mono">{upgradeCmd}</code>
+                <code ref={bannerCmdCodeRef} className="mono">{upgradeCmd}</code>
                 <button
                   type="button"
                   className="btn"
@@ -623,6 +637,11 @@ export function AdminView(props: AdminViewProps) {
                   {upgradeCmdCopy.copied ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
                 </button>
               </div>
+              {upgradeCmdCopy.failed && (
+                <p className="form-error" role="alert">
+                  {t('common.secretCopyFailed')}
+                </p>
+              )}
             </div>
           )}
         </div>

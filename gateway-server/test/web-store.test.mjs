@@ -3812,3 +3812,27 @@ describe('OTP row wrapping and login toolbar document flow', () => {
   });
 });
 
+describe('AdminView and AdminGatewaySettings upgrade command copy failure feedback', () => {
+  const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  test('common.secretCopyFailed is symmetric in zh and en', () => {
+    assert.ok(LOCALES.zh['common.secretCopyFailed'].length > 0);
+    assert.ok(LOCALES.en['common.secretCopyFailed'].length > 0);
+  });
+
+  test('AdminView and AdminGatewaySettings surface error alert and select command code on copy failure', () => {
+    const adminViewSrc = fs.readFileSync(path.join(gatewayRoot, 'src/web/components/AdminView.tsx'), 'utf8');
+    const adminGatewaySrc = fs.readFileSync(path.join(gatewayRoot, 'src/web/components/AdminGatewaySettings.tsx'), 'utf8');
+
+    assert.match(adminViewSrc, /const bannerCmdCodeRef = useRef<HTMLElement \| null>\(null\)/);
+    assert.match(adminViewSrc, /<code ref=\{bannerCmdCodeRef\} className="mono">\{upgradeCmd\}<\/code>/);
+    assert.match(adminViewSrc, /const ok = await upgradeCmdCopy\.copy\(cmd\);[\s\S]*?if \(!ok\)[\s\S]*?selectNodeContents\(bannerCmdCodeRef\.current\)/);
+    assert.match(adminViewSrc, /\{upgradeCmdCopy\.failed && \(\s*<p className="form-error" role="alert">\s*\{t\('common\.secretCopyFailed'\)\}\s*<\/p>\s*\)\}/);
+
+    assert.match(adminGatewaySrc, /const upgradeCmdCodeRef = useRef<HTMLElement \| null>\(null\)/);
+    assert.match(adminGatewaySrc, /<code ref=\{upgradeCmdCodeRef\} className="invite-key mono">\{upgradeCommand\}<\/code>/);
+    assert.match(adminGatewaySrc, /const ok = await upgradeCmdCopy\.copy\(upgradeCommand\);[\s\S]*?if \(!ok\)[\s\S]*?selectNodeContents\(upgradeCmdCodeRef\.current\)/);
+    assert.match(adminGatewaySrc, /\{upgradeCmdCopy\.failed && \(\s*<p className="form-error" role="alert">\s*\{t\('common\.secretCopyFailed'\)\}\s*<\/p>\s*\)\}/);
+  });
+});
+

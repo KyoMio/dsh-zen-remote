@@ -33,6 +33,7 @@ export function ProxyCard({ t, domain, upstreamPort, onCheck, onClose }: ProxyCa
       copyText={text}
       copyLabel={t('wizard.card.copy')}
       copiedLabel={t('wizard.card.copied')}
+      copyFailedLabel={t('wizard.card.copyFailed')}
       closeLabel={t('wizard.card.close')}
       primaryAction={(
         <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={() => { onCheck(); onClose() }}>

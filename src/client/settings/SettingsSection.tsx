@@ -2368,6 +2368,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   {hostedUrlCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                 </Button>
               </div>
+              {hostedUrlCopy.failed && (
+                <p className="zr-settings-hint" data-invalid="true" role="alert">
+                  {t('wizard.card.copyFailed')}
+                </p>
+              )}
               <FormError className="zr-settings-hint" data-invalid="true">
                 {hostedTicketFailed ? t('wizard.peer.actionFailed') : null}
               </FormError>
@@ -2392,6 +2397,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   >
                     {hostedTicketCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
                   </Button>
+                  {hostedTicketCopy.failed && (
+                    <p className="zr-settings-hint" data-invalid="true" role="alert">
+                      {t('wizard.card.copyFailed')}
+                    </p>
+                  )}
                 </div>
               )}
             </div>

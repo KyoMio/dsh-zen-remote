@@ -151,6 +151,14 @@ export function PeerSuccess({
     : null
 
   useEffect(() => {
+    ticketCopy.reset()
+  }, [activeTicket?.loginUrl, ticketCopy.reset])
+
+  useEffect(() => {
+    urlCopy.reset()
+  }, [readyUrl, urlCopy.reset])
+
+  useEffect(() => {
     if (!ticketMatches || hostedTicket === null || hostedTicket === undefined || hostedTicket.expiresAt <= Date.now()) return
     setNow(Date.now())
     const handle = setInterval(() => setNow(Date.now()), 1000)
@@ -252,6 +260,11 @@ export function PeerSuccess({
                   </button>
                 )}
               </div>
+              {ticketCopy.failed && (
+                <p className="zr-wizard-notice" data-tone="error" role="alert">
+                  {t('wizard.card.copyFailed')}
+                </p>
+              )}
             </div>
           </div>
         ) : (
@@ -284,6 +297,11 @@ export function PeerSuccess({
                 {urlCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
               </button>
             </div>
+            {urlCopy.failed && (
+              <p className="zr-wizard-notice" data-tone="error" role="alert">
+                {t('wizard.card.copyFailed')}
+              </p>
+            )}
           </div>
         )}
         <FormError className="zr-wizard-notice" data-tone="error">

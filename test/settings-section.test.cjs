@@ -207,3 +207,14 @@ test('Unit 5: allowRemoteWorkspaceManage and remoteWorkspaceRoots render in host
   assert.ok(wizardSrc.includes("t('settings.fieldRemoteWorkspaceRoots')"))
   assert.ok(wizardSrc.includes("t('settings.invalidWorkspaceRoots')"))
 })
+
+test('SettingsSection surfaces visible error hints when hostedUrlCopy or hostedTicketCopy fails', () => {
+  assert.match(
+    source,
+    /\{hostedUrlCopy\.failed && \(\s*<p className="zr-settings-hint" data-invalid="true" role="alert">\s*\{t\('wizard\.card\.copyFailed'\)\}\s*<\/p>\s*\)\}/,
+  )
+  assert.match(
+    source,
+    /\{hostedTicketCopy\.failed && \(\s*<p className="zr-settings-hint" data-invalid="true" role="alert">\s*\{t\('wizard\.card\.copyFailed'\)\}\s*<\/p>\s*\)\}/,
+  )
+})

@@ -9,7 +9,7 @@
 //   4. 只读运行态说明区：监听端口 / UDP / 存储引擎 / 密钥来源（脱敏，绝无密码或路径）。
 // 表单草稿全部本地 state；settings 引用变化（父级补拍）时重新播种，
 // PATCH 成功后经 onSettingsChanged 用返回的脱敏视图整体替换。
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
 import { useCopyFeedback } from '../use-copy-feedback';
@@ -1229,6 +1229,7 @@ export function UpdateSettingsSection(props: {
   const [checking, setChecking] = useState(false);
   const [toggleBusy, setToggleBusy] = useState(false);
   const upgradeCmdCopy = useCopyFeedback({ resetMs: 1800 });
+  const upgradeCmdCodeRef = useRef<HTMLElement | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const summary = updateView ?? runtime?.update ?? null;
@@ -1267,7 +1268,20 @@ export function UpdateSettingsSection(props: {
   };
 
   const handleCopyCommand = async (): Promise<void> => {
-    await upgradeCmdCopy.copy(upgradeCommand);
+    const ok = await upgradeCmdCopy.copy(upgradeCommand);
+    if (!ok) {
+      try {
+        const selection = window.getSelection?.();
+        if (selection && upgradeCmdCodeRef.current !== null) {
+          selection.removeAllRanges();
+          const range = document.createRange();
+          range.selectNodeContents(upgradeCmdCodeRef.current);
+          selection.addRange(range);
+        }
+      } catch {
+        // 忽略受限环境下的选区操作异常
+      }
+    }
   };
 
   const currentVersionLabel = summary?.currentVersion ? `v${summary.currentVersion}` : '—';
@@ -1395,7 +1409,7 @@ export function UpdateSettingsSection(props: {
               {t('admin.updateBannerPullRequired', { version: `v${summary.latestVersion ?? ''}` })}
             </p>
             <div className="invite-box">
-              <code className="invite-key mono">{upgradeCommand}</code>
+              <code ref={upgradeCmdCodeRef} className="invite-key mono">{upgradeCommand}</code>
               <button
                 type="button"
                 className="btn"
@@ -1406,6 +1420,11 @@ export function UpdateSettingsSection(props: {
                 {upgradeCmdCopy.copied ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
               </button>
             </div>
+            {upgradeCmdCopy.failed && (
+              <p className="form-error" role="alert">
+                {t('common.secretCopyFailed')}
+              </p>
+            )}
           </div>
         )}
       </div>
