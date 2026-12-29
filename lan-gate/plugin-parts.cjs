@@ -282,6 +282,7 @@ function createPluginParts(ctx) {
       bootManifestSig = nextSig
       bootManifestGeneration += 1
       clearPluginComboCache()
+      pluginContentHashCache.clear()
     }
   }
 
@@ -366,20 +367,27 @@ function createPluginParts(ctx) {
     return { signal: signal, abort: abort, unregister: unregister }
   }
 
-  function getPluginContentHash(id, rev) {
+  function getPluginContentHash(id, rev, generation) {
+    var expectedGen = typeof generation === 'number' ? generation : bootManifestGeneration
+    if (expectedGen !== bootManifestGeneration) return null
     var key = pluginPartCacheKey(id, rev)
     var hit = pluginContentHashCache.get(key)
-    if (!hit) return null
+    if (!hit || hit.generation !== expectedGen) {
+      if (hit) pluginContentHashCache.delete(key)
+      return null
+    }
     pluginContentHashCache.delete(key)
     pluginContentHashCache.set(key, hit)
-    return hit
+    return hit.hash
   }
 
-  function putPluginContentHash(id, rev, hash) {
+  function putPluginContentHash(id, rev, hash, generation) {
     if (typeof hash !== 'string' || !/^[0-9a-f]{16,64}$/i.test(hash)) return
+    var targetGen = typeof generation === 'number' ? generation : bootManifestGeneration
+    if (targetGen !== bootManifestGeneration) return
     var key = pluginPartCacheKey(id, rev)
     if (pluginContentHashCache.has(key)) pluginContentHashCache.delete(key)
-    pluginContentHashCache.set(key, hash.toLowerCase())
+    pluginContentHashCache.set(key, { hash: hash.toLowerCase(), generation: targetGen })
     while (pluginContentHashCache.size > contentHashCacheMax) {
       var oldest = pluginContentHashCache.keys().next().value
       if (oldest === undefined) break
@@ -446,7 +454,7 @@ function createPluginParts(ctx) {
     return true
   }
 
-  function buildPluginPartsPayload(parts, entries) {
+  function buildPluginPartsPayload(parts, entries, generation) {
     var sep = Buffer.from('\n;\n', 'utf8')
     var chunks = []
     var lengths = []
@@ -454,10 +462,10 @@ function createPluginParts(ctx) {
     for (var i = 0; i < parts.length; i++) {
       chunks.push(parts[i])
       lengths.push(parts[i].length)
-      var hash = getPluginContentHash(entries[i].id, entries[i].rev)
+      var hash = getPluginContentHash(entries[i].id, entries[i].rev, generation)
       if (!hash) {
         hash = computePluginContentHash(entries[i].id, parts[i])
-        putPluginContentHash(entries[i].id, entries[i].rev, hash)
+        putPluginContentHash(entries[i].id, entries[i].rev, hash, generation)
       }
       hashes.push(hash)
       if (i < parts.length - 1) chunks.push(sep)
@@ -483,7 +491,7 @@ function createPluginParts(ctx) {
       if (cached) return cached
     }
     if (!parts) return null
-    var payload = buildPluginPartsPayload(parts, entries)
+    var payload = buildPluginPartsPayload(parts, entries, generation)
     var includeHashes = Boolean(
       payload.hashes &&
       Buffer.byteLength(payload.meta, 'utf8') +
@@ -967,7 +975,7 @@ function createPluginParts(ctx) {
     manifest.entries.forEach(function (entry) {
       if (count >= maxBatchEntries) return
       count += 1
-      var cachedHash = getPluginContentHash(entry.id, entry.rev)
+      var cachedHash = getPluginContentHash(entry.id, entry.rev, capturedGeneration)
       if (cachedHash) {
         hashes[entry.id] = cachedHash
         return
@@ -975,7 +983,7 @@ function createPluginParts(ctx) {
       var cachedPart = getPluginPart(entry.id, entry.rev)
       if (cachedPart) {
         var computed = computePluginContentHash(entry.id, cachedPart)
-        putPluginContentHash(entry.id, entry.rev, computed)
+        putPluginContentHash(entry.id, entry.rev, computed, capturedGeneration)
         hashes[entry.id] = computed
         return
       }
@@ -1127,7 +1135,7 @@ function createPluginParts(ctx) {
         missing,
         partConcurrency,
         function (entry) {
-          var existingHash = getPluginContentHash(entry.id, entry.rev)
+          var existingHash = getPluginContentHash(entry.id, entry.rev, capturedGeneration)
           if (existingHash) return Promise.resolve({ cachedHash: existingHash })
           var existingPart = getPluginPart(entry.id, entry.rev)
           if (existingPart) return Promise.resolve(existingPart)
@@ -1147,7 +1155,7 @@ function createPluginParts(ctx) {
               var computedHash = computePluginContentHash(entry.id, val)
               var isCurrentGeneration = capturedGeneration === bootManifestGeneration
               if (isCurrentGeneration) {
-                putPluginContentHash(entry.id, entry.rev, computedHash)
+                putPluginContentHash(entry.id, entry.rev, computedHash, capturedGeneration)
               }
               hashes[entry.id] = computedHash
               if (idx === nextCommitIdx) {
