@@ -59,7 +59,7 @@ class FakeTypertGateway {
     this.wireTap = (endpoint, payload, uplink, peer, signal, control, window) =>
       this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window)
   }
-  operatorPeer() { return { id: 'operator-peer' } }
+  operatorPeer() { return (this._operatorPeer ??= { id: 'operator-peer' }) }
   dispatchRpc(endpoint, payload, signal, peer) {
     this.rpcCalls.push({ endpoint, payload, signal, peer })
     const scripted = this.spec.rpc ? this.spec.rpc[endpoint] : undefined

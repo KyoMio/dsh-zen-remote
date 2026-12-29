@@ -2803,3 +2803,2074 @@ test('0.4.0-alpha.1 single-remote workspace/follow: recreated default environmen
   assert.equal(recreated[1].workspace.workspaceId, toVirtual(SERVER_ID, 'w-1'))
   assert.equal(recreated[1].workspace.defaultEnvironmentId, toVirtual(SERVER_ID, '#1~env'))
 })
+
+test('remote default cold-start race coalesces single-flight across install, session/create, and session/follow', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const remoteDefault = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedNext = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  let catalogCalls = 0
+  let resolveCatalog
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      catalogCalls += 1
+      return new Promise((resolve) => {
+        resolveCatalog = () => resolve({
+          default: remoteDefault,
+          routableProviders: ['remote-openai'],
+          groups: [{ id: 'remote-openai', name: 'Remote OpenAI', models: [{ id: 'gpt-remote-a', name: 'GPT A' }] }],
+          failures: [],
+        })
+      })
+    }
+    if (ns === 'session' && method === 'create') return Promise.resolve({ sessionId: 's-cold-1' })
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => SERVER_ID })
+  t.after(() => handle.uninstall())
+
+  const createPromise = gateway.rpcBridge(
+    'session/create',
+    { args: { request: { workspaceId: toVirtual(SERVER_ID, 'ws-1') } } },
+    undefined,
+    undefined,
+  )
+  relay.streamFrames = [{
+    type: 'snapshot',
+    header: { version: 4, id: 's-cold-1', cwd: '/srv/ws' },
+    cursor: 0,
+    records: [],
+    projections: { kind: 'sequenced', asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } },
+  }]
+  const followPromise = drained(
+    gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-cold-1') } } } },
+      undefined,
+      undefined,
+      undefined,
+      { signal: undefined },
+    ),
+  )
+
+  setTimeout(() => resolveCatalog?.(), 20)
+  const [created, followFrames] = await Promise.all([createPromise, followPromise])
+  assert.equal(created.ok, true)
+  assert.equal(catalogCalls, 1, 'install probe, session/create, and session/follow must share one single-flight catalog RPC')
+  assert.deepEqual(followFrames[0].projections.values.modelSelection, { lastUsed: null, next: expectedNext })
+})
+
+test('transient initial catalog failure retries on next session/create and session/follow', async (t) => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const remoteDefault = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedNext = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  let catalogAttempts = 0
+  relay.invoke = async (ns, method) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      catalogAttempts += 1
+      if (catalogAttempts === 1) throw new RelayError('offline', 'transient mount failure')
+      return {
+        default: remoteDefault,
+        routableProviders: ['remote-openai'],
+        groups: [{ id: 'remote-openai', name: 'Remote OpenAI', models: [{ id: 'gpt-remote-a', name: 'GPT A' }] }],
+        failures: [],
+      }
+    }
+    if (ns === 'session' && method === 'create') return { sessionId: 's-retry-1' }
+    return {}
+  }
+
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => SERVER_ID })
+  t.after(() => handle.uninstall())
+  await flushAsync()
+  assert.equal(catalogAttempts, 1)
+
+  const created = await gateway.rpcBridge(
+    'session/create',
+    { args: { request: { workspaceId: toVirtual(SERVER_ID, 'ws-1') } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(created.ok, true)
+  assert.equal(catalogAttempts, 2)
+
+  relay.streamFrames = [{
+    type: 'snapshot',
+    header: { version: 4, id: 's-retry-1', cwd: '/srv/ws' },
+    cursor: 0,
+    records: [],
+    projections: { kind: 'sequenced', asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } },
+  }]
+  const followFrames = await drained(
+    gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: created.value.sessionId } } } },
+      undefined,
+      undefined,
+      undefined,
+      { signal: undefined },
+    ),
+  )
+  assert.deepEqual(followFrames[0].projections.values.modelSelection, { lastUsed: null, next: expectedNext })
+})
+
+test('asOfSeq >= 0 unselected remote session resolves remote default across follow, projections, list, and control while settled sessions stay untouched', async (t) => {
+  const remoteDefault = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedNext = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const settledSelection = { lastUsed: { provider: 'codex', model: 'sol' }, next: null }
+  const expectedSettled = { lastUsed: { provider: toVirtual(SERVER_ID, 'codex'), model: 'sol' }, next: null }
+
+  const controller = new AbortController()
+  const { gateway, localGate } = createMergeGateway(controller.signal)
+  gateway.spec.rpc = { 'session/list': { ok: true, value: { items: [] } } }
+  const relay = createControllableRelay()
+  let resolveCatalog
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      return new Promise((resolve) => {
+        resolveCatalog = () => resolve({
+          default: remoteDefault,
+          routableProviders: ['remote-openai'],
+          groups: [{ id: 'remote-openai', name: 'Remote OpenAI', models: [{ id: 'gpt-remote-a', name: 'GPT A' }] }],
+          failures: [],
+        })
+      })
+    }
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => SERVER_ID })
+  t.after(() => {
+    controller.abort()
+    localGate.finish()
+    handle.uninstall()
+  })
+
+  const controlStream = await gateway.wireTap(
+    'session/control',
+    { args: {} },
+    undefined,
+    gateway.operatorPeer(),
+    controller.signal,
+    { signal: controller.signal },
+  )
+  const controlIter = controlStream[Symbol.asyncIterator]()
+  localGate.push({ type: 'baseline', value: { projections: {} } })
+  const [localBaseline] = await readSome(controlIter, 1)
+  assert.equal(localBaseline.type, 'baseline')
+  await waitForStream(relay, 1)
+  relay.streams[0].gate.push({
+    type: 'baseline',
+    value: {
+      projections: {
+        's-preset-0': { asOfSeq: 0, values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } } },
+        's-settled': { asOfSeq: 4, values: { modelSelection: settledSelection } },
+      },
+    },
+  })
+  setTimeout(() => resolveCatalog?.(), 15)
+  const controlFrames = await readSome(controlIter, 3)
+  assert.deepEqual(
+    controlFrames.find((f) => f.sessionId === toVirtual(SERVER_ID, 's-preset-0') && f.key === 'modelSelection')?.value,
+    { lastUsed: null, next: expectedNext },
+  )
+  assert.deepEqual(
+    controlFrames.find((f) => f.sessionId === toVirtual(SERVER_ID, 's-settled') && f.key === 'modelSelection')?.value,
+    expectedSettled,
+  )
+
+  const followPromise = drained(
+    gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-preset-0') } } } },
+      undefined,
+      undefined,
+      undefined,
+      { signal: undefined },
+    ),
+  )
+  await waitForStream(relay, 2)
+  relay.streams[1].gate.push({
+    type: 'snapshot',
+    header: { version: 4, id: 's-preset-0', cwd: '/srv/ws' },
+    cursor: 1,
+    records: [],
+    projections: { kind: 'sequenced', asOfSeq: 0, values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } } },
+  })
+  relay.streams[1].gate.finish()
+  const followFrames = await followPromise
+  assert.deepEqual(followFrames[0].projections.values.modelSelection, { lastUsed: null, next: expectedNext })
+
+  relay.invokeValues['session/projections'] = { asOfSeq: 0, values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } } }
+  const proj0 = await gateway.rpcBridge('session/projections', { args: { request: { sessionId: toVirtual(SERVER_ID, 's-preset-0') } } }, undefined, undefined)
+  assert.deepEqual(proj0.value.values.modelSelection, { lastUsed: null, next: expectedNext })
+
+  relay.invokeValues['session/projections'] = { asOfSeq: 6, values: { modelSelection: settledSelection } }
+  const projSettled = await gateway.rpcBridge('session/projections', { args: { request: { sessionId: toVirtual(SERVER_ID, 's-settled') } } }, undefined, undefined)
+  assert.deepEqual(projSettled.value.values.modelSelection, expectedSettled)
+
+  relay.invokeValues['session/list'] = {
+    items: [
+      { sessionId: 's-preset-0', updatedAt: 2, projections: { kind: 'sequenced', asOfSeq: 0, values: { modelSelection: { lastUsed: null, next: null } } } },
+      { sessionId: 's-settled', updatedAt: 1, projections: { kind: 'sequenced', asOfSeq: 6, values: { modelSelection: settledSelection } } },
+    ],
+  }
+  const listRes = await gateway.rpcBridge('session/list', { args: { _request: {} } }, undefined, gateway.operatorPeer())
+  assert.deepEqual(listRes.value.items[0].projections.values.modelSelection, { lastUsed: null, next: expectedNext })
+  assert.deepEqual(listRes.value.items[1].projections.values.modelSelection, expectedSettled)
+})
+
+test('fail-closed on remote catalog failure/timeout omits unselected modelSelection and recovers on subsequent read and SWR firstFrame', async (t) => {
+  const { createSessionHistoryCache } = require('../lib/session-history-cache.js')
+  const remoteDefault = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedNext = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [] } } },
+  })
+  const relay = createControllableRelay()
+  let catalogMode = 'fail'
+  let rejectSlowCatalog
+  relay.invoke = async (ns, method) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      if (catalogMode === 'fail') throw new RelayError('offline', 'catalog unavailable')
+      if (catalogMode === 'timeout') {
+        return new Promise((_resolve, reject) => {
+          rejectSlowCatalog = reject
+        })
+      }
+      return {
+        default: remoteDefault,
+        routableProviders: ['remote-openai'],
+        groups: [{ id: 'remote-openai', name: 'Remote OpenAI', models: [{ id: 'gpt-remote-a', name: 'GPT A' }] }],
+        failures: [],
+      }
+    }
+    if (ns === 'session' && method === 'projections') {
+      return { asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } }
+    }
+    return {}
+  }
+
+  const historyCache = createSessionHistoryCache()
+  const handle = installIntercept({
+    raw: gateway,
+    relay,
+    getServerId: () => SERVER_ID,
+    historyCache,
+    prewarm: false,
+    remoteCatalogWaitMs: 30,
+  })
+  t.after(() => handle.uninstall())
+  await flushAsync()
+
+  const rawBlankSnap = {
+    type: 'snapshot',
+    header: { version: 4, id: 's-swr-blank', cwd: '/srv/ws' },
+    cursor: 0,
+    records: [],
+    hasMore: false,
+    projections: { kind: 'sequenced', asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } },
+  }
+  const gen0Promise = drained(
+    gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-swr-blank') } } } },
+      undefined,
+      undefined,
+      undefined,
+      { signal: undefined },
+    ),
+  )
+  await waitForStream(relay, 1)
+  relay.streams[0].gate.push(rawBlankSnap)
+  relay.streams[0].gate.finish()
+  const gen0Frames = await gen0Promise
+  assert.equal('modelSelection' in gen0Frames[0].projections.values, false, 'failed catalog must omit unselected modelSelection')
+
+  catalogMode = 'timeout'
+  const projTimedOut = await gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-swr-blank') } } },
+    undefined,
+    undefined,
+  )
+  assert.equal('modelSelection' in projTimedOut.value.values, false, 'timed-out catalog must omit unselected modelSelection')
+  rejectSlowCatalog?.(new RelayError('offline', 'late slow catalog failure'))
+  await flushAsync()
+
+  catalogMode = 'fail'
+  const gen1Iter = (await gateway.wireTap(
+    'session/follow',
+    { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-swr-blank') } } } },
+    undefined,
+    gateway.operatorPeer(),
+    undefined,
+    {},
+  ))[Symbol.asyncIterator]()
+  const gen1First = await gen1Iter.next()
+  assert.equal(gen1First.done, false)
+  assert.equal('modelSelection' in gen1First.value.projections.values, false, 'SWR cachedInitial omits unselected modelSelection while catalog fails')
+
+  await waitForStream(relay, 2)
+  catalogMode = 'ok'
+  relay.streams[1].gate.push({
+    type: 'snapshot-sync',
+    mode: 'unchanged',
+    cursor: 0,
+    hasMore: false,
+    projections: rawBlankSnap.projections,
+  })
+  const gen1End = await gen1Iter.next()
+  assert.equal(gen1End.done, true, 'SWR must hand off freshSnapshot when remote default recovers after cachedInitial omitted modelSelection')
+
+  const gen2Iter = (await gateway.wireTap(
+    'session/follow',
+    { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-swr-blank') } } } },
+    undefined,
+    gateway.operatorPeer(),
+    undefined,
+    {},
+  ))[Symbol.asyncIterator]()
+  const gen2First = await gen2Iter.next()
+  assert.equal(gen2First.done, false)
+  assert.deepEqual(gen2First.value.projections.values.modelSelection, { lastUsed: null, next: expectedNext })
+  relay.streams[1].gate.finish()
+  assert.equal((await gen2Iter.next()).done, true)
+
+  const projRecovered = await gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-swr-blank') } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(projRecovered.value.values.modelSelection, { lastUsed: null, next: expectedNext })
+})
+
+test('server-assisted catalog invalidation via $zr/events refreshes single-relay default A -> B and defers pre-ready frames', async (t) => {
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'remote-claude', model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const expectedA = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedB = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: 'Remote', models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  {
+    let currentDefault = defaultA
+    const relay = createControllableRelay()
+    const origInvoke = relay.invoke.bind(relay)
+    relay.invoke = (ns, method, args, signal) => {
+      if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+        return Promise.resolve(makeCatalog(currentDefault))
+      }
+      if (ns === 'session' && method === 'projections') {
+        return Promise.resolve({ asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } })
+      }
+      return origInvoke(ns, method, args, signal)
+    }
+    const opened = await openMergedEvents(relay)
+    t.after(() => {
+      opened.controller.abort()
+      opened.localGate.finish()
+      opened.handle.uninstall()
+    })
+
+    opened.localGate.push(READY)
+    assert.deepEqual(await readSome(opened.iterator, 1), [READY])
+    await waitForStream(relay, 1)
+    await flushAsync()
+
+    const before = await opened.gateway.rpcBridge(
+      'session/projections',
+      { args: { request: { sessionId: toVirtual(SERVER_ID, 's-inv-1') } } },
+      undefined,
+      undefined,
+    )
+    assert.deepEqual(before.value.values.modelSelection, { lastUsed: null, next: expectedA })
+
+    currentDefault = defaultB
+    relay.streams[0].gate.push({ type: 'emit', event: 'llm/adapters-updated', args: [] })
+    const [refresh] = await readSome(opened.iterator, 1)
+    assert.deepEqual(refresh, { type: 'emit', event: 'llm/adapters-updated', args: [] })
+
+    opened.localGate.push({ type: 'emit', event: 'commands/change', args: [] })
+    const [marker] = await readSome(opened.iterator, 1)
+    assert.deepEqual(marker, { type: 'emit', event: 'commands/change', args: [] }, 'catalog invalidation must not double-push')
+
+    const after = await opened.gateway.rpcBridge(
+      'session/projections',
+      { args: { request: { sessionId: toVirtual(SERVER_ID, 's-inv-1') } } },
+      undefined,
+      undefined,
+    )
+    assert.deepEqual(after.value.values.modelSelection, { lastUsed: null, next: expectedB })
+  }
+
+  {
+    let currentDefault = defaultA
+    const relay = createControllableRelay()
+    const origInvoke = relay.invoke.bind(relay)
+    relay.invoke = (ns, method, args, signal) => {
+      if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+        return Promise.resolve(makeCatalog(currentDefault))
+      }
+      if (ns === 'session' && method === 'projections') {
+        return Promise.resolve({ asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } })
+      }
+      return origInvoke(ns, method, args, signal)
+    }
+    const opened = await openMergedEvents(relay)
+    t.after(() => {
+      opened.controller.abort()
+      opened.localGate.finish()
+      opened.handle.uninstall()
+    })
+
+    const firstPromise = opened.iterator.next()
+    await waitForStream(relay, 1)
+    await flushAsync()
+
+    currentDefault = defaultB
+    relay.streams[0].gate.push({ type: 'emit', event: 'llm/adapters-updated', args: [] })
+    await flushAsync()
+
+    opened.localGate.push(READY)
+    opened.localGate.push({ type: 'emit', event: 'commands/change', args: [] })
+    const first = await firstPromise
+    assert.equal(first.done, false)
+    const rest = await readSome(opened.iterator, 2)
+    assert.deepEqual([first.value, ...rest], [
+      READY,
+      { type: 'emit', event: 'llm/adapters-updated', args: [] },
+      { type: 'emit', event: 'commands/change', args: [] },
+    ])
+
+    const after = await opened.gateway.rpcBridge(
+      'session/projections',
+      { args: { request: { sessionId: toVirtual(SERVER_ID, 's-inv-pre') } } },
+      undefined,
+      undefined,
+    )
+    assert.deepEqual(after.value.values.modelSelection, { lastUsed: null, next: expectedB })
+  }
+})
+
+test('reconnect in-flight catalog refresh is awaited by concurrent session/create and session/projections instead of serving stale pre-offline default', async (t) => {
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'remote-claude', model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const expectedA = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedB = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: 'Remote', models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  const gateway = new FakeTypertGateway()
+  const relay = createControllableRelay()
+  let catalogCalls = 0
+  let resolveReconnectCatalog
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      catalogCalls += 1
+      if (catalogCalls === 1) return Promise.resolve(makeCatalog(defaultA))
+      return new Promise((resolve) => {
+        resolveReconnectCatalog = () => resolve(makeCatalog(defaultB))
+      })
+    }
+    if (ns === 'session' && method === 'create') return Promise.resolve({ sessionId: 's-reconn-1' })
+    if (ns === 'session' && method === 'projections') {
+      return Promise.resolve({ asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } })
+    }
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => SERVER_ID })
+  t.after(() => handle.uninstall())
+  await flushAsync()
+  assert.equal(catalogCalls, 1)
+
+  const before = await gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-reconn-0') } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(before.value.values.modelSelection, { lastUsed: null, next: expectedA })
+
+  relay.transition('offline')
+  relay.transition('online')
+  await waitUntil(() => typeof resolveReconnectCatalog === 'function')
+  assert.equal(catalogCalls, 2)
+
+  let createSettled = false
+  let projSettled = false
+  const createPromise = gateway
+    .rpcBridge(
+      'session/create',
+      { args: { request: { workspaceId: toVirtual(SERVER_ID, 'ws-1') } } },
+      undefined,
+      undefined,
+    )
+    .then((res) => {
+      createSettled = true
+      return res
+    })
+  const projPromise = gateway
+    .rpcBridge(
+      'session/projections',
+      { args: { request: { sessionId: toVirtual(SERVER_ID, 's-reconn-1') } } },
+      undefined,
+      undefined,
+    )
+    .then((res) => {
+      projSettled = true
+      return res
+    })
+
+  await flushAsync()
+  assert.equal(createSettled, false, 'session/create must wait for in-flight reconnect catalog refresh')
+  assert.equal(projSettled, false, 'session/projections must wait for in-flight reconnect catalog refresh')
+
+  resolveReconnectCatalog()
+  const [created, proj] = await Promise.all([createPromise, projPromise])
+  assert.equal(created.ok, true)
+  assert.equal(catalogCalls, 2, 'concurrent callers must join the in-flight reconnect refresh without issuing extra catalog RPCs')
+  assert.deepEqual(proj.value.values.modelSelection, { lastUsed: null, next: expectedB })
+
+  const followPromise = drained(
+    gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: created.value.sessionId } } } },
+      undefined,
+      undefined,
+      undefined,
+      { signal: undefined },
+    ),
+  )
+  await waitForStream(relay, 1)
+  relay.streams[0].gate.push({
+    type: 'snapshot',
+    header: { version: 4, id: 's-reconn-1', cwd: '/srv/ws' },
+    cursor: 0,
+    records: [],
+    projections: { kind: 'sequenced', asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } },
+  })
+  relay.streams[0].gate.finish()
+  const followFrames = await followPromise
+  assert.deepEqual(followFrames[0].projections.values.modelSelection, { lastUsed: null, next: expectedB })
+})
+
+test('older ensureCatalog fetch resolving after newer mergedModelCatalogCall cannot overwrite cached default', async (t) => {
+  const defaultStale = { provider: 'remote-openai', model: 'gpt-stale', reasoningEffort: 'low' }
+  const defaultFresh = { provider: 'remote-claude', model: 'claude-fresh', reasoningEffort: 'high' }
+  const expectedFresh = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-fresh', reasoningEffort: 'high' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: def.provider, models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/modelCatalog': { ok: true, value: LOCAL_CATALOG } },
+  })
+  const relay = createControllableRelay()
+  let catalogCalls = 0
+  let resolveStaleCatalog
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      catalogCalls += 1
+      if (catalogCalls === 1) {
+        return new Promise((resolve) => {
+          resolveStaleCatalog = () => resolve(makeCatalog(defaultStale))
+        })
+      }
+      return Promise.resolve(makeCatalog(defaultFresh))
+    }
+    if (ns === 'session' && method === 'projections') {
+      return Promise.resolve({ asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } })
+    }
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => SERVER_ID })
+  t.after(() => handle.uninstall())
+  await waitUntil(() => typeof resolveStaleCatalog === 'function')
+  assert.equal(catalogCalls, 1)
+
+  const routeAnswer = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, undefined)
+  assert.equal(routeAnswer.ok, true)
+  assert.equal(catalogCalls, 2)
+  assert.equal(routeAnswer.value.groups.at(-1).id, toVirtual(SERVER_ID, 'remote-claude'))
+
+  resolveStaleCatalog()
+  await flushAsync()
+
+  const proj = await gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-fence-1') } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(proj.value.values.modelSelection, { lastUsed: null, next: expectedFresh })
+  assert.equal(catalogCalls, 2)
+
+  relay.transition('offline')
+  const offlineCatalog = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, undefined)
+  assert.equal(offlineCatalog.ok, true)
+  assert.equal(offlineCatalog.value.groups.at(-1).id, toVirtual(SERVER_ID, 'remote-claude'))
+})
+
+test('remote llm/adapters-updated followed immediately by session/modelCatalog coalesces onto the single invalidation fetch', async (t) => {
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'remote-claude', model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const expectedB = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: def.provider, models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  const relay = createControllableRelay()
+  let catalogCalls = 0
+  let resolveInvalidationCatalog
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      catalogCalls += 1
+      if (catalogCalls === 1) return Promise.resolve(makeCatalog(defaultA))
+      return new Promise((resolve) => {
+        resolveInvalidationCatalog = () => resolve(makeCatalog(defaultB))
+      })
+    }
+    if (ns === 'session' && method === 'projections') {
+      return Promise.resolve({ asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } })
+    }
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const opened = await openMergedEvents(relay)
+  opened.gateway.spec.rpc = { 'session/modelCatalog': { ok: true, value: LOCAL_CATALOG } }
+  t.after(() => {
+    opened.controller.abort()
+    opened.localGate.finish()
+    opened.handle.uninstall()
+  })
+
+  opened.localGate.push(READY)
+  assert.deepEqual(await readSome(opened.iterator, 1), [READY])
+  await waitForStream(relay, 1)
+  await flushAsync()
+  assert.equal(catalogCalls, 1)
+
+  relay.streams[0].gate.push({ type: 'emit', event: 'llm/adapters-updated', args: [] })
+  const [refresh] = await readSome(opened.iterator, 1)
+  assert.deepEqual(refresh, { type: 'emit', event: 'llm/adapters-updated', args: [] })
+  await waitUntil(() => typeof resolveInvalidationCatalog === 'function')
+  assert.equal(catalogCalls, 2)
+
+  const catalogPromise = opened.gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, undefined)
+  const abortController = new AbortController()
+  const abortedCatalogPromise = opened.gateway.rpcBridge('session/modelCatalog', { args: {} }, abortController.signal, undefined)
+  await flushAsync()
+  assert.equal(catalogCalls, 2, 'session/modelCatalog must coalesce onto the in-flight invalidation fetch')
+
+  abortController.abort()
+  const abortedAnswer = await abortedCatalogPromise
+  assert.deepEqual(abortedAnswer.value, LOCAL_CATALOG)
+
+  resolveInvalidationCatalog()
+  const mergedAnswer = await catalogPromise
+  assert.equal(mergedAnswer.ok, true)
+  assert.equal(catalogCalls, 2, 'invalidation + immediate session/modelCatalog must issue only 1 catalog RPC after invalidation')
+  assert.equal(mergedAnswer.value.groups.at(-1).id, toVirtual(SERVER_ID, 'remote-claude'))
+
+  const proj = await opened.gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-coalesce-1') } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(proj.value.values.modelSelection, { lastUsed: null, next: expectedB })
+  assert.equal(catalogCalls, 2)
+})
+
+test('reconnect catalog refresh timeout fails closed without falling back to pre-offline default and failed refresh retries on next read', async (t) => {
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'remote-claude', model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const expectedA = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedB = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: def.provider, models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/modelCatalog': { ok: true, value: LOCAL_CATALOG } },
+  })
+  const relay = createControllableRelay()
+  let catalogCalls = 0
+  let rejectReconnectCatalog
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      catalogCalls += 1
+      if (catalogCalls === 1) return Promise.resolve(makeCatalog(defaultA))
+      if (catalogCalls === 2) {
+        return new Promise((_resolve, reject) => {
+          rejectReconnectCatalog = reject
+        })
+      }
+      return Promise.resolve(makeCatalog(defaultB))
+    }
+    if (ns === 'session' && method === 'projections') {
+      return Promise.resolve({ asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } })
+    }
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const refClock = {
+    now: () => Date.now(),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (h) => clearTimeout(h),
+    random: () => 0.5,
+  }
+  const handle = installIntercept({
+    raw: gateway,
+    relay,
+    getServerId: () => SERVER_ID,
+    clock: refClock,
+    remoteCatalogWaitMs: 25,
+  })
+  t.after(() => handle.uninstall())
+  await flushAsync()
+
+  const before = await gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-reconn-stale-1') } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(before.value.values.modelSelection, { lastUsed: null, next: expectedA })
+
+  relay.transition('offline')
+  relay.transition('online')
+  await waitUntil(() => typeof rejectReconnectCatalog === 'function')
+  assert.equal(catalogCalls, 2)
+
+  const timedOut = await gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-reconn-stale-2') } } },
+    undefined,
+    undefined,
+  )
+  assert.equal('modelSelection' in timedOut.value.values, false)
+  assert.equal(catalogCalls, 2)
+
+  rejectReconnectCatalog(new RelayError('offline', 'reconnect catalog failed'))
+  await flushAsync()
+
+  relay.transition('offline')
+  const offlineCatalog = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, undefined)
+  assert.equal(offlineCatalog.value.groups.at(-1).id, toVirtual(SERVER_ID, 'remote-openai'))
+
+  relay.state = 'online'
+  const retried = await gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-reconn-stale-3') } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(catalogCalls, 3)
+  assert.deepEqual(retried.value.values.modelSelection, { lastUsed: null, next: expectedB })
+})
+
+test('catalog route registers in-flight slot for concurrent reads, fences stale mount probe, and retries cleanly on route caller abort', async (t) => {
+  const defaultStale = { provider: 'remote-openai', model: 'gpt-stale', reasoningEffort: 'low' }
+  const defaultFresh = { provider: 'remote-claude', model: 'claude-fresh', reasoningEffort: 'high' }
+  const defaultAfterAbort = { provider: 'remote-deepseek', model: 'deepseek-after-abort', reasoningEffort: 'medium' }
+  const expectedFresh = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-fresh', reasoningEffort: 'high' }
+  const expectedAfterAbort = {
+    provider: toVirtual(SERVER_ID, 'remote-deepseek'),
+    model: 'deepseek-after-abort',
+    reasoningEffort: 'medium',
+  }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: def.provider, models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  const gateway = new FakeTypertGateway({
+    rpc: {
+      'session/modelCatalog': { ok: true, value: LOCAL_CATALOG },
+      'models/catalog': { ok: true, value: LOCAL_CATALOG },
+    },
+  })
+  const relay = createControllableRelay()
+  let catalogCalls = 0
+  let resolveProbe
+  let resolveRoute2
+  let warmRouteAborted = false
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      catalogCalls += 1
+      if (catalogCalls === 1) {
+        return new Promise((resolve) => {
+          resolveProbe = () => resolve(makeCatalog(defaultStale))
+        })
+      }
+      if (catalogCalls === 2) {
+        return new Promise((resolve) => {
+          resolveRoute2 = () => resolve(makeCatalog(defaultFresh))
+        })
+      }
+      if (catalogCalls === 3) {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => {
+              warmRouteAborted = true
+              reject(new RelayError('aborted', 'route caller aborted'))
+            },
+            { once: true },
+          )
+        })
+      }
+      return Promise.resolve(makeCatalog(defaultAfterAbort))
+    }
+    if (ns === 'session' && method === 'projections') {
+      return Promise.resolve({ asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } })
+    }
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => SERVER_ID })
+  t.after(() => handle.uninstall())
+  await waitUntil(() => typeof resolveProbe === 'function')
+  assert.equal(catalogCalls, 1)
+
+  const route2Promise = gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, undefined)
+  await waitUntil(() => typeof resolveRoute2 === 'function')
+  assert.equal(catalogCalls, 2)
+
+  let projSettled = false
+  const projPromise = gateway
+    .rpcBridge(
+      'session/projections',
+      { args: { request: { sessionId: toVirtual(SERVER_ID, 's-route-coalesce') } } },
+      undefined,
+      undefined,
+    )
+    .then((res) => {
+      projSettled = true
+      return res
+    })
+  await flushAsync()
+  assert.equal(catalogCalls, 2)
+  assert.equal(projSettled, false)
+
+  resolveProbe()
+  await flushAsync()
+  assert.equal(projSettled, false)
+
+  resolveRoute2()
+  const [route2, proj2] = await Promise.all([route2Promise, projPromise])
+  assert.equal(route2.ok, true)
+  assert.equal(catalogCalls, 2)
+  assert.deepEqual(proj2.value.values.modelSelection, { lastUsed: null, next: expectedFresh })
+
+  const warmRouteController = new AbortController()
+  const route3Promise = gateway.rpcBridge('models/catalog', { args: {} }, warmRouteController.signal, undefined)
+  await waitUntil(() => catalogCalls === 3)
+
+  const projDuringWarmRoute = gateway.rpcBridge(
+    'session/projections',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 's-warm-route-abort') } } },
+    undefined,
+    undefined,
+  )
+  await flushAsync()
+  assert.equal(catalogCalls, 3)
+
+  warmRouteController.abort()
+  const [warmRouteRes, projAfterWarmAbort] = await Promise.all([route3Promise, projDuringWarmRoute])
+  assert.equal(warmRouteAborted, true)
+  assert.deepEqual(warmRouteRes.value, LOCAL_CATALOG)
+  assert.equal(catalogCalls, 4)
+  assert.deepEqual(projAfterWarmAbort.value.values.modelSelection, { lastUsed: null, next: expectedAfterAbort })
+
+  {
+    const abortGateway = new FakeTypertGateway({
+      rpc: { 'session/modelCatalog': { ok: true, value: LOCAL_CATALOG } },
+    })
+    const abortRelay = createControllableRelay()
+    let abortCatalogCalls = 0
+    let routeAborted = false
+    const origAbortInvoke = abortRelay.invoke.bind(abortRelay)
+    abortRelay.invoke = (ns, method, args, signal) => {
+      if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+        abortCatalogCalls += 1
+        if (abortCatalogCalls === 1) {
+          return new Promise(() => {})
+        }
+        if (abortCatalogCalls === 2) {
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => {
+                routeAborted = true
+                reject(new RelayError('aborted', 'route caller aborted'))
+              },
+              { once: true },
+            )
+          })
+        }
+        return Promise.resolve(makeCatalog(defaultAfterAbort))
+      }
+      if (ns === 'session' && method === 'projections') {
+        return Promise.resolve({ asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } })
+      }
+      return origAbortInvoke(ns, method, args, signal)
+    }
+    const abortHandle = installIntercept({ raw: abortGateway, relay: abortRelay, getServerId: () => SERVER_ID })
+    t.after(() => abortHandle.uninstall())
+    await waitUntil(() => abortCatalogCalls === 1)
+
+    const routeController = new AbortController()
+    const routePromise = abortGateway.rpcBridge('session/modelCatalog', { args: {} }, routeController.signal, undefined)
+    await waitUntil(() => abortCatalogCalls === 2)
+
+    const projDuringRoute = abortGateway.rpcBridge(
+      'session/projections',
+      { args: { request: { sessionId: toVirtual(SERVER_ID, 's-route-abort') } } },
+      undefined,
+      undefined,
+    )
+    await flushAsync()
+    assert.equal(abortCatalogCalls, 2)
+
+    routeController.abort()
+    const [routeRes, projAfterAbort] = await Promise.all([routePromise, projDuringRoute])
+    assert.equal(routeAborted, true)
+    assert.deepEqual(routeRes.value, LOCAL_CATALOG)
+    assert.equal(abortCatalogCalls, 3)
+    assert.deepEqual(projAfterAbort.value.values.modelSelection, { lastUsed: null, next: expectedAfterAbort })
+  }
+})
+
+test('active session/follow recovers from omitted timeout and updates ProjectionValueStore from A to B via omit-then-seed reopen at asOfSeq -1 and 0', async (t) => {
+  class ProjectionValueStore {
+    constructor() {
+      this.rows = new Map()
+    }
+    get(key) {
+      return this.rows.get(key)?.value
+    }
+    apply(key, value, seq) {
+      const row = this.rows.get(key)
+      if (row?.kind === 'sequenced' && seq <= row.seq) return
+      this.rows.set(key, { kind: 'sequenced', value, seq })
+    }
+    seed(baseline) {
+      for (const [key, row] of this.rows) {
+        if (row.kind === 'cached') this.rows.delete(key)
+      }
+      for (const key of Object.keys(baseline.values)) {
+        this.apply(key, baseline.values[key], baseline.asOfSeq)
+      }
+      for (const [key, row] of this.rows) {
+        if (Object.hasOwn(baseline.values, key)) continue
+        if (row.kind === 'sequenced' && row.seq > baseline.asOfSeq) continue
+        this.rows.delete(key)
+      }
+    }
+  }
+
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'remote-claude', model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const expectedA = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedB = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: def.provider, models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  {
+    const gateway = new FakeTypertGateway()
+    const relay = createControllableRelay()
+    let resolveInitialCatalog
+    const origInvoke = relay.invoke.bind(relay)
+    relay.invoke = (ns, method, args, signal) => {
+      if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+        return new Promise((resolve) => {
+          resolveInitialCatalog = () => resolve(makeCatalog(defaultA))
+        })
+      }
+      return origInvoke(ns, method, args, signal)
+    }
+    const refClock = {
+      now: () => Date.now(),
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (h) => clearTimeout(h),
+      random: () => 0.5,
+    }
+    const handle = installIntercept({
+      raw: gateway,
+      relay,
+      getServerId: () => SERVER_ID,
+      clock: refClock,
+      historyCache: false,
+      remoteCatalogWaitMs: 25,
+    })
+    t.after(() => handle.uninstall())
+
+    const rawSnap = {
+      type: 'snapshot',
+      header: { version: 4, id: 's-recover-open', cwd: '/srv/ws' },
+      cursor: 0,
+      records: [],
+      projections: { kind: 'sequenced', asOfSeq: 0, values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } } },
+    }
+    const gen1Iter = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-recover-open') } } } },
+      undefined,
+      gateway.operatorPeer(),
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    await waitForStream(relay, 1)
+    relay.streams[0].gate.push(rawSnap)
+    const first = await gen1Iter.next()
+    assert.equal(first.done, false)
+    const store = new ProjectionValueStore()
+    store.seed({ asOfSeq: first.value.projections.asOfSeq, values: first.value.projections.values })
+    assert.equal(store.get('modelSelection'), undefined)
+
+    const gen1EndPromise = gen1Iter.next()
+    resolveInitialCatalog()
+    const gen1End = await gen1EndPromise
+    assert.equal(gen1End.done, true)
+
+    const gen2Iter = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, 's-recover-open') } } } },
+      undefined,
+      gateway.operatorPeer(),
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    await waitForStream(relay, 2)
+    relay.streams[1].gate.push(rawSnap)
+    const gen2First = await gen2Iter.next()
+    assert.equal(gen2First.done, false)
+    store.seed({ asOfSeq: gen2First.value.projections.asOfSeq, values: gen2First.value.projections.values })
+    assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedA })
+    relay.streams[1].gate.finish()
+    assert.equal((await gen2Iter.next()).done, true)
+  }
+
+  for (const [label, asOfSeq, useHistoryCache] of [
+    ['live asOfSeq -1', -1, false],
+    ['live asOfSeq 0', 0, false],
+    ['swr asOfSeq 0', 0, true],
+  ]) {
+    let currentDefault = defaultA
+    const relay = createControllableRelay()
+    const origInvoke = relay.invoke.bind(relay)
+    relay.invoke = (ns, method, args, signal) => {
+      if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+        return Promise.resolve(makeCatalog(currentDefault))
+      }
+      return origInvoke(ns, method, args, signal)
+    }
+    const { gateway, localGate } = createMergeGateway()
+    const controller = new AbortController()
+    const { createSessionHistoryCache } = require('../lib/session-history-cache.js')
+    const handle = installIntercept({
+      raw: gateway,
+      relay,
+      getServerId: () => SERVER_ID,
+      historyCache: useHistoryCache ? createSessionHistoryCache() : false,
+      prewarm: false,
+    })
+    t.after(() => {
+      controller.abort()
+      localGate.finish()
+      handle.uninstall()
+    })
+
+    const evIter = (await gateway.wireTap(
+      '$events',
+      { args: {} },
+      undefined,
+      gateway.operatorPeer(),
+      controller.signal,
+      { signal: controller.signal },
+    ))[Symbol.asyncIterator]()
+    localGate.push(READY)
+    assert.deepEqual(await readSome(evIter, 1), [READY])
+    await waitForStream(relay, 1)
+    await flushAsync()
+
+    const rawSessionId = `s-swap-${asOfSeq}-${useHistoryCache ? 'swr' : 'live'}`
+    const virtualSessionId = toVirtual(SERVER_ID, rawSessionId)
+    const rawSnap = {
+      type: 'snapshot',
+      header: { version: 4, id: rawSessionId, cwd: '/srv/ws' },
+      cursor: asOfSeq < 0 ? 0 : 1,
+      records: [],
+      hasMore: false,
+      projections: {
+        kind: 'sequenced',
+        asOfSeq,
+        values: {
+          ...(asOfSeq >= 0 ? { agentPreset: 'default' } : {}),
+          modelSelection: { lastUsed: null, next: null },
+        },
+      },
+    }
+
+    const store = new ProjectionValueStore()
+    const gen1Iter = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualSessionId } } } },
+      undefined,
+      gateway.operatorPeer(),
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    await waitForStream(relay, 2)
+    relay.streams[1].gate.push(rawSnap)
+    const gen1Snap = await gen1Iter.next()
+    assert.equal(gen1Snap.done, false, label)
+    store.seed({ asOfSeq: gen1Snap.value.projections.asOfSeq, values: gen1Snap.value.projections.values })
+    assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedA }, label)
+
+    const gen1EndPromise = gen1Iter.next()
+    currentDefault = defaultB
+    relay.streams[0].gate.push({ type: 'emit', event: 'llm/adapters-updated', args: [] })
+    await readSome(evIter, 1)
+    const gen1End = await gen1EndPromise
+    assert.equal(gen1End.done, true, `${label}: Gen 1 must end cleanly when default changes A -> B`)
+
+    const gen2Iter = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualSessionId } } } },
+      undefined,
+      gateway.operatorPeer(),
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    if (!useHistoryCache) {
+      await waitForStream(relay, 3)
+      relay.streams[2].gate.push(rawSnap)
+    }
+    const gen2Snap = await gen2Iter.next()
+    assert.equal(gen2Snap.done, false, `${label}: Gen 2 yields omit snapshot`)
+    assert.equal('modelSelection' in gen2Snap.value.projections.values, false, `${label}: Gen 2 omits modelSelection`)
+    store.seed({ asOfSeq: gen2Snap.value.projections.asOfSeq, values: gen2Snap.value.projections.values })
+    assert.equal(store.get('modelSelection'), undefined, `${label}: Gen 2 clears seq-latched A from ProjectionValueStore`)
+    const gen2End = await gen2Iter.next()
+    assert.equal(gen2End.done, true, `${label}: Gen 2 ends cleanly after omit snapshot`)
+
+    const gen3Iter = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualSessionId } } } },
+      undefined,
+      gateway.operatorPeer(),
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    if (!useHistoryCache) {
+      await waitForStream(relay, 4)
+      relay.streams[3].gate.push(rawSnap)
+    }
+    const gen3Snap = await gen3Iter.next()
+    assert.equal(gen3Snap.done, false, `${label}: Gen 3 yields fresh B snapshot`)
+    store.seed({ asOfSeq: gen3Snap.value.projections.asOfSeq, values: gen3Snap.value.projections.values })
+    assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedB }, `${label}: ProjectionValueStore updates to B`)
+
+    const latestFollowStream = relay.streams.filter((s) => s.namespace === 'session' && s.method === 'follow').at(-1)
+    if (useHistoryCache && latestFollowStream !== undefined) {
+      latestFollowStream.gate.push({
+        type: 'snapshot-sync',
+        mode: 'unchanged',
+        cursor: rawSnap.cursor,
+        hasMore: false,
+        projections: rawSnap.projections,
+      })
+    }
+    latestFollowStream?.gate.finish()
+    assert.equal((await gen3Iter.next()).done, true, `${label}: Gen 3 closes when upstream finishes`)
+  }
+
+  {
+    let currentDefault = defaultA
+    const relay = createControllableRelay()
+    const origInvoke = relay.invoke.bind(relay)
+    relay.invoke = (ns, method, args, signal) => {
+      if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+        return Promise.resolve(makeCatalog(currentDefault))
+      }
+      if (ns === 'session' && method === 'projections') {
+        return Promise.resolve({
+          asOfSeq: 0,
+          values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } },
+        })
+      }
+      return origInvoke(ns, method, args, signal)
+    }
+    const { gateway, localGate } = createMergeGateway()
+    const controller = new AbortController()
+    const handle = installIntercept({
+      raw: gateway,
+      relay,
+      getServerId: () => SERVER_ID,
+      historyCache: false,
+      prewarm: false,
+    })
+    t.after(() => {
+      controller.abort()
+      localGate.finish()
+      handle.uninstall()
+    })
+
+    const evIter = (await gateway.wireTap(
+      '$events',
+      { args: {} },
+      undefined,
+      gateway.operatorPeer(),
+      controller.signal,
+      { signal: controller.signal },
+    ))[Symbol.asyncIterator]()
+    localGate.push(READY)
+    assert.deepEqual(await readSome(evIter, 1), [READY])
+    await waitForStream(relay, 1)
+    await flushAsync()
+
+    const virtualId = toVirtual(SERVER_ID, 's-prev-seeded')
+    const store = new ProjectionValueStore()
+    const projA = await gateway.rpcBridge(
+      'session/projections',
+      { args: { request: { sessionId: virtualId } } },
+      undefined,
+      gateway.operatorPeer(),
+    )
+    store.seed({ asOfSeq: projA.value.asOfSeq, values: projA.value.values })
+    assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedA })
+
+    currentDefault = defaultB
+    relay.streams[0].gate.push({ type: 'emit', event: 'llm/adapters-updated', args: [] })
+    await readSome(evIter, 1)
+    await flushAsync()
+
+    const rawSnap = {
+      type: 'snapshot',
+      header: { version: 4, id: 's-prev-seeded', cwd: '/srv/ws' },
+      cursor: 1,
+      records: [],
+      projections: { kind: 'sequenced', asOfSeq: 0, values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } } },
+    }
+    const gen1Iter = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+      undefined,
+      gateway.operatorPeer(),
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    await waitForStream(relay, 2)
+    relay.streams[1].gate.push(rawSnap)
+    const gen1Snap = await gen1Iter.next()
+    assert.equal(gen1Snap.done, false)
+    assert.equal('modelSelection' in gen1Snap.value.projections.values, false)
+    store.seed({ asOfSeq: gen1Snap.value.projections.asOfSeq, values: gen1Snap.value.projections.values })
+    assert.equal(store.get('modelSelection'), undefined)
+    assert.equal((await gen1Iter.next()).done, true)
+
+    const gen2Iter = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+      undefined,
+      gateway.operatorPeer(),
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    await waitForStream(relay, 3)
+    relay.streams[2].gate.push(rawSnap)
+    const gen2Snap = await gen2Iter.next()
+    assert.equal(gen2Snap.done, false)
+    store.seed({ asOfSeq: gen2Snap.value.projections.asOfSeq, values: gen2Snap.value.projections.values })
+    assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedB })
+    relay.streams[2].gate.finish()
+    assert.equal((await gen2Iter.next()).done, true)
+  }
+})
+
+test('session/control reconnect timeout preserves seeded unselected default so later session/follow runs omit-then-seed to B', async (t) => {
+  class ProjectionValueStore {
+    constructor() {
+      this.rows = new Map()
+    }
+    get(key) {
+      return this.rows.get(key)?.value
+    }
+    apply(key, value, seq) {
+      const row = this.rows.get(key)
+      if (row?.kind === 'sequenced' && seq <= row.seq) return
+      this.rows.set(key, { kind: 'sequenced', value, seq })
+    }
+    seed(baseline) {
+      for (const [key, row] of this.rows) {
+        if (row.kind === 'cached') this.rows.delete(key)
+      }
+      for (const key of Object.keys(baseline.values)) {
+        this.apply(key, baseline.values[key], baseline.asOfSeq)
+      }
+      for (const [key, row] of this.rows) {
+        if (Object.hasOwn(baseline.values, key)) continue
+        if (row.kind === 'sequenced' && row.seq > baseline.asOfSeq) continue
+        this.rows.delete(key)
+      }
+    }
+  }
+
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'remote-claude', model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const expectedA = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedB = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: def.provider, models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  const relay = createControllableRelay()
+  let catalogCalls = 0
+  let resolveReconnectCatalog
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      catalogCalls += 1
+      if (catalogCalls === 1) return Promise.resolve(makeCatalog(defaultA))
+      return new Promise((resolve) => {
+        resolveReconnectCatalog = () => resolve(makeCatalog(defaultB))
+      })
+    }
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const refClock = {
+    now: () => Date.now(),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (h) => clearTimeout(h),
+    random: () => 0.5,
+  }
+  const controller = new AbortController()
+  const { gateway, localGate } = createMergeGateway(controller.signal)
+  const handle = installIntercept({
+    raw: gateway,
+    relay,
+    getServerId: () => SERVER_ID,
+    clock: refClock,
+    historyCache: false,
+    prewarm: false,
+    remoteCatalogWaitMs: 25,
+  })
+  t.after(() => {
+    controller.abort()
+    localGate.finish()
+    handle.uninstall()
+  })
+  await flushAsync()
+  assert.equal(catalogCalls, 1)
+
+  const tabPeer = gateway.operatorPeer()
+  const store = new ProjectionValueStore()
+  const controlIter = (await gateway.wireTap(
+    'session/control',
+    { args: {} },
+    undefined,
+    tabPeer,
+    controller.signal,
+    { signal: controller.signal },
+  ))[Symbol.asyncIterator]()
+  localGate.push({ type: 'baseline', value: { projections: {} } })
+  await readSome(controlIter, 1)
+  await waitForStream(relay, 1)
+
+  const rawSessionId = 's-ctrl-timeout-0'
+  const virtualId = toVirtual(SERVER_ID, rawSessionId)
+  const remoteControlBaseline = {
+    type: 'baseline',
+    value: {
+      projections: {
+        [rawSessionId]: {
+          asOfSeq: 0,
+          values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } },
+        },
+      },
+    },
+  }
+  relay.streams[0].gate.push(remoteControlBaseline)
+  const initialControlFrames = await readSome(controlIter, 2)
+  for (const frame of initialControlFrames) {
+    if (frame.type === 'projection' && frame.sessionId === virtualId) {
+      store.apply(frame.key, frame.value, frame.seq)
+    }
+  }
+  assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedA })
+
+  relay.transition('offline')
+  relay.streams[0].gate.throwNow(new RelayError('offline', 'link lost'))
+  await flushAsync()
+
+  relay.transition('online')
+  await waitUntil(() => typeof resolveReconnectCatalog === 'function')
+  await waitForStream(relay, 2)
+  assert.equal(catalogCalls, 2)
+
+  relay.streams[1].gate.push(remoteControlBaseline)
+  const [presetOnly] = await readSome(controlIter, 1)
+  assert.equal(presetOnly.type, 'projection')
+  assert.equal(presetOnly.key, 'agentPreset')
+  store.apply(presetOnly.key, presetOnly.value, presetOnly.seq)
+
+  const localMarker = { type: 'projection', sessionId: 'local-marker', key: 'title', value: 'ok', seq: 1 }
+  localGate.push(localMarker)
+  const [markerOut] = await readSome(controlIter, 1)
+  assert.deepEqual(markerOut, localMarker)
+  assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedA })
+
+  resolveReconnectCatalog()
+  await flushAsync()
+
+  const rawSnap = {
+    type: 'snapshot',
+    header: { version: 4, id: rawSessionId, cwd: '/srv/ws' },
+    cursor: 1,
+    records: [],
+    projections: {
+      kind: 'sequenced',
+      asOfSeq: 0,
+      values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } },
+    },
+  }
+  const gen1Iter = (await gateway.wireTap(
+    'session/follow',
+    { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+    undefined,
+    tabPeer,
+    undefined,
+    {},
+  ))[Symbol.asyncIterator]()
+  await waitForStream(relay, 3)
+  relay.streams[2].gate.push(rawSnap)
+  const gen1Snap = await gen1Iter.next()
+  assert.equal(gen1Snap.done, false)
+  assert.equal('modelSelection' in gen1Snap.value.projections.values, false)
+  store.seed({ asOfSeq: gen1Snap.value.projections.asOfSeq, values: gen1Snap.value.projections.values })
+  assert.equal(store.get('modelSelection'), undefined)
+  assert.equal((await gen1Iter.next()).done, true)
+
+  const gen2Iter = (await gateway.wireTap(
+    'session/follow',
+    { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+    undefined,
+    tabPeer,
+    undefined,
+    {},
+  ))[Symbol.asyncIterator]()
+  await waitForStream(relay, 4)
+  relay.streams[3].gate.push(rawSnap)
+  const gen2Snap = await gen2Iter.next()
+  assert.equal(gen2Snap.done, false)
+  store.seed({ asOfSeq: gen2Snap.value.projections.asOfSeq, values: gen2Snap.value.projections.values })
+  assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedB })
+  relay.streams[3].gate.finish()
+  assert.equal((await gen2Iter.next()).done, true)
+})
+
+test('two independent tabs with separate ProjectionValueStores both reset and converge to B when default changes A -> B', async (t) => {
+  class ProjectionValueStore {
+    constructor() {
+      this.rows = new Map()
+    }
+    get(key) {
+      return this.rows.get(key)?.value
+    }
+    apply(key, value, seq) {
+      const row = this.rows.get(key)
+      if (row?.kind === 'sequenced' && seq <= row.seq) return
+      this.rows.set(key, { kind: 'sequenced', value, seq })
+    }
+    seed(baseline) {
+      for (const [key, row] of this.rows) {
+        if (row.kind === 'cached') this.rows.delete(key)
+      }
+      for (const key of Object.keys(baseline.values)) {
+        this.apply(key, baseline.values[key], baseline.asOfSeq)
+      }
+      for (const [key, row] of this.rows) {
+        if (Object.hasOwn(baseline.values, key)) continue
+        if (row.kind === 'sequenced' && row.seq > baseline.asOfSeq) continue
+        this.rows.delete(key)
+      }
+    }
+  }
+
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'remote-claude', model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const expectedA = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedB = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: def.provider, models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  for (const [label, asOfSeq, useHistoryCache] of [
+    ['live asOfSeq -1', -1, false],
+    ['live asOfSeq 0', 0, false],
+    ['swr asOfSeq 0', 0, true],
+  ]) {
+    let currentDefault = defaultA
+    const relay = createControllableRelay()
+    const origInvoke = relay.invoke.bind(relay)
+    relay.invoke = (ns, method, args, signal) => {
+      if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+        return Promise.resolve(makeCatalog(currentDefault))
+      }
+      return origInvoke(ns, method, args, signal)
+    }
+    const controller = new AbortController()
+    const { gateway, localGate } = createMergeGateway(controller.signal)
+    const { createSessionHistoryCache } = require('../lib/session-history-cache.js')
+    const handle = installIntercept({
+      raw: gateway,
+      relay,
+      getServerId: () => SERVER_ID,
+      historyCache: useHistoryCache ? createSessionHistoryCache() : false,
+      prewarm: false,
+    })
+    t.after(() => {
+      controller.abort()
+      localGate.finish()
+      handle.uninstall()
+    })
+
+    const peerA = { id: 'tab-a' }
+    const peerB = { id: 'tab-b' }
+    const storeA = new ProjectionValueStore()
+    const storeB = new ProjectionValueStore()
+
+    const evIter = (await gateway.wireTap(
+      '$events',
+      { args: {} },
+      undefined,
+      peerA,
+      controller.signal,
+      { signal: controller.signal },
+    ))[Symbol.asyncIterator]()
+    localGate.push(READY)
+    assert.deepEqual(await readSome(evIter, 1), [READY])
+    await waitForStream(relay, 1)
+    await flushAsync()
+
+    const rawSessionId = `s-multitab-${asOfSeq}-${useHistoryCache ? 'swr' : 'live'}`
+    const virtualId = toVirtual(SERVER_ID, rawSessionId)
+    const rawSnap = {
+      type: 'snapshot',
+      header: { version: 4, id: rawSessionId, cwd: '/srv/ws' },
+      cursor: asOfSeq < 0 ? 0 : 1,
+      records: [],
+      hasMore: false,
+      projections: {
+        kind: 'sequenced',
+        asOfSeq,
+        values: {
+          ...(asOfSeq >= 0 ? { agentPreset: 'default' } : {}),
+          modelSelection: { lastUsed: null, next: null },
+        },
+      },
+    }
+
+    const tabAGen1 = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+      undefined,
+      peerA,
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    await waitForStream(relay, 2)
+    relay.streams[1].gate.push(rawSnap)
+    const tabAGen1Snap = await tabAGen1.next()
+    assert.equal(tabAGen1Snap.done, false, label)
+    storeA.seed({ asOfSeq: tabAGen1Snap.value.projections.asOfSeq, values: tabAGen1Snap.value.projections.values })
+    assert.deepEqual(storeA.get('modelSelection'), { lastUsed: null, next: expectedA }, label)
+
+    const tabBGen1 = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+      undefined,
+      peerB,
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    if (!useHistoryCache) {
+      await waitForStream(relay, 3)
+      relay.streams[2].gate.push(rawSnap)
+    }
+    const tabBGen1Snap = await tabBGen1.next()
+    assert.equal(tabBGen1Snap.done, false, label)
+    storeB.seed({ asOfSeq: tabBGen1Snap.value.projections.asOfSeq, values: tabBGen1Snap.value.projections.values })
+    assert.deepEqual(storeB.get('modelSelection'), { lastUsed: null, next: expectedA }, label)
+    if (useHistoryCache) {
+      await waitForStream(relay, 3)
+      relay.streams[2].gate.push({
+        type: 'snapshot-sync',
+        mode: 'unchanged',
+        cursor: rawSnap.cursor,
+        hasMore: false,
+        projections: rawSnap.projections,
+      })
+      await flushAsync()
+    }
+
+    const tabAGen1End = tabAGen1.next()
+    const tabBGen1End = tabBGen1.next()
+    currentDefault = defaultB
+    relay.streams[0].gate.push({ type: 'emit', event: 'llm/adapters-updated', args: [] })
+    await readSome(evIter, 1)
+    assert.equal((await tabAGen1End).done, true, `${label}: Tab A Gen 1 closes on default swap`)
+    assert.equal((await tabBGen1End).done, true, `${label}: Tab B Gen 1 closes on default swap`)
+
+    const tabAGen2 = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+      undefined,
+      peerA,
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    if (!useHistoryCache) {
+      await waitForStream(relay, 4)
+      relay.streams[3].gate.push(rawSnap)
+    }
+    const tabAGen2Snap = await tabAGen2.next()
+    assert.equal(tabAGen2Snap.done, false, `${label}: Tab A Gen 2 omits modelSelection`)
+    assert.equal('modelSelection' in tabAGen2Snap.value.projections.values, false, `${label}: Tab A Gen 2 omits modelSelection`)
+    storeA.seed({ asOfSeq: tabAGen2Snap.value.projections.asOfSeq, values: tabAGen2Snap.value.projections.values })
+    assert.equal(storeA.get('modelSelection'), undefined, `${label}: Tab A store cleared`)
+    assert.equal((await tabAGen2.next()).done, true, `${label}: Tab A Gen 2 closes cleanly`)
+
+    const tabAGen3 = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+      undefined,
+      peerA,
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    if (!useHistoryCache) {
+      await waitForStream(relay, 5)
+      relay.streams[4].gate.push(rawSnap)
+    }
+    const tabAGen3Snap = await tabAGen3.next()
+    assert.equal(tabAGen3Snap.done, false, `${label}: Tab A Gen 3 yields B`)
+    storeA.seed({ asOfSeq: tabAGen3Snap.value.projections.asOfSeq, values: tabAGen3Snap.value.projections.values })
+    assert.deepEqual(storeA.get('modelSelection'), { lastUsed: null, next: expectedB }, `${label}: Tab A converges to B`)
+    const tabAGen3Stream = relay.streams.filter((s) => s.namespace === 'session' && s.method === 'follow').at(-1)
+
+    const tabBGen2 = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+      undefined,
+      peerB,
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    if (!useHistoryCache) {
+      await waitForStream(relay, 6)
+      relay.streams[5].gate.push(rawSnap)
+    }
+    const tabBGen2Snap = await tabBGen2.next()
+    assert.equal(tabBGen2Snap.done, false, `${label}: Tab B Gen 2 still omits modelSelection after Tab A completed`)
+    assert.equal('modelSelection' in tabBGen2Snap.value.projections.values, false, `${label}: Tab B Gen 2 omits modelSelection`)
+    storeB.seed({ asOfSeq: tabBGen2Snap.value.projections.asOfSeq, values: tabBGen2Snap.value.projections.values })
+    assert.equal(storeB.get('modelSelection'), undefined, `${label}: Tab B store cleared`)
+    assert.equal((await tabBGen2.next()).done, true, `${label}: Tab B Gen 2 closes cleanly`)
+
+    const tabBGen3 = (await gateway.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+      undefined,
+      peerB,
+      undefined,
+      {},
+    ))[Symbol.asyncIterator]()
+    if (!useHistoryCache) {
+      await waitForStream(relay, 7)
+      relay.streams[6].gate.push(rawSnap)
+    }
+    const tabBGen3Snap = await tabBGen3.next()
+    assert.equal(tabBGen3Snap.done, false, `${label}: Tab B Gen 3 yields B`)
+    storeB.seed({ asOfSeq: tabBGen3Snap.value.projections.asOfSeq, values: tabBGen3Snap.value.projections.values })
+    assert.deepEqual(storeB.get('modelSelection'), { lastUsed: null, next: expectedB }, `${label}: Tab B converges to B`)
+    const tabBGen3Stream = relay.streams.filter((s) => s.namespace === 'session' && s.method === 'follow').at(-1)
+
+    for (const s of [tabAGen3Stream, tabBGen3Stream]) {
+      if (s === undefined) continue
+      if (useHistoryCache) {
+        s.gate.push({
+          type: 'snapshot-sync',
+          mode: 'unchanged',
+          cursor: rawSnap.cursor,
+          hasMore: false,
+          projections: rawSnap.projections,
+        })
+      }
+      s.gate.finish()
+    }
+    assert.equal((await tabAGen3.next()).done, true, `${label}: Tab A Gen 3 closes`)
+    assert.equal((await tabBGen3.next()).done, true, `${label}: Tab B Gen 3 closes`)
+  }
+})
+
+test('session/list re-filters workspace-removed sessions after awaiting in-flight catalog and does not re-record their cwd', async (t) => {
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedA = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const { gateway, localGate } = createMergeGateway()
+  gateway.spec.rpc = { 'session/list': { ok: true, value: { items: [] } } }
+  const relay = createControllableRelay()
+  let resolveCatalog
+  let listReturned = false
+  const origInvoke = relay.invoke.bind(relay)
+  relay.invoke = (ns, method, args, signal) => {
+    if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+      return new Promise((resolve) => {
+        resolveCatalog = () => resolve({
+          default: defaultA,
+          routableProviders: ['remote-openai'],
+          groups: [{ id: 'remote-openai', name: 'Remote OpenAI', models: [{ id: 'gpt-remote-a', name: 'GPT A' }] }],
+          failures: [],
+        })
+      })
+    }
+    if (ns === 'session' && method === 'list') {
+      listReturned = true
+      return Promise.resolve({
+        items: [
+          {
+            sessionId: 'session-a',
+            cwd: '/srv/w1',
+            updatedAt: 2,
+            projections: { kind: 'sequenced', asOfSeq: 0, values: { modelSelection: { lastUsed: null, next: null } } },
+          },
+          {
+            sessionId: 'session-c',
+            cwd: '/srv/w2',
+            updatedAt: 1,
+            projections: { kind: 'sequenced', asOfSeq: 0, values: { modelSelection: { lastUsed: null, next: null } } },
+          },
+        ],
+      })
+    }
+    return origInvoke(ns, method, args, signal)
+  }
+
+  const controller = new AbortController()
+  const handle = installIntercept({ raw: gateway, relay, getServerId: () => SERVER_ID, prewarm: false })
+  t.after(() => {
+    controller.abort()
+    localGate.finish()
+    handle.uninstall()
+  })
+
+  const wsIter = (await gateway.wireTap(
+    'workspace/follow',
+    { args: {} },
+    undefined,
+    gateway.operatorPeer(),
+    controller.signal,
+    { signal: controller.signal },
+  ))[Symbol.asyncIterator]()
+  localGate.push(LOCAL_BASELINE)
+  await readSome(wsIter, 1)
+  await waitForStream(relay, 1)
+  relay.streams[0].gate.push(REMOTE_BASELINE)
+  await readSome(wsIter, 5)
+  await waitUntil(() => typeof resolveCatalog === 'function')
+
+  const listPromise = gateway.rpcBridge('session/list', { args: { _request: {} } }, undefined, gateway.operatorPeer())
+  await waitUntil(() => listReturned)
+  await flushAsync()
+
+  relay.streams[0].gate.push({ type: 'remove', workspaceId: 'w-1' })
+  const [removeFrame] = await readSome(wsIter, 1)
+  assert.deepEqual(removeFrame, { type: 'remove', workspaceId: toVirtual(SERVER_ID, 'w-1') })
+
+  resolveCatalog()
+  const listRes = await listPromise
+  assert.equal(listRes.ok, true)
+  assert.deepEqual(
+    listRes.value.items.map((item) => item.sessionId),
+    [toVirtual(SERVER_ID, 'session-c')],
+  )
+  assert.deepEqual(listRes.value.items[0].projections.values.modelSelection, { lastUsed: null, next: expectedA })
+  assert.equal(handle.resolveRemoteFileScope('/srv/w1/file.ts'), undefined)
+  assert.equal(handle.resolveRemoteFileScope('/srv/w2/file.ts')?.sessionId, 'session-c')
+})
+
+test('peer seeded default tracks advancing projection seq across control and session/projections so reverting default B -> A still resets', async (t) => {
+  class ProjectionValueStore {
+    constructor() {
+      this.rows = new Map()
+    }
+    get(key) {
+      return this.rows.get(key)?.value
+    }
+    apply(key, value, seq) {
+      const row = this.rows.get(key)
+      if (row?.kind === 'sequenced' && seq <= row.seq) return
+      this.rows.set(key, { kind: 'sequenced', value, seq })
+    }
+    seed(baseline) {
+      for (const [key, row] of this.rows) {
+        if (row.kind === 'cached') this.rows.delete(key)
+      }
+      for (const key of Object.keys(baseline.values)) {
+        this.apply(key, baseline.values[key], baseline.asOfSeq)
+      }
+      for (const [key, row] of this.rows) {
+        if (Object.hasOwn(baseline.values, key)) continue
+        if (row.kind === 'sequenced' && row.seq > baseline.asOfSeq) continue
+        this.rows.delete(key)
+      }
+    }
+  }
+
+  const defaultA = { provider: 'remote-openai', model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'remote-claude', model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const expectedA = { provider: toVirtual(SERVER_ID, 'remote-openai'), model: 'gpt-remote-a', reasoningEffort: 'high' }
+  const expectedB = { provider: toVirtual(SERVER_ID, 'remote-claude'), model: 'claude-remote-b', reasoningEffort: 'medium' }
+  const makeCatalog = (def) => ({
+    default: def,
+    routableProviders: [def.provider],
+    groups: [{ id: def.provider, name: def.provider, models: [{ id: def.model, name: def.model }] }],
+    failures: [],
+  })
+
+  for (const mode of ['control-baseline', 'session-projections']) {
+    for (const useHistoryCache of [false, true]) {
+      const label = `${mode} historyCache=${useHistoryCache}`
+      const relay = createControllableRelay()
+      let currentDefault = defaultA
+      const origInvoke = relay.invoke.bind(relay)
+      relay.invoke = (ns, method, args, signal) => {
+        if ((ns === 'session' && method === 'modelCatalog') || (ns === 'models' && method === 'catalog')) {
+          return Promise.resolve(makeCatalog(currentDefault))
+        }
+        if (ns === 'session' && method === 'projections') {
+          return Promise.resolve(relay.invokeValues['session/projections'])
+        }
+        return origInvoke(ns, method, args, signal)
+      }
+
+      const controller = new AbortController()
+      const { gateway, localGate } = createMergeGateway(controller.signal)
+      gateway.spec.rpc = { 'session/modelCatalog': { ok: true, value: { groups: [], routableProviders: [] } } }
+      const handle = installIntercept({
+        raw: gateway,
+        relay,
+        getServerId: () => SERVER_ID,
+        ...(useHistoryCache ? {} : { historyCache: false }),
+        prewarm: false,
+      })
+      t.after(() => {
+        controller.abort()
+        localGate.finish()
+        handle.uninstall()
+      })
+      await flushAsync()
+
+      const peer = { id: `peer-${mode}-${useHistoryCache}` }
+      const store = new ProjectionValueStore()
+      const rawSessionId = `s-seq-revert-${mode}-${useHistoryCache}`
+      const virtualId = toVirtual(SERVER_ID, rawSessionId)
+
+      const controlIter = (await gateway.wireTap(
+        'session/control',
+        { args: {} },
+        undefined,
+        peer,
+        controller.signal,
+        { signal: controller.signal },
+      ))[Symbol.asyncIterator]()
+      localGate.push({ type: 'baseline', value: { projections: {} } })
+      await readSome(controlIter, 1)
+      await waitForStream(relay, 1)
+
+      relay.streams[0].gate.push({
+        type: 'baseline',
+        value: {
+          projections: {
+            [rawSessionId]: {
+              asOfSeq: 0,
+              values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } },
+            },
+          },
+        },
+      })
+      for (const frame of await readSome(controlIter, 2)) {
+        if (frame.type === 'projection' && frame.sessionId === virtualId) {
+          store.apply(frame.key, frame.value, frame.seq)
+        }
+      }
+      assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedA }, `${label}: initial A at seq 0`)
+
+      currentDefault = defaultB
+      const refreshB = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, peer)
+      assert.equal(refreshB.ok, true, label)
+
+      if (mode === 'session-projections') {
+        relay.invokeValues['session/projections'] = {
+          kind: 'sequenced',
+          asOfSeq: 0,
+          values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } },
+        }
+        const sameSeqProj = await gateway.rpcBridge(
+          'session/projections',
+          { args: { request: { sessionId: virtualId } } },
+          undefined,
+          peer,
+        )
+        assert.equal(sameSeqProj.ok, true, label)
+        store.seed({ asOfSeq: sameSeqProj.value.asOfSeq, values: sameSeqProj.value.values })
+        assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedA }, `${label}: same-seq projections cannot overwrite store`)
+
+        relay.invokeValues['session/projections'] = {
+          kind: 'sequenced',
+          asOfSeq: 1,
+          values: { agentPreset: 'custom', modelSelection: { lastUsed: null, next: null } },
+        }
+        const seq1Proj = await gateway.rpcBridge(
+          'session/projections',
+          { args: { request: { sessionId: virtualId } } },
+          undefined,
+          peer,
+        )
+        assert.equal(seq1Proj.ok, true, label)
+        store.seed({ asOfSeq: seq1Proj.value.asOfSeq, values: seq1Proj.value.values })
+        assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedB }, `${label}: seq 1 projections writes B`)
+      } else {
+        relay.streams[0].gate.push({
+          type: 'baseline',
+          value: {
+            projections: {
+              [rawSessionId]: {
+                asOfSeq: 1,
+                values: { agentPreset: 'custom', modelSelection: { lastUsed: null, next: null } },
+              },
+            },
+          },
+        })
+        for (const frame of await readSome(controlIter, 2)) {
+          if (frame.type === 'projection' && frame.sessionId === virtualId) {
+            store.apply(frame.key, frame.value, frame.seq)
+          }
+        }
+        assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedB }, `${label}: seq 1 control baseline writes B`)
+      }
+
+      currentDefault = defaultA
+      const refreshA = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, peer)
+      assert.equal(refreshA.ok, true, label)
+
+      const rawSnapSeq1 = {
+        type: 'snapshot',
+        header: { version: 4, id: rawSessionId, cwd: '/srv/ws' },
+        cursor: 2,
+        records: [],
+        hasMore: false,
+        projections: {
+          kind: 'sequenced',
+          asOfSeq: 1,
+          values: { agentPreset: 'custom', modelSelection: { lastUsed: null, next: null } },
+        },
+      }
+
+      const gen1Iter = (await gateway.wireTap(
+        'session/follow',
+        { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+        undefined,
+        peer,
+        undefined,
+        {},
+      ))[Symbol.asyncIterator]()
+      await waitForStream(relay, 2)
+      relay.streams[1].gate.push(rawSnapSeq1)
+      const gen1Snap = await gen1Iter.next()
+      assert.equal(gen1Snap.done, false, `${label}: Gen 1 omits B`)
+      assert.equal('modelSelection' in gen1Snap.value.projections.values, false, `${label}: Gen 1 omits modelSelection`)
+      store.seed({ asOfSeq: gen1Snap.value.projections.asOfSeq, values: gen1Snap.value.projections.values })
+      assert.equal(store.get('modelSelection'), undefined, `${label}: store cleared at seq 1`)
+      assert.equal((await gen1Iter.next()).done, true, `${label}: Gen 1 closes cleanly`)
+
+      const gen2Iter = (await gateway.wireTap(
+        'session/follow',
+        { args: { request: { address: { kind: 'session', sessionId: virtualId } } } },
+        undefined,
+        peer,
+        undefined,
+        {},
+      ))[Symbol.asyncIterator]()
+      if (!useHistoryCache) {
+        await waitForStream(relay, 3)
+        relay.streams[2].gate.push(rawSnapSeq1)
+      }
+      const gen2Snap = await gen2Iter.next()
+      assert.equal(gen2Snap.done, false, `${label}: Gen 2 seeds A`)
+      store.seed({ asOfSeq: gen2Snap.value.projections.asOfSeq, values: gen2Snap.value.projections.values })
+      assert.deepEqual(store.get('modelSelection'), { lastUsed: null, next: expectedA }, `${label}: store converges back to A`)
+      const latestFollow = relay.streams.filter((s) => s.namespace === 'session' && s.method === 'follow').at(-1)
+      if (latestFollow !== undefined) {
+        if (useHistoryCache) {
+          latestFollow.gate.push({
+            type: 'snapshot-sync',
+            mode: 'unchanged',
+            cursor: rawSnapSeq1.cursor,
+            hasMore: false,
+            projections: rawSnapSeq1.projections,
+          })
+        }
+        latestFollow.gate.finish()
+      }
+      assert.equal((await gen2Iter.next()).done, true, `${label}: Gen 2 closes`)
+    }
+  }
+})

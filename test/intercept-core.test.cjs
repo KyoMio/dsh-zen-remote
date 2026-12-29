@@ -2136,6 +2136,25 @@ test('API-2: rewriteRemoteEventFrame virtualizes all 5 session-scoped emits and 
   assert.equal(SESSION_STREAM_HOLD_ENDPOINTS?.has('userQuestions/attachWait') ?? false, false)
 })
 
+test('rewriteRemoteEventFrame accepts zero-arg llm/adapters-updated and rejects non-empty args, extra keys, and raw source events', () => {
+  const input = { type: 'emit', event: 'llm/adapters-updated', args: [] }
+  const rewritten = rewriteRemoteEventFrame(input, SERVER_ID)
+  assert.deepEqual(rewritten, { type: 'emit', event: 'llm/adapters-updated', args: [] })
+  assert.notEqual(rewritten, input)
+  for (const bad of [
+    { type: 'emit', event: 'llm/adapters-updated', args: ['payload'] },
+    { type: 'emit', event: 'llm/adapters-updated', args: [{}] },
+    { type: 'emit', event: 'llm/adapters-updated', args: [], extra: 1 },
+    { type: 'emit', event: 'llm/adapters-updated', args: null },
+    { type: 'emit', event: 'settings/document-updated', args: [] },
+    { type: 'emit', event: 'llm/models-updated', args: [] },
+    { type: 'emit', event: 'credentials/record-updated', args: [] },
+    { type: 'emit', event: 'credentials/reference-updated', args: [] },
+  ]) {
+    assert.equal(rewriteRemoteEventFrame(bad, SERVER_ID), null, JSON.stringify(bad))
+  }
+})
+
 test('API-4: 31 forgePanel session-scoped endpoints classify read vs write and forgePanel/follow stays outside SESSION_STREAM_HOLD_ENDPOINTS', async () => {
   assert.equal(SESSION_STREAM_HOLD_ENDPOINTS.has('forgePanel/follow'), false)
   assert.equal(isRemoteWrite('forgePanel/follow'), false)

@@ -1303,14 +1303,6 @@ export function mergeSessionList(
  *   not travel (dsh-vision-router's settings read the same result and shows
  *   an error state exactly when groups are empty AND failures exist,
  *   lib/client.js:635-647 — dropping remote failures keeps that honest).
- *   NOTE: a NEW 0-event (`asOfSeq === -1`) server session's projection
- *   carries `{ lastUsed: null, next: null }`; when the remote server's
- *   `modelCatalog.default` is cached on the client, projection virtualization
- *   seeds `modelSelection.next` from it so the UI displays and targets the
- *   remote server's default model rather than falling back to
- *   `catalog.value.default` (the LOCAL default) until the first selection at
- *   `seq: 0` overwrites it. If the remote catalog has not landed yet, it
- *   falls back to `catalog.value.default` until a selection or turn lands.
  * - `routableProviders` mirrors the group ids by construction host-side
  *   (RT dsh-api-session-controller lib/index.js:544 — literally
  *   `groups.map(g => g.id)`); no client UI reads it (the dropdown's
@@ -1347,30 +1339,6 @@ export function mergeModelCatalogs(localValue: unknown, remoteValue: unknown, id
   }
 }
 
-/**
- * Virtualize the provider ids inside one `modelSelection` projection value —
- * `{lastUsed: {provider, model, reasoningEffort?} | null, next: …}` (RT
- * dsh-api-session-controller lib/types/model-selection-projection.js:12-15,
- * wire shapes at lib/typert.remote-client.js:83-94). The UI resolves the
- * current model's display name by matching `(provider, model)` against the
- * catalog groups (dsh-client-ui-model-selection lib/client.js:334, 520); for
- * a remote session the provider is a SERVER group id, so it must become the
- * virtual group id to be found in the merged catalog — and while the relay
- * serves, the merged catalog always carries it, so the composer trigger
- * shows the model NAME instead of the raw `provider/model` fallback string
- * (lib/client.js:700).
- *
- * UNCONDITIONAL by decision (T52-fix3, reverting T52-fix2's catalog gate):
- * the host's projection store is first-write-wins per sequence number
- * (lib/client.js:986-994), so whether a value is rewritten may not depend on
- * WHEN the catalog happened to arrive — an original written pre-catalog
- * occupies the seq and the later virtual value is dropped, leaving the
- * server group unchecked and the next reasoning-effort submit refused.
- * Accepted cost: a provider the server's own catalog does not list renders
- * the `zr~<serverId>~provider/model` fallback string. Nulls and malformed
- * entries pass through untouched; `model` and `reasoningEffort` are
- * group-agnostic ids and stay as they are.
- */
 export type RemoteProjectionRewriteResult =
   | { kind: 'value'; value: unknown }
   | { kind: 'omit' }

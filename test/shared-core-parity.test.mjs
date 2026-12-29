@@ -608,3 +608,59 @@ test('plugin and gateway useCopyFeedback hooks guard unmount, monotonic attempts
     assert.equal(await p5, false, `${label}: post-unmount resolution is ignored`)
   }
 })
+
+test('shared events-forward-guard validates host and wire catalog invalidation emits', () => {
+  assert.equal(eventsForwardGuard.CATALOG_INVALIDATION_WIRE_EVENT, 'llm/adapters-updated')
+  assert.deepEqual(
+    [...eventsForwardGuard.CATALOG_INVALIDATION_SOURCE_EVENTS].sort(),
+    [
+      'credentials/record-updated',
+      'credentials/reference-updated',
+      'llm/adapters-updated',
+      'llm/models-updated',
+      'settings/document-updated',
+    ],
+  )
+
+  const frameA = eventsForwardGuard.buildCatalogInvalidationFrame()
+  const frameB = eventsForwardGuard.buildCatalogInvalidationFrame()
+  assert.deepEqual(frameA, { type: 'emit', event: 'llm/adapters-updated', args: [] })
+  assert.notEqual(frameA, frameB)
+
+  for (const event of eventsForwardGuard.CATALOG_INVALIDATION_SOURCE_EVENTS) {
+    assert.equal(eventsForwardGuard.isHostCatalogInvalidationEmit({ type: 'emit', event, args: [] }), true, event)
+    assert.equal(
+      eventsForwardGuard.isHostCatalogInvalidationEmit({ type: 'emit', event, args: [{ secret: 'token' }, 'extra'] }),
+      true,
+      `${event} with payload args`,
+    )
+  }
+
+  for (const badHost of [
+    { type: 'emit', event: 'llm/adapters-updated', args: [], extra: 1 },
+    { type: 'emit', event: 'llm/adapters-updated' },
+    { type: 'waterfall', event: 'llm/adapters-updated', args: [] },
+    { type: 'emit', event: 'settings/document-updated', args: 'bad' },
+    { type: 'emit', event: 'api-session/added', args: [] },
+    { type: 'emit', event: 'api-session/status', args: ['s1', true] },
+  ]) {
+    assert.equal(eventsForwardGuard.isHostCatalogInvalidationEmit(badHost), false, JSON.stringify(badHost))
+  }
+
+  assert.equal(
+    eventsForwardGuard.isWireCatalogInvalidationEmit({ type: 'emit', event: 'llm/adapters-updated', args: [] }),
+    true,
+  )
+  for (const badWire of [
+    { type: 'emit', event: 'llm/adapters-updated', args: ['x'] },
+    { type: 'emit', event: 'llm/adapters-updated', args: [], extra: 1 },
+    { type: 'emit', event: 'llm/adapters-updated', args: null },
+    { type: 'cancel', event: 'llm/adapters-updated', args: [] },
+    { type: 'emit', event: 'llm/models-updated', args: [] },
+    { type: 'emit', event: 'settings/document-updated', args: [] },
+    { type: 'emit', event: 'credentials/record-updated', args: [] },
+    { type: 'emit', event: 'credentials/reference-updated', args: [] },
+  ]) {
+    assert.equal(eventsForwardGuard.isWireCatalogInvalidationEmit(badWire), false, JSON.stringify(badWire))
+  }
+})

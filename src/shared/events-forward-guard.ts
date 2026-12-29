@@ -24,6 +24,46 @@ export interface ForwardableSessionEmit {
   buildVirtualFrame: (virtualize: (id: string) => string) => { type: 'emit'; event: string; args: unknown[] }
 }
 
+export const CATALOG_INVALIDATION_SOURCE_EVENTS: ReadonlySet<string> = new Set([
+  'llm/adapters-updated',
+  'llm/models-updated',
+  'settings/document-updated',
+  'credentials/record-updated',
+  'credentials/reference-updated',
+])
+
+export const CATALOG_INVALIDATION_WIRE_EVENT = 'llm/adapters-updated'
+
+export function buildCatalogInvalidationFrame(): {
+  type: 'emit'
+  event: typeof CATALOG_INVALIDATION_WIRE_EVENT
+  args: []
+} {
+  return { type: 'emit', event: CATALOG_INVALIDATION_WIRE_EVENT, args: [] }
+}
+
+export function isHostCatalogInvalidationEmit(frame: Record<string, unknown>): boolean {
+  return (
+    Reflect.ownKeys(frame).length === 3 &&
+    ['type', 'event', 'args'].every((key) => Object.hasOwn(frame, key)) &&
+    frame.type === 'emit' &&
+    typeof frame.event === 'string' &&
+    CATALOG_INVALIDATION_SOURCE_EVENTS.has(frame.event) &&
+    Array.isArray(frame.args)
+  )
+}
+
+export function isWireCatalogInvalidationEmit(frame: Record<string, unknown>): boolean {
+  return (
+    Reflect.ownKeys(frame).length === 3 &&
+    ['type', 'event', 'args'].every((key) => Object.hasOwn(frame, key)) &&
+    frame.type === 'emit' &&
+    frame.event === CATALOG_INVALIDATION_WIRE_EVENT &&
+    Array.isArray(frame.args) &&
+    frame.args.length === 0
+  )
+}
+
 export function isForwardableWaterfall(frame: Record<string, unknown>): frame is ForwardableWaterfallFrame {
   return (
     Reflect.ownKeys(frame).length === 5 &&
