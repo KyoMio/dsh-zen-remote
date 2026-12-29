@@ -95,10 +95,10 @@ const wrapped = [
 await mkdir(dirname(outputPath), { recursive: true })
 const hostOriginPath = join(root, 'lib', 'official-pairing-origin.js')
 const hostOriginSource = await readFile(hostOriginPath, 'utf8')
-const hostOriginLine = /^export const OFFICIAL_PAIRING_ORIGIN = .*;$/m
-if (!hostOriginLine.test(hostOriginSource)) throw Error('Cannot inject official pairing origin into host build')
-await writeFile(hostOriginPath, hostOriginSource.replace(hostOriginLine, () =>
-  `export const OFFICIAL_PAIRING_ORIGIN = ${JSON.stringify(pairingUrl?.origin ?? '')};`))
+const defaultOriginLine = /^const DEFAULT_ORIGIN = .*;$/m
+if (!defaultOriginLine.test(hostOriginSource)) throw Error('Cannot inject official pairing origin into host build')
+await writeFile(hostOriginPath, hostOriginSource.replace(defaultOriginLine, () =>
+  `const DEFAULT_ORIGIN = ${JSON.stringify(pairingUrl?.origin ?? '')};`))
 await writeFile(outputPath, wrapped)
 await rm(join(root, 'lib', 'client.js.map'), { force: true })
 await rm(buildDir, { recursive: true, force: true })

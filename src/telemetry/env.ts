@@ -26,7 +26,12 @@ function parseSafeTelemetryUrl(raw: string): URL | null {
 export function isTelemetryHardDisabled(
   env: NodeJS.ProcessEnv = process.env,
   officialOrigin: string = OFFICIAL_PAIRING_ORIGIN,
+  options?: { allowInTest?: boolean },
 ): boolean {
+  if (!options?.allowInTest && typeof env.NODE_TEST_CONTEXT === 'string' && env.NODE_TEST_CONTEXT.trim() !== '') {
+    return true
+  }
+
   const zrTelemetry = env.ZR_TELEMETRY?.trim().toLowerCase()
   if (zrTelemetry !== undefined && FALSE_WORDS.has(zrTelemetry)) return true
 
@@ -43,8 +48,9 @@ export function isTelemetryHardDisabled(
 export function resolveTelemetryEndpoint(
   env: NodeJS.ProcessEnv = process.env,
   officialOrigin: string = OFFICIAL_PAIRING_ORIGIN,
+  options?: { allowInTest?: boolean },
 ): string | null {
-  if (isTelemetryHardDisabled(env, officialOrigin)) return null
+  if (isTelemetryHardDisabled(env, officialOrigin, options)) return null
 
   const parsedOrigin = parseSafeTelemetryUrl(officialOrigin.trim())
   if (parsedOrigin === null) return null
