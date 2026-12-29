@@ -10284,7 +10284,13 @@ test('telemetry overhaul: denied timestamp out of range sets clockSkew, emits ws
   assert.equal(joined.ok, true)
 
   // 1st denial -> clockSkew=true, ws_clock_skew emitted once, next retry scheduled at +60s (NOT +1s!)
-  await waitFor(() => connections === 1 && engine.status().gatewayState === 'offline', '1st clock-skew denial')
+  await waitFor(
+    () =>
+      connections === 1 &&
+      engine.status().gatewayState === 'offline' &&
+      clock.pendingTimes().some((at) => at >= clock.now() + 60_000),
+    '1st clock-skew denial',
+  )
   assert.equal(engine.status().clockSkew, true)
   assert.equal(engine.status().deniedReason, 'timestamp out of range')
   assert.deepEqual(errors, [{ subsystem: 'peer_ws', errorCode: 'ws_clock_skew' }])
@@ -10295,7 +10301,13 @@ test('telemetry overhaul: denied timestamp out of range sets clockSkew, emits ws
 
   // +60s -> 2nd denial -> still only 1 ws_clock_skew error, next retry at +120s
   clock.advance(1_000)
-  await waitFor(() => connections === 2 && engine.status().gatewayState === 'offline', '2nd clock-skew denial')
+  await waitFor(
+    () =>
+      connections === 2 &&
+      engine.status().gatewayState === 'offline' &&
+      clock.pendingTimes().some((at) => at >= clock.now() + 120_000),
+    '2nd clock-skew denial',
+  )
   assert.equal(errors.length, 1, 'ws_clock_skew emitted only on first streak occurrence')
 
   clock.advance(119_000)
@@ -10304,7 +10316,13 @@ test('telemetry overhaul: denied timestamp out of range sets clockSkew, emits ws
 
   // +120s -> 3rd denial -> next retry at +300s
   clock.advance(1_000)
-  await waitFor(() => connections === 3 && engine.status().gatewayState === 'offline', '3rd clock-skew denial')
+  await waitFor(
+    () =>
+      connections === 3 &&
+      engine.status().gatewayState === 'offline' &&
+      clock.pendingTimes().some((at) => at >= clock.now() + 300_000),
+    '3rd clock-skew denial',
+  )
   clock.advance(299_000)
   await sleep(30)
   assert.equal(connections, 3, 'must not reconnect before 300s third backoff step')
