@@ -8218,6 +8218,27 @@ test('gateway: live hooked child performs zero post-startup pwa disk reads and g
   assert.strictEqual(health.status, 200)
 })
 
+test('gateway: Windows can rename the plugin directory while the child is listening', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-gateway-cwd-'))
+  let gw
+  t.after(async () => {
+    if (gw) await stopAll(null, gw.child)
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+  const pkg = path.join(root, 'plugin')
+  const script = path.join(pkg, 'lan-gate-server.cjs')
+  fs.mkdirSync(path.join(pkg, 'pwa'), { recursive: true })
+  for (const file of ['lan-gate-server.cjs', 'pwa/ice-url-utils.cjs']) {
+    fs.copyFileSync(path.join(__dirname, '..', file), path.join(pkg, file))
+  }
+  gw = startGatewayAt('../home', 0, 1, { LAN_GATE_HOST: '127.0.0.1' }, { script, cwd: pkg })
+  const port = await gw.ready
+  fs.renameSync(pkg, path.join(root, 'previous'))
+  const status = await request(port, { path: '/lan-gate/status' })
+  assert.strictEqual(status.status, 200)
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(root, 'home', 'lan-gate-runtime.json'), 'utf8')).port, port)
+})
+
 test('gateway: PWA asset cache loads real directory and symlink alias and terminates on ancestor symlink loop', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-pwa-symlink-'))
   let gw = null
