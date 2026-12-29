@@ -262,22 +262,25 @@ function useRemoteWorkspaceStatusSnapshot(enabled: boolean): RemoteStatusSnapsho
   return useSyncExternalStore(subscribe, getSnapshot)
 }
 
-/** Host capsule + pulsing status dot shared by both workspace drawers and the top bar. */
+/** Host capsule + exception status dot shared by workspace drawers and the top bar. */
 function RemoteWorkspaceMeta({ display }: { display: RemoteWorkspaceDisplay }) {
+  const showExceptionDot = display.state !== 'online'
   return (
     <span data-mobile-nav="ws-remote-meta" data-zr-ws-state={display.state}>
       {display.hostName !== '' && (
         <span data-mobile-nav="ws-remote-host" title={display.hostName}>{display.hostName}</span>
       )}
-      <span
-        data-mobile-nav="ws-remote-status"
-        data-zr-ws-state={display.state}
-        role="img"
-        aria-label={display.statusTooltip}
-        title={display.statusTooltip}
-      >
-        <span data-mobile-nav="ws-remote-dot" aria-hidden="true" />
-      </span>
+      {showExceptionDot && (
+        <span
+          data-mobile-nav="ws-remote-status"
+          data-zr-ws-state={display.state}
+          role="img"
+          aria-label={display.statusTooltip}
+          title={display.statusTooltip}
+        >
+          <span data-mobile-nav="ws-remote-dot" aria-hidden="true" />
+        </span>
+      )}
     </span>
   )
 }
@@ -652,6 +655,7 @@ export function MobileHome({
     && (window as DshPwaRuntime).__DSH_PWA__?.revalidationStatus?.status === 'unreachable',
   )
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
+  const [wsManageMode, setWsManageMode] = useState(false)
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
   const pwaInstallUrlInputRef = useRef<HTMLInputElement | null>(null)
   const suppressNextPwaUrlFocusSelectRef = useRef(false)
@@ -1456,6 +1460,7 @@ export function MobileHome({
   const showHomeSheet = phone && view === 'home' && sheet !== null
   const closeHomeSheetState = useCallback((): void => {
     setSheet(null)
+    setWsManageMode(false)
     const afterClose = pendingAfterSheetCloseRef.current
     pendingAfterSheetCloseRef.current = null
     afterClose?.()
@@ -1910,14 +1915,16 @@ export function MobileHome({
                     {row.dot !== undefined ? <StateDot state={row.dot} size={10} /> : initial}
                   </span>
                   <span data-mobile-nav="home-row-body">
-                    <span data-mobile-nav="home-row-title">{row.displayTitle}</span>
+                    <span data-mobile-nav="home-row-head">
+                      <span data-mobile-nav="home-row-title">{row.displayTitle}</span>
+                      <time data-mobile-nav="home-row-time" dateTime={new Date(row.updatedAt).toISOString()}>
+                        {relativeTime(row.updatedAt)}
+                      </time>
+                    </span>
                     {row.status !== undefined && (
                       <span data-mobile-nav="home-row-status">{row.status}</span>
                     )}
                   </span>
-                  <time data-mobile-nav="home-row-time" dateTime={new Date(row.updatedAt).toISOString()}>
-                    {relativeTime(row.updatedAt)}
-                  </time>
                 </button>
               )}
             </SwipeRow>
@@ -1967,33 +1974,51 @@ export function MobileHome({
             aria-label={sheet === 'filter' ? t('switchWorkspace') : sheet === 'new-session' ? t('pickWorkspaceNew') : t('chipCustomize')}
             tabIndex={-1}
           >
-            {sheet === 'filter' && (
+            {sheet === 'filter' && (() => {
+              const hasManageableRows = filterGroups !== undefined
+                && (filterGroups.remote.some((row) => canManageRow(row)) || filterGroups.local.some((row) => canManageRow(row)))
+              const activeManageMode = wsManageMode && hasManageableRows
+              return (
               <>
                 <div data-mobile-nav="home-sheet-head">
                   <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
-                  {canCreateWorkspace && (
-                    <button
-                      type="button"
-                      data-mobile-nav="ws-create-btn"
-                      onClick={() => {
-                        const createReq = canManageLocal && manageableRemoteServers.length > 0
-                          ? { mode: 'create' as const, allowLocal: true }
-                          : canManageLocal
-                            ? { mode: 'create' as const, target: 'local' as const }
-                            : (() => {
-                                const first = manageableRemoteServers[0]
-                                return {
-                                  mode: 'create' as const,
-                                  target: 'remote' as const,
-                                  ...(first !== undefined ? { serverId: first.serverId } : {}),
-                                }
-                              })()
-                        dismissHomeSheet(() => dispatchOpenWorkspaceManage(createReq))
-                      }}
-                    >
-                      <IconPlusOutlineRegular size={14} />
-                      <span>{t('wsManage.newWorkspaceShort')}</span>
-                    </button>
+                  {(hasManageableRows || canCreateWorkspace) && (
+                    <div data-mobile-nav="home-sheet-head-actions">
+                      {hasManageableRows && (
+                        <button
+                          type="button"
+                          data-mobile-nav="ws-manage-toggle"
+                          aria-pressed={activeManageMode}
+                          onClick={() => setWsManageMode((prev) => !prev)}
+                        >
+                          {activeManageMode ? t('wsManage.done') : t('wsManage.manage')}
+                        </button>
+                      )}
+                      {canCreateWorkspace && (
+                        <button
+                          type="button"
+                          data-mobile-nav="ws-create-btn"
+                          onClick={() => {
+                            const createReq = canManageLocal && manageableRemoteServers.length > 0
+                              ? { mode: 'create' as const, allowLocal: true }
+                              : canManageLocal
+                                ? { mode: 'create' as const, target: 'local' as const }
+                                : (() => {
+                                    const first = manageableRemoteServers[0]
+                                    return {
+                                      mode: 'create' as const,
+                                      target: 'remote' as const,
+                                      ...(first !== undefined ? { serverId: first.serverId } : {}),
+                                    }
+                                  })()
+                            dismissHomeSheet(() => dispatchOpenWorkspaceManage(createReq))
+                          }}
+                        >
+                          <IconPlusOutlineRegular size={14} />
+                          <span>{t('wsManage.newWorkspaceShort')}</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
                 <button
@@ -2020,21 +2045,24 @@ export function MobileHome({
                     canManageRow={canManageRow}
                     manageLabelFor={(name) => t('wsManage.manageWorkspaceAria', { name })}
                     manageTitleFor={(row) => t(row.kind === 'local' ? 'wsManage.localEditTitle' : 'wsManage.editTitle')}
-                    onManage={(row) => {
-                      if (!canManageRow(row)) return
-                      dismissHomeSheet(() => dispatchOpenWorkspaceManage({
-                        mode: 'edit',
-                        target: row.kind,
-                        workspaceId: row.workspaceId,
-                        ...(row.kind === 'remote' && row.display.serverId !== undefined
-                          ? { serverId: row.display.serverId }
-                          : {}),
-                      }))
-                    }}
+                    {...(activeManageMode ? {
+                      onManage: (row: MobileWorkspaceRow<WorkspaceId>) => {
+                        if (!canManageRow(row)) return
+                        dismissHomeSheet(() => dispatchOpenWorkspaceManage({
+                          mode: 'edit',
+                          target: row.kind,
+                          workspaceId: row.workspaceId,
+                          ...(row.kind === 'remote' && row.display.serverId !== undefined
+                            ? { serverId: row.display.serverId }
+                            : {}),
+                        }))
+                      },
+                    } : {})}
                   />
                 )}
               </>
-            )}
+              )
+            })()}
             {sheet === 'new-session' && (
               <>
                 <div data-mobile-nav="home-sheet-title">{t('pickWorkspaceNew')}</div>

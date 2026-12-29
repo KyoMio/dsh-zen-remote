@@ -286,7 +286,7 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
     'ws-remote-status',
     'ws-remote-dot',
     'home-sheet-section',
-    'zr-mws-pulse-online',
+    'zr-mws-pulse-unknown',
   ]
   for (const marker of markers) {
     assert.equal(beforePhone.includes(marker), false, `${marker} must not leak outside @media (max-width: 767px)`)
@@ -294,7 +294,7 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   }
   assert.equal(phone.includes(':has('), true, 'phone block already has guarded :has rules; new rules must not nest any')
   // The new phone section must not introduce nested :has() or multi-level > chains.
-  const added = phone.slice(phone.indexOf('Remote workspace switcher'), phone.indexOf('pulse-online') + 40)
+  const added = phone.slice(phone.indexOf('Remote workspace switcher'), phone.indexOf('pulse-unknown') + 40)
   assert.equal(added.includes(':has('), false)
   assert.equal((added.match(/>/g) ?? []).length <= 2, true)
 
@@ -305,7 +305,7 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   assert.match(meta, /margin-right:\s*auto;/)
   assert.match(meta, /flex:\s*0 0 auto;/)
   assert.match(meta, /overflow:\s*visible;/)
-  assert.match(meta, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.equal(meta.includes('--zr-mws-online-dot'), false, 'online remote workspace omits green dot token')
   assert.match(meta, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
   assert.match(meta, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
   assert.match(meta, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
@@ -349,13 +349,7 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   assert.match(dot, /height:\s*6px;/)
   assert.match(dot, /border-radius:\s*50%;/)
 
-  const onlineDot = ruleBody(
-    phone,
-    '[data-mobile-nav="ws-remote-status"][data-zr-ws-state="online"] [data-mobile-nav="ws-remote-dot"]',
-    'phone online dot',
-  )
-  assert.match(onlineDot, /background:\s*var\(--zr-mws-online-dot\);/)
-  assert.match(onlineDot, /animation:\s*zr-mws-pulse-online 2\.4s ease-out infinite;/)
+  assert.equal(phone.includes('zr-mws-pulse-online'), false, 'online remote workspaces omit pulsing green dot animation')
   const unknownDot = ruleBody(
     phone,
     '[data-mobile-nav="ws-remote-status"][data-zr-ws-state="unknown"] [data-mobile-nav="ws-remote-dot"]',
@@ -383,11 +377,10 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   )
   assert.match(errorDot, /background:\s*var\(--zr-mws-error-dot\);/)
 
-  assert.match(phone, /@keyframes zr-mws-pulse-online[\s\S]*?box-shadow:\s*0 0 0 0 var\(--zr-mws-online-pulse\);[\s\S]*?box-shadow:\s*0 0 0 4px transparent;/)
   assert.match(phone, /@keyframes zr-mws-pulse-unknown[\s\S]*?box-shadow:\s*0 0 0 3px var\(--zr-mws-unknown-pulse\);/)
   assert.match(
     phone,
-    /@media \(prefers-reduced-motion: reduce\) \{\s*\[data-mobile-nav="ws-remote-status"\]\[data-zr-ws-state="online"\] \[data-mobile-nav="ws-remote-dot"\],\s*\[data-mobile-nav="ws-remote-status"\]\[data-zr-ws-state="unknown"\] \[data-mobile-nav="ws-remote-dot"\] \{\s*animation: none;\s*\}/,
+    /@media \(prefers-reduced-motion: reduce\) \{\s*\[data-mobile-nav="ws-remote-status"\]\[data-zr-ws-state="unknown"\] \[data-mobile-nav="ws-remote-dot"\] \{\s*animation: none;\s*\}/,
   )
 
   const section = ruleBody(phone, '[data-mobile-nav="home-sheet-section"]', 'phone sheet section header')
@@ -421,11 +414,9 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   assert.match(hostRule, /border:\s*0\.5px solid var\(--dsw-alias-border-l2, var\(--zr-ws-host-border, rgba\(0, 0, 0, 0\.12\)\)\);/)
 
   const metaRule = ruleBody(phone, '[data-mobile-nav="ws-remote-meta"]', 'phone ws-remote-meta')
-  assert.match(metaRule, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary, var\(--zr-ok, #1e7346\)\);/)
   assert.match(metaRule, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary, var\(--zr-label-tertiary, #595f6b\)\);/)
   assert.match(metaRule, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary, var\(--zr-warn, #8a5508\)\);/)
   assert.match(metaRule, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary, var\(--zr-danger, #c23b3b\)\);/)
-  assert.match(metaRule, /--zr-mws-online-pulse:\s*var\(--zr-pulse-online, rgba\(22, 163, 74, 0\.45\)\);/)
   assert.match(metaRule, /--zr-mws-unknown-pulse:\s*var\(--zr-pulse-unknown, rgba\(217, 119, 6, 0\.35\)\);/)
 
   assert.match(section, /border-top:\s*0\.5px solid var\(--dsw-alias-border-l2, var\(--zr-ws-section-border, rgba\(0, 0, 0, 0\.08\)\)\);/)
@@ -2244,25 +2235,32 @@ test('Unit 5: MobileHome workspace sheet exposes create/manage entries cleanly w
     )
     const createBtn = findOne(filterTree, byMobileNav('ws-create-btn'))
     assert.ok(createBtn, 'filter sheet renders + New workspace button')
-    const manageBtns = findAll(filterTree, byMobileNav('ws-row-manage'))
-    assert.equal(manageBtns.length, 1, 'local row renders one trailing manage button')
-    const rowItems = findAll(filterTree, byMobileNav('home-sheet-item'))
+    assert.equal(findAll(filterTree, byMobileNav('ws-row-manage')).length, 0, 'per-row manage icons stay hidden until Manage toggle is clicked')
+    const manageToggle = findOne(filterTree, byMobileNav('ws-manage-toggle'))
+    assert.equal(manageToggle.props['aria-pressed'], false)
+    manageToggle.props.onClick()
+    const managingTree = localOnly.render()
+    assert.equal(findOne(managingTree, byMobileNav('ws-manage-toggle')).props['aria-pressed'], true)
+    const manageBtns = findAll(managingTree, byMobileNav('ws-row-manage'))
+    assert.equal(manageBtns.length, 1, 'local row renders one trailing manage button in Manage mode')
+    const rowItems = findAll(managingTree, byMobileNav('home-sheet-item'))
     for (const item of rowItems) {
       assert.equal(findAll(item, (n) => n.type === 'button' && n !== item).length, 0, 'no nested button inside home-sheet-item')
     }
 
-    // new-session sheet must NOT render create or manage buttons.
-    findOne(filterTree, byMobileNav('home-sheet-mask')).props.onClick()
+    // new-session sheet must NOT render create, toggle, or manage buttons.
+    findOne(managingTree, byMobileNav('home-sheet-mask')).props.onClick()
     const closedTree = localOnly.render()
     findOne(closedTree, byMobileNav('home-fab')).props.onClick()
     const newSessionTree = localOnly.render()
     assert.equal(findAll(newSessionTree, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(newSessionTree, byMobileNav('ws-manage-toggle')).length, 0)
     assert.equal(findAll(newSessionTree, byMobileNav('ws-row-manage')).length, 0)
   } finally {
     localOnly.cleanup()
   }
 
-  // 2. PWA gateway context hides create/manage buttons when live workspaceManage is false, and shows them when true.
+  // 2. PWA gateway context hides create/manage toggle when live workspaceManage is false, and shows them when true.
   for (const allow of [false, true]) {
     const pwaHarness = renderHarness({
       phone: true,
@@ -2277,7 +2275,12 @@ test('Unit 5: MobileHome workspace sheet exposes create/manage entries cleanly w
       await new Promise((resolve) => setTimeout(resolve, 20))
       const after = pwaHarness.render()
       assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, allow ? 1 : 0)
-      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, allow ? 1 : 0)
+      assert.equal(findAll(after, byMobileNav('ws-manage-toggle')).length, allow ? 1 : 0)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, 0)
+      if (allow) {
+        findOne(after, byMobileNav('ws-manage-toggle')).props.onClick()
+        assert.equal(findAll(pwaHarness.render(), byMobileNav('ws-row-manage')).length, 1)
+      }
     } finally {
       pwaHarness.cleanup()
     }
@@ -2354,7 +2357,13 @@ test('MF-04: MobileHome does not misclassify local ./manifest.webmanifest or via
       await new Promise((resolve) => setTimeout(resolve, 20))
       const after = harness.render()
       assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, 1, `${setup.name}: create button remains visible`)
-      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, 2, `${setup.name}: both local and remote manage buttons render`)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, 0, `${setup.name}: row icons hidden before entering Manage mode`)
+      findOne(after, byMobileNav('ws-manage-toggle')).props.onClick()
+      const afterToggle = harness.render()
+      assert.equal(findAll(afterToggle, byMobileNav('ws-row-manage')).length, 2, `${setup.name}: both local and remote manage buttons render in Manage mode`)
+      // Healthy online remote workspace omits green status dot while header count stays intact.
+      const remoteMeta = findOne(afterToggle, (n) => n.props?.['data-mobile-nav'] === 'ws-remote-meta' && n.props?.['data-zr-ws-state'] === 'online')
+      assert.equal(findAll(remoteMeta, byMobileNav('ws-remote-status')).length, 0, 'online remote workspace omits green dot')
     } finally {
       harness.cleanup()
     }
@@ -2387,9 +2396,12 @@ test('MF-06: MobileHome hides manage buttons on filter reopen until a fresh remo
     await new Promise((resolve) => setTimeout(resolve, 20))
     const open1 = harness.render()
     assert.equal(findAll(open1, byMobileNav('ws-create-btn')).length, 1)
-    assert.equal(findAll(open1, byMobileNav('ws-row-manage')).length, 1)
+    assert.equal(findAll(open1, byMobileNav('ws-manage-toggle')).length, 1)
+    findOne(open1, byMobileNav('ws-manage-toggle')).props.onClick()
+    const open1Manage = harness.render()
+    assert.equal(findAll(open1Manage, byMobileNav('ws-row-manage')).length, 1)
 
-    findOne(open1, byMobileNav('home-sheet-mask')).props.onClick()
+    findOne(open1Manage, byMobileNav('home-sheet-mask')).props.onClick()
     const closed = harness.render()
 
     let resolveSecond
@@ -2397,6 +2409,7 @@ test('MF-06: MobileHome hides manage buttons on filter reopen until a fresh remo
     findOne(closed, byMobileNav('ws-switch')).props.onClick()
     const pendingReopen = harness.render()
     assert.equal(findAll(pendingReopen, byMobileNav('ws-create-btn')).length, 0, 'stale true must stay hidden until fresh read resolves')
+    assert.equal(findAll(pendingReopen, byMobileNav('ws-manage-toggle')).length, 0, 'stale true manage toggle must stay hidden until fresh read resolves')
     assert.equal(findAll(pendingReopen, byMobileNav('ws-row-manage')).length, 0, 'stale true row button must stay hidden until fresh read resolves')
 
     resolveSecond({
@@ -2406,6 +2419,7 @@ test('MF-06: MobileHome hides manage buttons on filter reopen until a fresh remo
     await new Promise((resolve) => setTimeout(resolve, 20))
     const deniedReopen = harness.render()
     assert.equal(findAll(deniedReopen, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(deniedReopen, byMobileNav('ws-manage-toggle')).length, 0)
     assert.equal(findAll(deniedReopen, byMobileNav('ws-row-manage')).length, 0)
 
     findOne(deniedReopen, byMobileNav('home-sheet-mask')).props.onClick()
@@ -2416,6 +2430,7 @@ test('MF-06: MobileHome hides manage buttons on filter reopen until a fresh remo
     await new Promise((resolve) => setTimeout(resolve, 20))
     const failedReopen = harness.render()
     assert.equal(findAll(failedReopen, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(failedReopen, byMobileNav('ws-manage-toggle')).length, 0)
     assert.equal(findAll(failedReopen, byMobileNav('ws-row-manage')).length, 0)
   } finally {
     harness.cleanup()
@@ -2467,8 +2482,11 @@ test('Phone PWA on Peer node unlocks local and mounted remote workspace manageme
       await new Promise((resolve) => setTimeout(resolve, 20))
       const after = harness.render()
       assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, allow ? 1 : 0)
-      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, allow ? 2 : 0)
+      assert.equal(findAll(after, byMobileNav('ws-manage-toggle')).length, allow ? 1 : 0)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, 0)
       if (allow) {
+        findOne(after, byMobileNav('ws-manage-toggle')).props.onClick()
+        assert.equal(findAll(harness.render(), byMobileNav('ws-row-manage')).length, 2)
         findOne(after, byMobileNav('ws-create-btn')).props.onClick()
         assert.deepEqual(dispatched, [{ mode: 'create', allowLocal: true }])
       }
@@ -2898,7 +2916,9 @@ test('MF-2: MobileHome filter sheet includes pinned blank remote workspace while
     const afterLabels = findAll(afterPin, byMobileNav('home-sheet-item')).map((el) => textOf(el))
     assert.equal(afterLabels.some((label) => label.includes('Pinned Blank')), true)
     assert.equal(afterLabels.some((label) => label.includes('Unpinned Blank')), false)
-    const manageLabels = findAll(afterPin, byMobileNav('ws-row-manage')).map((btn) => btn.props['aria-label'])
+    findOne(afterPin, byMobileNav('ws-manage-toggle')).props.onClick()
+    const afterPinManage = harness.render()
+    const manageLabels = findAll(afterPinManage, byMobileNav('ws-row-manage')).map((btn) => btn.props['aria-label'])
     assert.equal(manageLabels.some((label) => label.includes('Pinned Blank')), true)
     assert.equal(manageLabels.some((label) => label.includes('Unpinned Blank')), false)
   } finally {
@@ -2922,7 +2942,9 @@ test('MF-3: MobileHome filter sheet local manage button uses local title and ari
       const tree = harness.render()
       findOne(tree, byMobileNav('ws-switch')).props.onClick()
       const sheetTree = harness.render()
-      const manageBtn = findOne(sheetTree, byMobileNav('ws-row-manage'))
+      findOne(sheetTree, byMobileNav('ws-manage-toggle')).props.onClick()
+      const manageTree = harness.render()
+      const manageBtn = findOne(manageTree, byMobileNav('ws-row-manage'))
       assert.equal(manageBtn.props.title, expectedTitle)
       assert.equal(manageBtn.props['aria-label'], expectedAria)
       assert.equal(/远端|远程|remote/i.test(manageBtn.props.title), false)
@@ -3004,7 +3026,9 @@ test('MF-1 & MF-2: MobileHome filter sheet stays fresh on overlapping newer snap
     await new Promise((resolve) => setTimeout(resolve, 10))
     const freshTree = harness.render()
     assert.equal(findAll(freshTree, byMobileNav('ws-create-btn')).length, 1, 'create button visible after overlapping healthy poll')
-    assert.equal(findAll(freshTree, byMobileNav('ws-row-manage')).length, 2, 'row manage buttons visible after overlapping healthy poll')
+    assert.equal(findAll(freshTree, byMobileNav('ws-manage-toggle')).length, 1, 'manage toggle visible after overlapping healthy poll')
+    findOne(freshTree, byMobileNav('ws-manage-toggle')).props.onClick()
+    assert.equal(findAll(harness.render(), byMobileNav('ws-row-manage')).length, 2, 'row manage buttons visible in Manage mode after overlapping healthy poll')
 
     // Next poll fails -> stale:true immediately locks create & row manage buttons fail-closed.
     phase = 'fail'
@@ -3012,6 +3036,7 @@ test('MF-1 & MF-2: MobileHome filter sheet stays fresh on overlapping newer snap
     assert.equal(statusStore.getSnapshot().stale, true)
     const staleTree = harness.render()
     assert.equal(findAll(staleTree, byMobileNav('ws-create-btn')).length, 0, 'stale status hides create button fail-closed')
+    assert.equal(findAll(staleTree, byMobileNav('ws-manage-toggle')).length, 0, 'stale status hides manage toggle fail-closed')
     assert.equal(findAll(staleTree, byMobileNav('ws-row-manage')).length, 0, 'stale status hides row manage buttons fail-closed')
 
     // Subsequent poll succeeds -> stale cleared, controls recover cleanly.
@@ -3068,10 +3093,12 @@ test('MobileHome registers HOME_SHEET_LAYER on history-nav, closes sheet on pops
     assert.equal(findAll(afterCreate, byMobileNav('home-sheet')).length, 0)
     assert.equal(harness.historyIndex(), 0)
 
-    // 3. Clicking row manage inside home-sheet also waits for home-sheet popstate before dispatching.
+    // 3. Clicking row manage inside home-sheet (after entering Manage mode) also waits for home-sheet popstate before dispatching.
     findOne(afterCreate, byMobileNav('ws-switch')).props.onClick()
     const reopenedForEdit = harness.render()
-    findOne(reopenedForEdit, byMobileNav('ws-row-manage')).props.onClick()
+    findOne(reopenedForEdit, byMobileNav('ws-manage-toggle')).props.onClick()
+    const reopenedManage = harness.render()
+    findOne(reopenedManage, byMobileNav('ws-row-manage')).props.onClick()
     assert.equal(dispatched.length, 1, 'edit dispatch must wait for home-sheet popstate')
     harness.flushPopstate()
     assert.equal(dispatched.length, 2)
