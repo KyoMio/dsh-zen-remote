@@ -2068,12 +2068,11 @@ test('verify-better-sidebar-tarballs.mjs stays in sync with dshBetterSidebarAdap
   assert.ok(raw !== undefined, 'dsh-better-sidebar adapter is registered')
 
   const scriptPath = path.join(__dirname, '..', 'scripts', 'verify-better-sidebar-tarballs.mjs')
-  const scriptSource = fs.readFileSync(scriptPath, 'utf8')
+  const tarballScript = await import(pathToFileURL(scriptPath).href)
 
-  const pluginSourcesMatch = scriptSource.match(/const PLUGIN_SOURCES = \[([\s\S]*?)\]/)
-  assert.ok(pluginSourcesMatch !== null, 'PLUGIN_SOURCES array found in scripts/verify-better-sidebar-tarballs.mjs')
-  const pluginSourceEntries = [...pluginSourcesMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1])
-  const pluginSourceVersions = pluginSourceEntries.map((entry) => {
+  assert.ok(Array.isArray(tarballScript.PLUGIN_SOURCES), 'PLUGIN_SOURCES array exported from scripts/verify-better-sidebar-tarballs.mjs')
+  const pluginSourceVersions = tarballScript.PLUGIN_SOURCES.map((entry) => {
+    assert.equal(typeof entry, 'string', `PLUGIN_SOURCES entry must be a string: ${String(entry)}`)
     const versionMatch = entry.match(/^\/tmp\/bs-versions\/([^/]+)\/lib\/index\.js$/)
     assert.ok(versionMatch !== null, `unexpected PLUGIN_SOURCES entry shape: ${entry}`)
     return versionMatch[1]
@@ -2084,9 +2083,8 @@ test('verify-better-sidebar-tarballs.mjs stays in sync with dshBetterSidebarAdap
     'PLUGIN_SOURCES in scripts/verify-better-sidebar-tarballs.mjs matches dshBetterSidebarAdapter.versions',
   )
 
-  const shareGenerationsMatch = scriptSource.match(/const SHARE_GENERATIONS = new Set\(\[([\s\S]*?)\]\)/)
-  assert.ok(shareGenerationsMatch !== null, 'SHARE_GENERATIONS set found in scripts/verify-better-sidebar-tarballs.mjs')
-  const shareGenerations = [...shareGenerationsMatch[1].matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1])
+  assert.ok(tarballScript.SHARE_GENERATIONS instanceof Set, 'SHARE_GENERATIONS Set exported from scripts/verify-better-sidebar-tarballs.mjs')
+  const shareGenerations = [...tarballScript.SHARE_GENERATIONS]
 
   const shareRoutes = raw.routes.filter((route) => route.path.startsWith('/sidebar/clues/share/'))
   assert.equal(shareRoutes.length, 4, 'adapter declares the four gated /sidebar/clues/share/* routes')
