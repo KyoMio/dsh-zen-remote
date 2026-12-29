@@ -179,11 +179,14 @@ test('fs-atomic: atomicWriteFileSync writes bytes and enforces mode on POSIX', a
   }
 })
 
-test('lan-gate-server.cjs defines inline renameWithRetrySync and uses it in writeRuntimePort and saveState', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), 'utf8')
-  assert.match(src, /function renameWithRetrySync\(srcPath, destPath\)/u)
-  assert.match(src, /renameWithRetrySync\(tmp, runtimePortFile\(\)\)/u)
-  assert.match(src, /renameWithRetrySync\(tmp, sf\)/u)
+test('lan-gate/state-store.cjs delegates atomic writes to shared lan-gate/fs-atomic-core.cjs renameWithRetrySync', () => {
+  const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), 'utf8')
+  const stateStoreSrc = fs.readFileSync(path.join(__dirname, '..', 'lan-gate', 'state-store.cjs'), 'utf8')
+  const fsAtomicCore = require(path.join(__dirname, '..', 'lan-gate', 'fs-atomic-core.cjs'))
+  assert.equal(typeof fsAtomicCore.renameWithRetrySync, 'function')
+  assert.doesNotMatch(serverSrc, /function renameWithRetrySync\(/u)
+  assert.match(stateStoreSrc, /renameWithRetrySync\(tmp, runtimePortFile\(\)\)/u)
+  assert.match(stateStoreSrc, /renameWithRetrySync\(tmp, sf\)/u)
 })
 
 test('config-writer: unshadowPatchYml handles LF, CRLF, mixed EOL, no trailing newline, and no-match identity', async () => {

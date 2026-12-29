@@ -60,6 +60,19 @@ const tls = require('node:tls')
 const fs = require('node:fs')
 const path = require('node:path')
 const { createRequire } = require('node:module')
+function loadLanGateModule(relPath) {
+  var localPath = path.join(__dirname, 'lan-gate', relPath)
+  if (fs.existsSync(localPath)) return require(localPath)
+  return require(path.join(process.cwd(), 'lan-gate', relPath))
+}
+const { readJsonBody } = loadLanGateModule('http-json-body-core.cjs')
+const netSsrf = loadLanGateModule('net-ssrf.cjs')
+const stateStoreMod = loadLanGateModule('state-store.cjs')
+const pagesMod = loadLanGateModule('pages.cjs')
+const pwaAssetsMod = loadLanGateModule('pwa-assets.cjs')
+const pairingMod = loadLanGateModule('pairing.cjs')
+const webPushMod = loadLanGateModule('web-push.cjs')
+const pluginPartsMod = loadLanGateModule('plugin-parts.cjs')
 const iceUrlUtils = (function () {
   var localPath = path.join(__dirname, 'pwa', 'ice-url-utils.cjs')
   if (fs.existsSync(localPath)) return require(localPath)
@@ -236,166 +249,23 @@ const PKG_ROOT = __dirname
 const PWA_DIR = path.join(PKG_ROOT, 'pwa')
 
 // ---- state (v2) -------------------------------------------------------------
-// { version: 2,
-//   devices: { <id>: { id, token, name, role, kind, createdAt, lastSeen, ua } },
-//   vapid: { publicKey, privateKey },
-//   pushSubscriptions: { <deviceId>: { endpoint, keys, at, ua } } }
-// role is the access channel ('web' | 'desktop-client'); kind stays the
-// display layout (auto/phone/desktop) — unrelated concerns on purpose.
-// Pairing codes are memory-only on purpose: a restart voids outstanding codes.
-function dshHome() { return process.env.DSH_HOME || path.join(os.homedir(), '.dsh') }
-function stateFile() { return path.join(dshHome(), 'lan-gate-state.json') }
-
-// ONE sanitizer for EVERY device-name write (pairing claim, admin
-// rename, the device/name endpoint) and for names loaded from a state file.
-// Trim first, then cap at 40 WHOLE characters — String#slice(0, 40) could cut
-// an astral emoji in half (39 chars + emoji hits this for ordinary users),
-// and a lone surrogate both makes encodeURIComponent THROW (a URIError that
-// used to take the whole gateway down, on every request until the name was
-// fixed) and survives JSON into the state file, crashing the next boot too.
-// toWellFormed() (Node 20+) mops up any stray surrogate that remains; the
-// manual walk replaces lone surrogates with U+FFFD on older runtimes.
-function replaceLoneSurrogates(s) {
-  var out = ''
-  for (var i = 0; i < s.length; i++) {
-    var code = s.charCodeAt(i)
-    var isHigh = code >= 0xD800 && code <= 0xDBFF
-    var isLow = code >= 0xDC00 && code <= 0xDFFF
-    if (isHigh && i + 1 < s.length) {
-      var next = s.charCodeAt(i + 1)
-      if (next >= 0xDC00 && next <= 0xDFFF) { out += s.charAt(i) + s.charAt(i + 1); i += 1; continue }
-    }
-    if (isHigh || isLow) { out += '\uFFFD' } else { out += s.charAt(i) }
-  }
-  return out
-}
-function sanitizeDeviceName(raw) {
-  var s = String(raw == null ? '' : raw).trim()
-  var chars = Array.from(s)
-  if (chars.length > 40) s = chars.slice(0, 40).join('')
-  if (typeof s.toWellFormed === 'function') return s.toWellFormed()
-  return replaceLoneSurrogates(s)
-}
-
-function renameWithRetrySync(srcPath, destPath) {
-  if (process.platform !== 'win32') { fs.renameSync(srcPath, destPath); return }
-  var delayMs = 10
-  for (var attempt = 0; ; attempt++) {
-    try { fs.renameSync(srcPath, destPath); return }
-    catch (err) {
-      var code = err && err.code
-      var transient = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES'
-      if (attempt >= 5 || !transient) throw err
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs)
-      delayMs *= 2
-    }
-  }
-}
-
-function runtimePortFile() { return path.join(dshHome(), 'lan-gate-runtime.json') }
+const dshHome = stateStoreMod.dshHome
+const stateFile = stateStoreMod.stateFile
+const runtimePortFile = stateStoreMod.runtimePortFile
+const sanitizeDeviceName = stateStoreMod.sanitizeDeviceName
 var HOSTED_BOUND_PORT = null
-function writeRuntimePort(port) {
-  var tmp = null
-  try {
-    fs.mkdirSync(dshHome(), { recursive: true })
-    tmp = runtimePortFile() + '.tmp.' + process.pid + '.' + Date.now()
-    var payload = { pid: process.pid, port: port, host: LISTEN_HOST, updatedAt: Date.now() }
-    if (HOSTED_BOUND_PORT !== null) payload.hostedPort = HOSTED_BOUND_PORT
-    fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 })
-    try { fs.chmodSync(tmp, 0o600) } catch (e) {}
-    renameWithRetrySync(tmp, runtimePortFile())
-  } catch (e) {
-    if (tmp) { try { fs.unlinkSync(tmp) } catch (e2) {} }
-  }
-}
-function removeRuntimePort() {
-  try {
-    var cur = JSON.parse(fs.readFileSync(runtimePortFile(), 'utf8'))
-    if (cur && cur.pid === process.pid) fs.unlinkSync(runtimePortFile())
-  } catch (e) {}
-}
+var state = null
+const stateStore = stateStoreMod.createStateStore({
+  listenHost: LISTEN_HOST,
+  getHostedBoundPort: function () { return HOSTED_BOUND_PORT },
+  getState: function () { return state },
+})
+const writeRuntimePort = stateStore.writeRuntimePort
+const removeRuntimePort = stateStore.removeRuntimePort
+const loadState = stateStore.loadState
+const saveState = stateStore.saveState
 
-function loadState() {
-  var sf = stateFile()
-  var content = null
-  try { content = fs.readFileSync(sf, 'utf8') } catch (e) { content = null }
-  var raw = null
-  if (content !== null) {
-    try {
-      raw = JSON.parse(content)
-    } catch (e) {
-      var backup = sf + '.corrupt.' + Date.now()
-      try { renameWithRetrySync(sf, backup); console.error('[lan-gate] corrupt state backed up to ' + backup) } catch (e2) {}
-      raw = null
-    }
-  }
-  if (raw && typeof raw === 'object' && raw.version === 2) {
-    var devices = (raw.devices && typeof raw.devices === 'object') ? raw.devices : {}
-    // Every device predating roles behaved as a web device — backfill 'web'
-    // for missing/invalid values and rewrite the file once so the migration
-    // survives restarts. version stays 2.
-    var rolesPatched = false
-    var namesSanitized = false
-    for (var rid in devices) {
-      var rd = devices[rid]
-      if (rd && typeof rd === 'object') {
-        if (rd.role !== 'web' && rd.role !== 'desktop-client') { rd.role = 'web'; rolesPatched = true }
-        // Scrub a name an older build already poisoned (a half-cut
-        // emoji survives JSON and would break every forward forever).
-        var clean = sanitizeDeviceName(rd.name)
-        if (clean !== rd.name) { rd.name = clean; namesSanitized = true }
-      }
-    }
-    var cleanHandoffs = {}
-    var handoffsPruned = false
-    if (raw.installHandoffs !== undefined) {
-      if (raw.installHandoffs && typeof raw.installHandoffs === 'object' && !Array.isArray(raw.installHandoffs)) {
-        var nowMs = Date.now()
-        for (var tok in raw.installHandoffs) {
-          var rec = raw.installHandoffs[tok]
-          var owner = rec && typeof rec === 'object' && typeof rec.deviceId === 'string' ? devices[rec.deviceId] : null
-          if (tok && rec && typeof rec.expiresAt === 'number' && rec.expiresAt > nowMs && owner && owner.role !== 'desktop-client') {
-            cleanHandoffs[tok] = { deviceId: rec.deviceId, expiresAt: rec.expiresAt }
-          } else {
-            handoffsPruned = true
-          }
-        }
-      } else {
-        handoffsPruned = true
-      }
-    }
-    var loaded = {
-      version: 2,
-      devices: devices,
-      vapid: (raw.vapid && raw.vapid.publicKey && raw.vapid.privateKey) ? raw.vapid : null,
-      pushSubscriptions: (raw.pushSubscriptions && typeof raw.pushSubscriptions === 'object') ? raw.pushSubscriptions : {},
-      installHandoffs: cleanHandoffs
-    }
-    if (rolesPatched || namesSanitized || handoffsPruned) saveState(loaded)
-    return loaded
-  }
-  if (raw && typeof raw === 'object' && raw.decisions) {
-    // v1 (per-IP approvals) is meaningless under the token model: archive it.
-    try { renameWithRetrySync(sf, sf + '.v1.bak'); console.log('[lan-gate] archived v1 state to lan-gate-state.json.v1.bak') } catch (e) {}
-  }
-  return { version: 2, devices: {}, vapid: null, pushSubscriptions: {}, installHandoffs: {} }
-}
-function saveState(snapshot) {
-  var tmp = null
-  try {
-    fs.mkdirSync(dshHome(), { recursive: true })
-    var sf = stateFile()
-    tmp = sf + '.tmp.' + process.pid + '.' + Date.now() + '.' + crypto.randomBytes(4).toString('hex')
-    fs.writeFileSync(tmp, JSON.stringify(snapshot || state, null, 2), { encoding: 'utf8', mode: 0o600 })
-    try { fs.chmodSync(tmp, 0o600) } catch (e) {}
-    renameWithRetrySync(tmp, sf)
-  } catch (e) {
-    if (tmp) { try { fs.unlinkSync(tmp) } catch (e2) {} }
-    console.error('[lan-gate] saveState failed:', e && e.message ? e.message : e)
-  }
-}
-
-var state = loadState()
+state = loadState()
 if (webpush && !state.vapid) { state.vapid = webpush.generateVAPIDKeys(); saveState() }
 // Apple's push service (web.push.apple.com) rejects a VAPID subject that
 // isn't a routable contact with 403 BadJwtToken. The built-in default is
@@ -688,311 +558,30 @@ function sanitizeOutHeaders(req, headers) {
 }
 
 // ---- client identity --------------------------------------------------------
-function normalizeIp(raw) { return String(raw || '').replace(/^::ffff:/, '') }
-function isLoopbackIp(ip) { return ip === '127.0.0.1' || ip === '::1' }
-function isPrivateOrLoopbackIp(ip) {
-  if (isLoopbackIp(ip)) return true
-  var m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
-  if (m4) {
-    var a = Number(m4[1]), b = Number(m4[2]), c = Number(m4[3]), d = Number(m4[4])
-    if (a > 255 || b > 255 || c > 255 || d > 255) return false
-    if (a === 10 || a === 127) return true
-    if (a === 172 && b >= 16 && b <= 31) return true
-    if (a === 192 && b === 168) return true
-    if (a === 169 && b === 254) return true
-    if (a === 100 && b >= 64 && b <= 127) return true // CGNAT / Tailscale
-    return false
-  }
-  var lower = String(ip || '').toLowerCase()
-  return /^f[cd][0-9a-f]{2}:/.test(lower) || /^fe[89ab][0-9a-f]:/.test(lower)
-}
-function stripIpBrackets(host) {
-  var s = String(host || '').trim()
-  if (s.charAt(0) === '[' && s.charAt(s.length - 1) === ']') return s.slice(1, -1)
-  return s
-}
-function parseIpv6Groups(ip) {
-  var raw = String(ip || '').toLowerCase()
-  if (!raw) return null
-  var pct = raw.indexOf('%')
-  if (pct >= 0) raw = raw.slice(0, pct)
-  var dbl = raw.indexOf('::')
-  if (dbl >= 0 && raw.indexOf('::', dbl + 2) >= 0) return null
-  var leftStr = dbl >= 0 ? raw.slice(0, dbl) : raw
-  var rightStr = dbl >= 0 ? raw.slice(dbl + 2) : ''
-  var leftParts = leftStr ? leftStr.split(':') : []
-  var rightParts = rightStr ? rightStr.split(':') : []
-  function expandPart(part, isLast) {
-    if (isLast && part.indexOf('.') >= 0) {
-      var m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(part)
-      if (!m4) return null
-      var a = Number(m4[1]), b = Number(m4[2]), c = Number(m4[3]), d = Number(m4[4])
-      if (a > 255 || b > 255 || c > 255 || d > 255) return null
-      return [(a << 8) | b, (c << 8) | d]
-    }
-    if (!/^[0-9a-f]{1,4}$/.test(part)) return null
-    return [parseInt(part, 16)]
-  }
-  var left = []
-  for (var i = 0; i < leftParts.length; i++) {
-    var expandedL = expandPart(leftParts[i], dbl < 0 && i === leftParts.length - 1)
-    if (!expandedL) return null
-    for (var li = 0; li < expandedL.length; li++) left.push(expandedL[li])
-  }
-  var right = []
-  for (var j = 0; j < rightParts.length; j++) {
-    var expandedR = expandPart(rightParts[j], j === rightParts.length - 1)
-    if (!expandedR) return null
-    for (var ri = 0; ri < expandedR.length; ri++) right.push(expandedR[ri])
-  }
-  if (dbl < 0) {
-    return left.length === 8 ? left : null
-  }
-  var missing = 8 - (left.length + right.length)
-  if (missing < 1) return null
-  var out = left.slice()
-  for (var z = 0; z < missing; z++) out.push(0)
-  for (var k = 0; k < right.length; k++) out.push(right[k])
-  return out
-}
-function isNonPublicIpv4(ip) {
-  var m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
-  if (!m4) return true
-  var a = Number(m4[1]), b = Number(m4[2]), c = Number(m4[3]), d = Number(m4[4])
-  if (a > 255 || b > 255 || c > 255 || d > 255) return true
-  if (a === 0) return true // 0.0.0.0/8
-  if (a === 10) return true // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10
-  if (a === 127) return true // 127.0.0.0/8
-  if (a === 169 && b === 254) return true // 169.254.0.0/16
-  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
-  if (a === 192 && b === 168) return true // 192.168.0.0/16
-  if (a >= 224) return true // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
-  return false
-}
-function isNonPublicIp(rawIp) {
-  var ip = stripIpBrackets(rawIp)
-  if (!ip) return true
-  var pct = ip.indexOf('%')
-  if (pct >= 0) ip = ip.slice(0, pct)
-  if (net.isIPv4(ip)) return isNonPublicIpv4(ip)
-  if (net.isIPv6(ip)) {
-    var g = parseIpv6Groups(ip)
-    if (!g) return true
-    var zeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
-    if (zeroPrefix && g[5] === 0) return true // ::, ::1, and ::/96
-    if (zeroPrefix && g[5] === 0xffff) {
-      var mappedV4 = ((g[6] >> 8) & 0xff) + '.' + (g[6] & 0xff) + '.' + ((g[7] >> 8) & 0xff) + '.' + (g[7] & 0xff)
-      return isNonPublicIpv4(mappedV4) // ::ffff:0:0/96 IPv4-mapped
-    }
-    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
-      var nat64V4 = ((g[6] >> 8) & 0xff) + '.' + (g[6] & 0xff) + '.' + ((g[7] >> 8) & 0xff) + '.' + (g[7] & 0xff)
-      return isNonPublicIpv4(nat64V4) // 64:ff9b::/96 NAT64 well-known prefix
-    }
-    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true // 64:ff9b:1::/48 local-use NAT64
-    if ((g[0] & 0xfe00) === 0xfc00) return true // fc00::/7
-    if ((g[0] & 0xffc0) === 0xfe80) return true // fe80::/10
-    if ((g[0] & 0xff00) === 0xff00) return true // ff00::/8
-    return false
-  }
-  return true
-}
-function validatePushEndpointUrl(rawEndpoint) {
-  if (typeof rawEndpoint !== 'string' || !rawEndpoint) return { ok: false, reason: 'bad-url' }
-  var u
-  try { u = new URL(rawEndpoint) } catch (e) { return { ok: false, reason: 'bad-url' } }
-  if (u.username || u.password) return { ok: false, reason: 'credentials' }
-  var host = stripIpBrackets(u.hostname).toLowerCase()
-  if (!host) return { ok: false, reason: 'bad-host' }
-  var allowHttpLoopback = process.env.LAN_GATE_ALLOW_HTTP_PUSH === '1' && u.protocol === 'http:' && host === '127.0.0.1'
-  if (allowHttpLoopback) return { ok: true, url: u, host: host, allowHttpLoopback: true }
-  if (u.protocol !== 'https:') return { ok: false, reason: 'bad-protocol' }
-  var hostNoDot = host.replace(/\.+$/, '')
-  if (!hostNoDot || hostNoDot === 'localhost' || hostNoDot.endsWith('.localhost') || hostNoDot.endsWith('.local') || hostNoDot.endsWith('.internal')) {
-    return { ok: false, reason: 'non-public-host' }
-  }
-  if (net.isIP(host) && isNonPublicIp(host)) return { ok: false, reason: 'non-public-ip' }
-  return { ok: true, url: u, host: host, allowHttpLoopback: false }
-}
-function resolvePublicPushHost(hostname, cb) {
-  dns.lookup(hostname, { all: true }, function (err, addresses) {
-    if (err) {
-      // Unresolvable hostnames cannot be connected to; deliverPush enforces
-      // fail-closed DNS-pinned validation before opening any socket.
-      if (err.code === 'ENOTFOUND' || err.code === 'EAI_AGAIN' || err.code === 'ENODATA') {
-        cb(null, [])
-        return
-      }
-      cb(err)
-      return
-    }
-    if (!Array.isArray(addresses) || addresses.length === 0) {
-      cb(null, [])
-      return
-    }
-    for (var i = 0; i < addresses.length; i++) {
-      if (!addresses[i] || isNonPublicIp(addresses[i].address)) {
-        cb(new Error('push endpoint resolved to non-public IP'))
-        return
-      }
-    }
-    cb(null, addresses)
-  })
-}
-function createPublicPushLookup() {
-  return function publicPushLookup(hostname, options, callback) {
-    if (typeof options === 'function') { callback = options; options = {} }
-    var opts = options || {}
-    var lookupOpts = { all: true }
-    if (opts.family) lookupOpts.family = opts.family
-    if (opts.hints) lookupOpts.hints = opts.hints
-    if (opts.verbatim !== undefined) lookupOpts.verbatim = opts.verbatim
-    dns.lookup(hostname, lookupOpts, function (err, addresses) {
-      if (err) { callback(err); return }
-      if (!Array.isArray(addresses) || addresses.length === 0) {
-        callback(new Error('push endpoint resolved no addresses'))
-        return
-      }
-      for (var i = 0; i < addresses.length; i++) {
-        if (!addresses[i] || isNonPublicIp(addresses[i].address)) {
-          callback(new Error('push endpoint resolved to non-public IP'))
-          return
-        }
-      }
-      if (opts.all) callback(null, addresses)
-      else callback(null, addresses[0].address, addresses[0].family)
-    })
-  }
-}
-function hasForwardHeaders(req) { return req.headers['x-forwarded-for'] !== undefined || req.headers['x-forwarded-proto'] !== undefined || req.headers['x-forwarded-host'] !== undefined }
-
-// Resolve who is really talking to us. Forwarded headers are only trusted
-// when the socket peer is the proxy (loopback or explicitly listed).
-function resolveClient(req) {
-  var hostedMeta = getHostedMeta(req)
-  if (hostedMeta) {
-    var hostedIp = (hostedMeta.clientIp && hostedMeta.clientIp !== '-') ? normalizeIp(hostedMeta.clientIp) : '0.0.0.0'
-    return { ip: hostedIp, viaProxy: true, https: true, hosted: hostedMeta, trusted: false }
-  }
-  var sockIp = normalizeIp(req.socket && req.socket.remoteAddress)
-  var proxyTrusted = isLoopbackIp(sockIp) || TRUSTED_PROXIES.indexOf(sockIp) >= 0
-  var xff = req.headers['x-forwarded-for']
-  if (proxyTrusted && typeof xff === 'string' && xff.trim() !== '') {
-    var parts = xff.split(',').map(function (s) { return s.trim() }).filter(Boolean)
-    var proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()
-    return { ip: normalizeIp(parts[parts.length - 1]) || sockIp, viaProxy: true, https: proto === 'https', trusted: true }
-  }
-  // GW-5: a proxy signature from a socket we do NOT trust. The request is
-  // treated exactly as before (an ordinary untrusted client); the only new
-  // effect is the advisory record for the wizard.
-  if (!proxyTrusted && typeof xff === 'string' && xff.trim() !== '') {
-    lastForwardedSource = { ip: sockIp, at: Date.now() }
-  }
-  return { ip: sockIp, viaProxy: false, https: false, trusted: proxyTrusted }
-}
-// CP4 (DNS rebinding): the loopback socket alone cannot vouch for the local
-// user — a rebound domain resolves to 127.0.0.1, so an attacker page's
-// requests arrive on a loopback socket with no forwarded headers, exactly
-// like the operator's own. The Host must also name the loopback; anything
-// else (including a missing Host, HTTP/1.0 style) fails closed. CP5: the
-// port part must be digits or absent — 'localhost:evil' and
-// 'localhost:1@evil' are not loopback authorities even though a loopback
-// name hides before the colon, and leading/trailing whitespace is smuggled
-// content, refused wholesale (llhttp trims outer whitespace before we ever
-// see it; the check pins the function's own contract, not the parser's).
-function hostNamesLoopback(raw) {
-  var host = String(raw || '').toLowerCase()
-  if (host === '' || host !== host.trim()) return false
-  if (host.charAt(0) === '[') {
-    var end = host.indexOf(']')
-    if (end < 0) return false
-    var after = host.slice(end + 1) // '' or ':port' — the port must be digits
-    if (after !== '' && !/^:\d*$/.test(after)) return false
-    return host.slice(0, end + 1) === '[::1]'
-  }
-  var colon = host.lastIndexOf(':')
-  if (colon < 0) return host === '127.0.0.1' || host === 'localhost'
-  return /^\d*$/.test(host.slice(colon + 1)) && (host.slice(0, colon) === '127.0.0.1' || host.slice(0, colon) === 'localhost')
-}
-// Local user at the keyboard: loopback socket, not proxied, loopback Host.
-// Requests from the hosted loopback TLS listener are unconditionally non-local
-// regardless of Host or X-Forwarded-* headers.
-function isLocalDirect(req, client) {
-  if (client && client.hosted) return false
-  return !client.viaProxy && isLoopbackIp(client.ip) && !hasForwardHeaders(req) && hostNamesLoopback(req.headers.host)
-}
-
+const normalizeIp = netSsrf.normalizeIp
+const isLoopbackIp = netSsrf.isLoopbackIp
+const isPrivateOrLoopbackIp = netSsrf.isPrivateOrLoopbackIp
+const stripIpBrackets = netSsrf.stripIpBrackets
+const parseIpv6Groups = netSsrf.parseIpv6Groups
+const isNonPublicIpv4 = netSsrf.isNonPublicIpv4
+const isNonPublicIp = netSsrf.isNonPublicIp
+const validatePushEndpointUrl = netSsrf.validatePushEndpointUrl
+const resolvePublicPushHost = netSsrf.resolvePublicPushHost
+const createPublicPushLookup = netSsrf.createPublicPushLookup
+const hasForwardHeaders = netSsrf.hasForwardHeaders
+const hostNamesLoopback = netSsrf.hostNamesLoopback
+const isLocalDirect = netSsrf.isLocalDirect
+const expectedOriginForRequest = netSsrf.expectedOriginForRequest
+const parseOriginHeader = netSsrf.parseOriginHeader
+const isSameOriginHeader = netSsrf.isSameOriginHeader
+const isSameOriginReferer = netSsrf.isSameOriginReferer
+const isSameOriginRequest = netSsrf.isSameOriginRequest
+const resolveClient = netSsrf.createClientResolver({
+  getHostedMeta: getHostedMeta,
+  trustedProxies: TRUSTED_PROXIES,
+  setLastForwardedSource: function (val) { lastForwardedSource = val },
+})
 var SAFE_HTTP_METHODS = { GET: 1, HEAD: 1, OPTIONS: 1 }
-
-function expectedOriginForRequest(req, client) {
-  var rawHost = req && req.headers
-    ? (req.headers.host !== undefined ? req.headers.host : req.headers[':authority'])
-    : undefined
-  if (typeof rawHost !== 'string' || rawHost === '' || rawHost !== rawHost.trim() || /[\s/\\@#?]/.test(rawHost)) {
-    return null
-  }
-  var xfp = (client && client.trusted && typeof req.headers['x-forwarded-proto'] === 'string')
-    ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
-    : ''
-  var proto = ((client && client.https === true) || xfp === 'https') ? 'https:' : 'http:'
-  try {
-    var parsed = new URL(proto + '//' + rawHost)
-    if (parsed.protocol !== proto || parsed.origin === 'null') return null
-    if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return null
-    return parsed.origin
-  } catch (e) {
-    return null
-  }
-}
-
-function parseOriginHeader(rawOrigin) {
-  if (typeof rawOrigin !== 'string' || rawOrigin === '' || rawOrigin !== rawOrigin.trim() || rawOrigin.toLowerCase() === 'null') {
-    return null
-  }
-  var schemeEnd = rawOrigin.indexOf('://')
-  if (schemeEnd < 0 || rawOrigin.indexOf('/', schemeEnd + 3) >= 0) return null
-  try {
-    var parsed = new URL(rawOrigin)
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') return null
-    if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return null
-    return parsed.origin
-  } catch (e) {
-    return null
-  }
-}
-
-function isSameOriginHeader(rawOrigin, req, client) {
-  var parsedOrigin = parseOriginHeader(rawOrigin)
-  if (parsedOrigin === null) return false
-  var expectedOrigin = expectedOriginForRequest(req, client)
-  return expectedOrigin !== null && parsedOrigin === expectedOrigin
-}
-
-function isSameOriginReferer(rawReferer, req, client) {
-  if (typeof rawReferer !== 'string' || rawReferer === '') return false
-  var expectedOrigin = expectedOriginForRequest(req, client)
-  if (expectedOrigin === null) return false
-  try {
-    var parsed = new URL(rawReferer)
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') return false
-    return parsed.origin === expectedOrigin
-  } catch (e) {
-    return false
-  }
-}
-
-function isSameOriginRequest(req, client) {
-  var rawFetchSite = req && req.headers ? req.headers['sec-fetch-site'] : undefined
-  var fetchSite = typeof rawFetchSite === 'string'
-    ? rawFetchSite.trim().toLowerCase()
-    : (rawFetchSite === undefined ? '' : '__invalid__')
-  if (fetchSite === 'cross-site' || fetchSite === 'same-site' || fetchSite === '__invalid__') return false
-  var hasOrigin = Boolean(req && req.headers && req.headers.origin !== undefined)
-  if (hasOrigin) {
-    return isSameOriginHeader(req.headers.origin, req, client)
-  }
-  return fetchSite === '' || fetchSite === 'same-origin' || fetchSite === 'none'
-}
 
 // Each credential only ever matches its own role: a cookie is a web device,
 // a Bearer token is a desktop-client device — presenting either one the
@@ -1026,33 +615,6 @@ function drainThen(req, res, send) {
 }
 function json(req, res, code, value, extraHeaders) { drainThen(req, res, function () { var h = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }; if (extraHeaders) { for (var k in extraHeaders) { if (Object.prototype.hasOwnProperty.call(extraHeaders, k)) h[k] = extraHeaders[k] } } res.writeHead(code, sanitizeOutHeaders(req, h)); res.end(JSON.stringify(value)) }) }
 function sendHtml(req, res, code, html, extraHeaders) { drainThen(req, res, function () { var h = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' }; for (var k in (extraHeaders || {})) h[k] = extraHeaders[k]; res.writeHead(code, sanitizeOutHeaders(req, h)); res.end(html) }) }
-function readJsonBody(req, maxBytes, cb) {
-  var chunks = [], size = 0, settled = false
-  function finish(body, errCode) {
-    if (settled) return
-    settled = true
-    cb(body, errCode)
-  }
-  req.on('data', function (chunk) {
-    if (settled) return
-    if (size + chunk.length > maxBytes) {
-      chunks = []
-      try { req.pause() } catch (e) {}
-      finish(null, 'oversized')
-      return
-    }
-    size += chunk.length
-    chunks.push(chunk)
-  })
-  req.on('end', function () {
-    if (settled) return
-    var body
-    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch (e) { finish(null); return }
-    finish(body && typeof body === 'object' ? body : null)
-  })
-  req.on('error', function () { finish(null) })
-  req.on('aborted', function () { finish(null) })
-}
 function bodyErrorResponse(req, res, bodyErr) {
   if (bodyErr !== 'oversized') return false
   json(req, res, 413, { ok: false, reason: 'payload-too-large' })
@@ -1060,524 +622,85 @@ function bodyErrorResponse(req, res, bodyErr) {
 }
 function overRate(ip) { var now = Date.now(), rate = rateMap.get(ip); if (!rate || now - rate.started >= 60000) { rate = { started: now, count: 0 }; rateMap.set(ip, rate) } rate.count += 1; return rate.count > RATE_LIMIT_PER_MIN }
 
+// ---- copy & pages ----------------------------------------------------------
+const COPY = pagesMod.COPY
+const copyOf = pagesMod.copyOf
+const copyScript = pagesMod.copyScript
+const isInAppWebViewUA = pagesMod.isInAppWebViewUA
+const prefersJsonResponse = pagesMod.prefersJsonResponse
+const validAuthority = pagesMod.validAuthority
+const logoHtml = pagesMod.logoHtml
+const gatePage = pagesMod.gatePage
+const pages = pagesMod.createPages({
+  esc: esc,
+  langOf: langOf,
+  sendHtml: sendHtml,
+  json: json,
+  sanitizeOutHeaders: sanitizeOutHeaders,
+  safeRedirectTarget: safeRedirectTarget,
+  hostedUrlBase: hostedUrlBase,
+  rateLimitPerMin: RATE_LIMIT_PER_MIN,
+})
+const absoluteRequestUrl = pages.absoluteRequestUrl
+const webViewEscapePage = pages.webViewEscapePage
+const sendWebViewEscapePage = pages.sendWebViewEscapePage
+const pairingPage = pages.pairingPage
+const rateLimitPage = pages.rateLimitPage
+const tapThroughPage = pages.tapThroughPage
+const adminPage = pages.adminPage
+const serveLogo = pages.serveLogo
+
 // ---- pairing ---------------------------------------------------------------
-const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789' // no 0/O/1/I/L
-// Pairing codes are minted for one channel: a 'web' code is redeemed by the
-// browser pairing page, a 'desktop-client' code by the remote desktop plugin.
-function newPairingCode(role) {
-  var bytes = crypto.randomBytes(8), code = ''
-  for (var i = 0; i < 8; i++) code += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length]
-  var r = role === 'desktop-client' ? 'desktop-client' : 'web'
-  var p = { code: code, expiresAt: Date.now() + PAIR_CODE_TTL_MS, role: r }
-  pairings[r] = p
-  pairing = p
-  return p
-}
-function pairLock(ip) { var f = pairFails.get(ip); return (f && f.lockedUntil && f.lockedUntil > Date.now()) ? f.lockedUntil : 0 }
-// `touched` feeds the sweep (CP4): an entry nobody has revisited for a full
-// lock window is stale — old IPs and one-off probes would otherwise sit in
-// the map forever.
-function pairFail(ip) { var f = pairFails.get(ip) || { count: 0, lockedUntil: 0, touched: 0 }; f.count += 1; f.touched = Date.now(); if (f.count >= PAIR_MAX_FAILS) { f.lockedUntil = Date.now() + PAIR_LOCK_MS; f.count = 0 } pairFails.set(ip, f) }
-
-function issueDeviceRecord(wantRole, rawName, ua, lang) {
-  var id = crypto.randomBytes(6).toString('hex')
-  var token = crypto.randomBytes(32).toString('hex')
-  var name = sanitizeDeviceName(rawName) || (copyOf(lang || 'zh').deviceFallback + id.slice(0, 4))
-  var device = { id: id, token: token, name: name, role: wantRole, kind: 'auto', createdAt: Date.now(), lastSeen: Date.now(), ua: String(ua || '').slice(0, 160) }
-  state.devices[id] = device
-  tokenIndex.set(token, device)
-  saveState()
-  return device
-}
-
-function setDeviceCookieHeader(res, device, httpsFlag) {
-  var flags = 'Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000' + (httpsFlag ? '; Secure' : '')
-  res.setHeader('Set-Cookie', COOKIE_NAME + '=' + device.token + '; ' + flags)
-}
-
-function verifyHostedGrantCallback(grant, routeId, cb) {
-  if (!HOSTED_GRANT_VERIFY_URL) { cb(new Error('grant-verifier-unconfigured'), null); return }
-  var parsed
-  try { parsed = new URL(HOSTED_GRANT_VERIFY_URL) } catch (e) { cb(e, null); return }
-  var transport = parsed.protocol === 'https:' ? https : http
-  var payload = JSON.stringify({ grant: grant, routeId: routeId || HOSTED_ROUTE_ID || '' })
-  var headers = {
-    'content-type': 'application/json',
-    'content-length': String(Buffer.byteLength(payload)),
-    'x-zen-remote-hosted-secret': HOSTED_SECRET
-  }
-  if (RELAY_SECRET) headers['x-zen-remote-secret'] = RELAY_SECRET
-  var reqOpts = { method: 'POST', headers: headers }
-  if (parsed.protocol === 'https:') {
-    var parsedHost = unbracketHost(parsed.hostname)
-    reqOpts.rejectUnauthorized = !isLoopbackTrustedHost(parsedHost)
-    if (!net.isIP(parsedHost)) reqOpts.servername = parsedHost
-  }
-  var vReq = transport.request(parsed, reqOpts, function (vRes) {
-    var chunks = []
-    vRes.on('data', function (c) { if (chunks.length < 16) chunks.push(c) })
-    vRes.on('end', function () {
-      try {
-        var data = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-        if (vRes.statusCode >= 200 && vRes.statusCode < 300 && data && data.ok) cb(null, data)
-        else cb(null, { ok: false, reason: (data && data.reason) || 'bad-grant' })
-      } catch (e) { cb(e, null) }
-    })
-  })
-  vReq.setTimeout(6000, function () { try { vReq.destroy(new Error('timeout')) } catch (e) {} })
-  vReq.on('error', function (e) { cb(e, null) })
-  vReq.end(payload)
-}
-
-function hostedWaitingPage(lang, pendingId) {
-  var C = copyOf(lang)
-  return gatePage(lang, C.hostedWaitH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.hostedWaitH1 + '</h1><p class="sub" id="msg">' + C.hostedWaitBody + '</p>' +
-    '<script>' + copyScript(lang) + 'var pid=' + JSON.stringify(pendingId) + ';function poll(){fetch("/lan-gate/hosted/redeem/poll?pendingId="+encodeURIComponent(pid)).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.status==="approved"){location.replace("/");return}if(r.j&&(r.j.status==="rejected"||r.j.status==="expired")){document.getElementById("msg").textContent=r.j.status==="rejected"?C.hostedRejectedBody:C.hostedBadBody;return}setTimeout(poll,1500)}).catch(function(){setTimeout(poll,2500)})}setTimeout(poll,800);</script>')
-}
-
-function respondHostedRedeemResult(req, res, isGet, code, htmlTitle, htmlBody, jsonObj, redirectTarget) {
-  var wantsJson = !isGet || prefersJsonResponse(req)
-  if (redirectTarget && isGet && !wantsJson) {
-    drainThen(req, res, function () {
-      res.writeHead(303, sanitizeOutHeaders(req, { Location: redirectTarget, 'Cache-Control': 'no-store' }))
-      res.end()
-    })
-    return
-  }
-  if (wantsJson) { json(req, res, code, jsonObj); return }
-  var lang = langOf(req)
-  var C = copyOf(lang)
-  sendHtml(req, res, code, gatePage(lang, C[htmlTitle] + ' · DSH', logoHtml() + '<h1>' + C[htmlTitle] + '</h1><p class="sub">' + C[htmlBody] + '</p>'))
-}
-
-function hostedRedeemHandler(req, res, client) {
-  var isGet = req.method === 'GET'
-  if (!isGet && req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'method-not-allowed' }); return }
-  var q = {}
-  try {
-    var parsed = new URL(req.url || '/lan-gate/hosted/redeem', 'http://x')
-    q.ticket = parsed.searchParams.get('ticket') || ''
-    q.grant = parsed.searchParams.get('grant') || ''
-    q.name = parsed.searchParams.get('name') || ''
-  } catch (e) {}
-  if (isGet && (q.ticket || q.grant) && isInAppWebViewUA(req.headers['user-agent']) && !prefersJsonResponse(req)) {
-    // Leave hostedTickets / the grant callback untouched: the same one-time
-    // credential must still work when the user reopens the link in Safari/Chrome.
-    sendWebViewEscapePage(req, res, client)
-    return
-  }
-  var finish = function (ticket, grant, name) {
-    var lang = langOf(req)
-    var now = Date.now()
-    if (ticket) {
-      var rec = hostedTickets.get(ticket)
-      hostedTickets.delete(ticket)
-      if (!rec || rec.expiresAt <= now) {
-        respondHostedRedeemResult(req, res, isGet, 403, 'hostedBadH1', 'hostedBadBody', { ok: false, reason: 'bad-ticket' })
-        return
-      }
-      var dev = issueDeviceRecord('web', name || rec.name, req.headers['user-agent'], lang)
-      lastWebClaim = { id: dev.id, secure: client.https === true, at: now }
-      setDeviceCookieHeader(res, dev, client.https === true)
-      respondHostedRedeemResult(req, res, isGet, 200, 'pairH1', 'pairSub', { ok: true, id: dev.id, name: dev.name }, '/')
-      return
-    }
-    if (grant) {
-      var routeId = (client.hosted && client.hosted.routeId) || HOSTED_ROUTE_ID
-      verifyHostedGrantCallback(grant, routeId, function (err, vRes) {
-        if (err || !vRes || !vRes.ok) {
-          respondHostedRedeemResult(req, res, isGet, 403, 'hostedBadH1', 'hostedBadBody', { ok: false, reason: (vRes && vRes.reason) || 'bad-grant' })
-          return
-        }
-        if (HOSTED_AUTO_APPROVE_SAME_ACCOUNT && vRes.sameAccount === true && vRes.autoApprove !== false) {
-          var dev2 = issueDeviceRecord('web', name, req.headers['user-agent'], lang)
-          lastWebClaim = { id: dev2.id, secure: client.https === true, at: Date.now() }
-          setDeviceCookieHeader(res, dev2, client.https === true)
-          respondHostedRedeemResult(req, res, isGet, 200, 'pairH1', 'pairSub', { ok: true, id: dev2.id, name: dev2.name, autoApproved: true }, '/')
-          return
-        }
-        if (hostedPendingApprovals.size >= 50) {
-          var oldestKey = hostedPendingApprovals.keys().next().value
-          if (oldestKey) hostedPendingApprovals.delete(oldestKey)
-        }
-        var pendingId = crypto.randomBytes(16).toString('hex')
-        hostedPendingApprovals.set(pendingId, {
-          id: pendingId,
-          routeId: routeId,
-          name: sanitizeDeviceName(name) || '',
-          ua: String(req.headers['user-agent'] || '').slice(0, 160),
-          ip: client.ip,
-          createdAt: Date.now(),
-          expiresAt: Date.now() + HOSTED_APPROVAL_TTL_MS,
-          status: 'pending',
-          deviceId: null,
-          deviceToken: null
-        })
-        if (!isGet || prefersJsonResponse(req)) {
-          json(req, res, 202, { ok: true, status: 'pending', pendingId: pendingId })
-          return
-        }
-        sendHtml(req, res, 200, hostedWaitingPage(lang, pendingId))
-      })
-      return
-    }
-    respondHostedRedeemResult(req, res, isGet, 400, 'hostedBadH1', 'hostedBadBody', { ok: false, reason: 'missing-credential' })
-  }
-  if (isGet) { finish(q.ticket, q.grant, q.name); return }
-  readJsonBody(req, 4096, function (body, bodyErr) {
-    if (bodyErrorResponse(req, res, bodyErr)) return
-    if (!body) { json(req, res, 400, { ok: false }); return }
-    finish(String(body.ticket || q.ticket || ''), String(body.grant || q.grant || ''), String(body.name || q.name || ''))
-  })
-}
-
-function hostedRedeemPollHandler(req, res, client) {
-  if (req.method !== 'GET') { json(req, res, 405, { ok: false, reason: 'get-only' }); return }
-  var pendingId = ''
-  try { pendingId = new URL(req.url || '/', 'http://x').searchParams.get('pendingId') || '' } catch (e) {}
-  var entry = pendingId ? hostedPendingApprovals.get(pendingId) : null
-  if (!entry || entry.expiresAt <= Date.now()) {
-    if (pendingId) hostedPendingApprovals.delete(pendingId)
-    json(req, res, 404, { ok: false, status: 'expired' })
-    return
-  }
-  if (entry.status === 'rejected') {
-    hostedPendingApprovals.delete(pendingId)
-    json(req, res, 403, { ok: false, status: 'rejected' })
-    return
-  }
-  if (entry.status !== 'approved' || !entry.deviceToken) {
-    json(req, res, 200, { ok: true, status: 'pending' })
-    return
-  }
-  var dev = tokenIndex.get(entry.deviceToken)
-  hostedPendingApprovals.delete(pendingId)
-  if (!dev) { json(req, res, 404, { ok: false, status: 'expired' }); return }
-  lastWebClaim = { id: dev.id, secure: client.https === true, at: Date.now() }
-  setDeviceCookieHeader(res, dev, client.https === true)
-  json(req, res, 200, { ok: true, status: 'approved', id: dev.id, name: dev.name })
-}
-
-// One claim flow, two channels: wantRole 'web' is the browser pairing page
-// (cookie issued), 'desktop-client' is /lan-gate/pair/claim-desktop (token in
-// the JSON body, never a cookie). A correct code offered to the wrong channel
-// is not a guess: it neither counts toward lockout nor consumes the code —
-// the code stays live for its own channel.
-function pairClaim(req, res, client, wantRole) {
-  if (req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'post-only' }); return }
-  if (wantRole === 'web' && isInAppWebViewUA(req.headers['user-agent'])) {
-    // Reject web pairing inside an in-app WebView before the one-time code can
-    // be consumed; the code stays live for the system browser.
-    json(req, res, 403, { ok: false, reason: 'webview-blocked' })
-    return
-  }
-  var locked = pairLock(client.ip)
-  if (locked) { json(req, res, 429, { ok: false, reason: 'locked', retryAfterMs: locked - Date.now() }); return }
-  readJsonBody(req, 4096, function (body, bodyErr) {
-    if (bodyErrorResponse(req, res, bodyErr)) return
-    if (!body) { json(req, res, 400, { ok: false }); return }
-    var code = String(body.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
-    var now = Date.now()
-    var own = pairings[wantRole]
-    var otherRole = wantRole === 'web' ? 'desktop-client' : 'web'
-    var other = pairings[otherRole]
-    var matchOwn = own && own.expiresAt > now && code !== '' && code === own.code
-    var matchOther = !matchOwn && other && other.expiresAt > now && code !== '' && code === other.code
-    if (!matchOwn && !matchOther) { pairFail(client.ip); json(req, res, 403, { ok: false, reason: 'bad-code' }); return }
-    if (matchOther) {
-      var C = copyOf(langOf(req))
-      json(req, res, 403, { ok: false, reason: 'role-mismatch', expected: other.role, message: wantRole === 'web' ? C.errRoleDesktop : C.errRoleWeb })
-      return
-    }
-    pairings[wantRole] = null // one-time per role slot
-    if (pairing && pairing.code === code) {
-      pairing = (other && other.expiresAt > now) ? other : null
-    }
-    var device = issueDeviceRecord(wantRole, body.name, req.headers['user-agent'], langOf(req))
-    var id = device.id, token = device.token, name = device.name
-    if (wantRole === 'web') {
-      lastWebClaim = { id: id, secure: client.https === true, at: Date.now() }
-      setDeviceCookieHeader(res, device, client.https === true)
-      json(req, res, 200, { ok: true, id: id, name: name })
-    } else {
-      json(req, res, 200, { ok: true, id: id, name: name, token: token })
-    }
-  })
-}
-
-// ---- copy ------------------------------------------------------------------
-// The gateway is a standalone child process: no bundler, no access to DSH's
-// locale service, so its dictionaries live right here. `{n}` is substituted at
-// use. The app's own dictionaries are src/client/locales.ts; the browser-side
-// PWA files carry their own (they are served raw and cannot require this).
-const COPY = {
-  zh: {
-    pairH1: '设备配对',
-    pairSub: '请在电脑端 DSH「插件」页的 Zen Remote 中生成配对码，或通过网关控制台的一次性二维码直接登录',
-    pairCode: '配对码',
-    pairName: '设备名（可选），如：我的手机',
-    pairGo: '配对',
-    pairLoadHint: '首次加载需耐心等待，后续加载将会更快',
-    errRate: '尝试次数过多，请 15 分钟后再试',
-    errCode: '配对码不正确或已过期',
-    // Right code, wrong channel: shown by the pairing page from the 403 body.
-    errRoleDesktop: '该配对码仅适用于桌面应用端，请在服务端重新生成 Web 应用端配对码。',
-    errRoleWeb: '该配对码仅适用于 Web 应用端，请在服务端重新生成桌面应用端配对码。',
-    errNet: '网络错误，请重试',
-    rateH1: '请求过于频繁',
-    rateBody: '已超过每分钟 {n} 次的限制，请稍候。',
-    deviceFallback: '设备 ',
-    adminTitle: 'Zen Remote · 管理',
-    adminH1: '网关管理',
-    adminMoved: '管理功能已移到 DSH「插件」页里 dsh-zen-remote 的设置页。',
-    turnEnd: 'Zen Remote 任务完成',
-    tapH1: '需要再点一次',
-    tapBody: '从外部应用打开的链接还没登录这个浏览器。点下面的站内链接一次即可进入。',
-    tapOpen: '打开 Zen Remote',
-    hostedWaitH1: '等待桌面端确认',
-    hostedWaitBody: '请在电脑端 DSH 设置里批准本次登录，本页面会自动跳转。',
-    hostedRejectedH1: '登录已拒绝',
-    hostedRejectedBody: '桌面端拒绝了本次访问请求。',
-    hostedBadH1: '链接无效或已过期',
-    hostedBadBody: '请重新生成二维码或访问链接后再试。',
-    webviewEscH1: '请改用系统浏览器打开',
-    webviewEscBody: '当前页面在应用内浏览器中打开，登录或安装可能无法完成。请点右上角「···」→「在默认浏览器中打开」（Safari / Chrome），或复制下方链接到系统浏览器打开。',
-    webviewEscCopy: '复制链接',
-    webviewEscCopied: '已复制',
-    webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'
-  },
-  en: {
-    pairH1: 'Device Pairing',
-    pairSub: 'Generate a pairing code in Zen Remote on the DSH Plugins page, or use a one-time QR login link from the gateway console',
-    pairCode: 'Pairing code',
-    pairName: 'Device name (optional), e.g. My phone',
-    pairGo: 'Pair',
-    pairLoadHint: 'First load may take a moment. Subsequent visits will be much faster.',
-    errRate: 'Too many attempts, please try again in 15 minutes',
-    errCode: 'Incorrect or expired pairing code',
-    errRoleDesktop: 'This pairing code is reserved for desktop clients. Please generate a new web pairing code on the server.',
-    errRoleWeb: 'This pairing code is reserved for the web app. Please generate a new desktop-client pairing code on the server.',
-    errNet: 'Network error, please retry',
-    rateH1: 'Too Many Requests',
-    rateBody: 'Exceeded the limit of {n} requests per minute. Please slow down.',
-    deviceFallback: 'Device ',
-    adminTitle: 'Zen Remote · Admin',
-    adminH1: 'Gateway Admin',
-    adminMoved: 'Gateway administration has moved to the dsh-zen-remote settings page in the DSH Plugins page.',
-    turnEnd: 'Zen Remote task finished',
-    tapH1: 'Tap once to continue',
-    tapBody: 'A link opened from another app has not logged this browser in yet. Tap the in-page link below once to enter.',
-    tapOpen: 'Open Zen Remote',
-    hostedWaitH1: 'Waiting for desktop approval',
-    hostedWaitBody: 'Approve this sign-in in DSH on your computer. This page will continue automatically.',
-    hostedRejectedH1: 'Sign-in rejected',
-    hostedRejectedBody: 'The desktop host rejected this access request.',
-    hostedBadH1: 'Invalid or expired link',
-    hostedBadBody: 'Please generate a new QR code or link and try again.',
-    webviewEscH1: 'Open in your system browser',
-    webviewEscBody: 'This link opened inside an in-app browser, where sign-in or installation may not complete. Tap ··· at the top right and choose “Open in Browser” (Safari / Chrome), or copy the link below into your system browser.',
-    webviewEscCopy: 'Copy link',
-    webviewEscCopied: 'Copied',
-    webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'
-  }
-}
-function copyOf(lang) { return COPY[lang] || COPY.zh }
-// Embeds a dictionary in an inline <script>; "<" is escaped so no value can
-// close the tag early.
-function copyScript(lang) { return 'var C=' + JSON.stringify(copyOf(lang)).replace(/</g, '\\u003c') + ';' }
-
-// In-app WebViews (WeChat, QQ, Feishu, DingTalk, Xiaohongshu, Douyin, Weibo)
-// cannot install the PWA and can burn a one-time login link before the user
-// reaches a real browser. Detect them on the server so the credential stays
-// untouched until a system browser opens the same URL.
-var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|\bxhs\b|FBAN|FBAV|Instagram|Line\/|BytedanceWebview|aweme|Douyin|Weibo|\bwv\b/i
-function isInAppWebViewUA(ua) { return IN_APP_WEBVIEW_UA_RE.test(String(ua || '')) }
-
-// A browser document navigation (sec-fetch-mode: navigate, or an Accept that
-// offers text/html before JSON) is not an API call, even when the mixed Accept
-// also lists application/json. Explicit JSON preference or JSON-first Accept is
-// treated as an API request.
-function prefersJsonResponse(req) {
-  var mode = String((req && req.headers && req.headers['sec-fetch-mode']) || '').trim().toLowerCase()
-  if (mode === 'navigate') return false
-  var accept = String((req && req.headers && req.headers.accept) || '').trim().toLowerCase()
-  if (accept === '') return false
-  var first = accept.split(',')[0].split(';')[0].trim()
-  if (first === 'application/json' || /\+json$/.test(first)) return true
-  if (accept.indexOf('text/html') >= 0) return false
-  return accept.indexOf('application/json') >= 0
-}
-
-function validAuthority(raw) {
-  var host = String(raw || '').split(',')[0].trim()
-  if (host === '' || host !== host.trim()) return ''
-  if (host.charAt(0) === '[') {
-    var end = host.indexOf(']')
-    if (end < 0) return ''
-    var after = host.slice(end + 1)
-    if (after !== '' && !/^:\d{1,5}$/.test(after)) return ''
-    var v6 = host.slice(1, end)
-    if (!/^[0-9a-fA-F:.]+$/.test(v6)) return ''
-    return host
-  }
-  var m = /^([A-Za-z0-9.-]+)(?::(\d{1,5}))?$/.exec(host)
-  if (!m) return ''
-  if (m[1].length > 253 || m[1].indexOf('..') >= 0) return ''
-  if (m[2] !== undefined) {
-    var port = Number(m[2])
-    if (port < 1 || port > 65535) return ''
-  }
-  return host
-}
-
-function absoluteRequestUrl(req, client) {
-  var trusted = Boolean(client && client.trusted)
-  var host = ''
-  var proto = ''
-  if (trusted) {
-    host = validAuthority(req.headers['x-forwarded-host'])
-    var xfp = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase()
-    if (xfp === 'https' || xfp === 'http') proto = xfp
-  }
-  if (!host) host = validAuthority(req.headers[':authority'] || req.headers.host)
-  var reqUrl = String(req.url || '/')
-  if (!host) {
-    if (client && client.hosted) {
-      var base = hostedUrlBase()
-      if (base) {
-        try {
-          var u = new URL(base)
-          if (reqUrl.charAt(0) !== '/') reqUrl = '/' + reqUrl
-          return u.origin + reqUrl
-        } catch (e) {}
-      }
-    }
-    return reqUrl
-  }
-  if (!proto) {
-    if ((client && (client.https === true || client.hosted)) || (req.socket && req.socket.encrypted)) proto = 'https'
-    else proto = 'http'
-  }
-  return proto + '://' + host + reqUrl
-}
-
-function webViewEscapePage(lang, url) {
-  var C = copyOf(lang)
-  var script = copyScript(lang) +
-    'var u=document.getElementById("esc-url"),b=document.getElementById("esc-copy");' +
-    'try{var loc=window.location&&window.location.href;if(loc)u.value=loc}catch(e){}' +
-    'function done(ok){b.textContent=ok?C.webviewEscCopied:C.webviewEscCopy;try{u.focus();u.select();u.setSelectionRange(0,u.value.length)}catch(e){}setTimeout(function(){b.textContent=C.webviewEscCopy},2000)}' +
-    'function fallback(){try{u.focus();u.select();u.setSelectionRange(0,u.value.length);var ok=document.execCommand&&document.execCommand("copy");done(Boolean(ok))}catch(e){done(false)}}' +
-    'b.addEventListener("click",function(){var v=u.value;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(v).then(function(){done(true)}).catch(fallback)}else{fallback()}});'
-  return gatePage(lang, C.webviewEscH1 + ' · Zen Remote',
-    logoHtml() + '<h1>' + C.webviewEscH1 + '</h1><p class="sub">' + C.webviewEscBody + '</p>' +
-    '<input id="esc-url" class="url" readonly value="' + esc(url) + '">' +
-    '<button class="btn" id="esc-copy">' + C.webviewEscCopy + '</button>' +
-    '<p class="hint">' + C.webviewEscCopyHint + '</p>' +
-    '<script>' + script + '</script>')
-}
-
-var WEBVIEW_ESCAPE_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-function sendWebViewEscapePage(req, res, client) {
-  sendHtml(req, res, 200, webViewEscapePage(langOf(req), absoluteRequestUrl(req, client)), {
-    'Cache-Control': 'no-store',
-    'Content-Security-Policy': WEBVIEW_ESCAPE_CSP,
-    'Referrer-Policy': 'no-referrer'
-  })
-}
-
-// ---- pages -----------------------------------------------------------------
-// T71: the gate pages wear DSH 0.2.0's official look, following the system
-// light / dark appearance. The logo is DSH's own, proxied from the upstream
-// (/lan-gate/logo.svg + /lan-gate/logo-dark.svg — see serveLogo); when the
-// variant the browser picked cannot load, the <img> onerror falls back to a
-// plain text mark.
-var LOGO_ROUTE_LIGHT = '/lan-gate/logo.svg'
-var LOGO_ROUTE_DARK = '/lan-gate/logo-dark.svg'
-var ZEN_LOGO_SVG_LIGHT = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title"><title id="title">Zen Remote</title><path fill="#1B2028" d="M74 35 H182 L236 128 L218 159 H127 L181 66 H56 Z"/><path fill="#3D5CFF" d="M182 221 H74 L20 128 L38 97 H129 L75 190 H200 Z"/></svg>'
-var ZEN_LOGO_SVG_DARK = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title"><title id="title">Zen Remote</title><path fill="#F0F4FA" d="M74 35 H182 L236 128 L218 159 H127 L181 66 H56 Z"/><path fill="#5C7BFF" d="M182 221 H74 L20 128 L38 97 H129 L75 190 H200 Z"/></svg>'
-function logoHtml() {
-  return '<picture class="logo"><source media="(prefers-color-scheme: dark)" srcset="' + LOGO_ROUTE_DARK + '"><img src="' + LOGO_ROUTE_LIGHT + '" alt="Zen Remote" width="52" height="52" onerror="this.parentNode.classList.add(\'logo-text\');this.remove()"></picture>'
-}
-function gatePage(lang, title, body) {
-  var themeColors = '<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f8fa"><meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151517">'
-  var css = '*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}'
-    + 'html,body{margin:0;padding:0}'
-    + ':root{--bg:#f7f8fa;--card:#ffffff;--cb:#0000000a;--t1:#0f1115;--t2:#61666b;--t3:#81858c;--btn:#0f1115;--btn-t:#ffffff;--btn-h:#43454a;--btn-d:#ebeef2;--ib:#0000001a;--fc:#4176e6;--fg:rgba(65,118,230,.16);--err:#ec1313;--sh:0 12px 40px rgba(15,17,21,.08)}'
-    + '@media (prefers-color-scheme:dark){:root{--bg:#151517;--card:#2c2c2e;--cb:#ffffff0f;--t1:#f9fafb;--t2:#cfd3d6;--t3:#adb2b8;--btn:#f9fafb;--btn-t:#0f1115;--btn-h:#ebeef2;--btn-d:#43454a;--ib:#ffffff1f;--fc:#7aaaff;--fg:rgba(122,170,255,.14);--err:#f25a5a;--sh:none}}'
-    + 'body{min-height:100dvh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,"system-ui","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;background:var(--bg);color:var(--t1);padding:max(20px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));-webkit-text-size-adjust:100%;text-size-adjust:100%}'
-    + '.card{width:100%;max-width:400px;margin:0 auto;padding:40px 28px 32px;border:1px solid var(--cb);border-radius:24px;background:var(--card);text-align:center;box-shadow:var(--sh)}'
-    + '.logo{width:52px;height:52px;margin:0 auto 18px;display:flex;align-items:center;justify-content:center}'
-    + '.logo img{width:52px;height:52px;display:block}'
-    + '.logo-text::after{content:"Zen Remote";font-size:18px;font-weight:700;color:var(--t1);letter-spacing:.4px}'
-    + 'h1{font-size:21px;font-weight:700;margin:0 0 8px}'
-    + '.sub{font-size:14px;line-height:1.6;color:var(--t2);margin:0 0 20px}'
-    + 'p{font-size:14px;line-height:1.8;color:var(--t2);margin:10px 0}'
-    + 'input{width:100%;padding:13px 14px;margin:6px 0;font-size:16px;border:1px solid var(--ib);border-radius:12px;background:var(--card);color:var(--t1);text-align:center}'
-    + 'input:focus{outline:none;border-color:var(--fc);box-shadow:0 0 0 3px var(--fg)}'
-    + 'input#code{font-family:ui-monospace,Consolas,monospace;font-size:22px;letter-spacing:6px;text-transform:uppercase}'
-    + 'input.url{font-family:ui-monospace,Consolas,monospace;font-size:12px;text-align:left;letter-spacing:0;text-transform:none;padding:10px 12px;word-break:break-all}'
-    + '.btn{display:block;width:100%;margin-top:16px;padding:13px 30px;font-size:15px;font-weight:600;border:none;border-radius:12px;background:var(--btn);color:var(--btn-t);cursor:pointer;text-align:center;text-decoration:none;touch-action:manipulation;user-select:none}'
-    + '.btn:hover{background:var(--btn-h)}'
-    + '.btn:disabled{background:var(--btn-d);color:var(--t3);cursor:default}'
-    + '.hint{font-size:12px;line-height:1.55;color:var(--t3);margin:8px 0 0}'
-    + '.bad{color:var(--err);min-height:1.5em}'
-  return '<!doctype html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/pwa/icons/icon.svg" type="image/svg+xml">' + themeColors + '<title>' + title + '</title><style>' + css + '</style></head><body><div class="card">' + body + '</div></body></html>'
-}
-function pairingPage(lang) {
-  var C = copyOf(lang)
-  return gatePage(lang, C.pairH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.pairH1 + '</h1><p class="sub">' + C.pairSub + '</p>' +
-    '<input id="code" maxlength="8" autocomplete="one-time-code" inputmode="text" autocapitalize="characters" spellcheck="false" placeholder="' + C.pairCode + '">' +
-    '<input id="name" maxlength="40" placeholder="' + C.pairName + '">' +
-    '<button class="btn" id="go">' + C.pairGo + '</button><p class="bad" id="err"></p><p class="hint" data-pwa-load-hint="1">' + C.pairLoadHint + '</p>' +
-    '<script>' + copyScript(lang) + 'var ci=document.getElementById("code");ci.addEventListener("input",function(){var v=this.value.toUpperCase().replace(/[^ABCDEFGHJKMNPQRSTUVWXYZ23456789]/g,"").slice(0,8);if(this.value!==v)this.value=v;});document.getElementById("go").addEventListener("click",function(){var b=this;b.disabled=true;fetch("/lan-gate/pair/claim",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.getElementById("code").value,name:document.getElementById("name").value})}).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.ok){location.replace("/");return}b.disabled=false;var e=document.getElementById("err");e.textContent=r.s===429?C.errRate:((r.j&&r.j.reason==="role-mismatch"&&r.j.message)?r.j.message:C.errCode)}).catch(function(){b.disabled=false;document.getElementById("err").textContent=C.errNet})});</script>')
-}
-function rateLimitPage(lang) {
-  var C = copyOf(lang)
-  return gatePage(lang, C.rateH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.rateH1 + '</h1><p class="bad">' + C.rateBody.replace('{n}', RATE_LIMIT_PER_MIN) + '</p>')
-}
-
-// Strict-cookie guard: a cross-app top-level navigation never carries the
-// SameSite=Strict cookie, so after one exchange round-trip the retry marker
-// still 401s. Looping again would be an infinite redirect — instead serve a
-// same-site page whose link, once tapped, IS same-site navigation and sends
-// the cookie. href = the ORIGINAL path with the retry marker stripped.
-function tapThroughPage(lang, target) {
-  var C = copyOf(lang)
-  return gatePage(lang, C.tapH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.tapH1 + '</h1><p class="sub">' + C.tapBody + '</p><a class="btn" data-dsh-tap-through="1" href="' + esc(safeRedirectTarget(target)) + '">' + C.tapOpen + '</a>')
-}
-
-// The admin UI itself lives in DSH's Plugins page (the dsh-zen-remote
-// settings row) — this local-only URL is just a signpost for anyone who
-// bookmarked the old page.
-function adminPage(lang) {
-  var C = copyOf(lang)
-  return gatePage(lang, C.adminTitle, logoHtml() + '<h1>' + C.adminH1 + '</h1><p class="sub">' + C.adminMoved + '</p>')
-}
-
-// Serve Zen Remote's own Hex Tunnel SVG directly on the two exact logo routes
-// so unpaired pairing/waiting pages carry Zen Remote branding without leaking or
-// proxying upstream third-party icons.
-var LOGO_ROUTES = {}
-LOGO_ROUTES[LOGO_ROUTE_LIGHT] = ZEN_LOGO_SVG_LIGHT
-LOGO_ROUTES[LOGO_ROUTE_DARK] = ZEN_LOGO_SVG_DARK
-function serveLogo(req, res, pathname) {
-  var svg = Object.prototype.hasOwnProperty.call(LOGO_ROUTES, pathname) ? LOGO_ROUTES[pathname] : undefined
-  if (svg === undefined) return false
-  if (req.method !== 'GET' && req.method !== 'HEAD') { json(req, res, 405, { ok: false }); return true }
-  var body = Buffer.from(svg, 'utf8')
-  var headers = {
-    'Content-Type': 'image/svg+xml',
-    'Content-Length': String(body.length),
-    'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'public, max-age=300',
-    'Content-Security-Policy': "default-src 'none'"
-  }
-  res.writeHead(200, sanitizeOutHeaders(req, headers))
-  if (req.method === 'HEAD') res.end()
-  else res.end(body)
-  return true
-}
+const pairingApi = pairingMod.createPairing({
+  pairCodeTtlMs: PAIR_CODE_TTL_MS,
+  pairMaxFails: PAIR_MAX_FAILS,
+  pairLockMs: PAIR_LOCK_MS,
+  pairings: pairings,
+  pairFails: pairFails,
+  getPairing: function () { return pairing },
+  setPairing: function (p) { pairing = p },
+  sanitizeDeviceName: sanitizeDeviceName,
+  copyOf: copyOf,
+  copyScript: copyScript,
+  state: state,
+  tokenIndex: tokenIndex,
+  saveState: saveState,
+  cookieName: COOKIE_NAME,
+  hostedGrantVerifyUrl: HOSTED_GRANT_VERIFY_URL,
+  hostedRouteId: HOSTED_ROUTE_ID,
+  hostedSecret: HOSTED_SECRET,
+  relaySecret: RELAY_SECRET,
+  unbracketHost: unbracketHost,
+  isLoopbackTrustedHost: isLoopbackTrustedHost,
+  gatePage: gatePage,
+  logoHtml: logoHtml,
+  prefersJsonResponse: prefersJsonResponse,
+  drainThen: drainThen,
+  sanitizeOutHeaders: sanitizeOutHeaders,
+  json: json,
+  langOf: langOf,
+  sendHtml: sendHtml,
+  isInAppWebViewUA: isInAppWebViewUA,
+  sendWebViewEscapePage: sendWebViewEscapePage,
+  hostedTickets: hostedTickets,
+  setLastWebClaim: function (val) { lastWebClaim = val },
+  hostedAutoApproveSameAccount: HOSTED_AUTO_APPROVE_SAME_ACCOUNT,
+  hostedPendingApprovals: hostedPendingApprovals,
+  hostedApprovalTtlMs: HOSTED_APPROVAL_TTL_MS,
+  readJsonBody: readJsonBody,
+  bodyErrorResponse: bodyErrorResponse,
+})
+const newPairingCode = pairingApi.newPairingCode
+const pairLock = pairingApi.pairLock
+const pairFail = pairingApi.pairFail
+const issueDeviceRecord = pairingApi.issueDeviceRecord
+const setDeviceCookieHeader = pairingApi.setDeviceCookieHeader
+const verifyHostedGrantCallback = pairingApi.verifyHostedGrantCallback
+const hostedWaitingPage = pairingApi.hostedWaitingPage
+const respondHostedRedeemResult = pairingApi.respondHostedRedeemResult
+const hostedRedeemHandler = pairingApi.hostedRedeemHandler
+const hostedRedeemPollHandler = pairingApi.hostedRedeemPollHandler
+const pairClaim = pairingApi.pairClaim
 
 // ---- admin api -------------------------------------------------------------
 // Live tunnels are tracked per device so credential actions land instantly:
@@ -1915,165 +1038,28 @@ function maybeGzip(req, buf, headers, cb) {
 }
 
 // ---- PWA asset serving ------------------------------------------------------
-const PWA_FILE_TYPES = {
-  '.json': 'application/json; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
-  '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf'
-}
-const pwaAssetCache = new Map()
-let pwaManifestBase = null
-function loadPwaAssetCache() {
-  pwaAssetCache.clear()
-  pwaManifestBase = null
-  let offlineText = ''
-  try { offlineText = fs.readFileSync(path.join(PWA_DIR, 'offline.html'), 'utf8') } catch (e) {}
-  const activeRealDirs = new Set()
-  try { activeRealDirs.add(fs.realpathSync(PWA_DIR)) } catch (e) {}
-  function walk(dir, prefix) {
-    let entries
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch (e) { return }
-    for (let i = 0; i < entries.length; i++) {
-      const ent = entries[i]
-      const abs = path.join(dir, ent.name)
-      const rel = prefix ? prefix + '/' + ent.name : ent.name
-      let isDir = ent.isDirectory()
-      let isFile = ent.isFile()
-      if (ent.isSymbolicLink()) {
-        let target
-        try { target = fs.statSync(abs) } catch (e) { continue }
-        isDir = target.isDirectory()
-        isFile = target.isFile()
-      }
-      if (isDir) {
-        let real
-        try { real = fs.realpathSync(abs) } catch (e) { continue }
-        if (activeRealDirs.has(real)) continue
-        activeRealDirs.add(real)
-        try { walk(abs, rel) } finally { activeRealDirs.delete(real) }
-        continue
-      }
-      if (!isFile) continue
-      let body
-      try { body = fs.readFileSync(abs) } catch (e) { continue }
-      if (rel === 'sw.js') {
-        // Keep the first offline navigation usable even if precaching failed.
-        body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
-          'const OFFLINE_TEMPLATE = ' + JSON.stringify(offlineText)))
-      }
-      if (rel === 'manifest.json') {
-        try {
-          const parsed = JSON.parse(body.toString('utf8'))
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) pwaManifestBase = parsed
-        } catch (e) {}
-      }
-      const cacheRel = rel === 'ice-url-utils.cjs' ? 'ice-url-utils.js' : rel
-      const ext = path.extname(cacheRel).toLowerCase()
-      const gzippable = Boolean(GZIPPABLE_PWA_EXTS[ext])
-      const gzip = (gzippable && body.length >= 1024) ? zlib.gzipSync(body, { level: 4 }) : null
-      pwaAssetCache.set(cacheRel, {
-        body: body,
-        gzip: gzip,
-        etag: weakEtagForSignature(body),
-        contentType: PWA_FILE_TYPES[ext] || 'application/octet-stream',
-        serviceWorkerAllowed: cacheRel === 'sw.js'
-      })
-    }
-  }
-  walk(PWA_DIR, '')
-}
-loadPwaAssetCache()
-
-function servePwaAsset(req, res) {
-  const p = String(req.url || '').split('?')[0]
-  if (p.indexOf('/pwa/') !== 0) return false
-  const rel = p.slice('/pwa/'.length)
-  if (!rel || rel.indexOf('..') !== -1 || rel.indexOf('\0') !== -1 || rel.indexOf('\\') !== -1) return false
-  const normalized = path.posix.normalize(rel).replace(/^\/+/, '')
-  if (!normalized || normalized.indexOf('..') === 0) return false
-  const entry = pwaAssetCache.get(normalized)
-  if (!entry) return false
-  if ((req.method === 'GET' || req.method === 'HEAD') && ifNoneMatchMatches(req.headers['if-none-match'], entry.etag)) {
-    const notModifiedHeaders = { 'Cache-Control': 'no-cache', 'ETag': entry.etag }
-    // sw.js is served from /pwa/ but must control the whole app (scope "/",
-    // matching start_url). This header is what lets a worker ask for a scope
-    // wider than its own script directory — paired with { scope: '/' } on the
-    // register() call in inject.js.
-    if (entry.serviceWorkerAllowed) notModifiedHeaders['Service-Worker-Allowed'] = '/'
-    if (entry.gzip) notModifiedHeaders['Vary'] = 'Accept-Encoding'
-    res.writeHead(304, sanitizeOutHeaders(req, notModifiedHeaders))
-    res.end()
-    return true
-  }
-  const headers = { 'Content-Type': entry.contentType, 'Cache-Control': 'no-cache', 'ETag': entry.etag }
-  if (entry.serviceWorkerAllowed) headers['Service-Worker-Allowed'] = '/'
-  if (entry.gzip) appendVaryAcceptEncoding(headers)
-  let out = entry.body
-  if (entry.gzip && acceptsGzip(req)) {
-    out = entry.gzip
-    headers['content-encoding'] = 'gzip'
-  }
-  headers['content-length'] = String(out.length)
-  res.writeHead(200, sanitizeOutHeaders(req, headers))
-  res.end(req.method === 'HEAD' ? undefined : out)
-  return true
-}
-
-function serveManifest(req, res) {
-  var handoff = ''
-  try {
-    handoff = new URL(req.url || '/pwa/manifest.json', 'http://x').searchParams.get('handoff') || ''
-  } catch (e) {}
-  if (!handoff || !resolveInstallHandoff(handoff)) {
-    return servePwaAsset(req, res)
-  }
-  if (!pwaManifestBase) {
-    return pwaAssetCache.has('manifest.json') ? servePwaAsset(req, res) : false
-  }
-  var manifest = Object.assign({}, pwaManifestBase, {
-    start_url: '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff)
-  })
-  var payload = Buffer.from(JSON.stringify(manifest), 'utf8')
-  res.writeHead(200, sanitizeOutHeaders(req, {
-    'Content-Type': 'application/manifest+json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'Content-Length': String(payload.length)
-  }))
-  res.end(req.method === 'HEAD' ? undefined : payload)
-  return true
-}
-
-function pwaHandoffHandler(req, res, client, local, device) {
-  if (req.method !== 'GET') {
-    json(req, res, 405, { ok: false, reason: 'method-not-allowed' })
-    return
-  }
-  var tok = ''
-  try {
-    tok = new URL(req.url || '/lan-gate/pwa-handoff', 'http://x').searchParams.get('t') || ''
-  } catch (e) {}
-  if (tok && isInAppWebViewUA(req.headers['user-agent'])) {
-    // Do not consume the install handoff token inside an in-app WebView.
-    sendWebViewEscapePage(req, res, client)
-    return
-  }
-  if (device && device.role === 'desktop-client') {
-    json(req, res, 403, { ok: false, reason: 'desktop-client-forbidden' })
-    return
-  }
-  if (!local && !device) {
-    var srcDev = tok ? resolveInstallHandoff(tok) : null
-    if (srcDev) {
-      delete handoffMap()[tok]
-      touchDevice(srcDev)
-      saveState()
-      setDeviceCookieHeader(res, srcDev, client.https === true)
-    }
-  }
-  drainThen(req, res, function () {
-    res.writeHead(303, sanitizeOutHeaders(req, { Location: '/', 'Cache-Control': 'no-store' }))
-    res.end()
-  })
-}
+const pwaAssets = pwaAssetsMod.createPwaAssets({
+  pwaDir: PWA_DIR,
+  gzippableExts: GZIPPABLE_PWA_EXTS,
+  weakEtagForSignature: weakEtagForSignature,
+  ifNoneMatchMatches: ifNoneMatchMatches,
+  sanitizeOutHeaders: sanitizeOutHeaders,
+  appendVaryAcceptEncoding: appendVaryAcceptEncoding,
+  acceptsGzip: acceptsGzip,
+  resolveInstallHandoff: resolveInstallHandoff,
+  json: json,
+  isInAppWebViewUA: isInAppWebViewUA,
+  sendWebViewEscapePage: sendWebViewEscapePage,
+  handoffMap: handoffMap,
+  touchDevice: touchDevice,
+  saveState: saveState,
+  setDeviceCookieHeader: setDeviceCookieHeader,
+  drainThen: drainThen,
+})
+const pwaAssetCache = pwaAssets.pwaAssetCache
+const servePwaAsset = pwaAssets.servePwaAsset
+const serveManifest = pwaAssets.serveManifest
+const pwaHandoffHandler = pwaAssets.pwaHandoffHandler
 
 // ---- HTML injection ---------------------------------------------------------
 const UUID_POLYFILL = 'if(!window.crypto||!window.crypto.randomUUID){window.crypto.randomUUID=function(){' +
@@ -2724,86 +1710,25 @@ function firstLaunchAssetIndex(head) {
 }
 
 // ---- push ------------------------------------------------------------------
-function pushSubscribeHandler(req, res, device) {
-  if (req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'post-only' }); return }
-  readJsonBody(req, 32768, function (body, bodyErr) {
-    if (bodyErrorResponse(req, res, bodyErr)) return
-    if (!body) { json(req, res, 400, { ok: false }); return }
-    var sub = body.subscription
-    var check = validatePushEndpointUrl(sub && sub.endpoint)
-    if (!sub || !check.ok) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
-    var isNew = !state.pushSubscriptions[device.id]
-    if (isNew && Object.keys(state.pushSubscriptions).length >= MAX_PUSH_SUBSCRIPTIONS) { json(req, res, 429, { ok: false, reason: 'too-many-subscriptions' }); return }
-    function commitSubscription() {
-      if (res.writableEnded || res.destroyed) return
-      if (!state.devices[device.id] || state.devices[device.id] !== device) { json(req, res, 401, { ok: false, reason: 'unpaired' }); return }
-      var stillNew = !state.pushSubscriptions[device.id]
-      if (stillNew && Object.keys(state.pushSubscriptions).length >= MAX_PUSH_SUBSCRIPTIONS) { json(req, res, 429, { ok: false, reason: 'too-many-subscriptions' }); return }
-      state.pushSubscriptions[device.id] = { endpoint: sub.endpoint, keys: sub.keys || {}, at: Date.now(), ua: String(req.headers['user-agent'] || '').slice(0, 160) }
-      saveState()
-      json(req, res, 200, { ok: true })
-    }
-    if (check.allowHttpLoopback || net.isIP(check.host)) {
-      commitSubscription()
-      return
-    }
-    resolvePublicPushHost(check.host, function (dnsErr) {
-      if (res.writableEnded || res.destroyed) return
-      if (dnsErr) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
-      commitSubscription()
-    })
-  })
-}
-function pushStatusHandler(req, res, device) {
-  if (req.method !== 'GET') { json(req, res, 405, { ok: false, reason: 'get-only' }); return }
-  json(req, res, 200, { ok: true, id: device.id, pushEnabled: device.pushEnabled !== false, hasPush: !!state.pushSubscriptions[device.id] })
-}
-function pushToggleHandler(req, res, device) {
-  if (req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'post-only' }); return }
-  readJsonBody(req, 4096, function (body, bodyErr) {
-    if (bodyErrorResponse(req, res, bodyErr)) return
-    if (!body || typeof body.enabled !== 'boolean') { json(req, res, 400, { ok: false, reason: 'bad-enabled' }); return }
-    device.pushEnabled = body.enabled
-    saveState()
-    json(req, res, 200, { ok: true, pushEnabled: device.pushEnabled })
-  })
-}
-// web-push does the hard part (aes128gcm encryption + VAPID JWT) via
-// generateRequestDetails; we dispatch the HTTP call ourselves so the endpoint
-// scheme is honored (real push services are https; tests use http loopback).
-function deliverPush(subscription, payload, cb) {
-  if (!webpush) { cb(new Error('web-push-unavailable')); return }
-  var preCheck = validatePushEndpointUrl(subscription && subscription.endpoint)
-  if (!preCheck.ok) { cb(new Error('push endpoint rejected: ' + preCheck.reason)); return }
-  var details
-  try { details = webpush.generateRequestDetails(subscription, payload, { TTL: 3600 }) } catch (e) { cb(e); return }
-  var check = validatePushEndpointUrl(details.endpoint)
-  if (!check.ok) { cb(new Error('push endpoint rejected: ' + check.reason)); return }
-  var u = check.url
-  var mod = check.allowHttpLoopback ? http : https
-  var settled = false
-  var done = function (err) { if (settled) return; settled = true; cb(err) }
-  var reqOpts = { hostname: check.host, port: u.port, path: u.pathname + u.search, method: details.method, headers: details.headers }
-  if (!check.allowHttpLoopback) reqOpts.lookup = createPublicPushLookup()
-  var pReq = mod.request(reqOpts, function (pRes) {
-    var chunks = []
-    pRes.on('data', function (c) { if (chunks.length < 8) chunks.push(c) })
-    pRes.on('error', function (e) { done(e) })
-    pRes.on('end', function () {
-      var code = pRes.statusCode
-      if (code >= 200 && code < 300) { done(null); return }
-      var err = new Error('push status ' + code)
-      err.statusCode = code
-      // The provider explains the refusal in the body (e.g. Apple's
-      // {"reason":"BadJwtToken"}); swallowing it made failures unreadable.
-      err.body = Buffer.concat(chunks).toString('utf8').slice(0, 200)
-      done(err)
-    })
-  })
-  pReq.setTimeout(10000, function () { try { pReq.destroy(new Error('push timeout')) } catch (e) {} })
-  pReq.on('error', function (e) { done(e) })
-  pReq.end(details.body)
-}
+const webPushApi = webPushMod.createWebPush({
+  webpush: webpush,
+  state: state,
+  maxPushSubscriptions: MAX_PUSH_SUBSCRIPTIONS,
+  saveState: saveState,
+  json: json,
+  readJsonBody: readJsonBody,
+  bodyErrorResponse: bodyErrorResponse,
+  validatePushEndpointUrl: validatePushEndpointUrl,
+  resolvePublicPushHost: resolvePublicPushHost,
+  createPublicPushLookup: createPublicPushLookup,
+  copyOf: copyOf,
+  langOf: langOf,
+})
+const pushSubscribeHandler = webPushApi.pushSubscribeHandler
+const pushStatusHandler = webPushApi.pushStatusHandler
+const pushToggleHandler = webPushApi.pushToggleHandler
+const deliverPush = webPushApi.deliverPush
+const pushSendHandler = webPushApi.pushSendHandler
 
 function stripGatewayCookie(rawCookie) {
   if (!rawCookie) return ''
@@ -3034,63 +1959,6 @@ function pwaDiagHandler(req, res, device) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) { json(req, res, 400, { ok: false, reason: 'bad-request' }); return }
     pushPwaDiag('client', body.ev, body.detail, body)
     json(req, res, 200, { ok: true })
-  })
-}
-
-function sanitizePushTargetUrl(raw) {
-  if (typeof raw !== 'string') return '/'
-  var trimmed = raw.trim()
-  if (!trimmed || trimmed.charAt(0) !== '/' || trimmed.charAt(1) === '/' || trimmed.indexOf('\\') >= 0 || /[\r\n\0]/.test(trimmed)) {
-    return '/'
-  }
-  return trimmed.slice(0, 256)
-}
-
-function sanitizePushMetaString(raw, maxLen) {
-  if (typeof raw !== 'string') return ''
-  return raw.replace(/[\r\n\0]/g, '').trim().slice(0, maxLen)
-}
-
-function pushSendHandler(req, res) {
-  if (req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'post-only' }); return }
-  readJsonBody(req, 16384, function (body, bodyErr) {
-    if (bodyErrorResponse(req, res, bodyErr)) return
-    if (!body) { json(req, res, 400, { ok: false }); return }
-    // Deliberately no conversation content: title + optional session label, tag, and routing metadata only.
-    var rawData = (body.data && typeof body.data === 'object' && !Array.isArray(body.data)) ? body.data : {}
-    var safeTag = sanitizePushMetaString(body.tag, 128) || 'dsh-agent-done'
-    var safeUrl = sanitizePushTargetUrl(typeof body.url === 'string' ? body.url : rawData.url)
-    var safeSessionId = sanitizePushMetaString(typeof body.sessionId === 'string' ? body.sessionId : rawData.sessionId, 128)
-    var pushData = { url: safeUrl }
-    if (safeSessionId) pushData.sessionId = safeSessionId
-    var payload = JSON.stringify({
-      title: String(body.title || copyOf(langOf(req)).turnEnd).slice(0, 80),
-      body: String(body.body || '').slice(0, 120),
-      tag: safeTag,
-      data: pushData
-    })
-    var ids = Object.keys(state.pushSubscriptions).filter(function (id) {
-      var dev = state.devices[id]
-      return dev && dev.pushEnabled !== false
-    })
-    if (!ids.length) { json(req, res, 200, { ok: true, sent: 0, failed: 0 }); return }
-    var sent = 0, failed = 0, pending = ids.length, dirty = false
-    ids.forEach(function (id) {
-      var sub = state.pushSubscriptions[id]
-      deliverPush({ endpoint: sub.endpoint, keys: sub.keys }, payload, function (err) {
-        if (!err) sent++
-        else {
-          failed++
-          var code = err.statusCode
-          var host = ''
-          try { host = new URL(sub.endpoint).host } catch (e2) { host = '?' }
-          console.warn('[lan-gate] push to ' + host + ' failed: ' + (code || '-') + ' ' + String(err.body || err.message || '').replace(/\s+/g, ' '))
-          if (code === 404 || code === 410) { delete state.pushSubscriptions[id]; dirty = true } // expired subscription
-        }
-        pending--
-        if (pending === 0) { if (dirty) saveState(); json(req, res, 200, { ok: true, sent: sent, failed: failed }) }
-      })
-    })
   })
 }
 
@@ -3567,8 +2435,8 @@ function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
   if (cached) {
     htmlInjectCache.delete(cacheKey)
     htmlInjectCache.set(cacheKey, cached)
-    if (cached.bootManifest) bootManifest = cached.bootManifest
-    else if (cached.hasSpaRootRaw) bootManifest = null
+    if (cached.bootManifest) syncBootManifest(cached.bootManifest)
+    else if (cached.hasSpaRootRaw) syncBootManifest(null)
     return cached
   }
 
@@ -3654,8 +2522,8 @@ function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
       var bootGraph = extractBootGraphFromHtml(cleaned)
       parsedManifest = parseBootManifestFromGraph(bootGraph)
       var bootSig = bootGraphSignatureFromGraph(bootGraph)
-      if (parsedManifest) bootManifest = parsedManifest
-      else if (hasSpaRootRaw) bootManifest = null
+      if (parsedManifest) syncBootManifest(parsedManifest)
+      else if (hasSpaRootRaw) syncBootManifest(null)
 
       if (Boolean(bootSig) && Boolean(parsedManifest) && hasSpaRoot &&
           (alreadyHasBootShell || willInjectBootShell) && !scan.scriptInvalid && scan.hasEntryScript) {
@@ -3713,18 +2581,8 @@ function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
 // per-plugin (id, rev) buffers, letting a restarted host reuse unchanged
 // plugin bytes already cached on the phone.
 var bootManifest = null
-const PLUGIN_PART_CACHE_MAX_ENTRIES = 384
-const PLUGIN_PART_CACHE_MAX_BYTES = 48 * 1024 * 1024
-const PLUGIN_CONTENT_HASH_CACHE_MAX = 1024
-const MAX_PLUGIN_BATCH_ENTRIES = 256
-const MAX_PLUGIN_PART_BYTES = 8 * 1024 * 1024
-const MAX_PLUGIN_AGGREGATE_BYTES = 24 * 1024 * 1024
-const PLUGIN_PART_CONCURRENCY = 16
 const PLUGIN_CHUNK_PATH_RE = /^\/plugins\/(@[^/]+\/[^/]+|[^@/][^/]*)\/(client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js)$/
 const PLUGIN_QUERY_REV_RE = /[?&]rev=([0-9a-f]{8,})(?:&|$)/i
-const pluginPartCache = new Map()
-const pluginContentHashCache = new Map()
-var pluginPartCacheBytes = 0
 
 function isSafePluginId(id) {
   if (typeof id !== 'string' || id.length < 1 || id.length > 200) return false
@@ -3792,601 +2650,56 @@ function parseBootManifestFromGraph(graph) {
 function parseBootManifestFromHtml(html) {
   return parseBootManifestFromGraph(extractBootGraphFromHtml(html))
 }
+function syncBootManifest(next) {
+  bootManifest = next || null
+  if (typeof pluginParts !== 'undefined' && pluginParts) {
+    pluginParts.setBootManifest(bootManifest)
+  }
+}
 function rememberBootManifestFromHtml(html) {
   var parsed = parseBootManifestFromHtml(html)
-  if (parsed) bootManifest = parsed
-  else if (SPA_ROOT_RE.test(String(html || ''))) bootManifest = null
+  if (parsed) syncBootManifest(parsed)
+  else if (SPA_ROOT_RE.test(String(html || ''))) syncBootManifest(null)
   return parsed
 }
 function resolveComboEntriesForRequest(reqUrl) {
-  if (!bootManifest) return null
-  var key = normalizeRouteKey(reqUrl)
-  if (!key || key.indexOf('/plugins/') !== 0) return null
-  var batch = bootManifest.batches.get(key)
-  var ids = batch ? batch.entries : (bootManifest.singles.get(key) || null)
-  if (!ids || !ids.length) return null
-  var rawEntries = []
-  for (var i = 0; i < ids.length; i++) {
-    var known = bootManifest.entries.get(ids[i])
-    if (!known) return null
-    rawEntries.push({ id: known.id, rev: known.rev })
-  }
-  var entries = dedupePluginEntries(rawEntries)
-  if (!entries.length) return null
-  if (entries.length > MAX_PLUGIN_BATCH_ENTRIES) return { error: 'too-many' }
-  return { entries: entries }
+  return pluginParts.resolveComboEntriesForRequest(reqUrl)
 }
-function deviceStillAllowed(device) {
-  if (!device) return true
-  var current = state.devices[device.id]
-  return Boolean(current && current === device && current.token === device.token && current.role === 'web')
-}
-function trackDeviceRequest(req, res, device) {
-  var controller = typeof AbortController === 'function' ? new AbortController() : null
-  var signal = controller ? controller.signal : undefined
-  var registered = false
-  var aborted = false
-  var sock = req.socket || null
-  function abort() {
-    if (aborted) return
-    aborted = true
-    try { if (controller) controller.abort() } catch (e) {}
-  }
-  function removeListener(emitter, event, fn) {
-    if (!emitter || typeof fn !== 'function') return
-    try {
-      if (typeof emitter.removeListener === 'function') emitter.removeListener(event, fn)
-      else if (typeof emitter.off === 'function') emitter.off(event, fn)
-    } catch (e) {}
-  }
-  function onFinish() { unregister() }
-  function onClose() { abort(); unregister() }
-  function onAborted() { abort(); unregister() }
-  function onSockClose() { abort(); unregister() }
-  function removeListeners() {
-    removeListener(res, 'finish', onFinish)
-    removeListener(res, 'close', onClose)
-    removeListener(req, 'aborted', onAborted)
-    if (sock) removeListener(sock, 'close', onSockClose)
-  }
-  function unregister() {
-    removeListeners()
-    if (!registered) return
-    registered = false
-    try { unregisterDeviceForward(device.id, sock) } catch (e) {}
-  }
-  res.once('finish', onFinish)
-  res.once('close', onClose)
-  req.once('aborted', onAborted)
-  if (device && sock) {
-    registerDeviceForward(device.id, sock)
-    registered = true
-    try { sock.once('close', onSockClose) } catch (e) {}
-  }
-  return { signal: signal, abort: abort, unregister: unregister }
-}
-function pluginPartCacheKey(id, rev) { return id + '\u0000' + rev }
-function sliceWithoutTrailingSourceMap(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length === 0) return Buffer.alloc(0)
-  var tailStart = Math.max(0, buf.length - 1024)
-  var tail = buf.subarray(tailStart).toString('utf8')
-  var m = /(?:\r?\n)?\/\/#\s*sourceMappingURL=[^\r\n]*\r?\n?$/.exec(tail)
-  if (!m) return buf
-  var stripBytes = Buffer.byteLength(m[0], 'utf8')
-  return buf.subarray(0, Math.max(0, buf.length - stripBytes))
-}
-function computePluginContentHash(id, buf) {
-  return crypto.createHash('sha256')
-    .update('zr-plugin-v1\0')
-    .update(String(id || ''))
-    .update('\0')
-    .update(sliceWithoutTrailingSourceMap(buf))
-    .digest('hex')
-    .slice(0, 16)
-}
-function getPluginContentHash(id, rev) {
-  var key = pluginPartCacheKey(id, rev)
-  var hit = pluginContentHashCache.get(key)
-  if (!hit) return null
-  pluginContentHashCache.delete(key)
-  pluginContentHashCache.set(key, hit)
-  return hit
-}
-function putPluginContentHash(id, rev, hash) {
-  if (typeof hash !== 'string' || !/^[0-9a-f]{16,64}$/i.test(hash)) return
-  var key = pluginPartCacheKey(id, rev)
-  if (pluginContentHashCache.has(key)) pluginContentHashCache.delete(key)
-  pluginContentHashCache.set(key, hash.toLowerCase())
-  while (pluginContentHashCache.size > PLUGIN_CONTENT_HASH_CACHE_MAX) {
-    var oldest = pluginContentHashCache.keys().next().value
-    if (oldest === undefined) break
-    pluginContentHashCache.delete(oldest)
-  }
-}
-function getPluginPart(id, rev) {
-  var key = pluginPartCacheKey(id, rev)
-  var hit = pluginPartCache.get(key)
-  if (!hit) return null
-  pluginPartCache.delete(key)
-  pluginPartCache.set(key, hit)
-  return hit
-}
-function putPluginPart(id, rev, buf) {
-  if (!buf || !buf.length) return
-  putPluginContentHash(id, rev, computePluginContentHash(id, buf))
-  var key = pluginPartCacheKey(id, rev)
-  var existing = pluginPartCache.get(key)
-  if (existing) {
-    pluginPartCache.delete(key)
-    pluginPartCacheBytes -= existing.length
-  }
-  if (buf.length > PLUGIN_PART_CACHE_MAX_BYTES) return
-  pluginPartCache.set(key, buf)
-  pluginPartCacheBytes += buf.length
-  while (pluginPartCache.size > PLUGIN_PART_CACHE_MAX_ENTRIES || pluginPartCacheBytes > PLUGIN_PART_CACHE_MAX_BYTES) {
-    var oldest = pluginPartCache.keys().next().value
-    if (oldest === undefined) break
-    var evicted = pluginPartCache.get(oldest)
-    pluginPartCache.delete(oldest)
-    pluginPartCacheBytes -= evicted ? evicted.length : 0
-  }
-}
-function buildPluginPartsPayload(parts, entries) {
-  var sep = Buffer.from('\n;\n', 'utf8')
-  var chunks = []
-  var lengths = []
-  var hashes = []
-  for (var i = 0; i < parts.length; i++) {
-    chunks.push(parts[i])
-    lengths.push(parts[i].length)
-    var hash = getPluginContentHash(entries[i].id, entries[i].rev)
-    if (!hash) {
-      hash = computePluginContentHash(entries[i].id, parts[i])
-      putPluginContentHash(entries[i].id, entries[i].rev, hash)
-    }
-    hashes.push(hash)
-    if (i < parts.length - 1) chunks.push(sep)
-  }
-  return {
-    body: Buffer.concat(chunks),
-    meta: JSON.stringify(entries.map(function (e) { return { id: e.id, rev: e.rev } })),
-    lengths: lengths.join(','),
-    hashes: hashes.join(',')
-  }
-}
-function mediaTypeOf(ct) {
-  return String(ct || '').split(';')[0].trim().toLowerCase()
-}
-function isJsContentType(ct) {
-  var m = mediaTypeOf(ct)
-  return m === 'text/javascript' || m === 'application/javascript' || m === 'application/x-javascript'
-}
-function isCssContentType(ct) {
-  return mediaTypeOf(ct) === 'text/css'
-}
-function isImmutableAssetMimeOk(pathname, ct) {
-  var p = String(pathname || '')
-  var m = mediaTypeOf(ct)
-  if (/\.(?:m?js)$/i.test(p)) return isJsContentType(ct)
-  if (/\.css$/i.test(p)) return isCssContentType(ct)
-  if (/\.(?:woff2?|ttf|otf|eot)$/i.test(p)) return m.indexOf('font/') === 0 || m === 'application/octet-stream'
-  if (/\.(?:svg|png|jpe?g|gif|webp|avif|ico)$/i.test(p)) return m.indexOf('image/') === 0 || m === 'application/octet-stream'
-  return false
-}
-function pluginPartError(code) {
-  var err = new Error(code)
-  err.code = code
-  return err
-}
-function fetchPluginPartFromUpstream(id, rev, headers, signal, budget) {
-  return new Promise(function (resolve) {
-    var settled = false
-    var up = null
-    var onAbort = function () {
-      try { if (up) up.destroy() } catch (e) {}
-      done(pluginPartError('ABORTED'))
-    }
-    function done(value) {
-      if (settled) return
-      settled = true
-      if (signal) {
-        try { signal.removeEventListener('abort', onAbort) } catch (e) {}
-      }
-      resolve(value)
-    }
-    if (signal && signal.aborted) { done(pluginPartError('ABORTED')); return }
-    var path = '/plugins/??' + id + '/client.js&rev=' + rev
-    up = upstreamRequest({ host: TARGET_HOST, port: TARGET_PORT, method: 'GET', path: path, headers: headers }, function (upRes) {
-      var code = upRes.statusCode || 0
-      var ct = String(upRes.headers['content-type'] || '')
-      if (code !== 200 || !isJsContentType(ct)) {
-        try { upRes.resume() } catch (e) {}
-        done(pluginPartError('UPSTREAM'))
-        return
-      }
-      var chunks = []
-      var partBytes = 0
-      upRes.on('data', function (chunk) {
-        if (settled) return
-        partBytes += chunk.length
-        if (partBytes > MAX_PLUGIN_PART_BYTES) {
-          try { upRes.destroy() } catch (e) {}
-          done(pluginPartError('TOO_LARGE'))
-          if (budget && typeof budget.fail === 'function') budget.fail()
-          return
-        }
-        if (budget && !budget.reserve(chunk.length)) {
-          try { upRes.destroy() } catch (e) {}
-          done(pluginPartError('TOO_LARGE'))
-          return
-        }
-        chunks.push(chunk)
-      })
-      upRes.on('end', function () { done(Buffer.concat(chunks)) })
-      upRes.on('error', function () { done(pluginPartError('UPSTREAM')) })
-    })
-    if (signal) {
-      try { signal.addEventListener('abort', onAbort, { once: true }) } catch (e) {}
-    }
-    up.setTimeout(5000, function () { try { up.destroy() } catch (e) {} done(pluginPartError('UPSTREAM')) })
-    up.on('error', function () { done(pluginPartError('UPSTREAM')) })
-    up.end()
-  })
-}
-function withLoopbackPartHeaders(req, client, device, signal, cb) {
-  var headers = cleanHeaders(req, client.ip, device, client)
-  headers['accept-encoding'] = 'identity'
-  delete headers['if-none-match']
-  delete headers['if-modified-since']
-  delete headers['range']
-  delete headers['x-dsh-want-parts']
-  delete headers['x-dsh-sw-revalidate']
-  delete headers['content-type']
-  delete headers['content-length']
-  if (headers['cookie'] !== undefined) {
-    var stripped = stripGatewayCookie(headers['cookie'])
-    if (stripped) headers['cookie'] = stripped
-    else delete headers['cookie']
-  }
-  var rawCookie = req.headers.cookie
-  if (UPSTREAM_TOKEN !== null && device && device.role === 'web' && !hasFreshUpstreamAuthCookie(rawCookie)) {
-    resolveUpstreamAuth(client, rawCookie, false, function (fresh) {
-      if (signal && signal.aborted) { cb(null, null); return }
-      if (fresh) {
-        var active = Object.assign({}, headers)
-        var merged = stripGatewayCookie(mergeFreshAuthCookie(rawCookie, fresh.cookiePair))
-        if (merged) active['cookie'] = merged
-        else delete active['cookie']
-        cb(active, normalizeUpstreamSetCookies(fresh.setCookies, client.https === true))
-        return
-      }
-      cb(headers, null)
-    })
-    return
-  }
-  cb(headers, null)
-}
-function loadPluginParts(entries, req, client, device, signal, cb) {
-  var results = new Array(entries.length)
-  var missing = []
-  var totalBytes = 0
-  var settled = false
-  function finish(parts, extraSetCookies, errCode) {
-    if (settled) return
-    settled = true
-    cb(parts, extraSetCookies, errCode)
-  }
-  for (var i = 0; i < entries.length; i++) {
-    var hit = getPluginPart(entries[i].id, entries[i].rev)
-    if (hit) {
-      totalBytes += hit.length
-      if (totalBytes > MAX_PLUGIN_AGGREGATE_BYTES) { finish(null, null, 'too-large'); return }
-      results[i] = hit
-    } else {
-      missing.push(i)
-    }
-  }
-  if (!missing.length) { finish(results, null); return }
-  if (signal && signal.aborted) { finish(null, null, 'aborted'); return }
-  withLoopbackPartHeaders(req, client, device, signal, function (headers, extraSetCookies) {
-    if (!headers) { finish(null, null, 'aborted'); return }
-    if (signal && signal.aborted) { finish(null, null, 'aborted'); return }
-    var cursor = 0
-    var localAbort = false
-    var budgetExceeded = false
-    var remaining = MAX_PLUGIN_AGGREGATE_BYTES - totalBytes
-    var localController = typeof AbortController === 'function' ? new AbortController() : null
-    var budget = {
-      reserve: function (n) {
-        if (budgetExceeded) return false
-        if (n > remaining) {
-          budgetExceeded = true
-          try { if (localController) localController.abort() } catch (e) {}
-          return false
-        }
-        remaining -= n
-        return true
-      },
-      fail: function () {
-        budgetExceeded = true
-        try { if (localController) localController.abort() } catch (e) {}
-      }
-    }
-    function onOuterAbort() {
-      localAbort = true
-      try { if (localController) localController.abort() } catch (e) {}
-    }
-    if (signal) {
-      if (signal.aborted) onOuterAbort()
-      else {
-        try { signal.addEventListener('abort', onOuterAbort, { once: true }) } catch (e) {}
-      }
-    }
-    function cleanup() {
-      if (!signal) return
-      try { signal.removeEventListener('abort', onOuterAbort) } catch (e) {}
-    }
-    function fail(code) {
-      cleanup()
-      finish(null, extraSetCookies, code)
-    }
-    function nextBatch() {
-      if (budgetExceeded) { fail('too-large'); return }
-      if (localAbort || (signal && signal.aborted)) { fail('aborted'); return }
-      if (cursor >= missing.length) {
-        cleanup()
-        finish(results, extraSetCookies)
-        return
-      }
-      var batch = missing.slice(cursor, cursor + PLUGIN_PART_CONCURRENCY)
-      cursor += batch.length
-      var fetchSignal = localController ? localController.signal : signal
-      Promise.all(batch.map(function (idx) {
-        return fetchPluginPartFromUpstream(entries[idx].id, entries[idx].rev, headers, fetchSignal, budget)
-      })).then(function (fetched) {
-        var tooLarge = budgetExceeded
-        var failed = false
-        for (var j = 0; j < batch.length; j++) {
-          var val = fetched[j]
-          if (val instanceof Error) {
-            if (val.code === 'TOO_LARGE') {
-              tooLarge = true
-              budgetExceeded = true
-              try { if (localController) localController.abort() } catch (e) {}
-            } else {
-              failed = true
-            }
-            continue
-          }
-          if (!val) { failed = true; continue }
-          results[batch[j]] = val
-        }
-        if (tooLarge) { fail('too-large'); return }
-        if (failed) { fail(localAbort ? 'aborted' : 'upstream'); return }
-        for (var k = 0; k < batch.length; k++) {
-          var idx2 = batch[k]
-          if (results[idx2]) putPluginPart(entries[idx2].id, entries[idx2].rev, results[idx2])
-        }
-        nextBatch()
-      }).catch(function () { fail('upstream') })
-    }
-    nextBatch()
-  })
-}
-const MAX_PLUGIN_PART_HEADERS_BYTES = 12288
-function sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, forceGzip) {
-  var payload = buildPluginPartsPayload(parts, entries)
-  var headers = {
-    'Content-Type': 'text/javascript; charset=utf-8',
-    'X-DSH-Part-Meta': payload.meta,
-    'X-DSH-Part-Lengths': payload.lengths
-  }
-  if (payload.hashes &&
-      Buffer.byteLength(payload.meta, 'utf8') + Buffer.byteLength(payload.lengths, 'utf8') + Buffer.byteLength(payload.hashes, 'utf8') <= MAX_PLUGIN_PART_HEADERS_BYTES) {
-    headers['X-DSH-Part-Hashes'] = payload.hashes
-  }
-  appendSetCookies(headers, extraSetCookies)
-  var body = payload.body
-  function finish(outBody) {
-    if (res.writableEnded || res.destroyed || res.headersSent) return
-    try {
-      res.writeHead(200, sanitizeOutHeaders(req, headers))
-      res.end(req.method === 'HEAD' ? undefined : outBody)
-    } catch (e) { try { res.end() } catch (e2) {} }
-  }
-  if (forceGzip) {
-    zlib.gzip(body, { level: 4 }, function (err, gz) {
-      if (res.writableEnded || res.destroyed || res.headersSent) return
-      if (err || !gz) {
-        json(req, res, 500, { ok: false, reason: 'compression-failed' })
-        return
-      }
-      headers['Content-Encoding'] = 'gzip'
-      headers['Content-Length'] = String(gz.length)
-      headers['Vary'] = 'Accept-Encoding'
-      finish(gz)
-    })
-  } else {
-    maybeGzip(req, body, headers, finish)
-  }
-}
-function handlePluginComboRequest(req, res, client, device, fallback, signal) {
-  if (req.method !== 'GET' && req.method !== 'HEAD') { fallback(); return }
-  if (!deviceStillAllowed(device)) { json(req, res, 401, { ok: false, reason: 'device-revoked' }); return }
-  var wantParts = String(req.headers['x-dsh-want-parts'] || '') === '1'
-  var resolved = resolveComboEntriesForRequest(req.url)
-  if (resolved && resolved.error === 'too-many') {
-    json(req, res, 413, { ok: false, reason: 'payload-too-large' })
-    return
-  }
-  if (!resolved || !resolved.entries) {
-    if (wantParts) { json(req, res, 409, { ok: false, reason: 'manifest-mismatch' }); return }
-    fallback()
-    return
-  }
-  var entries = resolved.entries
-  if (req.method === 'HEAD') { fallback(); return }
-  if (!deviceStillAllowed(device)) { json(req, res, 401, { ok: false, reason: 'device-revoked' }); return }
-  loadPluginParts(entries, req, client, device, signal, function (parts, extraSetCookies, errCode) {
-    if (res.writableEnded || res.destroyed) return
-    if (!deviceStillAllowed(device)) {
-      json(req, res, 401, { ok: false, reason: 'device-revoked' })
-      return
-    }
-    if (errCode === 'too-large') { json(req, res, 413, { ok: false, reason: 'payload-too-large' }); return }
-    if (errCode === 'aborted') { json(req, res, 401, { ok: false, reason: 'aborted' }); return }
-    if (!parts) {
-      if (signal && signal.aborted) { json(req, res, 401, { ok: false, reason: 'aborted' }); return }
-      fallback()
-      return
-    }
-    sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, false)
-  })
-}
-function pluginDeltaHandler(req, res, client, device, signal) {
-  if (req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'post-only' }); return }
-  if (device && device.role === 'desktop-client') { json(req, res, 403, { ok: false, reason: 'web-device-only' }); return }
-  if (!deviceStillAllowed(device)) { json(req, res, 401, { ok: false, reason: 'device-revoked' }); return }
-  readJsonBody(req, 32768, function (body, bodyErr) {
-    if (bodyErrorResponse(req, res, bodyErr)) return
-    if (!Array.isArray(body) || body.length === 0) {
-      json(req, res, 400, { ok: false, reason: 'bad-request' })
-      return
-    }
-    if (!bootManifest) {
-      json(req, res, 409, { ok: false, reason: 'manifest-unavailable' })
-      return
-    }
-    var rawEntries = []
-    for (var i = 0; i < body.length; i++) {
-      var item = body[i]
-      if (!item || typeof item.id !== 'string' || typeof item.rev !== 'string') {
-        json(req, res, 400, { ok: false, reason: 'bad-request' })
-        return
-      }
-      var known = bootManifest.entries.get(item.id)
-      if (!known || known.rev !== item.rev) {
-        json(req, res, 409, { ok: false, reason: 'not-in-manifest' })
-        return
-      }
-      rawEntries.push({ id: known.id, rev: known.rev })
-    }
-    var entries = dedupePluginEntries(rawEntries)
-    if (!entries.length) { json(req, res, 400, { ok: false, reason: 'bad-request' }); return }
-    if (entries.length > MAX_PLUGIN_BATCH_ENTRIES) {
-      json(req, res, 413, { ok: false, reason: 'payload-too-large' })
-      return
-    }
-    if (!deviceStillAllowed(device)) { json(req, res, 401, { ok: false, reason: 'device-revoked' }); return }
-    loadPluginParts(entries, req, client, device, signal, function (parts, extraSetCookies, errCode) {
-      if (res.writableEnded || res.destroyed) return
-      if (!deviceStillAllowed(device)) {
-        json(req, res, 401, { ok: false, reason: 'device-revoked' })
-        return
-      }
-      if (errCode === 'too-large') { json(req, res, 413, { ok: false, reason: 'payload-too-large' }); return }
-      if (errCode === 'aborted') { json(req, res, 401, { ok: false, reason: 'aborted' }); return }
-      if (!parts) { json(req, res, 502, { ok: false, reason: 'upstream-unavailable' }); return }
-      sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, true)
-    })
-  })
-}
-function pluginHashesHandler(req, res, client, device, signal) {
-  if (req.method !== 'GET') { json(req, res, 405, { ok: false, reason: 'get-only' }); return }
-  if (device && device.role === 'desktop-client') { json(req, res, 403, { ok: false, reason: 'web-device-only' }); return }
-  if (!deviceStillAllowed(device)) { json(req, res, 401, { ok: false, reason: 'device-revoked' }); return }
-  var manifest = bootManifest
-  if (!manifest) { json(req, res, 409, { ok: false, reason: 'manifest-unavailable' }); return }
-  var queryRev = ''
-  try {
-    queryRev = new URL(String(req.url || ''), 'http://gateway.invalid/').searchParams.get('rev') || ''
-  } catch (e) {}
-  if (queryRev && manifest.rev && queryRev !== manifest.rev) {
-    json(req, res, 409, { ok: false, reason: 'manifest-mismatch' })
-    return
-  }
-  var hashes = Object.create(null)
-  var missing = []
-  var count = 0
-  manifest.entries.forEach(function (entry) {
-    if (count >= MAX_PLUGIN_BATCH_ENTRIES) return
-    count += 1
-    var cachedHash = getPluginContentHash(entry.id, entry.rev)
-    if (cachedHash) {
-      hashes[entry.id] = cachedHash
-      return
-    }
-    var cachedPart = getPluginPart(entry.id, entry.rev)
-    if (cachedPart) {
-      var computed = computePluginContentHash(entry.id, cachedPart)
-      putPluginContentHash(entry.id, entry.rev, computed)
-      hashes[entry.id] = computed
-      return
-    }
-    missing.push({ id: entry.id, rev: entry.rev })
-  })
-  function sendHashes(extraSetCookies) {
-    if (res.writableEnded || res.destroyed) return
-    if (!deviceStillAllowed(device)) {
-      json(req, res, 401, { ok: false, reason: 'device-revoked' })
-      return
-    }
-    var headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
-    appendSetCookies(headers, extraSetCookies)
-    var payload = Buffer.from(JSON.stringify({ ok: true, rev: manifest.rev, hashes: hashes }), 'utf8')
-    maybeGzip(req, payload, headers, function (body) {
-      if (res.writableEnded || res.destroyed || res.headersSent) return
-      try {
-        res.writeHead(200, sanitizeOutHeaders(req, headers))
-        res.end(body)
-      } catch (e) { try { res.end() } catch (e2) {} }
-    })
-  }
-  if (!missing.length) {
-    sendHashes(null)
-    return
-  }
-  if (signal && signal.aborted) { json(req, res, 401, { ok: false, reason: 'aborted' }); return }
-  withLoopbackPartHeaders(req, client, device, signal, function (headers, extraSetCookies) {
-    if (res.writableEnded || res.destroyed) return
-    if (!headers || (signal && signal.aborted)) {
-      json(req, res, 401, { ok: false, reason: 'aborted' })
-      return
-    }
-    var cursor = 0
-    function nextBatch() {
-      if (res.writableEnded || res.destroyed) return
-      if (!deviceStillAllowed(device)) {
-        json(req, res, 401, { ok: false, reason: 'device-revoked' })
-        return
-      }
-      if (signal && signal.aborted) {
-        json(req, res, 401, { ok: false, reason: 'aborted' })
-        return
-      }
-      if (cursor >= missing.length) {
-        sendHashes(extraSetCookies)
-        return
-      }
-      var batch = missing.slice(cursor, cursor + PLUGIN_PART_CONCURRENCY)
-      cursor += batch.length
-      Promise.all(batch.map(function (entry) {
-        return fetchPluginPartFromUpstream(entry.id, entry.rev, headers, signal, null)
-      })).then(function (fetched) {
-        for (var i = 0; i < batch.length; i++) {
-          var val = fetched[i]
-          if (!Buffer.isBuffer(val) || !val.length) continue
-          var entry = batch[i]
-          putPluginPart(entry.id, entry.rev, val)
-          var h = getPluginContentHash(entry.id, entry.rev)
-          if (h) hashes[entry.id] = h
-        }
-        nextBatch()
-      }).catch(function () { nextBatch() })
-    }
-    nextBatch()
-  })
-}
+const pluginParts = pluginPartsMod.createPluginParts({
+  spaRootRe: SPA_ROOT_RE,
+  targetHost: TARGET_HOST,
+  targetPort: TARGET_PORT,
+  upstreamToken: UPSTREAM_TOKEN,
+  state: state,
+  extractBootGraphFromHtml: extractBootGraphFromHtml,
+  registerDeviceForward: registerDeviceForward,
+  unregisterDeviceForward: unregisterDeviceForward,
+  upstreamRequest: upstreamRequest,
+  cleanHeaders: cleanHeaders,
+  stripGatewayCookie: stripGatewayCookie,
+  hasFreshUpstreamAuthCookie: hasFreshUpstreamAuthCookie,
+  resolveUpstreamAuth: resolveUpstreamAuth,
+  mergeFreshAuthCookie: mergeFreshAuthCookie,
+  normalizeUpstreamSetCookies: normalizeUpstreamSetCookies,
+  appendSetCookies: appendSetCookies,
+  sanitizeOutHeaders: sanitizeOutHeaders,
+  maybeGzip: maybeGzip,
+  acceptsGzip: acceptsGzip,
+  appendVaryAcceptEncoding: appendVaryAcceptEncoding,
+  json: json,
+  readJsonBody: readJsonBody,
+  bodyErrorResponse: bodyErrorResponse,
+})
+const mediaTypeOf = pluginPartsMod.mediaTypeOf
+const isJsContentType = pluginPartsMod.isJsContentType
+const isCssContentType = pluginPartsMod.isCssContentType
+const isImmutableAssetMimeOk = pluginPartsMod.isImmutableAssetMimeOk
+const deviceStillAllowed = pluginParts.deviceStillAllowed
+const trackDeviceRequest = pluginParts.trackDeviceRequest
+const getPluginContentHash = pluginParts.getPluginContentHash
+const handlePluginComboRequest = pluginParts.handlePluginComboRequest
+const pluginDeltaHandler = pluginParts.pluginDeltaHandler
+const pluginHashesHandler = pluginParts.pluginHashesHandler
 
 function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
   var outHeaders = {}; for (var k in upRes.headers) outHeaders[k] = upRes.headers[k]

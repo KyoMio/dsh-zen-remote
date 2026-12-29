@@ -40,12 +40,17 @@ const binScriptFiles = walk(path.join(root, 'bin'))
   .filter((f) => /\.(?:mjs|cjs|js)$/.test(f))
   .map((f) => `bin/${f}`)
 
+const lanGateModuleFiles = walk(path.join(root, 'lan-gate'))
+  .filter((f) => /\.(?:mjs|cjs|js)$/.test(f))
+  .map((f) => `lan-gate/${f}`)
+
 const ROOT_ENTRY_SCRIPTS = ['lan-gate.mjs', 'lan-gate-server.cjs', 'dsh-push.mjs']
 
 const crossPlatformGuardFiles = [
   ...srcFiles,
   ...gatewaySrcFiles,
   ...binScriptFiles,
+  ...lanGateModuleFiles,
   ...ROOT_ENTRY_SCRIPTS,
 ]
 
@@ -2414,11 +2419,12 @@ test('⑯ KMN-39/35 built-in VAPID default wiring and PWA reminder/WebView/iOS c
   assert.ok(localesSrc.includes('built-in default contact'))
   assert.equal(localesSrc.includes('Apple 可接受'), false, 'the missing-subject copy must describe the fallback, not claim Apple rejects it')
 
+  const pagesSrc = read('lan-gate', 'pages.cjs')
   const gatewaySrc = read('lan-gate-server.cjs')
-  assert.ok(gatewaySrc.includes("webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'"))
-  assert.ok(gatewaySrc.includes("webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'"))
-  assert.equal(gatewaySrc.includes('长按下方链接手动复制'), false, 'WebView hint must point at the link above it')
-  assert.equal(gatewaySrc.includes('long-press the link below to copy it manually'), false)
+  assert.ok(pagesSrc.includes("webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'"))
+  assert.ok(pagesSrc.includes("webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'"))
+  assert.equal((pagesSrc + gatewaySrc).includes('长按下方链接手动复制'), false, 'WebView hint must point at the link above it')
+  assert.equal((pagesSrc + gatewaySrc).includes('long-press the link below to copy it manually'), false)
 
   const injectSrc = read('pwa', 'inject.js')
   for (const needle of [
@@ -4497,14 +4503,8 @@ function collectFsRenameBindings(sf) {
 const FS_ATOMIC_EXEMPT_FILES = new Set([
   'src/fs-atomic.ts',
   'gateway-server/src/shared/fs-atomic.ts',
+  'lan-gate/fs-atomic-core.cjs',
 ])
-
-function isLanGateRenameHelper(file, node) {
-  return file === 'lan-gate-server.cjs'
-    && ts.isFunctionDeclaration(node)
-    && node.name !== undefined
-    && node.name.text === 'renameWithRetrySync'
-}
 
 function scanBareRenameSyncViolations(files) {
   const offenders = []
@@ -4514,11 +4514,10 @@ function scanBareRenameSyncViolations(files) {
     const { renameAliases } = collectFsRenameBindings(sf)
     const targetHelper = file.startsWith('gateway-server/')
       ? 'gateway-server/src/shared/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync'
-      : file === 'lan-gate-server.cjs'
-        ? 'lan-gate-server.cjs 内的 renameWithRetrySync'
+      : (file === 'lan-gate-server.cjs' || file.startsWith('lan-gate/'))
+        ? 'lan-gate/fs-atomic-core.cjs 的 renameWithRetrySync / atomicWriteFileSync'
         : 'src/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync'
     const visit = (node) => {
-      if (isLanGateRenameHelper(file, node)) return
       if (ts.isCallExpression(node)) {
         const callee = node.expression
         const directRenameSync = (ts.isIdentifier(callee) && callee.text === 'renameSync')
@@ -4612,7 +4611,11 @@ test('⑱ cross-platform atomic writes go through fs-atomic helpers (no bare ren
     },
     {
       file: 'lan-gate-server.cjs',
-      text: "const fs = require('node:fs')\nfunction renameWithRetrySync(a, b) { fs.renameSync(a, b) }\nfunction loadState(sf, backup) { fs.renameSync(sf, backup) }\n",
+      text: "const fs = require('node:fs')\nfunction renameWithRetrySync(a, b) { fs.renameSync(a, b) }\n",
+    },
+    {
+      file: 'lan-gate/state-store.cjs',
+      text: "const fs = require('node:fs')\nfunction save(tmp, dest) { fs.renameSync(tmp, dest) }\n",
     },
     {
       file: 'bin/zen-remote.mjs',
@@ -4635,15 +4638,19 @@ test('⑱ cross-platform atomic writes go through fs-atomic helpers (no bare ren
   assert.equal(
     expandedDetected.length,
     expandedPastMistakes.length,
-    `expected scanner to catch bare renameSync in gateway-server/src, lan-gate-server.cjs outside helper, bin, and root scripts, got: ${JSON.stringify(expandedDetected)}`,
+    `expected scanner to catch bare renameSync in gateway-server/src, lan-gate-server.cjs, lan-gate/*.cjs, bin, and root scripts, got: ${JSON.stringify(expandedDetected)}`,
   )
   assert.ok(
     expandedDetected[0].includes('gateway-server/src/shared/fs-atomic.ts'),
     'gateway-server renameSync error must point at gateway-server/src/shared/fs-atomic.ts: ' + expandedDetected[0],
   )
   assert.ok(
-    expandedDetected[2].includes('lan-gate-server.cjs:3 '),
-    'lan-gate-server.cjs fixture must exempt renameWithRetrySync body and flag line 3 only: ' + expandedDetected[2],
+    expandedDetected[2].includes('lan-gate-server.cjs:2 ') && expandedDetected[2].includes('lan-gate/fs-atomic-core.cjs'),
+    'lan-gate-server.cjs must no longer exempt inline renameWithRetrySync and must point at lan-gate/fs-atomic-core.cjs: ' + expandedDetected[2],
+  )
+  assert.ok(
+    expandedDetected[3].includes('lan-gate/state-store.cjs:2 ') && expandedDetected[3].includes('lan-gate/fs-atomic-core.cjs'),
+    'lan-gate/*.cjs bare renameSync must point at lan-gate/fs-atomic-core.cjs: ' + expandedDetected[3],
   )
 
   assert.deepEqual(
@@ -4657,8 +4664,12 @@ test('⑱ cross-platform atomic writes go through fs-atomic helpers (no bare ren
         text: "import { renameSync } from 'node:fs'\nexport function renameWithRetrySync(a, b) { renameSync(a, b) }\n",
       },
       {
+        file: 'lan-gate/fs-atomic-core.cjs',
+        text: "const fs = require('node:fs')\nfunction renameWithRetrySync(a, b) { fs.renameSync(a, b) }\nmodule.exports = { renameWithRetrySync }\n",
+      },
+      {
         file: 'lan-gate-server.cjs',
-        text: "const fs = require('node:fs')\nfunction renameWithRetrySync(a, b) { fs.renameSync(a, b) }\nfunction loadState(sf, backup) { renameWithRetrySync(sf, backup) }\n",
+        text: "const { renameWithRetrySync } = require('./lan-gate/fs-atomic-core.cjs')\nfunction loadState(sf, backup) { renameWithRetrySync(sf, backup) }\n",
       },
       {
         file: EXAMPLE_STORE_FILE,

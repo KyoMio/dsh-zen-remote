@@ -28,6 +28,7 @@
   },
   "files": [
     "bin",
+    "lan-gate",
     "lan-gate.mjs",
     "lan-gate-server.cjs",
     "dsh-push.mjs",
