@@ -3013,6 +3013,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           onTelemetryError: (ev) => {
             telemetryClient.recordError(ev)
           },
+          onTelemetryMetric: (ev) => {
+            telemetryClient.recordMetric(ev)
+          },
           log: (line) => { ring.push('info', 'peer: %s', line) },
           debug: (line) => { ring.push('debug', 'peer: %s', line) },
         })
@@ -3020,11 +3023,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getHostedPort: () => servingHostedPort?.() ?? null,
               getHostedSecret: () => servingHostedSecret ?? '',
               sendFrame: (buf) => engine.sendHostedFrame?.(buf) ?? false,
+              onTelemetryError: (ev) => {
+                telemetryClient.recordError(ev)
+              },
               onLog: (line) => {
                 ring.push('warn', 'hosted-splice: %s', line)
-                if (/fail|error|timeout/iu.test(line)) {
-                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_splice_failed' })
-                }
               },
             })
             hostedManager = new HostedPwaManager({
@@ -3035,13 +3038,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getHostedSecret: () => servingHostedSecret ?? '',
               allowedGatewayOrigin: OFFICIAL_PAIRING_ORIGIN,
               locale: resolveActiveLang,
+              onTelemetryError: (ev) => {
+                telemetryClient.recordError(ev)
+              },
               onLog: (line) => {
                 ring.push('warn', 'hosted-manager: %s', line)
-                if (/cert/iu.test(line)) {
-                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_cert_failed' })
-                } else if (/fail|error|unavailable/iu.test(line)) {
-                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable' })
-                }
               },
             })
             selfHostedManager = new HostedPwaManager({
@@ -3055,13 +3056,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               onGuidance: (guidance) => {
                 applySelfHostedGuidance(guidance)
               },
+              onTelemetryError: (ev) => {
+                telemetryClient.recordError(ev)
+              },
               onLog: (line) => {
                 ring.push('warn', 'self-hosted-manager: %s', line)
-                if (/cert/iu.test(line)) {
-                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_cert_failed' })
-                } else if (/fail|error|unavailable/iu.test(line)) {
-                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable' })
-                }
               },
             })
             hostedDirectBridge = new HostedDirectBridge({
@@ -3070,6 +3069,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? [],
               onTelemetryError: (ev) => {
                 telemetryClient.recordError(ev)
+              },
+              onTelemetryMetric: (ev) => {
+                telemetryClient.recordMetric(ev)
               },
               onLog: (line) => {
                 ring.push('warn', 'hosted-direct: %s', line)

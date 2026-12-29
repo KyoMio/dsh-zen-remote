@@ -3294,6 +3294,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     </div>
                   </div>
                 ) : null}
+                {peerView?.clockSkew === true ? (
+                  <p className="zr-wizard-notice" data-tone="warn" role="status" style={{ marginTop: 8 }}>
+                    {t('wizard.peer.clockSkewBanner')}
+                  </p>
+                ) : null}
                 {peerView?.gatewayState === 'authorized' && peerView.relayQuotaExhausted === true ? (
                   <p className="zr-wizard-notice" data-tone="warn" role="status" style={{ marginTop: 8 }}>
                     {t('wizard.peer.relayQuotaExhaustedBanner')}

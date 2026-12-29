@@ -524,3 +524,91 @@ test('hosted relay meta: 7-segment ZRH1 preface attaches relay path on H1/H2, ke
     fs.rmSync(gw.home, { recursive: true, force: true })
   }
 })
+
+test('HostedSpliceClient telemetry: emits hosted_splice_failed on loopback socket error and stays silent on 5m idle timeout', async () => {
+  const proto = await import(PROTO_URL)
+  const { HostedSpliceClient } = await import(SPLICE_URL)
+  const secret = crypto.randomBytes(32).toString('hex')
+  const openMeta = {
+    v: 1,
+    routeId: '0123456789abcdef',
+    generation: 1,
+    connId: 'conn-tele-1',
+    sni: 'd-0123456789abcdef.example.test',
+    clientIp: '198.51.100.30',
+  }
+
+  // 1. Loopback socket error (connecting to a closed port) -> emits hosted_splice_failed.
+  const closedServer = net.createServer()
+  await new Promise((r) => closedServer.listen(0, '127.0.0.1', r))
+  const deadPort = closedServer.address().port
+  await new Promise((r) => closedServer.close(r))
+
+  const telemetryErrors = []
+  const spliceErr = new HostedSpliceClient({
+    getHostedPort: () => deadPort,
+    getHostedSecret: () => secret,
+    sendFrame: () => true,
+    onTelemetryError: (ev) => telemetryErrors.push(ev),
+  })
+  spliceErr.handleFrame(proto.encodeHostedFrame(
+    proto.HostedFrameType.OPEN,
+    proto.fnv1a32('conn-err'),
+    proto.HOSTED_DEFAULT_WINDOW_BYTES,
+    proto.encodeOpenPayload(openMeta),
+  ))
+  const deadline = Date.now() + 2000
+  while (telemetryErrors.length === 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.deepEqual(telemetryErrors, [{ subsystem: 'hosted_pwa', errorCode: 'hosted_splice_failed' }])
+  spliceErr.reset()
+
+  // 2. Normal 5-minute loopback idle timeout -> closes stream with log, emits ZERO telemetry errors.
+  const idleErrors = []
+  const idleLogs = []
+  const liveSockets = []
+  const liveServer = net.createServer((sock) => {
+    liveSockets.push(sock)
+    sock.resume()
+  })
+  await new Promise((r) => liveServer.listen(0, '127.0.0.1', r))
+  const livePort = liveServer.address().port
+  const origSetTimeout = net.Socket.prototype.setTimeout
+  let capturedIdleCallback = null
+  net.Socket.prototype.setTimeout = function patchedSetTimeout(msecs, cb) {
+    if (msecs === 5 * 60_000 && typeof cb === 'function') {
+      capturedIdleCallback = cb
+      return this
+    }
+    return origSetTimeout.call(this, msecs, cb)
+  }
+  try {
+    const spliceIdle = new HostedSpliceClient({
+      getHostedPort: () => livePort,
+      getHostedSecret: () => secret,
+      sendFrame: () => true,
+      onLog: (m) => idleLogs.push(m),
+      onTelemetryError: (ev) => idleErrors.push(ev),
+    })
+    spliceIdle.handleFrame(proto.encodeHostedFrame(
+      proto.HostedFrameType.OPEN,
+      proto.fnv1a32('conn-idle'),
+      proto.HOSTED_DEFAULT_WINDOW_BYTES,
+      proto.encodeOpenPayload(openMeta),
+    ))
+    const waitConn = Date.now() + 2000
+    while (capturedIdleCallback === null && Date.now() < waitConn) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    assert.ok(typeof capturedIdleCallback === 'function', 'expected 5m idle timeout handler')
+    capturedIdleCallback()
+    assert.ok(idleLogs.some((l) => l.includes('idle timeout')))
+    assert.deepEqual(idleErrors, [], 'normal loopback idle timeout must not emit hosted_splice_failed')
+    spliceIdle.reset()
+  } finally {
+    net.Socket.prototype.setTimeout = origSetTimeout
+    for (const s of liveSockets) s.destroy()
+    await new Promise((r) => liveServer.close(r))
+  }
+})

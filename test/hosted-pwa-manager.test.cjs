@@ -495,3 +495,101 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   assert.equal(reloadCalls[1].vapidSubject, '', 'empty assignment vapidSubject clears any stale hosted fallback')
   assert.deepEqual(reloadCalls[1].stunServers, validStunServers)
 })
+
+test('HostedPwaManager emits structured telemetry errors for 5xx, network error, local reload failure, and cert failure', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  const runCase = async ({ fetchImpl, localPort = 31234 }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-tele-'))
+    cleanup.rmTempDir(home)
+    const errors = []
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-tele', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => localPort,
+      getHostedSecret: () => 'sec',
+      pollIntervalMs: 10,
+      fetchImpl,
+      onTelemetryError: (ev) => errors.push(ev),
+    })
+    cleanup.add(() => mgr.stop())
+    await mgr.syncOnce()
+    mgr.stop()
+    return errors
+  }
+
+  // 1. Gateway HTTP 503 -> gateway_unavailable with httpStatus: 503
+  const err503 = await runCase({
+    fetchImpl: async () => new Response('upstream down', { status: 503 }),
+  })
+  assert.deepEqual(err503, [{ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable', httpStatus: 503 }])
+
+  // 2. Gateway fetch network throw -> network_error
+  const errNet = await runCase({
+    fetchImpl: async () => { throw new Error('ECONNREFUSED') },
+  })
+  assert.deepEqual(errNet, [{ subsystem: 'hosted_pwa', errorCode: 'network_error' }])
+
+  // 3. Local reload-cert failure -> hosted_local_reload_failed (NOT gateway_unavailable)
+  const errLocal = await runCase({
+    localPort: null,
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'gateway-tls',
+            routeId: 'route-local',
+            generation: 1,
+            fqdn: 'local.example.test',
+          },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  assert.deepEqual(errLocal, [{ subsystem: 'hosted_pwa', errorCode: 'hosted_local_reload_failed' }])
+
+  // 4. Cert order status === 'failed' -> hosted_cert_failed
+  const errCert = await runCase({
+    fetchImpl: async (url) => {
+      const p = new URL(url).pathname
+      if (p === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'tls-passthrough',
+            routeId: 'route-cert',
+            fqdn: 'cert.example.test',
+            homeRelayId: 'edge-1',
+            leaseUntil: Date.now() + 3600_000,
+          },
+        })
+      }
+      if (p === '/api/v1/hosted-pwa/certificate-orders') {
+        return Response.json({
+          ok: true,
+          data: {
+            order: {
+              orderId: 'ord-fail',
+              routeId: 'route-cert',
+              fqdn: 'cert.example.test',
+              status: 'failed',
+              certId: null,
+              certPem: null,
+              expiresAt: null,
+              error: 'dns validation failed',
+            },
+          },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  assert.deepEqual(errCert, [{ subsystem: 'hosted_pwa', errorCode: 'hosted_cert_failed' }])
+})

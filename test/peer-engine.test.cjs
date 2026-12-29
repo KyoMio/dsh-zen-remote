@@ -9869,3 +9869,298 @@ test('virtual NIC churn (docker0, veth*, awdl0) keeps selfLanIpSignature stable 
   assert.equal(updates.length, 1)
   assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${port}`, `100.64.5.9:${port}`])
 })
+
+test('telemetry overhaul: STUN backoff [15s,30s,60s,120s,300s], transition-only stun_probe_failed, reprobe silence, and peer metrics', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
+
+  // Silent STUN socket initially; switches to replying after backoff verification.
+  let stunReplyEnabled = false
+  const stunSock = dgram.createSocket('udp4')
+  await new Promise((r) => stunSock.bind(0, '127.0.0.1', r))
+  cleanup.add(() => { try { stunSock.close() } catch {} })
+  let stunPacketsSeen = 0
+  stunSock.on('message', (msg, rinfo) => {
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    stunPacketsSeen += 1
+    if (!stunReplyEnabled) return
+    stunSock.send(Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '203.0.113.88',
+      reflexivePort: rinfo.port,
+      serverPortRole: 'primary',
+    })), rinfo.port, rinfo.address)
+  })
+
+  const silentPeer = generatePeerIdentity()
+  gateway.welcome = authorizedWelcome({
+    peers: [{
+      nodeId: silentPeer.nodeId,
+      publicKeyHex: silentPeer.publicKeyHex,
+      name: 'silent-peer',
+      lanEndpoints: ['203.0.113.99:55555'],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    }],
+  })
+
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-tele-overhaul-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFile))
+  const identity = ensurePeerIdentity(stateFile)
+  const clock = manualClock(10_000)
+  const errors = []
+  const metrics = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'overhaul-node',
+    networkInterfaces: () => ({}),
+    clock,
+    pathReportMs: 5_000,
+    stunProbeTimeoutMs: 50,
+    udpProbe: { primaryPort: stunSock.address().port },
+    onTelemetryError: (ev) => errors.push(ev),
+    onTelemetryMetric: (ev) => metrics.push(ev),
+  })
+  cleanup.add(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
+
+  // WS connected metric emitted once on welcome
+  assert.deepEqual(
+    metrics.filter((m) => m.metricKey === 'peer_ws'),
+    [{ metricKey: 'peer_ws', dimension: 'connected' }],
+  )
+
+  // Initial STUN failure emits exactly 1 stun_probe_failed + 1 peer_stun:fail
+  await waitFor(() => engine.status().punchCounters.stunFailures === 1, '1st STUN timeout')
+  assert.equal(errors.filter((e) => e.errorCode === 'stun_probe_failed').length, 1)
+  assert.deepEqual(
+    metrics.filter((m) => m.metricKey === 'peer_stun'),
+    [{ metricKey: 'peer_stun', dimension: 'fail' }],
+  )
+
+  // Initial punch expires at +1000ms -> emits 1 punch_hello_timeout + 1 peer_punch:fallback_relay.
+  // Subsequent reprobes at +3s, +8s, +25s increment punchCounters.punchFallbacks but stay silent in telemetry!
+  clock.advance(1_000)
+  assert.equal(errors.filter((e) => e.errorCode === 'punch_hello_timeout').length, 1)
+  assert.deepEqual(
+    metrics.filter((m) => m.metricKey === 'peer_punch'),
+    [{ metricKey: 'peer_punch', dimension: 'fallback_relay' }],
+  )
+
+  // Advance through 15s (2nd STUN fail), +30s (3rd STUN fail), and multiple punch reprobes
+  for (let i = 0; i < 10; i += 1) {
+    clock.advance(5_000)
+    await sleep(70)
+  }
+  const stMid = engine.status()
+  assert.ok(stMid.punchCounters.stunFailures >= 2, `expected backoff STUN probes, got ${stMid.punchCounters.stunFailures}`)
+  assert.ok(stMid.punchCounters.stunFailures <= 3, `STUN backoff must cap retries over 50s (got ${stMid.punchCounters.stunFailures})`)
+  assert.equal(errors.filter((e) => e.errorCode === 'stun_probe_failed').length, 1, 'consecutive STUN failures emit stun_probe_failed only once')
+  assert.equal(metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'fail').length, 1, 'consecutive STUN failures emit peer_stun:fail only once')
+  assert.ok(stMid.punchCounters.punchFallbacks >= 3, 'reprobe fallbacks still move local diagnostic counters')
+  assert.equal(errors.filter((e) => e.errorCode === 'punch_hello_timeout').length, 1, 'reprobe fallbacks do not re-emit punch_hello_timeout')
+  assert.equal(metrics.filter((m) => m.metricKey === 'peer_punch').length, 1, 'reprobe fallbacks do not double-count peer_punch metric')
+
+  // Enable STUN replies and trigger manual reprobePunch -> resets backoff and emits peer_stun:ok
+  stunReplyEnabled = true
+  engine.reprobePunch()
+  await waitFor(
+    () => metrics.some((m) => m.metricKey === 'peer_stun' && m.dimension === 'ok'),
+    'STUN recovery emits peer_stun:ok',
+  )
+  const packetsAfterRecovery = stunPacketsSeen
+  assert.ok(packetsAfterRecovery >= 2)
+
+  // Routine 60s keep-fresh STUN probes stay silent when health stays 'ok' (no 1,440x/day inflation)
+  clock.advance(65_000)
+  await waitFor(() => stunPacketsSeen > packetsAfterRecovery, 'keep-fresh STUN probe ran')
+  await sleep(30)
+  assert.equal(
+    metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'ok').length,
+    1,
+    'steady-state keep-fresh STUN probes do not emit duplicate peer_stun:ok metrics',
+  )
+})
+
+test('telemetry overhaul: denied timestamp out of range sets clockSkew, emits ws_clock_skew once, backs off [60s,120s,300s,600s], and resets on welcome', async (t) => {
+  const cleanup = createCleanupStack(t)
+  let denyWithClockSkew = true
+  let connections = 0
+  const gateway = await startFakeWsGateway({
+    challenge: true,
+    onAuth: () => {
+      connections += 1
+      gateway.welcome = denyWithClockSkew
+        ? { type: 'denied', reason: 'timestamp out of range' }
+        : authorizedWelcome()
+    },
+  })
+  cleanup.add(() => gateway.close())
+
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-clock-skew-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFile))
+  const identity = ensurePeerIdentity(stateFile)
+  const clock = manualClock(1_000)
+  const errors = []
+  const metrics = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'skew-node',
+    networkInterfaces: () => ({}),
+    clock,
+    wsReconnectBaseMs: 1_000,
+    wsReconnectMaxMs: 25_000,
+    onTelemetryError: (ev) => errors.push(ev),
+    onTelemetryMetric: (ev) => metrics.push(ev),
+  })
+  cleanup.add(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+
+  // 1st denial -> clockSkew=true, ws_clock_skew emitted once, next retry scheduled at +60s (NOT +1s!)
+  await waitFor(() => connections === 1 && engine.status().gatewayState === 'offline', '1st clock-skew denial')
+  assert.equal(engine.status().clockSkew, true)
+  assert.equal(engine.status().deniedReason, 'timestamp out of range')
+  assert.deepEqual(errors, [{ subsystem: 'peer_ws', errorCode: 'ws_clock_skew' }])
+
+  clock.advance(59_000)
+  await sleep(30)
+  assert.equal(connections, 1, 'must not reconnect before 60s clock-skew backoff')
+
+  // +60s -> 2nd denial -> still only 1 ws_clock_skew error, next retry at +120s
+  clock.advance(1_000)
+  await waitFor(() => connections === 2 && engine.status().gatewayState === 'offline', '2nd clock-skew denial')
+  assert.equal(errors.length, 1, 'ws_clock_skew emitted only on first streak occurrence')
+
+  clock.advance(119_000)
+  await sleep(30)
+  assert.equal(connections, 2, 'must not reconnect before 120s second backoff step')
+
+  // +120s -> 3rd denial -> next retry at +300s
+  clock.advance(1_000)
+  await waitFor(() => connections === 3 && engine.status().gatewayState === 'offline', '3rd clock-skew denial')
+  clock.advance(299_000)
+  await sleep(30)
+  assert.equal(connections, 3, 'must not reconnect before 300s third backoff step')
+
+  // Fix clock -> +300s connects and welcome clears clockSkew
+  denyWithClockSkew = false
+  clock.advance(1_000)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'recovered after clock sync')
+  assert.equal(engine.status().clockSkew, false)
+  assert.equal(engine.status().deniedReason, null)
+  assert.ok(metrics.some((m) => m.metricKey === 'peer_ws' && m.dimension === 'connected'))
+})
+
+test('telemetry overhaul: peer_ws handshake_failed and peer_punch direct_lan metrics emit accurately', async (t) => {
+  const cleanup = createCleanupStack(t)
+
+  // 1. Handshake failure against closed local port -> peer_ws:handshake_failed
+  const closedSrv = http.createServer()
+  await new Promise((r) => closedSrv.listen(0, '127.0.0.1', r))
+  const deadPort = closedSrv.address().port
+  await new Promise((r) => closedSrv.close(r))
+
+  const stateFile1 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-ws-fail-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFile1))
+  const metrics1 = []
+  const engine1 = createPeerEngine({
+    stateFile: stateFile1,
+    identity: ensurePeerIdentity(stateFile1),
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'fail-node',
+    networkInterfaces: () => ({}),
+    udpProbe: null,
+    wsReconnectBaseMs: 60_000,
+    onTelemetryMetric: (ev) => metrics1.push(ev),
+  })
+  cleanup.add(() => engine1.stop())
+  await engine1.joinNetwork(`zr-net+insecure://127.0.0.1:${deadPort}/${NET_ID}#join-key`)
+  await waitFor(
+    () => metrics1.some((m) => m.metricKey === 'peer_ws' && m.dimension === 'handshake_failed'),
+    'peer_ws:handshake_failed emitted',
+  )
+  engine1.stop()
+
+  // 2. Direct LAN punch completion -> peer_punch:direct_lan emitted once
+  const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
+  const stateFileA = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-a-')), 'state.json')
+  const stateFileB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-b-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFileA))
+  cleanup.rmTempDir(path.dirname(stateFileB))
+  const idA = ensurePeerIdentity(stateFileA)
+  const idB = ensurePeerIdentity(stateFileB)
+  const sockA = await openUdp()
+  const sockB = await openUdp()
+  cleanup.add(() => { try { sockA.close() } catch {} })
+  cleanup.add(() => { try { sockB.close() } catch {} })
+
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    socket6: null,
+    interfaces: () => ({}),
+  })
+  cleanup.add(() => mgrB.close())
+  await mgrB.ready()
+  mgrB.beginPunch({
+    peerNodeId: idA.nodeId,
+    peerPublicKeyHex: idA.publicKeyHex,
+    lanEndpoints: [endpointOf(sockA)],
+  })
+
+  gateway.welcome = authorizedWelcome({
+    peers: [{
+      nodeId: idB.nodeId,
+      publicKeyHex: idB.publicKeyHex,
+      name: 'peer-b',
+      lanEndpoints: [endpointOf(sockB)],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    }],
+  })
+  const metricsA = []
+  const engineA = createPeerEngine({
+    stateFile: stateFileA,
+    identity: idA,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'node-a',
+    networkInterfaces: () => ({}),
+    udpSocket: sockA,
+    udpProbe: null,
+    directMaxRttMs: () => 0,
+    onTelemetryMetric: (ev) => metricsA.push(ev),
+  })
+  cleanup.add(() => engineA.stop())
+  await engineA.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  await waitFor(
+    () => metricsA.some((m) => m.metricKey === 'peer_punch' && m.dimension === 'direct_lan'),
+    'peer_punch:direct_lan emitted',
+  )
+  assert.deepEqual(
+    metricsA.filter((m) => m.metricKey === 'peer_punch'),
+    [{ metricKey: 'peer_punch', dimension: 'direct_lan' }],
+  )
+})

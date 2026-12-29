@@ -97,6 +97,11 @@ export interface HostedDirectBridgeOptions {
       | 'webrtc_ice_timeout'
       | 'webrtc_ice_failed'
       | 'webrtc_dc_error'
+      | 'webrtc_dc_disconnected'
+  }) => void
+  onTelemetryMetric?: (ev: {
+    metricKey: 'hosted_webrtc'
+    dimension: 'connected' | 'failed'
   }) => void
 }
 
@@ -501,6 +506,9 @@ interface DirectSession {
   pumping: boolean
   closed: boolean
   pcDisconnected: boolean
+  gatherTimedOut: boolean
+  everOpened: boolean
+  metricEmitted: boolean
   /** One terminal PC/DC telemetry event per session; late callbacks stay silent. */
   telemetryEmitted: boolean
   /** A datachannel closed cleanly (screen lock, tab close, idle) before signaling finished. */
@@ -604,11 +612,17 @@ export class HostedDirectBridge {
    */
   #emitSessionTelemetry(
     session: DirectSession,
-    errorCode: 'webrtc_ice_timeout' | 'webrtc_ice_failed' | 'webrtc_dc_error',
+    errorCode: 'webrtc_ice_timeout' | 'webrtc_ice_failed' | 'webrtc_dc_error' | 'webrtc_dc_disconnected',
   ): void {
     if (session.closed || session.closedCleanly || session.telemetryEmitted) return
     session.telemetryEmitted = true
     try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode }) } catch {}
+  }
+
+  #emitSessionMetric(session: DirectSession, dimension: 'connected' | 'failed'): void {
+    if (session.metricEmitted) return
+    session.metricEmitted = true
+    try { this.opts.onTelemetryMetric?.({ metricKey: 'hosted_webrtc', dimension }) } catch {}
   }
 
   #recordCallbackError(stage: string): void {
@@ -680,6 +694,7 @@ export class HostedDirectBridge {
         this.#handshakeTimeouts += 1
         this.opts.onLog?.(`handshake timeout session=${session.sessionId.slice(0, 8)}`)
         this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
+        if (!session.everOpened) this.#emitSessionMetric(session, 'failed')
         this.#closeSession(session.sessionId)
       }
     }, this.#handshakeTimeoutMs())
@@ -717,7 +732,12 @@ export class HostedDirectBridge {
       if (!session.closed) {
         this.#disconnectGraceTimeouts += 1
         this.opts.onLog?.(`disconnect grace timeout session=${session.sessionId.slice(0, 8)}`)
-        this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
+        if (session.everOpened) {
+          this.#emitSessionTelemetry(session, 'webrtc_dc_disconnected')
+        } else {
+          this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
+          this.#emitSessionMetric(session, 'failed')
+        }
         this.#closeSession(session.sessionId)
       }
     }, this.#disconnectGraceMs())
@@ -727,6 +747,8 @@ export class HostedDirectBridge {
 
   #onDataChannelOpen(session: DirectSession, dc: NdcDataChannel): void {
     if (session.closed || session.dc !== dc) return
+    session.everOpened = true
+    this.#emitSessionMetric(session, 'connected')
     this.#clearHandshakeTimer(session)
     this.#refreshIdleTimer(session)
     if (!session.helloSent && typeof dc.sendMessageBinary === 'function') {
@@ -855,6 +877,9 @@ export class HostedDirectBridge {
       pumping: false,
       closed: false,
       pcDisconnected: false,
+      gatherTimedOut: false,
+      everOpened: false,
+      metricEmitted: false,
       telemetryEmitted: false,
       closedCleanly: false,
     }
@@ -1011,10 +1036,15 @@ export class HostedDirectBridge {
           this.#pcFailed += 1
           this.opts.onLog?.(`pc state failed session=${sessionId.slice(0, 8)}`)
           this.#emitSessionTelemetry(session, 'webrtc_ice_failed')
+          if (!session.everOpened) this.#emitSessionMetric(session, 'failed')
           queueMicrotask(() => this.#closeOrDiscardSession(session))
         } else if (state === 'closed') {
           this.#pcClosed += 1
           this.opts.onLog?.(`pc state closed session=${sessionId.slice(0, 8)}`)
+          if (!session.everOpened && session.gatherTimedOut) {
+            this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
+            this.#emitSessionMetric(session, 'failed')
+          }
           queueMicrotask(() => this.#closeOrDiscardSession(session))
         } else if (state === 'disconnected') {
           queueMicrotask(() => this.#armDisconnectGraceTimer(session))
@@ -1035,6 +1065,7 @@ export class HostedDirectBridge {
         if (safeState === 'failed') {
           this.#iceFailed += 1
           this.#emitSessionTelemetry(session, 'webrtc_ice_failed')
+          if (!session.everOpened) this.#emitSessionMetric(session, 'failed')
         }
       } catch {
         this.#recordCallbackError('onIceStateChange')
@@ -1165,13 +1196,12 @@ export class HostedDirectBridge {
     }
     if (gatherTimedOut && !gathered) {
       this.#gatherTimeouts += 1
+      session.gatherTimedOut = true
       this.opts.onLog?.(`ice gather timeout session=${sessionId.slice(0, 8)} candidates=${localCandidates.length} turn=${turnConfigured} relay=${gatherHasRelay}`)
-      if (answerSdp !== null) {
-        try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_ice_timeout' }) } catch {}
-      }
     }
     if (answerSdp === null) {
       this.#recordSignalFailure('answer-timeout', !session.telemetryEmitted && !session.closedCleanly)
+      if (!session.everOpened && !session.closedCleanly) this.#emitSessionMetric(session, 'failed')
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
     }

@@ -1730,3 +1730,31 @@ test('CLIENT_PEER_JOIN_ROUTE gateway credential path notifies telemetry on joinN
     await closeServer(server)
   }
 })
+
+test('CLIENT_PEER_STATUS_ROUTE forwards clockSkew when present', async () => {
+  const { engine } = makePeerEngine({
+    status: {
+      nodeId: 'abcd1234',
+      gatewayState: 'offline',
+      deniedReason: 'timestamp out of range',
+      clockSkew: true,
+      networkId: '0123456789abcdef',
+      maxPeers: 8,
+      natType: null,
+      peers: [],
+    },
+  })
+  const { server, port } = await startClientServer(
+    makeRow(),
+    { getPeerEngine: () => engine, getPeerNetworkOrigin: () => 'https://gw.example.com' },
+  )
+  try {
+    const res = await request(port, { method: 'GET', path: PEER_STATUS_PATH })
+    assert.equal(res.status, 200)
+    const parsed = JSON.parse(res.body)
+    assert.equal(parsed.clockSkew, true)
+    assert.equal(parsed.deniedReason, 'timestamp out of range')
+  } finally {
+    await closeServer(server)
+  }
+})

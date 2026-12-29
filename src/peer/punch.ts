@@ -74,6 +74,8 @@ export const DELAYED_COORDINATE_HOLD_GRACE_MS = 50
 const FAST_PROBE_COOLDOWN_MS = 5_000
 const SOCKET_RECOVER_COOLDOWN_MS = 1_000
 const SOCKET_RETRY_DELAYS_MS = [500, 1_000, 2_000, 5_000] as const
+const HELLO_WINDOW_EXTENSION_MS = 1_000
+const IDLE_REVIVAL_COOLDOWN_MS = [0, 5_000, 15_000, 60_000, 300_000] as const
 const FATAL_UDP_SOCKET_ERROR_CODES = new Set(['ENETUNREACH', 'EINVAL', 'EBADF', 'EADDRNOTAVAIL'])
 
 function socketRetryDelayMs(attempt: number): number {
@@ -1020,6 +1022,10 @@ export interface PeerPunchOptions {
   /** Initial delays (ms) for the first two silent reprobe attempts; defaults
    *  to [5000, 15000]. Tests inject smaller values. */
   reprobeInitialDelaysMs?: readonly [number, number]
+  /** Optional multi-step backoff schedule (ms) for silent reprobe attempts,
+   *  clamping to the last entry once exhausted. Takes precedence over
+   *  reprobeInitialDelaysMs / reprobeIntervalMs when provided. */
+  reprobeBackoffMs?: readonly number[]
   keepAliveMs?: number
   keepAliveLostFrames?: number
   /** Optional delay (ms) after the initial handshake PONG before firing one
@@ -1033,7 +1039,11 @@ export interface PeerPunchOptions {
   pingRetryDelayMs?: number
   onDirectReady?: (peerNodeId: string, info: DirectReadyInfo) => void
   onDirectEndpointChanged?: (peerNodeId: string, info: { mode: 'lan' | 'p2p'; endpoint: string }) => void
-  onPunchFallback?: (peerNodeId: string, reason: PunchFallbackReason) => void
+  onPunchFallback?: (
+    peerNodeId: string,
+    reason: PunchFallbackReason,
+    meta?: { isReprobe: boolean; isIdleRevival: boolean },
+  ) => void
   /** Fired once per real punch cycle started by `startPunchRounds`: the initial
    *  beginPunch, a scheduled reprobe, or an idle HELLO revival. Duplicate
    *  beginPunch calls on a live window do not start a cycle. */
@@ -1085,6 +1095,11 @@ interface PunchSession {
   windowExpiryTimer: unknown | null
   windowExpiresAt: number | null
   windowDeadlineAt: number | null
+  helloWindowExtended: boolean
+  consecutiveAckTimeoutRevivals: number
+  idleReviveBlockedUntil: number
+  startedFromReprobe: boolean
+  startedFromIdleRevival: boolean
   // At most one delayed-coordinate hold per punch-window cycle; base deadline restored on release.
   heldForDelayedCoordinate: boolean
   windowHoldBaseExpiresAt: number | null
@@ -1155,6 +1170,14 @@ export class PeerPunchManager {
       }
       knob(options.reprobeInitialDelaysMs[0], 5_000, 'reprobeInitialDelaysMs[0]')
       knob(options.reprobeInitialDelaysMs[1], 15_000, 'reprobeInitialDelaysMs[1]')
+    }
+    if (options.reprobeBackoffMs !== undefined) {
+      if (!Array.isArray(options.reprobeBackoffMs) || options.reprobeBackoffMs.length === 0) {
+        throw new RangeError('reprobeBackoffMs must be a non-empty array of integers ≥ 1')
+      }
+      for (let i = 0; i < options.reprobeBackoffMs.length; i += 1) {
+        knob(options.reprobeBackoffMs[i], 5_000, `reprobeBackoffMs[${i}]`)
+      }
     }
     const keepAliveMs = knob(options.keepAliveMs, 5000, 'keepAliveMs')
     knob(options.keepAliveLostFrames, 3, 'keepAliveLostFrames')
@@ -1591,7 +1614,9 @@ export class PeerPunchManager {
       if (!usesFamily) continue
       this.clearSessionTimers(session)
       session.reprobeAttempts = 0
-      this.startPunchRounds(session)
+      session.consecutiveAckTimeoutRevivals = 0
+      session.idleReviveBlockedUntil = 0
+      this.startPunchRounds(session, 'initial')
     }
   }
 
@@ -1710,6 +1735,9 @@ export class PeerPunchManager {
           existing.reflexiveWindowResets < MAX_REFLEXIVE_WINDOW_RESETS
         if (shouldResetWindow) {
           existing.reflexiveWindowResets += 1
+          existing.reprobeAttempts = 0
+          existing.consecutiveAckTimeoutRevivals = 0
+          existing.idleReviveBlockedUntil = 0
           this.schedulePunchRounds(existing)
         } else {
           if (addedCandidates.length > 0) this.sendHellos(existing, addedCandidates)
@@ -2043,6 +2071,11 @@ export class PeerPunchManager {
       windowExpiryTimer: null,
       windowExpiresAt: null,
       windowDeadlineAt: null,
+      helloWindowExtended: false,
+      consecutiveAckTimeoutRevivals: 0,
+      idleReviveBlockedUntil: 0,
+      startedFromReprobe: false,
+      startedFromIdleRevival: false,
       heldForDelayedCoordinate: false,
       windowHoldBaseExpiresAt: null,
       pendingPings: [],
@@ -2189,8 +2222,18 @@ export class PeerPunchManager {
     return this.socket
   }
 
-  private startPunchRounds(session: PunchSession): void {
+  private startPunchRounds(
+    session: PunchSession,
+    origin: 'initial' | 'reprobe' | 'idle-revival' = 'initial',
+  ): void {
     session.state = 'punching'
+    session.helloWindowExtended = false
+    session.startedFromReprobe = origin === 'reprobe'
+    session.startedFromIdleRevival = origin === 'idle-revival'
+    if (origin === 'initial') {
+      session.consecutiveAckTimeoutRevivals = 0
+      session.idleReviveBlockedUntil = 0
+    }
     try {
       this.options.onPunchAttempt?.(session.peerNodeId)
     } catch {
@@ -2212,6 +2255,7 @@ export class PeerPunchManager {
 
   private schedulePunchRounds(session: PunchSession): void {
     this.clearSessionTimers(session)
+    session.helloWindowExtended = false
     let round = 0
     const fire = (): void => {
       if (this.closed || session.state !== 'punching') return
@@ -2272,6 +2316,8 @@ export class PeerPunchManager {
 
   private onPunchWindowExpired(session: PunchSession): void {
     if (this.closed || session.state !== 'punching') return
+    const isReprobe = session.startedFromReprobe
+    const isIdleRevival = session.startedFromIdleRevival
     session.state = 'idle'
     session.predictedTargets = []
     session.predictedSentInRound = 0
@@ -2281,21 +2327,29 @@ export class PeerPunchManager {
       : session.receivedHello
         ? 'ack-timeout'
         : 'hello-timeout'
-    this.options.onPunchFallback?.(session.peerNodeId, reason)
+    if (reason === 'ack-timeout' && isIdleRevival) {
+      session.consecutiveAckTimeoutRevivals += 1
+      const cooldownIdx = Math.min(session.consecutiveAckTimeoutRevivals, IDLE_REVIVAL_COOLDOWN_MS.length - 1)
+      const cooldownMs = IDLE_REVIVAL_COOLDOWN_MS[cooldownIdx]!
+      session.idleReviveBlockedUntil = cooldownMs > 0 ? this.clock.now() + cooldownMs : 0
+    }
+    this.options.onPunchFallback?.(session.peerNodeId, reason, { isReprobe, isIdleRevival })
     this.scheduleReprobe(session)
   }
 
   private scheduleReprobe(session: PunchSession): void {
     if (this.closed) return
-    // Back off instead of a flat 60s: a dead endpoint used to be hammered
-    // for a full minute before the first retry. Attempts 1/2 are quick
-    // (5s/15s); the option governs the 3rd-and-later cadence. The count
-    // resets on session rebuild (createSession) and on completeDirect.
     session.reprobeAttempts += 1
-    const [firstDelayMs, secondDelayMs] = this.options.reprobeInitialDelaysMs ?? [5_000, 15_000]
-    const delay = session.reprobeAttempts === 1 ? firstDelayMs
-      : session.reprobeAttempts === 2 ? secondDelayMs
-      : this.reprobeIntervalMsOrDefault()
+    let delay: number
+    const backoff = this.options.reprobeBackoffMs
+    if (backoff !== undefined && backoff.length > 0) {
+      delay = backoff[Math.min(session.reprobeAttempts - 1, backoff.length - 1)]!
+    } else {
+      const [firstDelayMs, secondDelayMs] = this.options.reprobeInitialDelaysMs ?? [5_000, 15_000]
+      delay = session.reprobeAttempts === 1 ? firstDelayMs
+        : session.reprobeAttempts === 2 ? secondDelayMs
+        : this.reprobeIntervalMsOrDefault()
+    }
     this.armTimer(session, () => {
       if (this.closed || session.state !== 'idle') return
       if (session.predictedRetryBudget > 0 && session.predictedRetryTargets.length > 0) {
@@ -2305,7 +2359,7 @@ export class PeerPunchManager {
           session.predictedRetryTargets = []
         }
       }
-      this.startPunchRounds(session)
+      this.startPunchRounds(session, 'reprobe')
     }, delay)
   }
 
@@ -2513,12 +2567,31 @@ export class PeerPunchManager {
     // Admission comes exclusively from beginPunch (gateway announcement + TOFU).
     const session = this.sessions.get(parsed.nodeId)
     if (!session || session.peerPublicKeyHex !== parsed.publicKeyHex) return
+    const now = this.clock.now()
     // A peer can recover just before our scheduled reprobe. Give this exchange
     // its own window now, so the old timer cannot rotate our key/nonce before
     // the reply arrives. Admission still requires the ACK to our fresh nonce.
     if (session.state === 'idle') {
+      if (now < session.idleReviveBlockedUntil) {
+        this.sendHelloAck(session, parsed.nonce, parsed.ephPubHex, rinfo)
+        return
+      }
       this.clearSessionTimers(session)
-      this.startPunchRounds(session)
+      this.startPunchRounds(session, 'idle-revival')
+    } else if (
+      session.state === 'punching' &&
+      !session.helloWindowExtended &&
+      session.windowDeadlineAt !== null &&
+      session.windowDeadlineAt < now + HELLO_WINDOW_EXTENSION_MS
+    ) {
+      session.helloWindowExtended = true
+      session.windowDeadlineAt = now + HELLO_WINDOW_EXTENSION_MS
+      if (session.windowHoldBaseExpiresAt !== null) {
+        session.windowHoldBaseExpiresAt = Math.max(session.windowHoldBaseExpiresAt, session.windowDeadlineAt)
+        this.armWindowExpiryAt(session, Math.max(session.windowExpiresAt ?? 0, session.windowDeadlineAt))
+      } else {
+        this.armWindowExpiryAt(session, session.windowDeadlineAt)
+      }
     }
     // After startPunchRounds: that reset clears the flag for the new round, and
     // this HELLO is exactly the evidence a revived window must keep, so a
@@ -2626,6 +2699,8 @@ export class PeerPunchManager {
     // stale outstanding PING from a previous epoch is forgotten (otherwise
     // the first keepalive would count a bogus miss).
     session.reprobeAttempts = 0
+    session.consecutiveAckTimeoutRevivals = 0
+    session.idleReviveBlockedUntil = 0
     session.pendingPings.length = 0
     session.missedPings = 0
     session.lastFastProbeAt = null

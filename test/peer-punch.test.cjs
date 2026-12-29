@@ -6878,3 +6878,286 @@ test('preserveLearnedEndpoint, bounded predictedRetryBudget, clearPredictedRetri
     mgr.close()
   }
 })
+
+function makeStubPunchSocket(port, sent) {
+  const sock = new EventEmitter()
+  sock.address = () => ({ address: '127.0.0.1', port, family: 'IPv4' })
+  sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+  sock.setRecvBufferSize = () => {}
+  sock.setSendBufferSize = () => {}
+  sock.close = () => {}
+  sock.send = (buf, targetPort, host) => { sent.push({ buf: Buffer.from(buf), host, port: targetPort }) }
+  return sock
+}
+
+test('onHello tail-window single extension prevents ack-timeout race without re-extending', async () => {
+  const idLocal = generatePeerIdentity()
+  const idRemote = generatePeerIdentity()
+  const clock = manualClock(10_000)
+  const fallbacks = []
+  const readies = []
+  const sent = []
+  const sock = makeStubPunchSocket(50_100, sent)
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idLocal,
+    socket: sock,
+    socket6: null,
+    clock,
+    interfaces: () => ({}),
+    onDirectReady: (id, info) => readies.push({ id, info }),
+    onPunchFallback: (id, reason, meta) => fallbacks.push({ id, reason, meta }),
+  })
+  try {
+    await mgr.ready()
+    mgr.beginPunch({
+      peerNodeId: idRemote.nodeId,
+      peerPublicKeyHex: idRemote.publicKeyHex,
+      lanEndpoints: ['203.0.113.50:40000'],
+    })
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching')
+
+    // Advance to t=850ms (150ms left in initial 1000ms window); remote HELLO arrives late.
+    clock.advance(850)
+    const eph = generateEphemeralX25519()
+    const hello1 = buildPeerHandshakeEnvelope({
+      kind: 'hello',
+      networkId: NET_ID,
+      identity: idRemote,
+      selfEphPubHex: eph.publicKeyHex,
+      peerNodeId: idLocal.nodeId,
+      peerEphPubHex: null,
+      nonce: randomBytes(8).toString('hex'),
+      timestamp: clock.now(),
+    })
+    mgr.handlePacket(hello1, { address: '203.0.113.50', port: 40000 })
+
+    // Crossing the original 1000ms deadline (now at 1200ms) must NOT trigger ack-timeout yet.
+    clock.advance(350)
+    assert.equal(fallbacks.length, 0, 'window extended to now+1000ms so 1200ms does not expire')
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching')
+
+    // Deliver the remote's signed ACK to our latest HELLO at t=1200ms -> direct completes cleanly!
+    const lastHelloPacket = [...sent]
+      .reverse()
+      .map((s) => {
+        try { return JSON.parse(s.buf.toString('utf8')) } catch { return null }
+      })
+      .find((p) => p && p.kind === 'zr-hello')
+    assert.ok(lastHelloPacket, 'expected outbound HELLO packet')
+    const ack = buildPeerHandshakeEnvelope({
+      kind: 'ack',
+      networkId: NET_ID,
+      identity: idRemote,
+      selfEphPubHex: eph.publicKeyHex,
+      peerNodeId: idLocal.nodeId,
+      peerEphPubHex: lastHelloPacket.ephPubHex,
+      nonce: lastHelloPacket.nonce,
+      timestamp: clock.now(),
+    })
+    mgr.handlePacket(ack, { address: '203.0.113.50', port: 40000 })
+    assert.equal(readies.length, 1, 'late HELLO+ACK completes direct without false ack-timeout')
+    assert.equal(fallbacks.length, 0)
+
+    // Second peer: verify extension happens at most ONCE (second HELLO at +500ms does not re-extend).
+    const idRemote2 = generatePeerIdentity()
+    mgr.beginPunch({
+      peerNodeId: idRemote2.nodeId,
+      peerPublicKeyHex: idRemote2.publicKeyHex,
+      lanEndpoints: ['203.0.113.51:40001'],
+    })
+    clock.advance(800)
+    const eph2 = generateEphemeralX25519()
+    const makeHello2 = () => buildPeerHandshakeEnvelope({
+      kind: 'hello',
+      networkId: NET_ID,
+      identity: idRemote2,
+      selfEphPubHex: eph2.publicKeyHex,
+      peerNodeId: idLocal.nodeId,
+      peerEphPubHex: null,
+      nonce: randomBytes(8).toString('hex'),
+      timestamp: clock.now(),
+    })
+    mgr.handlePacket(makeHello2(), { address: '203.0.113.51', port: 40001 }) // extends deadline to t+1000
+    clock.advance(500)
+    mgr.handlePacket(makeHello2(), { address: '203.0.113.51', port: 40001 }) // must NOT extend again
+    clock.advance(500) // reaches t+1000 from first HELLO
+    assert.equal(fallbacks.length, 1)
+    assert.deepEqual(fallbacks[0], {
+      id: idRemote2.nodeId,
+      reason: 'ack-timeout',
+      meta: { isReprobe: false, isIdleRevival: false },
+    })
+  } finally {
+    mgr.close()
+  }
+})
+
+test('idle HELLO revival backs off [0, 5s, 15s, 60s, 300s] on consecutive ack-timeouts and still replies with single HELLO-ACK during cooldown', async () => {
+  const idLocal = generatePeerIdentity()
+  const idRemote = generatePeerIdentity()
+  const clock = manualClock(50_000)
+  const fallbacks = []
+  const attempts = []
+  const sent = []
+  const sock = makeStubPunchSocket(50_101, sent)
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idLocal,
+    socket: sock,
+    socket6: null,
+    clock,
+    interfaces: () => ({}),
+    reprobeBackoffMs: [3_600_000],
+    onPunchAttempt: (id) => attempts.push(id),
+    onPunchFallback: (id, reason, meta) => fallbacks.push({ id, reason, meta }),
+  })
+  try {
+    await mgr.ready()
+    mgr.beginPunch({
+      peerNodeId: idRemote.nodeId,
+      peerPublicKeyHex: idRemote.publicKeyHex,
+      lanEndpoints: ['203.0.113.60:40000'],
+    })
+    clock.advance(1_000)
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle')
+    assert.deepEqual(fallbacks.splice(0), [{
+      id: idRemote.nodeId,
+      reason: 'hello-timeout',
+      meta: { isReprobe: false, isIdleRevival: false },
+    }])
+
+    const eph = generateEphemeralX25519()
+    const sendRemoteHello = () => {
+      const hello = buildPeerHandshakeEnvelope({
+        kind: 'hello',
+        networkId: NET_ID,
+        identity: idRemote,
+        selfEphPubHex: eph.publicKeyHex,
+        peerNodeId: idLocal.nodeId,
+        peerEphPubHex: null,
+        nonce: randomBytes(8).toString('hex'),
+        timestamp: clock.now(),
+      })
+      mgr.handlePacket(hello, { address: '203.0.113.60', port: 40000 })
+    }
+
+    // 1st idle revival (cooldown=0) -> enters punching, expires with ack-timeout -> arms 5s cooldown
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching')
+    clock.advance(1_000)
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle')
+    assert.deepEqual(fallbacks.splice(0), [{
+      id: idRemote.nodeId,
+      reason: 'ack-timeout',
+      meta: { isReprobe: false, isIdleRevival: true },
+    }])
+
+    // During 5s cooldown: inbound HELLO sends single HELLO-ACK without reviving into punching!
+    const attemptsBeforeBlocked = attempts.length
+    sent.length = 0
+    clock.advance(2_000)
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle', 'blocked revival stays idle')
+    assert.equal(attempts.length, attemptsBeforeBlocked, 'blocked revival starts no punch rounds')
+    const ackSent = sent.filter((s) => {
+      try { return JSON.parse(s.buf.toString('utf8')).kind === 'zr-hello-ack' } catch { return false }
+    })
+    const helloSent = sent.filter((s) => {
+      try { return JSON.parse(s.buf.toString('utf8')).kind === 'zr-hello' } catch { return false }
+    })
+    assert.equal(ackSent.length, 1, 'blocked revival still replies with single HELLO-ACK')
+    assert.equal(helloSent.length, 0, 'blocked revival sends zero outbound HELLO rounds')
+
+    // After remaining 3s (5s total): 2nd revival fires -> expires -> arms 15s cooldown
+    clock.advance(3_000)
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching')
+    clock.advance(1_000)
+    assert.equal(fallbacks.splice(0)[0].reason, 'ack-timeout')
+
+    // Still blocked at +14s, allowed at +15s -> 3rd revival -> arms 60s cooldown
+    clock.advance(14_000)
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle', 'still within 15s cooldown')
+    clock.advance(1_000)
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching', '15s cooldown elapsed')
+    clock.advance(1_000)
+    assert.equal(fallbacks.splice(0)[0].reason, 'ack-timeout')
+
+    // Still blocked at +59s, allowed at +60s -> 4th revival -> arms 300s cooldown
+    clock.advance(59_000)
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle', 'still within 60s cooldown')
+    clock.advance(1_000)
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching', '60s cooldown elapsed')
+    clock.advance(1_000)
+    assert.equal(fallbacks.splice(0)[0].reason, 'ack-timeout')
+
+    // Blocked at +299s, reset immediately by fresh beginPunch
+    clock.advance(299_000)
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle', 'still within 300s cooldown')
+    mgr.beginPunch({
+      peerNodeId: idRemote.nodeId,
+      peerPublicKeyHex: idRemote.publicKeyHex,
+      lanEndpoints: ['203.0.113.60:40000'],
+    })
+    clock.advance(1_000)
+    fallbacks.length = 0
+    sendRemoteHello()
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching', 'fresh beginPunch resets idle revival cooldown')
+  } finally {
+    mgr.close()
+  }
+})
+
+test('reprobeBackoffMs advances along [3s, 8s, 25s, 60s, 120s, 300s], flags isReprobe meta, and clamps at 300s', async () => {
+  const idLocal = generatePeerIdentity()
+  const idRemote = generatePeerIdentity()
+  const clock = manualClock(0)
+  const fallbacks = []
+  const attemptTimes = []
+  const sock = makeStubPunchSocket(50_102, [])
+  const schedule = [3_000, 8_000, 25_000, 60_000, 120_000, 300_000]
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idLocal,
+    socket: sock,
+    socket6: null,
+    clock,
+    interfaces: () => ({}),
+    reprobeBackoffMs: schedule,
+    onPunchAttempt: () => attemptTimes.push(clock.now()),
+    onPunchFallback: (id, reason, meta) => fallbacks.push({ at: clock.now(), id, reason, meta }),
+  })
+  try {
+    await mgr.ready()
+    mgr.beginPunch({
+      peerNodeId: idRemote.nodeId,
+      peerPublicKeyHex: idRemote.publicKeyHex,
+      lanEndpoints: ['203.0.113.70:40000'],
+    })
+    assert.deepEqual(attemptTimes, [0])
+    clock.advance(1_000)
+    assert.deepEqual(fallbacks[0].meta, { isReprobe: false, isIdleRevival: false })
+
+    const expectedGaps = [...schedule, 300_000]
+    let lastFallbackAt = clock.now()
+    for (let i = 0; i < expectedGaps.length; i += 1) {
+      const gap = expectedGaps[i]
+      clock.advance(gap - 1)
+      assert.equal(attemptTimes.length, i + 1, `reprobe #${i + 1} must not fire before ${gap}ms`)
+      clock.advance(1)
+      assert.equal(attemptTimes.length, i + 2, `reprobe #${i + 1} fires at +${gap}ms`)
+      assert.equal(attemptTimes[attemptTimes.length - 1] - lastFallbackAt, gap)
+      clock.advance(1_000)
+      lastFallbackAt = clock.now()
+      assert.deepEqual(fallbacks[fallbacks.length - 1].meta, { isReprobe: true, isIdleRevival: false })
+    }
+  } finally {
+    mgr.close()
+  }
+})

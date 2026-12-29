@@ -82,6 +82,15 @@ export interface HostedPwaManagerOptions {
   onGuidance?: (guidance: HostedPwaGuidance | null) => void
   locale?: () => 'zh' | 'en'
   onLog?: (line: string) => void
+  onTelemetryError?: (ev: {
+    subsystem: 'hosted_pwa'
+    errorCode:
+      | 'hosted_cert_failed'
+      | 'hosted_local_reload_failed'
+      | 'network_error'
+      | 'gateway_unavailable'
+    httpStatus?: number
+  }) => void
 }
 
 const DEFAULT_SYNC_INTERVAL_MS = 10 * 60_000
@@ -99,8 +108,22 @@ export class HostedPwaManager {
   #lastAriId: string | null = null
   #lastEdgeGeneration: number | undefined = undefined
   #loadedNetworkId: string | null = null
+  #lastPeerRequestReportedError = false
 
   constructor(private readonly opts: HostedPwaManagerOptions) {}
+
+  #emitTelemetryError(
+    errorCode: 'hosted_cert_failed' | 'hosted_local_reload_failed' | 'network_error' | 'gateway_unavailable',
+    httpStatus?: number,
+  ): void {
+    try {
+      this.opts.onTelemetryError?.({
+        subsystem: 'hosted_pwa',
+        errorCode,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+      })
+    } catch {}
+  }
 
   get assignment(): HostedAssignment | null {
     return this.#lastAssignment
@@ -310,7 +333,13 @@ export class HostedPwaManager {
       }
 
       if (needsOrder) {
-        const csrPem = buildEcdsaCsrPem(material.keyPem, assignment.fqdn)
+        let csrPem: string
+        try {
+          csrPem = buildEcdsaCsrPem(material.keyPem, assignment.fqdn)
+        } catch (err) {
+          this.#emitTelemetryError('hosted_cert_failed')
+          throw err
+        }
         const orderRes = await this.#peerRequest<{ order: HostedCertOrder }>(
           ctx.gatewayOrigin,
           ctx.networkId,
@@ -347,6 +376,8 @@ export class HostedPwaManager {
             ariId,
             expiresAt: order.expiresAt,
           }, null, 2))
+        } else if (!this.#lastPeerRequestReportedError) {
+          this.#emitTelemetryError('hosted_cert_failed')
         }
       }
 
@@ -475,15 +506,25 @@ export class HostedPwaManager {
         if (typeof raw.port === 'number' && Number.isInteger(raw.port) && raw.port > 0) gwPort = raw.port
       } catch { /* ignore */ }
     }
-    if (gwPort === null) throw new Error('local lan-gate gateway port not ready')
+    if (gwPort === null) {
+      this.#emitTelemetryError('hosted_local_reload_failed')
+      throw new Error('local lan-gate gateway port not ready')
+    }
     const doFetch = this.opts.fetchImpl ?? fetch
-    const res = await doFetch(`http://127.0.0.1:${gwPort}/lan-gate/hosted/reload-cert`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(15_000),
-    })
+    let res: Response
+    try {
+      res = await doFetch(`http://127.0.0.1:${gwPort}/lan-gate/hosted/reload-cert`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15_000),
+      })
+    } catch (err) {
+      this.#emitTelemetryError('hosted_local_reload_failed')
+      throw err
+    }
     if (!res.ok) {
+      this.#emitTelemetryError('hosted_local_reload_failed')
       throw new Error(`reload-cert failed: HTTP ${res.status}`)
     }
   }
@@ -495,6 +536,7 @@ export class HostedPwaManager {
     pathname: string,
     body?: Record<string, unknown>,
   ): Promise<T | null> {
+    this.#lastPeerRequestReportedError = false
     const timestamp = (this.opts.now ?? Date.now)()
     const sig = signHostedPeerAuth(
       this.opts.identity.publicKeyHex,
@@ -508,20 +550,33 @@ export class HostedPwaManager {
     const doFetch = this.opts.fetchImpl ?? fetch
     const url = new URL(pathname, gatewayOrigin).toString()
     const locale = this.opts.locale?.()
-    const res = await doFetch(url, {
-      method,
-      headers: {
-        'x-zr-network-id': networkId,
-        'x-zr-node-id': this.opts.identity.nodeId,
-        'x-zr-timestamp': String(timestamp),
-        'x-zr-signature': sig,
-        ...(locale ? { 'accept-language': locale } : {}),
-        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(15_000),
-    })
-    if (!res.ok) return null
+    let res: Response
+    try {
+      res = await doFetch(url, {
+        method,
+        headers: {
+          'x-zr-network-id': networkId,
+          'x-zr-node-id': this.opts.identity.nodeId,
+          'x-zr-timestamp': String(timestamp),
+          'x-zr-signature': sig,
+          ...(locale ? { 'accept-language': locale } : {}),
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(15_000),
+      })
+    } catch (err) {
+      this.#lastPeerRequestReportedError = true
+      this.#emitTelemetryError('network_error')
+      throw err
+    }
+    if (!res.ok) {
+      if (res.status >= 500 && res.status <= 599) {
+        this.#lastPeerRequestReportedError = true
+        this.#emitTelemetryError('gateway_unavailable', res.status)
+      }
+      return null
+    }
     const parsed = (await res.json()) as { ok?: boolean; data?: T } & T
     if (parsed && typeof parsed === 'object' && 'data' in parsed && parsed.data !== undefined) {
       return parsed.data

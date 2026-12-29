@@ -2823,12 +2823,11 @@ test('HostedDirectBridge diagnostics: one telemetry error per signaling failure,
     telemetry.length = 0
 
     // 3. Gathering never completes inside the budget: the answer ships with
-    //    the host candidate and one ICE timeout event.
+    //    the host candidate and stays silent while the session can still open.
     const res = await signalAndDrain(bridge, { deviceId: 'dev-2', offerSdp: 'v=0' }, t)
     assert.equal(res.ok, true)
     assert.equal(res.candidates.length, 1, 'the response carries only the candidate gathered before the cutoff')
-    assert.deepEqual(telemetry, ['webrtc_ice_timeout'], 'gathering timeout reports exactly one event')
-    telemetry.length = 0
+    assert.deepEqual(telemetry, [], 'gathering timeout with answer does not eagerly emit webrtc_ice_timeout')
 
     // Late srflx/relay candidates are counted after settlement without
     // reopening the response or emitting anything.
@@ -7318,7 +7317,7 @@ test('HostedDirectBridge observability: handshake/disconnect timeouts and onIceS
   assert.deepEqual(telemetry, ['webrtc_ice_timeout'])
   telemetry.length = 0
 
-  // 2. Disconnect grace timeout increments disconnectGraceTimeouts, logs, and emits one webrtc_ice_timeout.
+  // 2. Disconnect grace timeout on an opened DC increments disconnectGraceTimeouts and emits webrtc_dc_disconnected.
   const res2 = await signalAndDrain(bridge, { deviceId: 'dev-obs-2', offerSdp: 'v=0' }, t)
   assert.equal(res2.ok, true)
   const pc2 = harness.peers[1]
@@ -7330,7 +7329,7 @@ test('HostedDirectBridge observability: handshake/disconnect timeouts and onIceS
   assert.equal(bridge.stats().disconnectGraceTimeouts, 1)
   assert.equal(bridge.stats().activeSessions, 0)
   assert.ok(logs.some((l) => l.includes('disconnect grace timeout')))
-  assert.deepEqual(telemetry, ['webrtc_ice_timeout'])
+  assert.deepEqual(telemetry, ['webrtc_dc_disconnected'])
   telemetry.length = 0
 
   // 3. pc.onIceStateChange tracks ICE states (sanitizing unknown values), increments iceFailed,
@@ -9757,4 +9756,79 @@ test('HostedDirectBridge: replacing DataChannel cleans up in-flight HTTP/WS stre
     bridge.close()
     upstream.close()
   }
+})
+
+test('HostedDirectBridge telemetry overhaul: slow STUN + open DC stays silent, post-open disconnect emits webrtc_dc_disconnected, and hosted_webrtc metrics cover connected/failed', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  cleanup.add(() => t.mock.timers.reset())
+
+  const errors = []
+  const metrics = []
+  const harness = createMockNdcHarness()
+  const BasePeerConnection = harness.ndc.PeerConnection
+  harness.ndc.PeerConnection = class extends BasePeerConnection {
+    setRemoteDescription(sdp, type) {
+      this.remoteDescription = { sdp, type }
+      queueMicrotask(() => {
+        if (this.closed) return
+        this._onLocalDescription?.('v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n', 'answer')
+        this._onLocalCandidate?.('candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host', '0')
+        // Never emit gathering 'complete' so gatherTimedOut=true with answerSdp !== null.
+      })
+    }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 40,
+    handshakeTimeoutMs: 200,
+    disconnectGraceMs: 120,
+    loadNdc: async () => harness.ndc,
+    onTelemetryError: (ev) => errors.push(ev.errorCode),
+    onTelemetryMetric: (ev) => metrics.push(ev),
+  })
+  cleanup.add(() => bridge.close())
+
+  // 1. Slow STUN (gatherTimedOut) followed by DataChannel open -> ZERO errors, metric=connected.
+  //    Then post-open disconnect grace timeout -> webrtc_dc_disconnected (NOT webrtc_ice_timeout), no failed metric.
+  const res1 = await signalAndDrain(bridge, { deviceId: 'dev-slow-ok', offerSdp: 'v=0' }, t)
+  assert.equal(res1.ok, true)
+  assert.deepEqual(errors, [], 'gatherTimedOut with answer must not emit webrtc_ice_timeout prematurely')
+  const pc1 = harness.peers[0]
+  pc1.emitDataChannel(new harness.MockDc('dsh-direct', true))
+  await flushMicrotasks()
+  assert.deepEqual(errors, [])
+  assert.deepEqual(metrics, [{ metricKey: 'hosted_webrtc', dimension: 'connected' }])
+
+  pc1.emitState('disconnected')
+  await flushMicrotasks()
+  t.mock.timers.tick(130)
+  await flushMicrotasks()
+  assert.deepEqual(errors, ['webrtc_dc_disconnected'])
+  assert.deepEqual(metrics, [{ metricKey: 'hosted_webrtc', dimension: 'connected' }], 'opened session never flips metric to failed')
+  errors.length = 0
+  metrics.length = 0
+
+  // 2. Slow STUN (gatherTimedOut) where DC NEVER opens and handshake times out -> webrtc_ice_timeout + metric=failed.
+  const res2 = await signalAndDrain(bridge, { deviceId: 'dev-slow-fail', offerSdp: 'v=0' }, t)
+  assert.equal(res2.ok, true)
+  t.mock.timers.tick(210)
+  await flushMicrotasks()
+  assert.deepEqual(errors, ['webrtc_ice_timeout'])
+  assert.deepEqual(metrics, [{ metricKey: 'hosted_webrtc', dimension: 'failed' }])
+  errors.length = 0
+  metrics.length = 0
+
+  // 3. Disconnect grace timeout BEFORE DC ever opened -> webrtc_ice_timeout + metric=failed.
+  const res3 = await signalAndDrain(bridge, { deviceId: 'dev-preopen-disc', offerSdp: 'v=0' }, t)
+  assert.equal(res3.ok, true)
+  const pc3 = harness.peers[2]
+  pc3.emitState('disconnected')
+  await flushMicrotasks()
+  t.mock.timers.tick(130)
+  await flushMicrotasks()
+  assert.deepEqual(errors, ['webrtc_ice_timeout'])
+  assert.deepEqual(metrics, [{ metricKey: 'hosted_webrtc', dimension: 'failed' }])
 })

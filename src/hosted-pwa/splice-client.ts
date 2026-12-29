@@ -20,6 +20,7 @@ export interface HostedSpliceClientOptions {
   maxStreams?: number
   initialWindowBytes?: number
   onLog?: (msg: string) => void
+  onTelemetryError?: (ev: { subsystem: 'hosted_pwa'; errorCode: 'hosted_splice_failed' }) => void
 }
 
 interface ActiveHostedStream {
@@ -196,6 +197,7 @@ export class HostedSpliceClient {
     const connectTimer = setTimeout(() => {
       if (!stream.connected && !stream.closed) {
         this.opts.onLog?.(`hosted splice loopback connect timeout (${connHash})`)
+        try { this.opts.onTelemetryError?.({ subsystem: 'hosted_pwa', errorCode: 'hosted_splice_failed' }) } catch {}
         this.#cleanupStream(stream, true)
       }
     }, 10_000)
@@ -254,6 +256,7 @@ export class HostedSpliceClient {
     socket.on('error', (err) => {
       clearConnectTimer()
       this.opts.onLog?.(`hosted splice loopback error (${connHash}): ${err.message}`)
+      try { this.opts.onTelemetryError?.({ subsystem: 'hosted_pwa', errorCode: 'hosted_splice_failed' }) } catch {}
       this.#cleanupStream(stream, true)
     })
 
