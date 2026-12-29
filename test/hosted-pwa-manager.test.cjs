@@ -843,20 +843,25 @@ test('HostedPwaManager R3-1 & R3-2: readiness network failure schedules retry, a
     assert.ok(readinessCalls >= 2, `expected scheduled readiness retry after network error, got ${readinessCalls} call(s)`)
   }
 
-  // R3-2: FQDN changes from old.example.test to new.example.test while old cert is on disk;
-  // cert order/poll throws network error -> must abort syncOnce, NEVER reload stale old cert or PUT readiness!
-  for (const failStage of ['order', 'poll']) {
+  // R3-2: FQDN changes from old.example.test to new.example.test while a real old-FQDN cert is on disk
+  // at ensureHostedKeyMaterial(home)'s exact certPath/metaPath; cert order/poll network failure or HTTP 503
+  // must NEVER reload the stale old-FQDN cert or PUT readiness!
+  const { ensureHostedKeyMaterial } = await import(CSR_URL)
+  for (const failStage of ['order', 'poll', 'order-503']) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), `zr-r3-fqdn-${failStage}-`))
     cleanup.rmTempDir(home)
-    const hostedDir = path.join(home, 'zen-remote', 'hosted-pwa')
-    fs.mkdirSync(hostedDir, { recursive: true })
-    fs.writeFileSync(path.join(hostedDir, 'cert.pem'), '-----BEGIN CERTIFICATE-----\nSTALE_OLD_CERT\n-----END CERTIFICATE-----\n')
-    fs.writeFileSync(path.join(hostedDir, 'cert-meta.json'), JSON.stringify({
+    const mat = ensureHostedKeyMaterial(home)
+    const oldCertPem = makeTestCert(home, 'old.example.test')
+    fs.writeFileSync(mat.certPath, oldCertPem)
+    fs.writeFileSync(mat.metaPath, JSON.stringify({
       fqdn: 'old.example.test',
       certId: 'cert-old',
       ariId: null,
       expiresAt: new Date(Date.now() + 60 * 86400_000).toISOString(),
     }))
+    const reloadedMat = ensureHostedKeyMaterial(home)
+    assert.ok(reloadedMat.certPem !== null, 'fixture must load stale old-FQDN cert from real certPath')
+    assert.equal(reloadedMat.fqdn, 'old.example.test', 'fixture must load old FQDN from real metaPath')
 
     let reloadCalled = 0
     let readinessCalled = 0
@@ -888,6 +893,7 @@ test('HostedPwaManager R3-1 & R3-2: readiness network failure schedules retry, a
         }
         if (u.pathname === '/api/v1/hosted-pwa/certificate-orders') {
           if (failStage === 'order') throw new Error('ECONNRESET')
+          if (failStage === 'order-503') return new Response('gateway unavailable', { status: 503 })
           return Response.json({
             ok: true,
             data: {
@@ -916,8 +922,10 @@ test('HostedPwaManager R3-1 & R3-2: readiness network failure schedules retry, a
     cleanup.add(() => mgr.stop())
     const out = await mgr.syncOnce()
     mgr.stop()
-    assert.equal(out, null, `cert ${failStage} network failure must abort syncOnce`)
-    assert.equal(reloadCalled, 0, `cert ${failStage} network failure must NEVER reload stale old-FQDN cert`)
-    assert.equal(readinessCalled, 0, `cert ${failStage} network failure must NEVER report ready:true with stale old-FQDN cert`)
+    if (failStage === 'order' || failStage === 'poll') {
+      assert.equal(out, null, `cert ${failStage} network failure must abort syncOnce`)
+    }
+    assert.equal(reloadCalled, 0, `cert ${failStage} failure must NEVER reload stale old-FQDN cert`)
+    assert.equal(readinessCalled, 0, `cert ${failStage} failure must NEVER report ready:true with stale old-FQDN cert`)
   }
 })
