@@ -2340,19 +2340,32 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
   })
 
   gateway.spec.rpc = {
-    'agentPresets/list': { ok: true, value: { presets: [{ id: 'standard', isDefault: true }] } },
+    'agentPresets/list': {
+      ok: true,
+      value: {
+        presets: [{ id: 'standard', isDefault: true }],
+        unavailable: { minimal: { id: 'minimal', name: '本地极简' } },
+      },
+    },
     'session/search': { ok: true, value: { items: [{ sessionId: 'l-1', title: 'Local' }], hasMore: false } },
   }
-  relay.invokeValue = { presets: [{ id: 'ptc', isDefault: true }, { id: 'custom', name: '代码审查', isDefault: false }] }
+  relay.invokeValue = {
+    presets: [{ id: 'ptc', isDefault: true }, { id: 'custom', name: '代码审查', isDefault: false }],
+    unavailable: { standard: { id: 'standard' } },
+  }
   const listRes = await gateway.rpcBridge('agentPresets/list', { args: {} }, undefined, undefined)
   assert.deepEqual(listRes, {
     ok: true,
     value: {
       presets: [
         { id: 'standard', isDefault: true },
-        { id: toVirtual(SERVER_ID, 'ptc'), name: '[测试服务器] PTC 模式', isDefault: false },
+        { id: toVirtual(SERVER_ID, 'ptc'), name: '[测试服务器] 智能体模式', isDefault: false },
         { id: toVirtual(SERVER_ID, 'custom'), name: '[测试服务器] 代码审查', isDefault: false },
       ],
+      unavailable: {
+        minimal: { id: 'minimal', name: '本地极简' },
+        [toVirtual(SERVER_ID, 'standard')]: { id: toVirtual(SERVER_ID, 'standard'), name: '[测试服务器] 传统模式' },
+      },
     },
   })
 

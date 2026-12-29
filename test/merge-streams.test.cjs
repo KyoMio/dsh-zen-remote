@@ -1998,7 +1998,11 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
     hasMore: true,
   })
 
-  assert.equal(resolveRemotePresetName('standard', undefined, NAME, 'zh'), `[${NAME}] 标准模式`)
+  assert.equal(resolveRemotePresetName('standard', undefined, NAME, 'zh'), `[${NAME}] 传统模式`)
+  assert.equal(resolveRemotePresetName('standard', undefined, NAME, 'en'), `[${NAME}] Legacy mode`)
+  assert.equal(resolveRemotePresetName('ptc', undefined, NAME, 'zh'), `[${NAME}] 智能体模式`)
+  assert.equal(resolveRemotePresetName('ptc', undefined, NAME, 'en'), `[${NAME}] Agent Mode`)
+  assert.equal(resolveRemotePresetName('cordis', undefined, NAME, 'zh'), `[${NAME}] 创造模式`)
   assert.equal(resolveRemotePresetName('cordis', undefined, NAME, 'en'), `[${NAME}] Creator mode`)
   assert.equal(resolveRemotePresetName('custom', 'SpecWriter', NAME, 'en'), `[${NAME}] SpecWriter`)
 
@@ -2011,11 +2015,99 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
   assert.deepEqual(mergedPresets, {
     presets: [
       { id: 'standard', isDefault: true },
-      { id: V('standard'), name: `[${NAME}] 标准模式`, isDefault: false },
-      { id: V('ptc'), name: `[${NAME}] PTC 模式`, isDefault: false },
+      { id: V('standard'), name: `[${NAME}] 传统模式`, isDefault: false },
+      { id: V('ptc'), name: `[${NAME}] 智能体模式`, isDefault: false },
       { id: V('custom'), name: `[${NAME}] 审计`, isDefault: false },
     ],
   })
+  assert.equal(Object.hasOwn(mergedPresets, 'unavailable'), false)
+
+  const localWithUnavailable = {
+    presets: [{ id: 'standard', isDefault: true }],
+    unavailable: {
+      broken: { id: 'broken', name: 'Local broken', reason: 'missing-model' },
+    },
+  }
+  const mergedBothUnavailable = mergeAgentPresetRosters(
+    localWithUnavailable,
+    {
+      presets: [{ id: 'ptc', isDefault: false }],
+      unavailable: {
+        ptc: { reason: 'disabled' },
+        alias: { id: 'standard', name: '', reason: 'syntax-error' },
+        named: { id: 'named', name: 'Audit', reason: 'missing-tool' },
+        '': { id: 'empty-key', reason: 'ignored' },
+        badNull: null,
+        badArr: ['nope'],
+      },
+    },
+    { serverId: SID, serverName: NAME },
+    'en',
+  )
+  assert.deepEqual(mergedBothUnavailable, {
+    presets: [
+      { id: 'standard', isDefault: true },
+      { id: V('ptc'), name: `[${NAME}] Agent Mode`, isDefault: false },
+    ],
+    unavailable: {
+      broken: { id: 'broken', name: 'Local broken', reason: 'missing-model' },
+      [V('ptc')]: { id: V('ptc'), name: `[${NAME}] Agent Mode`, reason: 'disabled' },
+      [V('alias')]: { id: V('standard'), name: `[${NAME}] Legacy mode`, reason: 'syntax-error' },
+      [V('named')]: { id: V('named'), name: `[${NAME}] Audit`, reason: 'missing-tool' },
+    },
+  })
+  assert.deepEqual(Object.keys(localWithUnavailable.unavailable), ['broken'])
+
+  const mergedLocalOnlyUnavailable = mergeAgentPresetRosters(
+    localWithUnavailable,
+    { presets: [{ id: 'ptc', isDefault: false }] },
+    { serverId: SID, serverName: NAME },
+    'zh',
+  )
+  assert.deepEqual(mergedLocalOnlyUnavailable, {
+    presets: [
+      { id: 'standard', isDefault: true },
+      { id: V('ptc'), name: `[${NAME}] 智能体模式`, isDefault: false },
+    ],
+    unavailable: {
+      broken: { id: 'broken', name: 'Local broken', reason: 'missing-model' },
+    },
+  })
+
+  const mergedRemoteOnlyUnavailable = mergeAgentPresetRosters(
+    { presets: [{ id: 'standard', isDefault: true }] },
+    {
+      presets: [],
+      unavailable: {
+        ptc: { id: 'ptc', reason: 'missing-provider' },
+      },
+    },
+    { serverId: SID, serverName: NAME },
+    'zh',
+  )
+  assert.deepEqual(mergedRemoteOnlyUnavailable, {
+    presets: [{ id: 'standard', isDefault: true }],
+    unavailable: {
+      [V('ptc')]: { id: V('ptc'), name: `[${NAME}] 智能体模式`, reason: 'missing-provider' },
+    },
+  })
+
+  const localPre041 = { presets: [{ id: 'standard', isDefault: true }] }
+  const mergedMalformedUnavailable = mergeAgentPresetRosters(
+    localPre041,
+    {
+      presets: [],
+      unavailable: {
+        '': { id: 'ignored' },
+        badString: 'invalid',
+        badNull: null,
+      },
+    },
+    { serverId: SID, serverName: NAME },
+    'zh',
+  )
+  assert.equal(mergedMalformedUnavailable, localPre041)
+  assert.equal(Object.hasOwn(mergedMalformedUnavailable, 'unavailable'), false)
 
   assert.equal(virtualizeProjectionValue('agentPreset', 'ptc', SID), V('ptc'))
   assert.equal(virtualizeProjectionValue('agentPreset', '', SID), '')

@@ -1835,16 +1835,16 @@ export function mergeSearchStreamDone(
 
 const BUILTIN_PRESET_NAMES: Record<MergerLang, Readonly<Record<string, string>>> = {
   zh: {
-    standard: '标准模式',
+    standard: '传统模式',
     chat: '聊天模式',
-    ptc: 'PTC 模式',
+    ptc: '智能体模式',
     minimal: '极简模式',
     cordis: '创造模式',
   },
   en: {
-    standard: 'Standard mode',
+    standard: 'Legacy mode',
     chat: 'Chat mode',
-    ptc: 'PTC mode',
+    ptc: 'Agent Mode',
     minimal: 'Minimal mode',
     cordis: 'Creator mode',
   },
@@ -1882,8 +1882,32 @@ export function mergeAgentPresetRosters(
       isDefault: false,
     })
   }
-  if (remotePresets.length === 0) return localResult
-  return { ...localResult, presets: [...localResult.presets, ...remotePresets] }
+  const remoteUnavailable: Record<string, Record<string, unknown>> = {}
+  let hasRemoteUnavailable = false
+  if (isPlainObject(remoteResult.unavailable)) {
+    for (const [rawId, rawSource] of Object.entries(remoteResult.unavailable)) {
+      if (rawId === '' || !isPlainObject(rawSource)) continue
+      const sourceId = typeof rawSource.id === 'string' && rawSource.id !== '' ? rawSource.id : rawId
+      remoteUnavailable[toVirtual(identity.serverId, rawId)] = {
+        ...rawSource,
+        id: toVirtual(identity.serverId, sourceId),
+        name: resolveRemotePresetName(sourceId, rawSource.name, identity.serverName, lang),
+      }
+      hasRemoteUnavailable = true
+    }
+  }
+  if (remotePresets.length === 0 && !hasRemoteUnavailable) return localResult
+  const merged: Record<string, unknown> = {
+    ...localResult,
+    presets: [...localResult.presets, ...remotePresets],
+  }
+  if (hasRemoteUnavailable) {
+    merged.unavailable = {
+      ...(isPlainObject(localResult.unavailable) ? localResult.unavailable : {}),
+      ...remoteUnavailable,
+    }
+  }
+  return merged
 }
 
 export interface SessionReadRecord extends Record<string, unknown> {
