@@ -791,3 +791,133 @@ test('index /_dsh/zen-remote/hosted/redeem-grant returns HTTP 503 on gateway-una
   assert.equal(r403.status, 403)
   assert.deepEqual(r403.body, { ok: false, reason: 'invalid-grant' })
 })
+
+test('HostedPwaManager R3-1 & R3-2: readiness network failure schedules retry, and FQDN change cert network failure aborts without loading stale old-FQDN cert', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  // R3-1: gateway-tls readiness PUT throws network error -> syncOnce returns null & schedules 300ms retry that succeeds!
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-r3-ready-'))
+    cleanup.rmTempDir(home)
+    let readinessCalls = 0
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-r3', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31234,
+      getHostedSecret: () => 'sec',
+      fetchImpl: async (url) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'gateway-tls',
+              routeId: 'route-r3',
+              generation: 1,
+              fqdn: 'r3.example.test',
+            },
+          })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/routes/route-r3/readiness') {
+          readinessCalls += 1
+          if (readinessCalls === 1) throw new Error('ECONNRESET')
+          return Response.json({ ok: true })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+    const first = await mgr.syncOnce()
+    assert.equal(first, null, 'readiness network error must abort syncOnce and schedule retry')
+    assert.equal(readinessCalls, 1)
+    // Wait for scheduled 300ms retry to run and succeed
+    await new Promise((r) => setTimeout(r, 450))
+    mgr.stop()
+    assert.ok(readinessCalls >= 2, `expected scheduled readiness retry after network error, got ${readinessCalls} call(s)`)
+  }
+
+  // R3-2: FQDN changes from old.example.test to new.example.test while old cert is on disk;
+  // cert order/poll throws network error -> must abort syncOnce, NEVER reload stale old cert or PUT readiness!
+  for (const failStage of ['order', 'poll']) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), `zr-r3-fqdn-${failStage}-`))
+    cleanup.rmTempDir(home)
+    const hostedDir = path.join(home, 'zen-remote', 'hosted-pwa')
+    fs.mkdirSync(hostedDir, { recursive: true })
+    fs.writeFileSync(path.join(hostedDir, 'cert.pem'), '-----BEGIN CERTIFICATE-----\nSTALE_OLD_CERT\n-----END CERTIFICATE-----\n')
+    fs.writeFileSync(path.join(hostedDir, 'cert-meta.json'), JSON.stringify({
+      fqdn: 'old.example.test',
+      certId: 'cert-old',
+      ariId: null,
+      expiresAt: new Date(Date.now() + 60 * 86400_000).toISOString(),
+    }))
+
+    let reloadCalled = 0
+    let readinessCalled = 0
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-fqdn', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31234,
+      getHostedSecret: () => 'sec',
+      pollIntervalMs: 10,
+      fetchImpl: async (url) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalled += 1
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'tls-passthrough',
+              routeId: 'route-new',
+              fqdn: 'new.example.test',
+              homeRelayId: 'edge-1',
+              leaseUntil: Date.now() + 3600_000,
+            },
+          })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/certificate-orders') {
+          if (failStage === 'order') throw new Error('ECONNRESET')
+          return Response.json({
+            ok: true,
+            data: {
+              order: {
+                orderId: 'ord-r3',
+                routeId: 'route-new',
+                fqdn: 'new.example.test',
+                status: 'validating',
+                certId: null,
+                certPem: null,
+                expiresAt: null,
+              },
+            },
+          })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/certificate-orders/ord-r3') {
+          throw new Error('ECONNRESET')
+        }
+        if (u.pathname.endsWith('/readiness')) {
+          readinessCalled += 1
+          return Response.json({ ok: true })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+    const out = await mgr.syncOnce()
+    mgr.stop()
+    assert.equal(out, null, `cert ${failStage} network failure must abort syncOnce`)
+    assert.equal(reloadCalled, 0, `cert ${failStage} network failure must NEVER reload stale old-FQDN cert`)
+    assert.equal(readinessCalled, 0, `cert ${failStage} network failure must NEVER report ready:true with stale old-FQDN cert`)
+  }
+})

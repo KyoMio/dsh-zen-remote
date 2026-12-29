@@ -319,9 +319,9 @@ export class HostedPwaManager {
       const material = ensureHostedKeyMaterial(this.opts.dshHome)
       if (this.#lastCertId === null && material.certId !== null) this.#lastCertId = material.certId
       if (this.#lastAriId === null && material.ariId !== null) this.#lastAriId = material.ariId
-      let certPem = material.certPem
-      let certFqdnOk = material.fqdn === assignment.fqdn
-      let needsOrder = certPem === null || !certFqdnOk
+      const certFqdnOk = material.fqdn === assignment.fqdn
+      let certPem = certFqdnOk ? material.certPem : null
+      let needsOrder = certPem === null
 
       if (!needsOrder && certPem !== null) {
         needsOrder = this.#certNeedsRenewal(certPem, assignment.fqdn)
@@ -350,6 +350,9 @@ export class HostedPwaManager {
             ...(this.#lastAriId !== null ? { replacesAriId: this.#lastAriId } : {}),
           },
         )
+        if (!orderRes.ok && orderRes.kind === 'network') {
+          throw orderRes.error
+        }
         let order = orderRes.ok ? orderRes.data.order : undefined
         let certTerminalFailure = !orderRes.ok && orderRes.kind === 'http_4xx'
         const pollMs = Math.max(10, this.opts.pollIntervalMs ?? 1500)
@@ -362,6 +365,7 @@ export class HostedPwaManager {
             `/api/v1/hosted-pwa/certificate-orders/${encodeURIComponent(order.orderId)}`,
           )
           if (!poll.ok) {
+            if (poll.kind === 'network') throw poll.error
             if (poll.kind === 'http_4xx') certTerminalFailure = true
             order = undefined
             break
@@ -546,6 +550,7 @@ export class HostedPwaManager {
     body?: Record<string, unknown>,
   ): Promise<T | null> {
     const res = await this.#peerRequestResult<T>(gatewayOrigin, networkId, method, pathname, body)
+    if (!res.ok && res.kind === 'network') throw res.error
     return res.ok ? res.data : null
   }
 
@@ -555,7 +560,11 @@ export class HostedPwaManager {
     method: 'GET' | 'POST' | 'PUT',
     pathname: string,
     body?: Record<string, unknown>,
-  ): Promise<{ ok: true; data: T } | { ok: false; kind: 'network' | 'server_5xx' | 'http_4xx'; status?: number }> {
+  ): Promise<
+    | { ok: true; data: T }
+    | { ok: false; kind: 'network'; error: unknown }
+    | { ok: false; kind: 'server_5xx' | 'http_4xx'; status?: number }
+  > {
     const timestamp = (this.opts.now ?? Date.now)()
     const sig = signHostedPeerAuth(
       this.opts.identity.publicKeyHex,
@@ -584,9 +593,9 @@ export class HostedPwaManager {
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(15_000),
       })
-    } catch {
+    } catch (err) {
       this.#emitTelemetryError('network_error')
-      return { ok: false, kind: 'network' }
+      return { ok: false, kind: 'network', error: err }
     }
     if (!res.ok) {
       if (res.status >= 500 && res.status <= 599) {
@@ -598,9 +607,9 @@ export class HostedPwaManager {
     let parsed: ({ ok?: boolean; data?: T } & T) | null
     try {
       parsed = (await res.json()) as { ok?: boolean; data?: T } & T
-    } catch {
+    } catch (err) {
       this.#emitTelemetryError('network_error')
-      return { ok: false, kind: 'network' }
+      return { ok: false, kind: 'network', error: err }
     }
     if (parsed && typeof parsed === 'object' && 'data' in parsed && parsed.data !== undefined) {
       return { ok: true, data: parsed.data }
