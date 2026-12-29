@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useSyncExternalStore } from 'react'
+import { useId, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { ModalDialog } from './a11y/ModalDialog.tsx'
 
@@ -16,24 +16,16 @@ interface QueuedConfirmEntry {
   readonly resolve: (accepted: boolean) => void
 }
 
-interface ConfirmControllerSnapshot {
-  readonly current: QueuedConfirmEntry | null
-  readonly activeHostId: number | null
-}
-
 let nextEntryId = 1
-let nextHostId = 1
 const queue: QueuedConfirmEntry[] = []
-const mountedHosts: number[] = []
 const listeners = new Set<() => void>()
 
-let snapshot: ConfirmControllerSnapshot = { current: null, activeHostId: null }
+let currentEntry: QueuedConfirmEntry | null = null
 
 function emit(): void {
-  const current = queue[0] ?? null
-  const activeHostId = mountedHosts.length > 0 ? (mountedHosts[mountedHosts.length - 1] ?? null) : null
-  if (snapshot.current === current && snapshot.activeHostId === activeHostId) return
-  snapshot = { current, activeHostId }
+  const next = queue[0] ?? null
+  if (currentEntry === next) return
+  currentEntry = next
   for (const listener of [...listeners]) listener()
 }
 
@@ -44,18 +36,8 @@ function subscribe(listener: () => void): () => void {
   }
 }
 
-function getSnapshot(): ConfirmControllerSnapshot {
-  return snapshot
-}
-
-function registerHost(hostId: number): () => void {
-  mountedHosts.push(hostId)
-  emit()
-  return () => {
-    const idx = mountedHosts.indexOf(hostId)
-    if (idx !== -1) mountedHosts.splice(idx, 1)
-    emit()
-  }
+function getSnapshot(): QueuedConfirmEntry | null {
+  return currentEntry
 }
 
 function settleEntry(id: number, accepted: boolean): void {
@@ -83,17 +65,11 @@ export function alertDialog(request: Pick<ConfirmDialogRequest, 'title' | 'body'
 }
 
 export function ConfirmDialogHost(): ReactNode {
-  const hostIdRef = useRef<number | null>(null)
-  if (hostIdRef.current === null) hostIdRef.current = nextHostId++
-  const hostId = hostIdRef.current
   const titleId = useId()
   const bodyId = useId()
-  const snap = useSyncExternalStore(subscribe, getSnapshot)
+  const entry = useSyncExternalStore(subscribe, getSnapshot)
 
-  useEffect(() => registerHost(hostId), [hostId])
-
-  const entry = snap.current
-  if (entry === null || snap.activeHostId !== hostId) return null
+  if (entry === null) return null
 
   const { request } = entry
   const tone = request.tone ?? 'default'

@@ -2248,7 +2248,6 @@ test('Unit 5: MobileHome workspace sheet exposes create/manage entries cleanly w
       assert.equal(findAll(item, (n) => n.type === 'button' && n !== item).length, 0, 'no nested button inside home-sheet-item')
     }
 
-    // new-session sheet must NOT render create, toggle, or manage buttons.
     findOne(managingTree, byMobileNav('home-sheet-mask')).props.onClick()
     const closedTree = localOnly.render()
     findOne(closedTree, byMobileNav('home-fab')).props.onClick()
@@ -2260,7 +2259,6 @@ test('Unit 5: MobileHome workspace sheet exposes create/manage entries cleanly w
     localOnly.cleanup()
   }
 
-  // 2. PWA gateway context hides create/manage toggle when live workspaceManage is false, and shows them when true.
   for (const allow of [false, true]) {
     const pwaHarness = renderHarness({
       phone: true,
@@ -2361,7 +2359,6 @@ test('MF-04: MobileHome does not misclassify local ./manifest.webmanifest or via
       findOne(after, byMobileNav('ws-manage-toggle')).props.onClick()
       const afterToggle = harness.render()
       assert.equal(findAll(afterToggle, byMobileNav('ws-row-manage')).length, 2, `${setup.name}: both local and remote manage buttons render in Manage mode`)
-      // Healthy online remote workspace omits green status dot while header count stays intact.
       const remoteMeta = findOne(afterToggle, (n) => n.props?.['data-mobile-nav'] === 'ws-remote-meta' && n.props?.['data-zr-ws-state'] === 'online')
       assert.equal(findAll(remoteMeta, byMobileNav('ws-remote-status')).length, 0, 'online remote workspace omits green dot')
     } finally {
@@ -3093,7 +3090,6 @@ test('MobileHome registers HOME_SHEET_LAYER on history-nav, closes sheet on pops
     assert.equal(findAll(afterCreate, byMobileNav('home-sheet')).length, 0)
     assert.equal(harness.historyIndex(), 0)
 
-    // 3. Clicking row manage inside home-sheet (after entering Manage mode) also waits for home-sheet popstate before dispatching.
     findOne(afterCreate, byMobileNav('ws-switch')).props.onClick()
     const reopenedForEdit = harness.render()
     findOne(reopenedForEdit, byMobileNav('ws-manage-toggle')).props.onClick()

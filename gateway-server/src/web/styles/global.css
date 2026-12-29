@@ -2121,7 +2121,6 @@ html[data-theme='dark'] dialog.modal::backdrop {
   margin: 0;
 }
 
-/* 骨架屏占位条（管理 KPI / 用户表 / 用户组加载期，避免先闪 0 或空态） */
 .skeleton-bar {
   display: inline-block;
   height: 14px;

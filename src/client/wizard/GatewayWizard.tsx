@@ -19,7 +19,7 @@ import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
-import { ConfirmDialogHost, confirmDialog } from '../ConfirmDialog.tsx'
+import { confirmDialog } from '../ConfirmDialog.tsx'
 import { useLatestAsyncAction } from '../use-latest-async-action.ts'
 import { useVisibilityClock, useVisibilityPolling } from '../visibility-polling.ts'
 import { FormField } from '../FormField.tsx'
@@ -4224,6 +4224,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                 initialPreferredRelayId={peerView?.preferredRelayId ?? null}
                                 onSelectRole={() => setWizardRole('peer')}
                                 actionsRef={peerOAuthActionsRef}
+                                hideInlineActions
                                 onStateChange={setPeerOAuthUi}
                                 onRetestLive={runPeerReprobe}
                                 onSelectRelay={runPeerSelectRelay}
@@ -4424,39 +4425,36 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
                 <div className="zr-wizard-modalFooter">
                   {peerStep === 0 && selfHostedAdvancedOpen ? (
-                    <>
-                      <div className="zr-wizard-row" />
-                      <div className="zr-wizard-row">
-                        <button
-                          type="button"
-                          className="zr-wizard-btn"
-                          disabled={peerBusy}
-                          onClick={closeSelfHostedAdvanced}
-                        >
-                          {t('wizard.back')}
-                        </button>
-                        <button
-                          type="button"
-                          className="zr-wizard-btn zr-wizard-btnPrimary"
-                          disabled={isPeerAdvancedSubmitDisabled({
-                            config: peerJoin,
-                            gatewayUrl: peerGatewayUrl,
-                            gatewayEmail: peerGatewayEmail,
-                            gatewayPassword: peerGatewayPassword,
-                            selectionToken: peerSelectionToken,
-                            selectedNetId: peerSelectedNetId,
-                            busy: peerBusy,
-                          })}
-                          onClick={() => { void runPeerJoin() }}
-                        >
-                          {peerBusy
-                            ? t('wizard.peer.joining')
-                            : peerJoin.mode === 'gateway'
-                              ? t('wizard.peer.requestJoin')
-                              : t('wizard.peer.join')}
-                        </button>
-                      </div>
-                    </>
+                    <div className="zr-wizard-row">
+                      <button
+                        type="button"
+                        className="zr-wizard-btn"
+                        disabled={peerBusy}
+                        onClick={closeSelfHostedAdvanced}
+                      >
+                        {t('wizard.back')}
+                      </button>
+                      <button
+                        type="button"
+                        className="zr-wizard-btn zr-wizard-btnPrimary"
+                        disabled={isPeerAdvancedSubmitDisabled({
+                          config: peerJoin,
+                          gatewayUrl: peerGatewayUrl,
+                          gatewayEmail: peerGatewayEmail,
+                          gatewayPassword: peerGatewayPassword,
+                          selectionToken: peerSelectionToken,
+                          selectedNetId: peerSelectedNetId,
+                          busy: peerBusy,
+                        })}
+                        onClick={() => { void runPeerJoin() }}
+                      >
+                        {peerBusy
+                          ? t('wizard.peer.joining')
+                          : peerJoin.mode === 'gateway'
+                            ? t('wizard.peer.requestJoin')
+                            : t('wizard.peer.join')}
+                      </button>
+                    </div>
                   ) : peerStep === 0 ? (
                     <>
                       <span className="zr-wizard-footerHint">
@@ -4518,51 +4516,45 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       </div>
                     </>
                   ) : peerStep === 1 ? (
-                    <>
-                      <div className="zr-wizard-row" />
-                      <div className="zr-wizard-row">
-                        <button
-                          type="button"
-                          className="zr-wizard-btn"
-                          disabled={peerOAuthUi.busy}
-                          onClick={() => {
-                            setPeerResumeToSelect(false)
-                            if (peerOAuthUi.stage === 'select') peerOAuthActionsRef.current?.backToStart()
-                            else peerOAuthActionsRef.current?.cancel()
-                          }}
-                        >
-                          {peerOAuthUi.stage === 'joining' ? t('wizard.peer.pairing.cancel') : t('wizard.peer.pairing.backRoles')}
-                        </button>
-                        <button
-                          type="button"
-                          className="zr-wizard-btn zr-wizard-btnPrimary"
-                          disabled={!peerOAuthUi.canJoin || peerOAuthUi.busy}
-                          onClick={() => peerOAuthActionsRef.current?.join()}
-                        >
-                          {t('wizard.peer.pairing.join')}
-                        </button>
-                      </div>
-                    </>
+                    <div className="zr-wizard-row">
+                      <button
+                        type="button"
+                        className="zr-wizard-btn"
+                        disabled={peerOAuthUi.busy}
+                        onClick={() => {
+                          setPeerResumeToSelect(false)
+                          if (peerOAuthUi.stage === 'select') peerOAuthActionsRef.current?.backToStart()
+                          else peerOAuthActionsRef.current?.cancel()
+                        }}
+                      >
+                        {peerOAuthUi.stage === 'joining' ? t('wizard.peer.pairing.cancel') : t('wizard.peer.pairing.backRoles')}
+                      </button>
+                      <button
+                        type="button"
+                        className="zr-wizard-btn zr-wizard-btnPrimary"
+                        disabled={!peerOAuthUi.canJoin || peerOAuthUi.busy}
+                        onClick={() => peerOAuthActionsRef.current?.join()}
+                      >
+                        {t('wizard.peer.pairing.join')}
+                      </button>
+                    </div>
                   ) : (
-                    <>
-                      <div className="zr-wizard-row" />
-                      <div className="zr-wizard-row">
-                        <button
-                          type="button"
-                          className="zr-wizard-btn"
-                          onClick={() => peerOAuthActionsRef.current?.backToSelect()}
-                        >
-                          {t('wizard.peer.pairing.backNetworks')}
-                        </button>
-                        <button
-                          type="button"
-                          className="zr-wizard-btn zr-wizard-btnPrimary"
-                          onClick={() => setModalOpen(false)}
-                        >
-                          {t('wizard.peer.pairing.done')}
-                        </button>
-                      </div>
-                    </>
+                    <div className="zr-wizard-row">
+                      <button
+                        type="button"
+                        className="zr-wizard-btn"
+                        onClick={() => peerOAuthActionsRef.current?.backToSelect()}
+                      >
+                        {t('wizard.peer.pairing.backNetworks')}
+                      </button>
+                      <button
+                        type="button"
+                        className="zr-wizard-btn zr-wizard-btnPrimary"
+                        onClick={() => setModalOpen(false)}
+                      >
+                        {t('wizard.peer.pairing.done')}
+                      </button>
+                    </div>
                   )}
                 </div>
               </>
@@ -4893,7 +4885,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </div>
 
                 <div className="zr-wizard-modalFooter">
-                  <div className="zr-wizard-row" />
                   <div className="zr-wizard-row">
                     <button
                       type="button"
@@ -4922,10 +4913,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             {t('wizard.client.skipToStatus')}
                           </button>
                         ) : null}
-                        {/* MS-8: at a full pool only an already-paired address
-                            may pass — the gate lifts the moment the typed URL
-                            names one (覆盖重配), so a revoked token at 8/8 can
-                            still re-pair its own server. */}
                         <button
                           type="button"
                           className="zr-wizard-btn zr-wizard-btnPrimary"
@@ -5011,7 +4998,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </div>
                 {peerView?.configured === true && peerView.gatewayState === 'authorized' && (
                   <div className="zr-wizard-modalFooter">
-                    <div className="zr-wizard-row" />
                     <div className="zr-wizard-row">
                       <button
                         type="button"
@@ -5388,7 +5374,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </div>
 
                 <div className="zr-wizard-modalFooter">
-                  <div className="zr-wizard-row" />
                   <div className="zr-wizard-row">
                     <button
                       type="button"
@@ -6009,7 +5994,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
 
             <div className="zr-wizard-modalFooter">
-              <div className="zr-wizard-row" />
               <div className="zr-wizard-row">
                 <button
                   type="button"
@@ -6529,7 +6513,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
 
             <div className="zr-wizard-modalFooter">
-              <div className="zr-wizard-row" />
               <div className="zr-wizard-row">
                 <button
                   type="button"
@@ -6612,7 +6595,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         </div>
       ) : null}
       {announcer}
-      <ConfirmDialogHost />
     </div>
   )
 }

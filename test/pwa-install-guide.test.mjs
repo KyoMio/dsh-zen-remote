@@ -960,7 +960,6 @@ test('MobileHome: PWA install guide uses simplified title, single description wi
   assert.equal(textOf(findOne(sheet, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-desc')), zh.pwaInstallDesc)
   assert.equal(findAll(sheet, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-note').length, 0, 'stacked blue callout boxes are removed')
 
-  // Escape via document keydown dismisses even when initial history.state carried stale { dshNav: 1 }.
   let prevented = false
   for (const fn of [...(docListeners.get('keydown') ?? [])]) {
     fn({ key: 'Escape', preventDefault() { prevented = true }, stopPropagation() {} })
@@ -970,21 +969,16 @@ test('MobileHome: PWA install guide uses simplified title, single description wi
   assert.equal(findAll(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-sheet').length, 0, 'document Escape dismisses PWA install guide')
   assert.ok(localData.has('dsh-pwa-install-snooze'), 'Escape dismissal writes snooze')
 
-  // Reopen manually and dismiss via sheet onKeyDown Escape.
   findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'home-install').props.onClick()
   await flush()
   const reopened = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-sheet')
   assert.ok(reopened, 'manual open shows PWA install guide again')
-  let sheetPrevented = false
-  let nativeStopped = false
-  reopened.props.onKeyDown({
-    key: 'Escape',
-    preventDefault() { sheetPrevented = true },
-    stopPropagation() {},
-    nativeEvent: { stopPropagation() { nativeStopped = true } },
-  })
+  assert.equal(reopened.props.onKeyDown, undefined, 'pwa-install-sheet delegates Escape to useFocusTrap without a duplicate onKeyDown')
+  let reopenedPrevented = false
+  for (const fn of [...(docListeners.get('keydown') ?? [])]) {
+    fn({ key: 'Escape', preventDefault() { reopenedPrevented = true }, stopPropagation() {} })
+  }
   await flush()
-  assert.equal(sheetPrevented, true)
-  assert.equal(nativeStopped, true)
-  assert.equal(findAll(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-sheet').length, 0, 'sheet onKeyDown Escape dismisses PWA install guide')
+  assert.equal(reopenedPrevented, true)
+  assert.equal(findAll(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-sheet').length, 0, 'document Escape dismisses reopened PWA install guide')
 })

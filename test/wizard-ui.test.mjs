@@ -5296,7 +5296,6 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
     'manual Retest failure turns publicUrl fail independently of active QR state',
   )
 
-  // P1 overview polish: neutral healthy state, networkName headline, no middot concatenation, danger leave button, and single OverviewDegradedBanner with retry.
   {
     let peerOk = true
     let peerAttempts = 0
@@ -5367,7 +5366,6 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
     const leaveBtn = p1.collectNodes(p1.getTree(), (n) => n.type === 'button' && p1.textOf(n) === zh['wizard.peer.leave'])[0]
     assert.ok(String(leaveBtn?.props?.className ?? '').includes('zr-wizard-btnDanger'), 'leave button carries danger styling')
 
-    // Trigger degraded live status refresh: one banner with inline retry, preserved last-known network/PWA state.
     peerOk = false
     const refreshBtn = p1.collectNodes(p1.getTree(), (n) => n.type === 'button' && p1.textOf(n) === zh['settings.client.statusRefresh'])[0]
     refreshBtn.props.onClick()
@@ -5378,7 +5376,6 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
     assert.ok(degradedText.includes('Home Mesh'), 'preserves last-known networkName while degraded')
     assert.equal(degradedText.includes(zh['wizard.peer.pwaAwaitingGateway']), false, 'does not falsely claim not joined in PWA section')
 
-    // Inline retry recovers cleanly.
     peerOk = true
     const beforeRetry = peerAttempts
     const retryBtn = p1.collectNodes(banners[0], (n) => n.type === 'button')[0]
@@ -6737,7 +6734,6 @@ test('MF-02B: inline self-hosted advanced view switches in-place without modal s
   assert.equal(h.textOf(h.getTree()).includes('ticket=tk-late'), false, 'late ticket URL is not rendered')
   assert.equal(h.getActiveFocusTrapCount(), 1, 'late ticket does not push a second focus trap')
 
-  // First Escape returns inline view to self-hosted invite form inside the same modal.
   for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
   await h.settle()
   assert.equal(findPeerAdvancedPanel(), undefined, 'first Escape leaves inline advanced view')
@@ -6745,7 +6741,6 @@ test('MF-02B: inline self-hosted advanced view switches in-place without modal s
   assert.equal(isWizardModalOpen(), true, 'wizard modal stays open after first Escape')
   assert.equal(h.getActiveFocusTrapCount(), 1)
 
-  // Second Escape closes the wizard modal.
   for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
   await h.settle()
   assert.equal(isWizardModalOpen(), false, 'second Escape closes the wizard modal')
@@ -6995,7 +6990,6 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     }
   }
 
-  // 3. PeerAdvancedPanel: TabList + TabPanel ARIA, disabled skips navigation, zero dangling aria-controls
   {
     const r = createTreeRenderer()
     const advMod = loadClientModule('./client/wizard/PeerAdvancedJoin.js', r.reactStub)
@@ -10773,7 +10767,6 @@ test('P5: unified in-app ConfirmDialog, right-aligned modal footers, and setting
   assert.equal(zh['settings.fieldRemoteWorkspaceRoots'], '允许访问的根目录')
   assert.equal(en['settings.fieldRemoteWorkspaceRoots'], 'Allowed workspace root directories')
 
-  // ConfirmDialog controller + ModalDialog host: accept, cancel, Escape, alertDialog notice, and GatewayWizard leave flow.
   let leaveCalls = 0
   const hPeer = createComponentHarness(t, {
     entry: './client/wizard/GatewayWizard.js',
@@ -10832,7 +10825,6 @@ test('P5: unified in-app ConfirmDialog, right-aligned modal footers, and setting
   })
   await hPeer.settle()
 
-  // 1) Clicking Leave Network opens the in-app ConfirmDialog (danger tone, secondary Cancel left, primary danger Leave right).
   const leaveBtn = hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'button' && hPeer.textOf(n) === zh['wizard.peer.leave'])[0]
   assert.ok(leaveBtn)
   leaveBtn.props.onClick()
@@ -10844,12 +10836,10 @@ test('P5: unified in-app ConfirmDialog, right-aligned modal footers, and setting
   assert.deepEqual(footerBtns.map((b) => b.props['data-confirm-action']), ['cancel', 'confirm'])
   assert.ok(String(footerBtns[1].props.className).includes('zr-confirm-btnDanger'))
 
-  // Cancel aborts leave without calling /client/peer/leave.
   await hPeer.cancelConfirm()
   assert.equal(hPeer.getConfirmTree(), null)
   assert.equal(leaveCalls, 0)
 
-  // Reopen and dismiss via Escape -> also aborts leave.
   leaveBtn.props.onClick()
   await hPeer.settle()
   assert.ok(hPeer.getConfirmTree())
@@ -10860,14 +10850,12 @@ test('P5: unified in-app ConfirmDialog, right-aligned modal footers, and setting
   assert.equal(hPeer.getConfirmTree(), null)
   assert.equal(leaveCalls, 0)
 
-  // Reopen and click Confirm -> calls /client/peer/leave.
   leaveBtn.props.onClick()
   await hPeer.settle()
   await hPeer.acceptConfirm()
   assert.equal(hPeer.getConfirmTree(), null)
   assert.equal(leaveCalls, 1)
 
-  // alertDialog renders a single right-aligned confirm button without Cancel.
   let noticeDone = false
   const noticePromise = hPeer.confirmDialogMod.alertDialog({
     title: zh['confirmDialog.noticeTitle'],
@@ -10883,7 +10871,6 @@ test('P5: unified in-app ConfirmDialog, right-aligned modal footers, and setting
   await noticePromise
   assert.equal(noticeDone, true)
 
-  // 2) Devices modal footer places Close left of primary Pair Phone (secondary-left, primary-right).
   const manageBtn = hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'button' && hPeer.textOf(n) === zh['wizard.peer.managePairedDevices'])[0]
   assert.ok(manageBtn)
   manageBtn.props.onClick()

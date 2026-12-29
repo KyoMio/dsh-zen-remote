@@ -65,7 +65,7 @@ import {
 import type { MobileWorkspaceGroups, MobileWorkspaceRow } from './mobile-workspace-list.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig, refreshClientConfig, type ClientConfig } from './client-config.ts'
 import { useFocusTrap } from './a11y/useFocusTrap.ts'
-import { ConfirmDialogHost, confirmDialog } from './ConfirmDialog.tsx'
+import { confirmDialog } from './ConfirmDialog.tsx'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
   filterCachedSessionRows,
@@ -263,7 +263,6 @@ function useRemoteWorkspaceStatusSnapshot(enabled: boolean): RemoteStatusSnapsho
   return useSyncExternalStore(subscribe, getSnapshot)
 }
 
-/** Host capsule + exception status dot shared by workspace drawers and the top bar. */
 function RemoteWorkspaceMeta({ display }: { display: RemoteWorkspaceDisplay }) {
   const showExceptionDot = display.state !== 'online'
   return (
@@ -2106,13 +2105,6 @@ export function MobileHome({
             aria-modal="true"
             aria-labelledby="dsh-pwa-install-title"
             tabIndex={-1}
-            onKeyDown={(event) => {
-              if (event.key !== 'Escape') return
-              event.preventDefault()
-              event.stopPropagation()
-              event.nativeEvent?.stopPropagation?.()
-              dismissPwaInstall()
-            }}
           >
             <div data-mobile-nav="pwa-install-head">
               <div data-mobile-nav="pwa-install-badge" aria-hidden="true">
@@ -2277,7 +2269,6 @@ export function MobileHome({
           </div>
         </div>
       )}
-      <ConfirmDialogHost />
     </div>
     </>
   )

@@ -509,7 +509,6 @@ describe('gateway web console accessibility semantics', () => {
     );
     assertOnlyDecorativeHidden(peerBody, 'DeviceDetail row button');
 
-    // Offline exception peers keep a muted decorative dot with aria-hidden="true".
     const offlineTopology = makeTopology();
     offlineTopology.members[1] = { ...offlineTopology.members[1], online: false };
     const offlineHtml = renderToStaticMarkup(
@@ -607,7 +606,6 @@ describe('gateway web console accessibility semantics', () => {
     assert.ok(tagsWithClass(usersHtml, 'td', 'num-col').length >= 4, 'numeric admin table cells right-align with .num-col');
     assert.ok(tagsWithClass(usersHtml, 'div', 'admin-actions-row').length >= 1, 'admin action buttons render in a single-row container');
 
-    // Loading state renders skeletons instead of flashing 0 or empty rows.
     const loadingUsersHtml = renderToStaticMarkup(
       React.createElement(AdminUsersGroups, {
         t,
@@ -627,7 +625,6 @@ describe('gateway web console accessibility semantics', () => {
     assert.ok(tagsWithClass(loadingUsersHtml, 'span', 'skeleton-bar').length > 0, 'loading users table shows skeleton bars');
     assert.equal(tagsWithClass(loadingUsersHtml, 'span', 'muted-count').length, 0, 'loading users table does not flash a 0 count');
 
-    // Sentinel >= 9999 expiry renders as localized No expiry.
     const sentinelUser = { ...makeAdminUser('u-2', 'bob@example.com'), groupExpiresAt: '9999-12-31T00:00:00.000Z' };
     const sentinelHtml = renderToStaticMarkup(
       React.createElement(AdminUsersGroups, {

@@ -205,7 +205,6 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-/** 统一 UTC 日期格式：YYYY-MM-DD（用于配额到期与创建日期等无时分字段） */
 export function formatDate(iso: string | null): string {
   if (iso === null || iso === '') return '—';
   const at = Date.parse(iso);
@@ -214,7 +213,6 @@ export function formatDate(iso: string | null): string {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
 }
 
-/** 统一本地日期时间格式：YYYY-MM-DD HH:mm（24 小时制，跨中英文一致） */
 export function formatDateTime(iso: string | null): string {
   if (iso === null || iso === '') return '—';
   const at = Date.parse(iso);
@@ -223,28 +221,22 @@ export function formatDateTime(iso: string | null): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
-/** 永久有效判定：null 或哨兵年份（UTC >= 9999）均视为无到期时间 */
+const PERMANENT_SENTINEL_MS = Date.parse('9999-12-31T00:00:00.000Z');
+
 export function isPermanentExpiry(iso: string | null): boolean {
   if (iso === null) return true;
   const at = Date.parse(iso);
-  if (!Number.isFinite(at)) return false;
-  return new Date(at).getUTCFullYear() >= 9999;
+  return Number.isFinite(at) && at >= PERMANENT_SENTINEL_MS;
 }
 
 export function formatInviteExpiry(iso: string | null, _locale: Locale): string {
   return formatDateTime(iso);
 }
 
-/**
- * 用户组到期时间 → 展示串（日期取 ISO 的 UTC 年月日，与管理端录入口径一致）：
- * null 或哨兵年份（>= 9999）→ 「永久有效 / No expiry」；无法解析 → '—'；
- * 已到 nowMs（含当天起算时刻之后）→ 日期尾缀「（已到期）/(expired)」。nowMs 缺省取当前时间，测试可注入。
- */
 export function formatQuotaExpiry(iso: string | null, locale: Locale, nowMs: number = Date.now()): string {
-  if (iso === null) return locale === 'en' ? 'No expiry' : '永久有效';
+  if (iso === null || isPermanentExpiry(iso)) return locale === 'en' ? 'No expiry' : '永久有效';
   const at = Date.parse(iso);
   if (!Number.isFinite(at)) return '—';
-  if (new Date(at).getUTCFullYear() >= 9999) return locale === 'en' ? 'No expiry' : '永久有效';
   const date = formatDate(iso);
   if (at <= nowMs) return locale === 'en' ? `${date} (expired)` : `${date}（已到期）`;
   return date;

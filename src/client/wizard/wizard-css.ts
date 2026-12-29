@@ -96,7 +96,6 @@ export const WIZARD_CSS = `
   color: var(--zr-success-fg);
 }
 
-/* Inline Status Overview Card (2x2 clean hairline layout inside outer card) */
 [data-zen-remote="wizard"] .zr-wizard-degradedBanner {
   display: flex;
   align-items: center;
@@ -278,6 +277,9 @@ export const WIZARD_CSS = `
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-modalFooter > .zr-wizard-row:last-child {
+  margin-left: auto;
 }
 
 /* Non-clickable 3-step visual progress indicator */

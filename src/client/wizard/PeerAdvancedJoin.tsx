@@ -160,7 +160,6 @@ export function isPeerAdvancedSubmitDisabled({
   ))
 }
 
-/** Inline view inside the single wizard modal for manual self-hosted fields and gateway sign-in. */
 export function PeerAdvancedPanel({
   t,
   config,

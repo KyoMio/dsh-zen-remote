@@ -4,7 +4,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { Button, SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
-import { ConfirmDialogHost, confirmDialog } from '../ConfirmDialog.tsx'
+import { confirmDialog } from '../ConfirmDialog.tsx'
 import type { ConfirmDialogRequest } from '../ConfirmDialog.tsx'
 import { showZenToast } from '../notifications/toast-bus.ts'
 import { useVisibilityClock, useVisibilityPolling } from '../visibility-polling.ts'
@@ -3027,7 +3027,6 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         </div>
       </div>
       {announcer}
-      <ConfirmDialogHost />
     </div>
   )
 }

@@ -223,6 +223,7 @@ export function PeerOAuthPairing({
   onRetestLive,
   onSelectRelay,
   actionsRef,
+  hideInlineActions = false,
   onStateChange,
   hostedStatus,
   hostedStatusNetworkId,
@@ -246,6 +247,7 @@ export function PeerOAuthPairing({
   onRetestLive?: (() => Promise<void>) | undefined
   onSelectRelay?: ((relayId: string | null) => Promise<void>) | undefined
   actionsRef?: { current: PeerOAuthActions | null } | undefined
+  hideInlineActions?: boolean | undefined
   onStateChange?: ((state: PeerOAuthFooterState) => void) | undefined
   hostedStatus?: GatewayHostedStatus | null | undefined
   hostedStatusNetworkId?: string | null | undefined
@@ -287,6 +289,12 @@ export function PeerOAuthPairing({
   const signedOutRef = useRef(false)
   const onStateChangeRef = useRef(onStateChange)
   onStateChangeRef.current = onStateChange
+  const onSelectRoleRef = useRef(onSelectRole)
+  onSelectRoleRef.current = onSelectRole
+  const prepareRef = useRef(prepare)
+  prepareRef.current = prepare
+  const tRef = useRef(t)
+  tRef.current = t
   const stageRef = useRef<PeerOAuthStage>(stage)
   stageRef.current = stage
   const initialNetworkIdRef = useRef(initialNetworkId)
@@ -561,9 +569,9 @@ export function PeerOAuthPairing({
     finally { setBusy(false) }
   }, [])
 
-  const start = (mode: 'browser' | 'device') => {
+  const start = useCallback((mode: 'browser' | 'device') => {
     signedOutRef.current = false
-    onSelectRole?.()
+    onSelectRoleRef.current?.()
     const browser = mode === 'browser' ? window.open('about:blank', '_blank') : null
     if (browser !== null) browser.opener = null
     void run(async () => {
@@ -573,7 +581,7 @@ export function PeerOAuthPairing({
       const detachClose = () => { abort.signal.removeEventListener('abort', close) }
       abort.signal.addEventListener('abort', close, { once: true })
       try {
-        await prepare()
+        await prepareRef.current()
         if (abort.signal.aborted) return
         // After switching the row into Peer, probe the persisted OAuth
         // session before starting a fresh handshake. A ready session resumes
@@ -598,7 +606,7 @@ export function PeerOAuthPairing({
             setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
             if (result.networks.length === 0) {
               setCreating(true)
-              setName((current) => current.trim() === '' ? t('wizard.peer.pairing.defaultNetworkName') : current)
+              setName((current) => current.trim() === '' ? tRef.current('wizard.peer.pairing.defaultNetworkName') : current)
             } else {
               setCreating(false)
             }
@@ -646,7 +654,7 @@ export function PeerOAuthPairing({
         throw err
       }
     })
-  }
+  }, [resetCopyCodeState, run])
 
   const cancel = useCallback(() => run(async () => {
     if (stage === 'joining') {
@@ -682,9 +690,6 @@ export function PeerOAuthPairing({
     })
   }, [onNetworkContextChange, preferredRelayId, run, selected, stage])
 
-  const startRef = useRef(start)
-  startRef.current = start
-
   useEffect(() => {
     if (actionsRef !== undefined) {
       actionsRef.current = {
@@ -701,7 +706,7 @@ export function PeerOAuthPairing({
           setError('')
           setStage('input')
         },
-        startBrowser: () => { startRef.current('browser') },
+        startBrowser: () => { start('browser') },
         retryHydration,
       }
     }
@@ -712,7 +717,7 @@ export function PeerOAuthPairing({
       selectedName: networks.find((network) => network.id === selected)?.name ?? '',
       transientError,
     })
-  }, [actionsRef, busy, cancel, joinSelected, networks, onNetworkContextChange, onStateChange, retryHydration, selected, stage, transientError])
+  }, [actionsRef, busy, cancel, joinSelected, networks, onNetworkContextChange, onStateChange, retryHydration, selected, stage, start, transientError])
 
   const best = preview?.reduce<RelayProbe | undefined>((current, probe) =>
     probe.rttMs !== null && (current?.rttMs == null || probe.rttMs < current.rttMs) ? probe : current, undefined)
@@ -782,7 +787,7 @@ export function PeerOAuthPairing({
       {error !== '' && <p className="zr-wizard-notice" data-tone="error" role="alert">{errorText}</p>}
       {stage === 'input' && (
         transientError ? (
-          actionsRef === undefined ? (
+          !hideInlineActions ? (
             <div className="zr-wizard-formStack">
               <button
                 type="button"
@@ -799,7 +804,7 @@ export function PeerOAuthPairing({
         ) : (
         <>
           <p className="zr-wizard-stepIntro">{t('wizard.peer.pairing.intro')}</p>
-          {actionsRef === undefined && (
+          {!hideInlineActions && (
             <button
               type="button"
               className="zr-wizard-btn zr-wizard-btnPrimary"
@@ -1062,7 +1067,7 @@ export function PeerOAuthPairing({
                     />}
             </section>
           )}
-          {actionsRef === undefined && (
+          {!hideInlineActions && (
             <div className="zr-wizard-row" style={{ justifyContent: 'space-between' }}>
               <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>{t('wizard.peer.pairing.backRoles')}</button>
               <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || selected === ''} onClick={joinSelected}>{t('wizard.peer.pairing.join')}</button>
@@ -1081,7 +1086,7 @@ export function PeerOAuthPairing({
               {t('wizard.peer.clockSkewBanner')}
             </p>
           )}
-          {actionsRef === undefined && (
+          {!hideInlineActions && (
             <div>
               <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>{t('wizard.peer.pairing.cancel')}</button>
             </div>
@@ -1107,7 +1112,7 @@ export function PeerOAuthPairing({
           void onSelectRelay(relayId).finally(() => setRetestLiveBusy(false))
         } : undefined}
         retestBusy={retestLiveBusy}
-        hideActions={actionsRef !== undefined}
+        hideActions={hideInlineActions}
         hostedStatus={hostedStatus}
         hostedStatusNetworkId={hostedStatusNetworkId}
         hostedPresentation={hostedPresentation}
