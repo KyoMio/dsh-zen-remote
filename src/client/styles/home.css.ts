@@ -1213,6 +1213,10 @@ export const HOME_CSS = `/* ---------- compat notices (<= 1023px) ---------- */
     line-height: 1.45;
     color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .55));
   }
+  [data-mobile-nav="pwa-install-copy-hint"][data-tone="error"] {
+    color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+    font-weight: 500;
+  }
   [data-mobile-nav="pwa-install-actions"] {
     display: flex;
     gap: 10px;

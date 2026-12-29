@@ -18,6 +18,14 @@ import {
   writePwaInstallSnooze,
 } from '../src/client/pwa-install-guide.ts'
 import { en, zh } from '../src/client/locales.ts'
+import {
+  createHookRuntime,
+  findAll,
+  findOne,
+  loadClientModules,
+  makeJsxRuntime,
+  textOf,
+} from './helpers/client-bundle-harness.mjs'
 
 const require = createRequire(import.meta.url)
 const { startGateway, request, stopAll, pairDevice, REMOTE_HEADERS } = require('./util.cjs')
@@ -203,6 +211,7 @@ test('zh and en locale key sets stay symmetric and carry the install guide / pus
     'pwaInstallContinueHint',
     'pwaInstallCopyLink',
     'pwaInstallCopied',
+    'pwaInstallCopyFailed',
     'pwaInstallWebviewHint',
     'pwaInstallIosAltStep1',
     'pwaInstallFirefoxStep1',
@@ -350,4 +359,450 @@ test('MobileHome: pwa-install-sheet joins history-nav with one-direction dismiss
   assert.match(mobileHomeSrc, /if \(hasLayer\(PWA_INSTALL_LAYER\)\) \{\s*popLayer\(PWA_INSTALL_LAYER\)/)
   assert.match(mobileHomeSrc, /if \(showPwaInstallGuide && !hasLayer\(SESSION_LAYER\) && !isPwaAuthLost\(\)\) \{\s*pushLayer\(\{\s*id: PWA_INSTALL_LAYER/)
   assert.match(mobileHomeSrc, /if \(view === 'home' && hasLayer\(PWA_INSTALL_LAYER\) && !hasLayer\(SESSION_LAYER\)\) \{\s*popLayer\(PWA_INSTALL_LAYER\)/)
+})
+
+test('MobileHome: PWA install guide copy failure surfaces neutral alert, safely focuses/selects once, suppresses stale attempts, and resets on close/retry', async (t) => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  const savedLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const savedHistory = Object.getOwnPropertyDescriptor(globalThis, 'history')
+  const savedIsSecureContext = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext')
+  const savedFetch = globalThis.fetch
+  let runtime = null
+  t.after(() => {
+    runtime?.cleanup()
+    const restore = (key, desc) => {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else delete globalThis[key]
+    }
+    restore('window', savedWindow)
+    restore('document', savedDocument)
+    restore('navigator', savedNavigator)
+    restore('location', savedLocation)
+    restore('localStorage', savedLocalStorage)
+    restore('history', savedHistory)
+    restore('isSecureContext', savedIsSecureContext)
+    globalThis.fetch = savedFetch
+  })
+
+  // Neutral bilingual wording must not falsely claim text is already selected (M6).
+  assert.doesNotMatch(zh.pwaInstallCopyFailed, /已为你选中/)
+  assert.doesNotMatch(en.pwaInstallCopyFailed, /\bis selected\b/i)
+
+  const pendingWrites = []
+  let execCommandCalls = 0
+  let execCommandResult = false
+  const localData = new Map()
+  const localStore = {
+    getItem: (k) => (localData.has(k) ? localData.get(k) : null),
+    setItem: (k, v) => { localData.set(k, String(v)) },
+    removeItem: (k) => { localData.delete(k) },
+  }
+  const navStub = {
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) MicroMessenger/8.0.40',
+    maxTouchPoints: 5,
+    onLine: true,
+    clipboard: {
+      writeText: (text) => new Promise((resolve, reject) => {
+        pendingWrites.push({ text, resolve, reject })
+      }),
+    },
+  }
+  const appendedTextareas = []
+  const bodyStub = {
+    appendChild(node) { appendedTextareas.push(node); return node },
+    removeChild(node) { return node },
+  }
+  const docStub = {
+    referrer: '',
+    visibilityState: 'visible',
+    documentElement: { dataset: { lanDevice: '1' } },
+    body: bodyStub,
+    head: { appendChild() {}, querySelector: () => null },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    activeElement: null,
+    createElement(tag) {
+      if (tag === 'textarea') {
+        return {
+          value: '',
+          readOnly: false,
+          style: { position: '', top: '', left: '', opacity: '', pointerEvents: '' },
+          setAttribute() {},
+          focus() {},
+          select() {},
+          setSelectionRange() {},
+        }
+      }
+      return { style: {}, setAttribute() {} }
+    },
+    execCommand(cmd) {
+      if (cmd === 'copy') execCommandCalls += 1
+      return execCommandResult
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  const windowStub = {
+    __DSH_PWA__: { viaGateway: true },
+    innerWidth: 390,
+    location: {
+      href: 'https://pwa.example.test/?session=s1',
+      origin: 'https://pwa.example.test',
+      protocol: 'https:',
+      pathname: '/',
+      search: '?session=s1',
+      hash: '',
+      reload() {},
+    },
+    matchMedia: (q) => ({ matches: String(q).includes('max-width'), addEventListener() {}, removeEventListener() {} }),
+    localStorage: localStore,
+    navigator: navStub,
+    document: docStub,
+    history: { pushState() {}, replaceState() {}, back() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    setInterval: (...args) => globalThis.setInterval(...args),
+    clearInterval: (id) => globalThis.clearInterval(id),
+  }
+  Object.defineProperty(globalThis, 'window', { value: windowStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'document', { value: docStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'navigator', { value: navStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'localStorage', { value: localStore, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'history', { value: windowStub.history, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true, writable: true })
+  globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) })
+
+  runtime = createHookRuntime()
+  const mods = loadClientModules({ home: './client/MobileHome.js' }, {
+    react: runtime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }, windowStub)
+
+  const storeState = { view: 'home', workspace: 'all' }
+  const props = {
+    useStore: (sel) => sel(storeState),
+    useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+    useWorkspaces: (sel) => sel({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+    useSessionPendingInteraction: (sel) => sel(new Map()),
+    useConnectionState: (sel) => sel('connected'),
+    actions: { filter() {}, show(v) { storeState.view = v } },
+    openSession() {},
+    startSession() {},
+    downloadSessionLog() {},
+    archiveSession: async () => {},
+    openPluginsPanel() {},
+    t: (key) => zh[key] ?? key,
+  }
+
+  let focusCalls = 0
+  let selectCalls = 0
+  let selectShouldThrow = false
+  let currentTree = null
+  const inputNode = {
+    isConnected: true,
+    focus() {
+      focusCalls += 1
+      const inputEl = findOne(currentTree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-url')
+      inputEl?.props?.onFocus?.({ currentTarget: inputNode })
+    },
+    select() {
+      selectCalls += 1
+      if (selectShouldThrow) throw new Error('WebView select blocked')
+    },
+  }
+  const render = () => {
+    currentTree = runtime.render(mods.home.MobileHome, props)
+    const inputEl = findAll(currentTree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-url')[0]
+    if (inputEl && inputEl.props?.ref) {
+      inputEl.props.ref.current = inputNode
+    }
+    return currentTree
+  }
+  const flush = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve()
+      render()
+    }
+  }
+
+  await flush()
+  const copyBtn = () => findOne(currentTree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-copy')
+  const copyHint = () => findOne(currentTree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-copy-hint')
+  assert.ok(copyBtn(), 'PWA install copy button renders')
+  assert.equal(copyHint().props['data-tone'], undefined)
+
+  // 1) Real copy failure: writeText rejects AND execCommand('copy') returns false -> error hint + focus/select once.
+  copyBtn().props.onClick()
+  assert.equal(pendingWrites.length, 1)
+  assert.equal(pendingWrites[0].text, 'https://pwa.example.test/?session=s1')
+  pendingWrites[0].reject(new Error('denied'))
+  await flush()
+  assert.equal(execCommandCalls, 1, 'execCommand fallback path was actually executed')
+  assert.equal(copyHint().props['data-tone'], 'error')
+  assert.equal(copyHint().props.role, 'alert')
+  assert.equal(textOf(copyHint()), zh.pwaInstallCopyFailed)
+  assert.equal(focusCalls, 1, 'focus called once on real copy failure')
+  assert.equal(selectCalls, 1, 'select called exactly once (no double select via onFocus)')
+
+  // 2) Restricted WebView where select() throws: neither copy failure nor direct onFocus leaks an uncaught error (M5).
+  selectShouldThrow = true
+  const urlInputEl = findOne(currentTree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-url')
+  assert.doesNotThrow(() => urlInputEl.props.onFocus({ currentTarget: inputNode }))
+  assert.equal(selectCalls, 2)
+  copyBtn().props.onClick()
+  pendingWrites[1].reject(new Error('denied again'))
+  await flush()
+  assert.equal(focusCalls, 2)
+  assert.equal(selectCalls, 3, 'copy failure calls select once even when select throws')
+  assert.equal(copyHint().props['data-tone'], 'error')
+  selectShouldThrow = false
+
+  // 3) Stale out-of-order attempt: click #1 pending, click #2 succeeds first, then click #1 settles -> must NOT steal focus/selection or set error (M1).
+  copyBtn().props.onClick()
+  copyBtn().props.onClick()
+  assert.equal(pendingWrites.length, 4)
+  pendingWrites[3].resolve()
+  await flush()
+  assert.equal(copyHint().props['data-tone'], undefined, 'successful retry clears error hint')
+  assert.equal(textOf(copyBtn()), zh.pwaInstallCopied)
+  const focusBeforeStale = focusCalls
+  const selectBeforeStale = selectCalls
+  pendingWrites[2].resolve()
+  await flush()
+  assert.equal(focusCalls, focusBeforeStale, 'stale request must not steal focus')
+  assert.equal(selectCalls, selectBeforeStale, 'stale request must not trigger selection')
+  assert.equal(copyHint().props['data-tone'], undefined)
+
+  // 4) Closing guide while copy is in-flight prevents fallback/error/focus on reopen (M1 + reset).
+  copyBtn().props.onClick()
+  assert.equal(pendingWrites.length, 5)
+  const dismissBtn = findOne(currentTree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-secondary')
+  dismissBtn.props.onClick()
+  await flush()
+  const execBeforeCloseReject = execCommandCalls
+  pendingWrites[4].reject(new Error('late reject after close'))
+  await flush()
+  assert.equal(execCommandCalls, execBeforeCloseReject, 'closed guide aborts execCommand fallback')
+  assert.equal(focusCalls, focusBeforeStale, 'closed guide does not focus input')
+  assert.equal(selectCalls, selectBeforeStale, 'closed guide does not select input')
+
+  const homeCssSrc = readFileSync(new URL('../src/client/styles/home.css.ts', import.meta.url), 'utf8')
+  assert.match(homeCssSrc, /\[data-mobile-nav="pwa-install-copy-hint"\]\[data-tone="error"\]/)
+})
+
+test('MobileHome: crossing 768px breakpoint in both directions on the same mounted instance keeps hook count/order invariant and resets copy state', async (t) => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  const savedLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const savedHistory = Object.getOwnPropertyDescriptor(globalThis, 'history')
+  const savedIsSecureContext = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext')
+  const savedFetch = globalThis.fetch
+  const runtimes = []
+  t.after(() => {
+    for (const rt of runtimes) rt.cleanup()
+    const restore = (key, desc) => {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else delete globalThis[key]
+    }
+    restore('window', savedWindow)
+    restore('document', savedDocument)
+    restore('navigator', savedNavigator)
+    restore('location', savedLocation)
+    restore('localStorage', savedLocalStorage)
+    restore('history', savedHistory)
+    restore('isSecureContext', savedIsSecureContext)
+    globalThis.fetch = savedFetch
+  })
+
+  const runBreakpointScenario = async (initialWidth, widthsToVisit, { exerciseCopyError = false } = {}) => {
+    let viewportWidth = initialWidth
+    const mqlEntries = []
+    const evaluateQuery = (q) => {
+      const s = String(q)
+      if (s.includes('max-width: 767px')) return viewportWidth <= 767
+      if (s.includes('min-width: 768px') && s.includes('max-width: 1023px')) {
+        return viewportWidth >= 768 && viewportWidth <= 1023
+      }
+      return false
+    }
+    const localData = new Map()
+    const localStore = {
+      getItem: (k) => (localData.has(k) ? localData.get(k) : null),
+      setItem: (k, v) => { localData.set(k, String(v)) },
+      removeItem: (k) => { localData.delete(k) },
+    }
+    const navStub = {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) MicroMessenger/8.0.40',
+      maxTouchPoints: 5,
+      onLine: true,
+      clipboard: {
+        writeText: () => Promise.reject(new Error('denied')),
+      },
+    }
+    const docStub = {
+      referrer: '',
+      visibilityState: 'visible',
+      documentElement: { dataset: { lanDevice: '1' } },
+      body: { appendChild: (n) => n, removeChild: (n) => n },
+      head: { appendChild() {}, querySelector: () => null },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      activeElement: null,
+      createElement: () => ({
+        value: '',
+        readOnly: false,
+        style: {},
+        setAttribute() {},
+        focus() {},
+        select() {},
+        setSelectionRange() {},
+      }),
+      execCommand: () => false,
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    const windowStub = {
+      __DSH_PWA__: { viaGateway: true },
+      get innerWidth() { return viewportWidth },
+      location: {
+        href: 'https://pwa.example.test/?session=s1',
+        origin: 'https://pwa.example.test',
+        protocol: 'https:',
+        pathname: '/',
+        search: '?session=s1',
+        hash: '',
+        reload() {},
+      },
+      matchMedia: (q) => {
+        const listeners = new Set()
+        const entry = {
+          query: q,
+          get matches() { return evaluateQuery(q) },
+          addEventListener(type, fn) { if (type === 'change') listeners.add(fn) },
+          removeEventListener(type, fn) { if (type === 'change') listeners.delete(fn) },
+          notify() {
+            const matches = evaluateQuery(q)
+            for (const fn of [...listeners]) fn({ matches, media: q })
+          },
+        }
+        mqlEntries.push(entry)
+        return entry
+      },
+      localStorage: localStore,
+      navigator: navStub,
+      document: docStub,
+      history: { pushState() {}, replaceState() {}, back() {} },
+      addEventListener() {},
+      removeEventListener() {},
+      setTimeout: (...args) => globalThis.setTimeout(...args),
+      clearTimeout: (id) => globalThis.clearTimeout(id),
+      setInterval: (...args) => globalThis.setInterval(...args),
+      clearInterval: (id) => globalThis.clearInterval(id),
+    }
+    Object.defineProperty(globalThis, 'window', { value: windowStub, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'document', { value: docStub, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'navigator', { value: navStub, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'localStorage', { value: localStore, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'history', { value: windowStub.history, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true, writable: true })
+    globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) })
+
+    const runtime = createHookRuntime()
+    runtimes.push(runtime)
+    let expectedHooks = null
+    let currentRenderHooks = []
+    const strictReact = {}
+    for (const [name, fn] of Object.entries(runtime.react)) {
+      strictReact[name] = typeof fn === 'function'
+        ? (...args) => {
+            currentRenderHooks.push(name)
+            return fn(...args)
+          }
+        : fn
+    }
+
+    const mods = loadClientModules({ home: './client/MobileHome.js' }, {
+      react: strictReact,
+      'react/jsx-runtime': makeJsxRuntime(),
+      '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+    }, windowStub)
+
+    const storeState = { view: 'home', workspace: 'all' }
+    const props = {
+      useStore: (sel) => sel(storeState),
+      useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+      useWorkspaces: (sel) => sel({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+      useSessionPendingInteraction: (sel) => sel(new Map()),
+      useConnectionState: (sel) => sel('connected'),
+      actions: { filter() {}, show(v) { storeState.view = v } },
+      openSession() {},
+      startSession() {},
+      downloadSessionLog() {},
+      archiveSession: async () => {},
+      openPluginsPanel() {},
+      t: (key) => zh[key] ?? key,
+    }
+
+    let tree = null
+    const renderStrict = () => {
+      currentRenderHooks = []
+      tree = runtime.render(mods.home.MobileHome, props)
+      if (expectedHooks === null) {
+        expectedHooks = [...currentRenderHooks]
+      } else {
+        if (currentRenderHooks.length < expectedHooks.length) {
+          throw new Error(`Rendered fewer hooks than expected (${currentRenderHooks.length} < ${expectedHooks.length}) at ${viewportWidth}px`)
+        }
+        if (currentRenderHooks.length > expectedHooks.length) {
+          throw new Error(`Rendered more hooks than during the previous render (${currentRenderHooks.length} > ${expectedHooks.length}) at ${viewportWidth}px`)
+        }
+        assert.deepEqual(currentRenderHooks, expectedHooks, `hook order changed at ${viewportWidth}px`)
+      }
+      return tree
+    }
+    const flush = async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await Promise.resolve()
+        renderStrict()
+      }
+    }
+    const resizeTo = async (nextWidth) => {
+      viewportWidth = nextWidth
+      for (const entry of mqlEntries) entry.notify()
+      await flush()
+    }
+
+    await flush()
+    if (exerciseCopyError) {
+      const copyBtn = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-copy')
+      copyBtn.props.onClick()
+      await flush()
+      const hint = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-copy-hint')
+      assert.equal(hint.props['data-tone'], 'error')
+    }
+
+    for (const width of widthsToVisit) {
+      await resizeTo(width)
+    }
+
+    if (exerciseCopyError) {
+      const hintAfterReturn = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-copy-hint')
+      assert.equal(hintAfterReturn.props['data-tone'], undefined, 'leaving phone breakpoint resets stale copy error')
+    }
+  }
+
+  // Phone -> Tablet/Desktop -> Phone (390 -> 844 -> 1200 -> 767 -> 768 -> 767)
+  await runBreakpointScenario(390, [844, 1200, 767, 768, 767], { exerciseCopyError: true })
+  // Tablet/Desktop -> Phone -> Tablet (844 -> 390 -> 768 -> 767 -> 768)
+  await runBreakpointScenario(844, [390, 768, 767, 768])
 })

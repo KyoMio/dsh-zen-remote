@@ -385,7 +385,25 @@ export function AdminView(props: AdminViewProps) {
   const [restartingVersion, setRestartingVersion] = useState<string | null>(null);
   const [restartTimedOut, setRestartTimedOut] = useState(false);
   const [updateActionError, setUpdateActionError] = useState<string | null>(null);
-  const upgradeCmdCopy = useCopyFeedback({ resetMs: 1800 });
+  const bannerCmdCodeRef = useRef<HTMLElement | null>(null);
+  const upgradeCmdCopy = useCopyFeedback({
+    resetMs: 1800,
+    onCopyFailed: () => {
+      const codeEl = bannerCmdCodeRef.current;
+      if (codeEl === null || codeEl.isConnected === false) return;
+      try {
+        const selection = window.getSelection?.();
+        if (selection) {
+          selection.removeAllRanges();
+          const range = document.createRange();
+          range.selectNodeContents(codeEl);
+          selection.addRange(range);
+        }
+      } catch {
+        // 忽略受限环境下的选区操作异常
+      }
+    },
+  });
   const restartPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
@@ -536,6 +554,10 @@ export function AdminView(props: AdminViewProps) {
   const updateSummary = updateView ?? runtime?.update ?? null;
   const upgradeCmd = updateView?.upgradeCommand ?? 'docker compose pull && docker compose up -d';
 
+  useEffect(() => {
+    upgradeCmdCopy.reset();
+  }, [upgradeCmd, upgradeCmdCopy.reset]);
+
   return (
     <section className="admin-view">
       <RuntimeStrip
@@ -612,7 +634,7 @@ export function AdminView(props: AdminViewProps) {
                 {t('admin.updateBannerPullRequired', { version: `v${updateSummary.latestVersion}` })}
               </p>
               <div className="update-banner-cmd">
-                <code className="mono">{upgradeCmd}</code>
+                <code ref={bannerCmdCodeRef} className="mono">{upgradeCmd}</code>
                 <button
                   type="button"
                   className="btn"
@@ -623,6 +645,11 @@ export function AdminView(props: AdminViewProps) {
                   {upgradeCmdCopy.copied ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
                 </button>
               </div>
+              {upgradeCmdCopy.failed && (
+                <p className="form-error" role="alert">
+                  {t('admin.updateCommandCopyFailed')}
+                </p>
+              )}
             </div>
           )}
         </div>

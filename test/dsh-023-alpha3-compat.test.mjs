@@ -89,10 +89,13 @@ test('D23-a3 list-item roots: header, info, composer, and compat CSS cover [data
   assert.doesNotMatch(COMPAT_CSS, /\[data-composer-stats\]/)
 })
 
-test('D23-a3 WizardCard: uses React 19 compatible useRef initializer', () => {
+test('D23-a3 WizardCard: uses React 19 compatible useRef initializer via useCopyFeedback', () => {
   const src = readFileSync(join(ROOT, 'src', 'client', 'wizard', 'WizardCard.tsx'), 'utf8')
+  const hookSrc = readFileSync(join(ROOT, 'src', 'client', 'use-copy-feedback.ts'), 'utf8')
   assert.doesNotMatch(src, /useRef<[^>]+>\(\s*\)/)
-  assert.match(src, /useRef<ReturnType<typeof setTimeout> \| undefined>\(undefined\)/)
+  assert.doesNotMatch(hookSrc, /useRef<[^>]+>\(\s*\)/)
+  assert.match(src, /useCopyFeedback\(/)
+  assert.match(hookSrc, /useRef<ReturnType<typeof setTimeout> \| null>\(null\)/)
 })
 
 test('D23-a3 MobileHomeChips: scanHarvestFrom unwraps [data-slot-item] roots and skips dialog/self entries', async (t) => {

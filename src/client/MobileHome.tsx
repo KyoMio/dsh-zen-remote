@@ -653,7 +653,30 @@ export function MobileHome({
   )
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
-  const linkCopy = useCopyFeedback({ resetMs: 2000 })
+  const pwaInstallUrlInputRef = useRef<HTMLInputElement | null>(null)
+  const suppressNextPwaUrlFocusSelectRef = useRef(false)
+  const selectPwaInstallUrlInput = useCallback((input: HTMLInputElement | null, focusInput = false): void => {
+    if (input === null || input.isConnected === false) return
+    try {
+      if (focusInput) {
+        suppressNextPwaUrlFocusSelectRef.current = true
+        input.focus?.()
+      }
+      input.select?.()
+    } catch {
+      // Ignore selection errors in restricted WebViews.
+    } finally {
+      if (focusInput) {
+        suppressNextPwaUrlFocusSelectRef.current = false
+      }
+    }
+  }, [])
+  const linkCopy = useCopyFeedback({
+    resetMs: 2000,
+    onCopyFailed: () => {
+      selectPwaInstallUrlInput(pwaInstallUrlInputRef.current, true)
+    },
+  })
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
   const [localCompatConfig, setLocalCompatConfig] = useState<{
     readonly localDshVersion?: string
@@ -1404,16 +1427,18 @@ export function MobileHome({
     manualOpen: installGuideOpen,
   })
   const closePwaInstallState = useCallback((): void => {
+    linkCopy.reset()
     setInstallGuideOpen(false)
     setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
-  }, [])
+  }, [linkCopy.reset])
   const dismissPwaInstall = useCallback((): void => {
+    linkCopy.reset()
     if (hasLayer(PWA_INSTALL_LAYER)) {
       popLayer(PWA_INSTALL_LAYER)
       return
     }
     closePwaInstallState()
-  }, [closePwaInstallState])
+  }, [closePwaInstallState, linkCopy.reset])
   useEffect(() => {
     if (showPwaInstallGuide && !hasLayer(SESSION_LAYER) && !isPwaAuthLost()) {
       pushLayer({
@@ -1647,6 +1672,18 @@ export function MobileHome({
     }
   }, [hostConnBannerVisible])
 
+  const installPlatform = showPwaInstallGuide
+    ? detectPwaInstallPlatform(
+        typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        hasDeferredInstallPrompt,
+        typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
+      )
+    : 'other-mobile'
+  const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
+  useEffect(() => {
+    if (!offerCopyLink) linkCopy.reset()
+  }, [offerCopyLink, linkCopy.reset])
+
   if (!phone) {
     if (tablet) {
       const tabletConn = bannerState !== null && bannerText !== null ? (
@@ -1708,14 +1745,6 @@ export function MobileHome({
       && canManageRemoteServer(remoteStatusView, row.display.serverId)
   }
 
-  const installPlatform = showPwaInstallGuide
-    ? detectPwaInstallPlatform(
-        typeof navigator !== 'undefined' ? navigator.userAgent : '',
-        hasDeferredInstallPrompt,
-        typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
-      )
-    : 'other-mobile'
-  const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
   const currentUrl = typeof window !== 'undefined' ? window.location.href : ''
   const copyCurrentLink = async (): Promise<void> => {
     const url = currentUrl
@@ -2160,11 +2189,15 @@ export function MobileHome({
             {offerCopyLink && (
               <div data-mobile-nav="pwa-install-switch">
                 <input
+                  ref={pwaInstallUrlInputRef}
                   data-mobile-nav="pwa-install-url"
                   readOnly
                   value={currentUrl}
                   aria-label={t('pwaInstallBrowserLabel')}
-                  onFocus={(event) => event.currentTarget.select()}
+                  onFocus={(event) => {
+                    if (suppressNextPwaUrlFocusSelectRef.current) return
+                    selectPwaInstallUrlInput(event.currentTarget, false)
+                  }}
                 />
                 <button
                   type="button"
@@ -2173,7 +2206,13 @@ export function MobileHome({
                 >
                   {linkCopy.copied ? t('pwaInstallCopied') : t('pwaInstallCopyLink')}
                 </button>
-                <p data-mobile-nav="pwa-install-copy-hint">{t('pwaInstallCopyHint')}</p>
+                <p
+                  data-mobile-nav="pwa-install-copy-hint"
+                  data-tone={linkCopy.failed ? 'error' : undefined}
+                  role={linkCopy.failed ? 'alert' : undefined}
+                >
+                  {linkCopy.failed ? t('pwaInstallCopyFailed') : t('pwaInstallCopyHint')}
+                </p>
               </div>
             )}
             <div data-mobile-nav="pwa-install-note">{t('pwaInstallContinueHint')}</div>
