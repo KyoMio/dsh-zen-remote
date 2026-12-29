@@ -96,6 +96,8 @@ export type RemoteByteRead = (range: { offset: number; length: number }) => Prom
 interface CollectedRemoteFileParts {
   readonly parts: readonly RemoteByteChunk[]
   readonly totalBytes: number
+  readonly version: string | undefined
+  readonly expectedBytes: number | undefined
 }
 
 export interface ShareNavigatorLike {
@@ -365,7 +367,7 @@ async function collectRemoteFileParts(
     }
     if (limit !== undefined && offset >= limit) throw new RemoteFileTooLargeError(limit)
   }
-  return { parts, totalBytes: offset }
+  return { parts, totalBytes: offset, version: expectedVersion, expectedBytes }
 }
 
 /**
@@ -595,7 +597,7 @@ interface TypertLookupLike {
 }
 
 type RemoteStatWindow =
-  | { ok: true; value: { absolutePath?: string; byteLength?: number; bytes?: number; size?: number } }
+  | { ok: true; value: { absolutePath?: string; version?: string; byteLength?: number; bytes?: number; size?: number } }
   | { ok: false; error: { code?: string } }
 
 export interface RemoteFileActions {
@@ -808,7 +810,48 @@ function statRemoteFile(
   return invokeWorkspaceFile(ctx, files, sessionId, path, hostId, (target) => statMethod.call(files, sessionId, target, undefined))
 }
 
-function readWholeRemoteFileParts(
+function isStatMethodUnavailableCode(code: unknown): boolean {
+  return code === 'gateway/method-not-found'
+    || code === 'method-not-found'
+    || code === 'gateway/invocation-unavailable'
+}
+
+async function verifyCollectedFileStat(
+  ctx: ClientContext,
+  files: RemoteFilesFace,
+  sessionId: SessionId,
+  path: string,
+  hostId: string | undefined,
+  collected: CollectedRemoteFileParts,
+): Promise<void> {
+  if (collected.version === undefined && collected.expectedBytes === undefined) return
+  const effectiveHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
+  const pendingStat = statRemoteFile(ctx, files, sessionId, path, effectiveHostId)
+  if (pendingStat === undefined) return
+  const stated = await pendingStat
+  if (!stated.ok) {
+    if (isStatMethodUnavailableCode(stated.error.code)) return
+    throw new Error('workspace-file/changed')
+  }
+  if (!isRecord(stated.value)) throw new Error('workspace-file/changed')
+  if (collected.version !== undefined) {
+    if (typeof stated.value.version !== 'string' || stated.value.version !== collected.version) {
+      throw new Error('workspace-file/changed')
+    }
+  }
+  const postSize = stated.value.bytes ?? stated.value.byteLength ?? stated.value.size
+  if (postSize !== undefined) {
+    if (typeof postSize !== 'number' || !Number.isSafeInteger(postSize) || postSize < 0) {
+      throw new Error('workspace-file/changed')
+    }
+    if (postSize !== collected.totalBytes) throw new Error('workspace-file/changed')
+    if (collected.expectedBytes !== undefined && postSize !== collected.expectedBytes) {
+      throw new Error('workspace-file/changed')
+    }
+  }
+}
+
+async function readWholeRemoteFileParts(
   ctx: ClientContext,
   files: RemoteFilesFace,
   sessionId: SessionId,
@@ -816,11 +859,13 @@ function readWholeRemoteFileParts(
   hostId: string | undefined,
   maxBytes?: number,
 ): Promise<CollectedRemoteFileParts> {
-  return collectRemoteFileParts(
+  const collected = await collectRemoteFileParts(
     (range) => invokeWorkspaceFile(ctx, files, sessionId, path, hostId, (target) => files.readBytes(sessionId, target, { range }, undefined)),
     DOWNLOAD_CHUNK_BYTES,
     maxBytes,
   )
+  await verifyCollectedFileStat(ctx, files, sessionId, path, hostId, collected)
+  return collected
 }
 
 /**

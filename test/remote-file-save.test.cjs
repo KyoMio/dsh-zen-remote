@@ -2148,3 +2148,158 @@ test('MF-01: download and share abort with workspace-file/changed when a multi-c
   }, 2)
   assert.deepEqual([...okBytes], [1, 2, 3, 4])
 })
+
+test('MF-01 final-chunk race: post-read stat catches equal-length replacement after pre-read locateFile while preserving legacy hosts', async () => {
+  const { createRemoteFileActions, DOWNLOAD_CHUNK_BYTES } = await import('../src/client/remote-file-save.ts')
+
+  // Simulate DSH readBytes returning pre-read stat version 'v1' on chunk 2 even though
+  // the file was replaced with equal-length 'v2' bytes between locateFile() and readByteRange().
+  for (const mode of ['download', 'share']) {
+    let version = 'v1'
+    let readCount = 0
+    let created = 0
+    let shared = 0
+    const total = DOWNLOAD_CHUNK_BYTES + 2
+    const files = {
+      stat: async () => ({
+        ok: true,
+        value: { absolutePath: '/ws/race.pdf', version, bytes: total },
+      }),
+      readBytes: async (_sid, _target, opts) => {
+        readCount += 1
+        const preReadVersion = version
+        if (readCount === 1) {
+          return {
+            ok: true,
+            value: {
+              data: new Blob([new Uint8Array(DOWNLOAD_CHUNK_BYTES).fill(0x41)]),
+              eof: false,
+              version: preReadVersion,
+              bytes: total,
+              offset: opts.range.offset,
+            },
+          }
+        }
+        // Replace file AFTER pre-read stat captured 'v1' and BEFORE reading bytes.
+        version = 'v2'
+        return {
+          ok: true,
+          value: {
+            data: new Blob([new Uint8Array([0x42, 0x42])]),
+            eof: true,
+            version: preReadVersion,
+            bytes: total,
+            offset: opts.range.offset,
+          },
+        }
+      },
+    }
+    const actions = createRemoteFileActions(makeClientCtx(files), {
+      window: { location: { origin: 'http://127.0.0.1:3080', pathname: '/' } },
+      document: fakeDocument(),
+      navigator: {
+        userAgent: IOS_UA,
+        share: async () => { shared += 1 },
+        canShare: () => true,
+      },
+      createObjectURL: () => { created += 1; return 'blob:never' },
+      revokeObjectURL: () => {},
+    })
+    await assert.rejects(
+      () => actions[mode]('s1', '/ws/race.pdf'),
+      /workspace-file\/changed/,
+      `${mode} must abort when post-read stat detects final-chunk version change`,
+    )
+    assert.equal(created, 0)
+    assert.equal(shared, 0)
+    actions.dispose()
+  }
+
+  // Unchanged file with consistent version across readBytes and post-read stat succeeds for both download and share.
+  for (const mode of ['download', 'share']) {
+    let savedBlob = null
+    let sharedFile = null
+    const payload = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31])
+    const files = {
+      stat: async () => ({
+        ok: true,
+        value: { absolutePath: '/ws/stable.pdf', version: 'v7', bytes: payload.byteLength },
+      }),
+      readBytes: async (_sid, _target, opts) => ({
+        ok: true,
+        value: {
+          data: new Blob([payload.subarray(opts.range.offset, opts.range.offset + opts.range.length)]),
+          eof: true,
+          version: 'v7',
+          bytes: payload.byteLength,
+          offset: opts.range.offset,
+        },
+      }),
+    }
+    const actions = createRemoteFileActions(makeClientCtx(files), {
+      window: { location: { origin: 'http://127.0.0.1:3080', pathname: '/' } },
+      document: fakeDocument(),
+      navigator: {
+        userAgent: IOS_UA,
+        share: async ({ files: sharedFiles }) => { sharedFile = sharedFiles[0] },
+        canShare: () => true,
+      },
+      createObjectURL: (blob) => { savedBlob = blob; return 'blob:ok' },
+      revokeObjectURL: () => {},
+    })
+    const outcome = await actions[mode]('s1', '/ws/stable.pdf')
+    if (mode === 'download') {
+      assert.equal(outcome, 'downloaded')
+      assert.deepEqual([...new Uint8Array(await savedBlob.arrayBuffer())], [...payload])
+    } else {
+      assert.equal(outcome, 'shared')
+      assert.deepEqual([...new Uint8Array(await sharedFile.arrayBuffer())], [...payload])
+    }
+    actions.dispose()
+  }
+
+  // File deleted right after final chunk causes post-read stat not-found -> workspace-file/changed.
+  {
+    let readDone = false
+    const files = {
+      stat: async () => (readDone
+        ? { ok: false, error: { code: 'workspace-file/not-found' } }
+        : { ok: true, value: { absolutePath: '/ws/vanished.pdf', version: 'v1', bytes: 4 } }),
+      readBytes: async () => {
+        readDone = true
+        return {
+          ok: true,
+          value: { data: new Blob([new Uint8Array([1, 2, 3, 4])]), eof: true, version: 'v1', bytes: 4, offset: 0 },
+        }
+      },
+    }
+    const actions = createRemoteFileActions(makeClientCtx(files), {
+      window: {},
+      document: fakeDocument(),
+      createObjectURL: () => 'blob:never',
+      revokeObjectURL: () => {},
+    })
+    await assert.rejects(() => actions.download('s1', '/ws/vanished.pdf'), /workspace-file\/changed/)
+    actions.dispose()
+  }
+
+  // Host without stat method still completes cleanly when version is present.
+  {
+    let savedBlob = null
+    const files = {
+      readBytes: async () => ({
+        ok: true,
+        value: { data: new Blob([new Uint8Array([9, 8, 7])]), eof: true, version: 'v1', bytes: 3, offset: 0 },
+      }),
+    }
+    const actions = createRemoteFileActions(makeClientCtx(files), {
+      window: {},
+      document: fakeDocument(),
+      createObjectURL: (blob) => { savedBlob = blob; return 'blob:legacy' },
+      revokeObjectURL: () => {},
+    })
+    assert.equal(await actions.download('s1', '/ws/legacy.bin'), 'downloaded')
+    assert.deepEqual([...new Uint8Array(await savedBlob.arrayBuffer())], [9, 8, 7])
+    actions.dispose()
+  }
+})
