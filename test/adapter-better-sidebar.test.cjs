@@ -2060,3 +2060,53 @@ test('git.suggest-message, git.push and git.pull header budgets cover 30s upstre
   )
   assert.equal(client.state, 'online')
 })
+
+test('verify-better-sidebar-tarballs.mjs stays in sync with dshBetterSidebarAdapter.versions and CLUES_SHARE_SURFACES', async () => {
+  const adaptersMod = await importLib('adapters/index.js')
+  const core = await importLib('plugin-adapter-core.js')
+  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+  assert.ok(raw !== undefined, 'dsh-better-sidebar adapter is registered')
+
+  const scriptPath = path.join(__dirname, '..', 'scripts', 'verify-better-sidebar-tarballs.mjs')
+  const tarballScript = await import(pathToFileURL(scriptPath).href)
+
+  assert.ok(Array.isArray(tarballScript.PLUGIN_SOURCES), 'PLUGIN_SOURCES array exported from scripts/verify-better-sidebar-tarballs.mjs')
+  const pluginSourceVersions = tarballScript.PLUGIN_SOURCES.map((entry) => {
+    assert.equal(typeof entry, 'string', `PLUGIN_SOURCES entry must be a string: ${String(entry)}`)
+    const versionMatch = entry.match(/^\/tmp\/bs-versions\/([^/]+)\/lib\/index\.js$/)
+    assert.ok(versionMatch !== null, `unexpected PLUGIN_SOURCES entry shape: ${entry}`)
+    return versionMatch[1]
+  })
+  assert.deepEqual(
+    pluginSourceVersions,
+    raw.versions,
+    'PLUGIN_SOURCES in scripts/verify-better-sidebar-tarballs.mjs matches dshBetterSidebarAdapter.versions',
+  )
+
+  assert.ok(tarballScript.SHARE_GENERATIONS instanceof Set, 'SHARE_GENERATIONS Set exported from scripts/verify-better-sidebar-tarballs.mjs')
+  const shareGenerations = [...tarballScript.SHARE_GENERATIONS]
+
+  const shareRoutes = raw.routes.filter((route) => route.path.startsWith('/sidebar/clues/share/'))
+  assert.equal(shareRoutes.length, 4, 'adapter declares the four gated /sidebar/clues/share/* routes')
+  const shareSurfaces = new Set(shareRoutes[0].requiresSurface ?? [])
+  assert.ok(shareSurfaces.size > 0, 'gated share routes declare CLUES_SHARE_SURFACES digests')
+
+  const expectedShareGenerations = raw.versions.filter((version) => {
+    const digest = SURFACE_DIGEST_BY_VERSION[version]
+    assert.ok(digest !== undefined, `SURFACE_DIGEST_BY_VERSION covers ${version}`)
+    const normalized = core.normalizeAdapter(raw, version, { surfaceDigest: digest })
+    const normalizedShareRoutes = normalized.routes.filter((route) => route.path.startsWith('/sidebar/clues/share/'))
+    if (shareSurfaces.has(digest)) {
+      assert.equal(normalizedShareRoutes.length, 4, `${version}: CLUES_SHARE_SURFACES digest activates 4 share routes`)
+      return true
+    }
+    assert.equal(normalizedShareRoutes.length, 0, `${version}: pre-0.34 digest keeps 0 share routes`)
+    return false
+  })
+
+  assert.deepEqual(
+    shareGenerations,
+    expectedShareGenerations,
+    'SHARE_GENERATIONS in scripts/verify-better-sidebar-tarballs.mjs covers all 0.34+ versions carrying CLUES_SHARE_SURFACES digests',
+  )
+})
