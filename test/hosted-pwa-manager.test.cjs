@@ -929,3 +929,241 @@ test('HostedPwaManager R3-1 & R3-2: readiness network failure schedules retry, a
     assert.equal(readinessCalled, 0, `cert ${failStage} failure must NEVER report ready:true with stale old-FQDN cert`)
   }
 })
+
+test('HostedPwaManager structural contract: #peerRequest(T | null) is eliminated and disk certs load exclusively through loadCertMatchingFqdn', async (t) => {
+  const managerSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'hosted-pwa', 'manager.ts'), 'utf8')
+  assert.equal(
+    /#peerRequest\s*(?:<[^>]+>)?\s*\(/.test(managerSrc),
+    false,
+    'HostedPwaManager must not retain #peerRequest(T | null); all callers must handle discriminated #peerRequestResult<T>() explicitly',
+  )
+  assert.match(
+    managerSrc,
+    /\bloadCertMatchingFqdn\s*\(/,
+    'HostedPwaManager must load disk certs exclusively through loadCertMatchingFqdn(material, expectedFqdn)',
+  )
+  assert.equal(
+    /\bmaterial\.certPem\b/.test(managerSrc),
+    false,
+    'HostedPwaManager must not read material.certPem directly (bypassing loadCertMatchingFqdn)',
+  )
+
+  const { ensureHostedKeyMaterial, loadCertMatchingFqdn } = await import(CSR_URL)
+  assert.equal(typeof loadCertMatchingFqdn, 'function', 'src/hosted-pwa/csr.ts must export loadCertMatchingFqdn')
+
+  const cleanup = createCleanupStack(t)
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-load-cert-fqdn-'))
+  cleanup.rmTempDir(home)
+  const mat = ensureHostedKeyMaterial(home)
+  const oldCertPem = makeTestCert(home, 'old.example.test')
+  fs.writeFileSync(mat.certPath, oldCertPem)
+  fs.writeFileSync(mat.metaPath, JSON.stringify({
+    fqdn: 'old.example.test',
+    certId: 'cert-old',
+    ariId: null,
+    expiresAt: Date.now() + 60 * 86400_000,
+  }))
+
+  const loaded = ensureHostedKeyMaterial(home)
+  assert.equal(loadCertMatchingFqdn(loaded, 'old.example.test'), oldCertPem)
+  assert.equal(loadCertMatchingFqdn(loaded, 'OLD.EXAMPLE.TEST'), oldCertPem)
+  assert.equal(loadCertMatchingFqdn(loaded, 'new.example.test'), null, 'mismatched FQDN must be rejected')
+  assert.equal(loadCertMatchingFqdn(loaded, 'bold.example.test'), null, 'suffix-spoofed FQDN must be rejected')
+  assert.equal(loadCertMatchingFqdn({ certPem: oldCertPem, fqdn: 'new.example.test' }, 'new.example.test'), null, 'X509 SAN mismatch must be rejected even if meta.fqdn was tampered')
+  assert.equal(loadCertMatchingFqdn({ certPem: oldCertPem, fqdn: null }, 'old.example.test'), null, 'missing meta.fqdn must be rejected')
+  assert.equal(loadCertMatchingFqdn({ certPem: null, fqdn: 'old.example.test' }, 'old.example.test'), null, 'missing certPem must be rejected')
+  assert.equal(loadCertMatchingFqdn({ certPem: '-----BEGIN CERTIFICATE-----\ncorrupt\n-----END CERTIFICATE-----\n', fqdn: 'old.example.test' }, 'old.example.test'), null, 'corrupt PEM must be rejected')
+})
+
+test('HostedPwaManager exhaustive failure-mode matrix: (network throw | json abort | HTTP 503 | HTTP 400) x (assignment | cert-order | cert-poll | readiness | redeem-grant)', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { ensureHostedKeyMaterial } = await import(CSR_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  const certDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-matrix-certs-'))
+  cleanup.rmTempDir(certDir)
+  const oldCertPem = makeTestCert(certDir, 'old.example.test')
+  const newCertPem = makeTestCert(certDir, 'new.example.test')
+
+  const failureModes = [
+    {
+      name: 'network-throw',
+      respond: async () => { throw new Error('ECONNRESET') },
+      expectedTelemetry: (endpoint) => [{ subsystem: 'hosted_pwa', errorCode: 'network_error' }],
+      expectedRedeemReason: 'network-error',
+    },
+    {
+      name: 'json-abort',
+      respond: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => { throw new Error('aborted body stream') },
+      }),
+      expectedTelemetry: () => [{ subsystem: 'hosted_pwa', errorCode: 'network_error' }],
+      expectedRedeemReason: 'network-error',
+    },
+    {
+      name: 'http-503',
+      respond: async () => new Response('gateway unavailable', { status: 503 }),
+      expectedTelemetry: () => [{ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable', httpStatus: 503 }],
+      expectedRedeemReason: 'gateway-unavailable',
+    },
+    {
+      name: 'http-400',
+      respond: async () => new Response('bad request', { status: 400 }),
+      expectedTelemetry: (endpoint) => (
+        endpoint === 'cert-order' || endpoint === 'cert-poll'
+          ? [{ subsystem: 'hosted_pwa', errorCode: 'hosted_cert_failed' }]
+          : []
+      ),
+      expectedRedeemReason: 'invalid-grant',
+    },
+  ]
+
+  const endpoints = ['assignment', 'cert-order', 'cert-poll', 'readiness-gateway-tls', 'readiness-passthrough', 'redeem-grant']
+
+  const origSetTimeout = globalThis.setTimeout
+  for (const mode of failureModes) {
+    for (const endpoint of endpoints) {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), `zr-mtx-${endpoint}-${mode.name}-`))
+      cleanup.rmTempDir(home)
+      // Pre-seed a real stale old-FQDN cert at ensureHostedKeyMaterial(home)'s real certPath/metaPath
+      const mat = ensureHostedKeyMaterial(home)
+      fs.writeFileSync(mat.certPath, oldCertPem)
+      fs.writeFileSync(mat.metaPath, JSON.stringify({
+        fqdn: 'old.example.test',
+        certId: 'cert-old',
+        ariId: 'ari-old',
+        expiresAt: Date.now() + 60 * 86400_000,
+      }))
+
+      const telemetry = []
+      const reloadCalls = []
+      let readinessCalls = 0
+      const retryDelays = []
+
+      const mgr = new HostedPwaManager({
+        dshHome: home,
+        identity: generatePeerIdentity(),
+        getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-mtx', relayId: 'edge-1', generation: 1 }),
+        getLocalGatewayPort: () => 31234,
+        getHostedSecret: () => 'sec',
+        pollIntervalMs: 10,
+        onTelemetryError: (ev) => telemetry.push(ev),
+        fetchImpl: async (url, init) => {
+          const u = new URL(url)
+          if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+            reloadCalls.push(JSON.parse(init.body))
+            return Response.json({ ok: true })
+          }
+          if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+            if (endpoint === 'assignment') return mode.respond()
+            const isGatewayTls = endpoint === 'readiness-gateway-tls'
+            return Response.json({
+              ok: true,
+              data: {
+                enabled: true,
+                mode: isGatewayTls ? 'gateway-tls' : 'tls-passthrough',
+                routeId: 'route-mtx',
+                generation: 1,
+                fqdn: 'new.example.test',
+                homeRelayId: 'edge-1',
+                leaseUntil: Date.now() + 3600_000,
+              },
+            })
+          }
+          if (u.pathname === '/api/v1/hosted-pwa/certificate-orders') {
+            if (endpoint === 'cert-order') return mode.respond()
+            if (endpoint === 'cert-poll') {
+              return Response.json({
+                ok: true,
+                data: {
+                  order: {
+                    orderId: 'ord-mtx',
+                    routeId: 'route-mtx',
+                    fqdn: 'new.example.test',
+                    status: 'validating',
+                    certId: null,
+                    certPem: null,
+                    expiresAt: null,
+                  },
+                },
+              })
+            }
+            return Response.json({
+              ok: true,
+              data: {
+                order: {
+                  orderId: 'ord-mtx-ready',
+                  routeId: 'route-mtx',
+                  fqdn: 'new.example.test',
+                  status: 'ready',
+                  certId: 'cert-new',
+                  certPem: newCertPem,
+                  ariCertId: 'ari-new',
+                  expiresAt: Date.now() + 60 * 86400_000,
+                  error: null,
+                },
+              },
+            })
+          }
+          if (u.pathname === '/api/v1/hosted-pwa/certificate-orders/ord-mtx') {
+            if (endpoint === 'cert-poll') return mode.respond()
+          }
+          if (u.pathname === '/api/v1/hosted-pwa/routes/route-mtx/readiness') {
+            readinessCalls += 1
+            if (endpoint === 'readiness-gateway-tls' || endpoint === 'readiness-passthrough') return mode.respond()
+            return Response.json({ ok: true })
+          }
+          if (u.pathname === '/api/v1/hosted-pwa/grants/redeem') {
+            if (endpoint === 'redeem-grant') return mode.respond()
+          }
+          return Response.json({ ok: true })
+        },
+      })
+      cleanup.add(() => mgr.stop())
+
+      const mockTimer = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
+        if (typeof delay === 'number' && delay >= 300) retryDelays.push(delay)
+        return origSetTimeout(fn, delay, ...args)
+      })
+      try {
+        if (endpoint === 'redeem-grant') {
+          const res = await mgr.redeemGrant('grant-tok', 'route-mtx')
+          assert.deepEqual(
+            res,
+            { ok: false, reason: mode.expectedRedeemReason },
+            `redeem-grant x ${mode.name} must resolve to structured reason=${mode.expectedRedeemReason}`,
+          )
+          assert.deepEqual(telemetry, mode.expectedTelemetry(endpoint), `redeem-grant x ${mode.name} telemetry`)
+        } else {
+          const out = await mgr.syncOnce()
+          mgr.stop()
+          assert.deepEqual(telemetry, mode.expectedTelemetry(endpoint), `${endpoint} x ${mode.name} telemetry`)
+          assert.ok(
+            retryDelays.includes(300),
+            `${endpoint} x ${mode.name} must schedule 300ms retry (recorded delays: ${JSON.stringify(retryDelays)})`,
+          )
+          if (endpoint === 'assignment' || endpoint === 'readiness-gateway-tls' || endpoint === 'readiness-passthrough') {
+            assert.equal(out, null, `${endpoint} x ${mode.name} must return null instead of reporting success`)
+          }
+          if (endpoint === 'assignment' || endpoint === 'cert-order' || endpoint === 'cert-poll') {
+            assert.equal(reloadCalls.length, 0, `${endpoint} x ${mode.name} must NEVER reload stale old-FQDN cert`)
+            assert.equal(readinessCalls, 0, `${endpoint} x ${mode.name} must NEVER PUT readiness with stale old-FQDN cert`)
+          } else if (endpoint === 'readiness-passthrough') {
+            assert.equal(reloadCalls.length, 1, 'readiness-passthrough reloads freshly issued new-FQDN cert before readiness PUT')
+            assert.equal(reloadCalls[0].certPem, newCertPem, 'must reload new-FQDN cert, never stale old-FQDN cert')
+            assert.equal(readinessCalls, 1)
+          } else if (endpoint === 'readiness-gateway-tls') {
+            assert.equal(reloadCalls.length, 1)
+            assert.equal(readinessCalls, 1)
+          }
+        }
+      } finally {
+        mgr.stop()
+        mockTimer.mock.restore()
+      }
+    }
+  }
+})

@@ -1,4 +1,4 @@
-import { createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
+import { X509Certificate, createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWriteFileSync } from '../fs-atomic.js'
@@ -146,4 +146,21 @@ export function ensureHostedKeyMaterial(dshHome: string): HostedCertKeyMaterial 
     } catch { /* ignore */ }
   }
   return { dir, keyPath, certPath, metaPath, keyPem, certPem, fqdn, certId, ariId }
+}
+
+export function loadCertMatchingFqdn(
+  material: Pick<HostedCertKeyMaterial, 'certPem' | 'fqdn'>,
+  expectedFqdn: string,
+): string | null {
+  const expected = expectedFqdn.trim().toLowerCase()
+  if (!expected) return null
+  if (material.certPem === null || material.fqdn === null) return null
+  if (material.fqdn.trim().toLowerCase() !== expected) return null
+  try {
+    const cert = new X509Certificate(material.certPem)
+    if (cert.checkHost(expected) === undefined) return null
+  } catch {
+    return null
+  }
+  return material.certPem
 }
