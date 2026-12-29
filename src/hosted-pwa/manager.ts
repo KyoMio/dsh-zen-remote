@@ -108,7 +108,6 @@ export class HostedPwaManager {
   #lastAriId: string | null = null
   #lastEdgeGeneration: number | undefined = undefined
   #loadedNetworkId: string | null = null
-  #lastPeerRequestReportedError = false
 
   constructor(private readonly opts: HostedPwaManagerOptions) {}
 
@@ -340,7 +339,7 @@ export class HostedPwaManager {
           this.#emitTelemetryError('hosted_cert_failed')
           throw err
         }
-        const orderRes = await this.#peerRequest<{ order: HostedCertOrder }>(
+        const orderRes = await this.#peerRequestResult<{ order: HostedCertOrder }>(
           ctx.gatewayOrigin,
           ctx.networkId,
           'POST',
@@ -351,17 +350,23 @@ export class HostedPwaManager {
             ...(this.#lastAriId !== null ? { replacesAriId: this.#lastAriId } : {}),
           },
         )
-        let order = orderRes?.order
+        let order = orderRes.ok ? orderRes.data.order : undefined
+        let certTerminalFailure = !orderRes.ok && orderRes.kind === 'http_4xx'
         const pollMs = Math.max(10, this.opts.pollIntervalMs ?? 1500)
         for (let attempt = 0; order && order.status !== 'ready' && order.status !== 'failed' && attempt < 20; attempt += 1) {
           await new Promise((r) => setTimeout(r, pollMs))
-          const poll = await this.#peerRequest<{ order: HostedCertOrder }>(
+          const poll = await this.#peerRequestResult<{ order: HostedCertOrder }>(
             ctx.gatewayOrigin,
             ctx.networkId,
             'GET',
             `/api/v1/hosted-pwa/certificate-orders/${encodeURIComponent(order.orderId)}`,
           )
-          order = poll?.order
+          if (!poll.ok) {
+            if (poll.kind === 'http_4xx') certTerminalFailure = true
+            order = undefined
+            break
+          }
+          order = poll.data.order
         }
         const issuedPem = order?.status === 'ready' ? (order.certChainPem || order.certPem) : null
         const ariId = order ? (order.ariId ?? order.ariCertId ?? null) : null
@@ -376,7 +381,7 @@ export class HostedPwaManager {
             ariId,
             expiresAt: order.expiresAt,
           }, null, 2))
-        } else if (!this.#lastPeerRequestReportedError) {
+        } else if (order?.status === 'failed' || (order?.status === 'ready' && !issuedPem) || certTerminalFailure) {
           this.#emitTelemetryError('hosted_cert_failed')
         }
       }
@@ -436,7 +441,7 @@ export class HostedPwaManager {
     if (!ctx.gatewayOrigin || !ctx.networkId || !routeId || !grant) {
       return { ok: false, reason: 'not-ready' }
     }
-    const res = await this.#peerRequest<{
+    const res = await this.#peerRequestResult<{
       grantId?: string
       routeId?: string
       autoApprove?: boolean
@@ -445,12 +450,16 @@ export class HostedPwaManager {
       routeId,
       token: grant,
     })
-    if (!res) return { ok: false, reason: 'invalid-grant' }
+    if (!res.ok) {
+      if (res.kind === 'server_5xx') return { ok: false, reason: 'gateway-unavailable' }
+      if (res.kind === 'network') return { ok: false, reason: 'network-error' }
+      return { ok: false, reason: 'invalid-grant' }
+    }
     return {
       ok: true,
       sameAccount: true,
-      autoApprove: res.autoApprove === true,
-      deviceLabel: res.deviceLabel ?? null,
+      autoApprove: res.data.autoApprove === true,
+      deviceLabel: res.data.deviceLabel ?? null,
     }
   }
 
@@ -536,7 +545,17 @@ export class HostedPwaManager {
     pathname: string,
     body?: Record<string, unknown>,
   ): Promise<T | null> {
-    this.#lastPeerRequestReportedError = false
+    const res = await this.#peerRequestResult<T>(gatewayOrigin, networkId, method, pathname, body)
+    return res.ok ? res.data : null
+  }
+
+  async #peerRequestResult<T>(
+    gatewayOrigin: string,
+    networkId: string,
+    method: 'GET' | 'POST' | 'PUT',
+    pathname: string,
+    body?: Record<string, unknown>,
+  ): Promise<{ ok: true; data: T } | { ok: false; kind: 'network' | 'server_5xx' | 'http_4xx'; status?: number }> {
     const timestamp = (this.opts.now ?? Date.now)()
     const sig = signHostedPeerAuth(
       this.opts.identity.publicKeyHex,
@@ -566,21 +585,20 @@ export class HostedPwaManager {
         signal: AbortSignal.timeout(15_000),
       })
     } catch (err) {
-      this.#lastPeerRequestReportedError = true
       this.#emitTelemetryError('network_error')
       throw err
     }
     if (!res.ok) {
       if (res.status >= 500 && res.status <= 599) {
-        this.#lastPeerRequestReportedError = true
         this.#emitTelemetryError('gateway_unavailable', res.status)
+        return { ok: false, kind: 'server_5xx', status: res.status }
       }
-      return null
+      return { ok: false, kind: 'http_4xx', status: res.status }
     }
     const parsed = (await res.json()) as { ok?: boolean; data?: T } & T
     if (parsed && typeof parsed === 'object' && 'data' in parsed && parsed.data !== undefined) {
-      return parsed.data
+      return { ok: true, data: parsed.data }
     }
-    return parsed
+    return { ok: true, data: parsed }
   }
 }

@@ -76,16 +76,23 @@ test('compiled lib/official-pairing-origin.js respects runtime ZR_OFFICIAL_PAIRI
   assert.notEqual(readOriginWithEnv(undefined), '', 'default origin stays populated when env override is absent')
 })
 
-test('apply() in test context fires zero non-loopback fetch calls even when intercept shape mismatches occur', async () => {
+test('apply() in test context fires zero non-loopback fetch calls even when peer intercept shape mismatches occur, and positive control proves transmission when NODE_TEST_CONTEXT is absent', async (t) => {
   const indexMod = await import(libUrl('index.js'))
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-tele-iso-'))
   const prevHome = process.env.DSH_HOME
+  const prevZrTel = process.env.ZR_TELEMETRY
+  const prevDnt = process.env.DO_NOT_TRACK
   const savedFetch = globalThis.fetch
   const nonLoopbackFetches = []
   const disposers = []
 
   try {
     process.env.DSH_HOME = dir
+    // Strip runner-injected env flags so NODE_TEST_CONTEXT alone is proven to block outbound fetches.
+    delete process.env.ZR_TELEMETRY
+    delete process.env.DO_NOT_TRACK
+    assert.ok(process.env.NODE_TEST_CONTEXT, 'must run under node:test NODE_TEST_CONTEXT')
+
     globalThis.fetch = async (url, init) => {
       if (!isLoopbackUrl(url)) {
         nonLoopbackFetches.push({ url: String(url), method: init?.method ?? 'GET' })
@@ -94,7 +101,7 @@ test('apply() in test context fires zero non-loopback fetch calls even when inte
       return await savedFetch(url, init)
     }
 
-    // Fake webServer & typertGateway intentionally lack symbols.original so shape_mismatch paths fire.
+    // Use role='peer' (connectsRole() === true) so both shape_mismatch interceptors actually register and fire!
     const services = {
       logger: { warn() {} },
       webServer: { register: () => () => {} },
@@ -124,9 +131,9 @@ test('apply() in test context fires zero non-loopback fetch calls even when inte
       },
     }
 
-    indexMod.apply(ctx, { role: 'host', telemetryEnabled: true })
+    indexMod.apply(ctx, { role: 'peer', telemetryEnabled: true })
     await new Promise((resolve) => setTimeout(resolve, 60))
-    assert.deepEqual(nonLoopbackFetches, [], 'apply() must never send non-loopback telemetry fetches under node --test')
+    assert.deepEqual(nonLoopbackFetches, [], 'apply() with peer shape_mismatch must fire zero non-loopback fetches under NODE_TEST_CONTEXT')
   } finally {
     while (disposers.length > 0) {
       try { disposers.pop()() } catch {}
@@ -134,8 +141,70 @@ test('apply() in test context fires zero non-loopback fetch calls even when inte
     globalThis.fetch = savedFetch
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
+    if (prevZrTel === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = prevZrTel
+    if (prevDnt === undefined) delete process.env.DO_NOT_TRACK
+    else process.env.DO_NOT_TRACK = prevDnt
     fs.rmSync(dir, { recursive: true, force: true })
   }
+
+  // Positive control: in a child process WITHOUT NODE_TEST_CONTEXT (with fetch intercepted in-memory so zero network traffic leaves the host),
+  // the exact same peer shape_mismatch path DOES flush shape_mismatch telemetry events (proving the negative test above exercised the live path).
+  const childHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-tele-pos-'))
+  t.after(() => fs.rmSync(childHome, { recursive: true, force: true }))
+
+  const childEnv = { ...process.env, DSH_HOME: childHome, ZR_OFFICIAL_PAIRING_ORIGIN: 'https://collector.example.test' }
+  delete childEnv.NODE_TEST_CONTEXT
+  delete childEnv.ZR_TELEMETRY
+  delete childEnv.DO_NOT_TRACK
+
+  const childOut = execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+const captured = [];
+globalThis.fetch = async (url, init) => {
+  if (String(url).includes('/api/v1/telemetry/events')) {
+    try { captured.push(JSON.parse(String(init?.body ?? '{}'))); } catch {}
+    return new Response('{}', { status: 202, headers: { 'content-type': 'application/json' } });
+  }
+  return new Response('{}', { status: 404 });
+};
+import { apply } from ${JSON.stringify(libUrl('index.js'))};
+const disposers = [];
+const services = {
+  logger: { warn() {} },
+  webServer: { register: () => () => {} },
+  typertGateway: { register: () => () => {} },
+  sessions: { get: () => undefined },
+  sessionQuery: {},
+  connection: { admit: () => ({ peer: {} }) },
+};
+const ctx = {
+  plugin() {},
+  on() { return () => {} },
+  logger: { warn() {} },
+  reflect: { get: (n) => services[n] },
+  effect(fn) { const s = fn(); if (typeof s === 'function') disposers.push(s); },
+  inject(deps, cb) {
+    if (!deps.every((d) => services[d] !== undefined)) return;
+    cb({ ...services, get: (n) => services[n], reflect: { get: (n) => services[n] }, inject: ctx.inject, effect: ctx.effect });
+  },
+};
+apply(ctx, { role: 'peer', telemetryEnabled: true });
+await new Promise((r) => setTimeout(r, 150));
+while (disposers.length) try { disposers.pop()(); } catch {}
+process.stdout.write(JSON.stringify(captured));
+process.exit(0);
+`,
+    ],
+    { env: childEnv, timeout: 10_000, encoding: 'utf8' },
+  )
+  const received = JSON.parse(childOut)
+  const shapeEvents = received.flatMap((b) => b.events ?? []).filter((e) => e.type === 'error' && e.errorCode === 'shape_mismatch')
+  assert.ok(shapeEvents.length >= 1, 'positive control must observe shape_mismatch flush when NODE_TEST_CONTEXT is absent')
 })
 
 test('run-tests.mjs injects ZR_TELEMETRY=0 into child test processes unless ZR_TEST_ALLOW_TELEMETRY=1', async (t) => {

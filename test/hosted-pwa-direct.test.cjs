@@ -9831,4 +9831,17 @@ test('HostedDirectBridge telemetry overhaul: slow STUN + open DC stays silent, p
   await flushMicrotasks()
   assert.deepEqual(errors, ['webrtc_ice_timeout'])
   assert.deepEqual(metrics, [{ metricKey: 'hosted_webrtc', dimension: 'failed' }])
+  errors.length = 0
+  metrics.length = 0
+
+  // 4. DataChannel onError BEFORE DC ever opened -> webrtc_dc_error + metric=failed.
+  const res4 = await signalAndDrain(bridge, { deviceId: 'dev-preopen-dcerr', offerSdp: 'v=0' }, t)
+  assert.equal(res4.ok, true)
+  const pc4 = harness.peers[3]
+  const dc4 = new harness.MockDc('dsh-direct', false)
+  pc4.emitDataChannel(dc4)
+  dc4.emitError('sctp-reset')
+  await flushMicrotasks()
+  assert.deepEqual(errors, ['webrtc_dc_error'])
+  assert.deepEqual(metrics, [{ metricKey: 'hosted_webrtc', dimension: 'failed' }])
 })

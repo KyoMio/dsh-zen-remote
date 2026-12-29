@@ -9991,6 +9991,169 @@ test('telemetry overhaul: STUN backoff [15s,30s,60s,120s,300s], transition-only 
     1,
     'steady-state keep-fresh STUN probes do not emit duplicate peer_stun:ok metrics',
   )
+
+  // Manual reprobePunch while staying healthy ('ok') must NOT re-emit peer_stun:ok
+  engine.reprobePunch()
+  await sleep(60)
+  assert.equal(
+    metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'ok').length,
+    1,
+    'manual reprobePunch while already ok must not duplicate peer_stun:ok',
+  )
+
+  // Manual reprobePunch repeatedly while failing must emit stun_probe_failed & peer_stun:fail only ONCE on transition
+  stunReplyEnabled = false
+  engine.reprobePunch()
+  await waitFor(() => errors.filter((e) => e.errorCode === 'stun_probe_failed').length === 2, 'transition ok -> failing')
+  const failErrsBeforeManual = errors.filter((e) => e.errorCode === 'stun_probe_failed').length
+  const failMetricsBeforeManual = metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'fail').length
+  for (let i = 0; i < 3; i += 1) {
+    engine.reprobePunch()
+    await sleep(70)
+  }
+  assert.equal(
+    errors.filter((e) => e.errorCode === 'stun_probe_failed').length,
+    failErrsBeforeManual,
+    'consecutive manual reprobePunch calls during outage must not duplicate stun_probe_failed',
+  )
+  assert.equal(
+    metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'fail').length,
+    failMetricsBeforeManual,
+    'consecutive manual reprobePunch calls during outage must not duplicate peer_stun:fail',
+  )
+})
+
+test('telemetry overhaul: STUN keep-fresh path (known NAT, no pending peers) honors 120s/300s failure backoff, WS auth timeout emits handshake_failed, and clock-skew jitter never drops below 60s', async (t) => {
+  const cleanup = createCleanupStack(t)
+
+  // 1. Keep-fresh path with known NAT and zero peers must back off to 120s/300s (not probe every 60s).
+  const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
+  gateway.welcome = authorizedWelcome({ peers: [] })
+
+  let stunReplyEnabled = true
+  const stunSock = dgram.createSocket('udp4')
+  await new Promise((r) => stunSock.bind(0, '127.0.0.1', r))
+  cleanup.add(() => { try { stunSock.close() } catch {} })
+  const probeTimes = []
+  const clock = manualClock(0)
+  stunSock.on('message', (msg, rinfo) => {
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    probeTimes.push(clock.now())
+    if (!stunReplyEnabled) return
+    stunSock.send(Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '127.0.0.1',
+      reflexivePort: rinfo.port,
+      serverPortRole: 'primary',
+    })), rinfo.port, rinfo.address)
+  })
+
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stun-kf-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFile))
+  const engine = createPeerEngine({
+    stateFile,
+    identity: ensurePeerIdentity(stateFile),
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'kf-node',
+    networkInterfaces: () => ({}),
+    clock,
+    pathReportMs: 15_000,
+    stunProbeTimeoutMs: 50,
+    udpProbe: { primaryPort: stunSock.address().port },
+  })
+  cleanup.add(() => engine.stop())
+  await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && probeTimes.length >= 1, 'initial STUN ok')
+  await sleep(60)
+
+  // Now break STUN and advance 480s in 15s ticks: keep-fresh must back off (60s, +15s, +30s, +60s, +120s, +300s) -> at most 5 failures in 480s, never 8!
+  stunReplyEnabled = false
+  for (let i = 0; i < 32; i += 1) {
+    clock.advance(15_000)
+    await sleep(65)
+  }
+  const failCount = engine.status().punchCounters.stunFailures
+  assert.ok(failCount >= 3 && failCount <= 5, `keep-fresh failure backoff must cap retries over 480s (got ${failCount})`)
+  engine.stop()
+
+  // 2. WS open + auth timeout (silent gateway never sends welcome) emits peer_ws:handshake_failed once.
+  const silentWsSrv = await startFakeWsGateway({ challenge: false, onAuth: () => {} })
+  // Override so server accepts WS upgrade and sends nothing at all.
+  silentWsSrv.welcome = null
+  cleanup.add(() => silentWsSrv.close())
+  const wsStateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-ws-authtimeout-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(wsStateFile))
+  const wsClock = manualClock(0)
+  const wsMetrics = []
+  const wsEngine = createPeerEngine({
+    stateFile: wsStateFile,
+    identity: ensurePeerIdentity(wsStateFile),
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'auth-timeout-node',
+    networkInterfaces: () => ({}),
+    clock: wsClock,
+    udpProbe: null,
+    wsAuthTimeoutMs: 5_000,
+    wsReconnectBaseMs: 60_000,
+    onTelemetryMetric: (ev) => wsMetrics.push(ev),
+  })
+  cleanup.add(() => wsEngine.stop())
+  await wsEngine.joinNetwork(`zr-net+insecure://127.0.0.1:${silentWsSrv.port}/${NET_ID}#join-key`)
+  await sleep(80)
+  wsClock.advance(5_000)
+  await waitFor(
+    () => wsMetrics.some((m) => m.metricKey === 'peer_ws' && m.dimension === 'handshake_failed'),
+    'auth timeout emits peer_ws:handshake_failed',
+  )
+  assert.deepEqual(wsMetrics, [{ metricKey: 'peer_ws', dimension: 'handshake_failed' }])
+  wsEngine.stop()
+
+  // 3. Real-runtime clock-skew backoff (no injected clock) must never jitter below 60_000ms even when Math.random() === 0.
+  const skewFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-skew-jitter-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(skewFile))
+  const scheduledDelays = []
+  let deniedSent = false
+  const origSetTimeout = globalThis.setTimeout
+  const origRandom = Math.random
+  Math.random = () => 0
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (deniedSent && typeof ms === 'number' && ms >= 10_000) scheduledDelays.push(ms)
+    return origSetTimeout(fn, ms, ...args)
+  }
+  const skewGw2 = await startFakeWsGateway({
+    challenge: true,
+    onAuth: () => {
+      deniedSent = true
+      skewGw2.welcome = { type: 'denied', reason: 'timestamp out of range' }
+    },
+  })
+  cleanup.add(() => skewGw2.close())
+  const skewEngine = createPeerEngine({
+    stateFile: skewFile,
+    identity: ensurePeerIdentity(skewFile),
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'skew-jitter-node',
+    networkInterfaces: () => ({}),
+    udpProbe: null,
+  })
+  cleanup.add(() => {
+    skewEngine.stop()
+    globalThis.setTimeout = origSetTimeout
+    Math.random = origRandom
+  })
+  await skewEngine.joinNetwork(`zr-net+insecure://127.0.0.1:${skewGw2.port}/${NET_ID}#join-key`)
+  await waitFor(() => skewEngine.status().clockSkew === true && scheduledDelays.length >= 1, 'clock-skew reconnect scheduled')
+  assert.ok(scheduledDelays[0] >= 60_000, `real-runtime clock-skew delay must be >= 60000ms, got ${scheduledDelays[0]}`)
 })
 
 test('telemetry overhaul: denied timestamp out of range sets clockSkew, emits ws_clock_skew once, backs off [60s,120s,300s,600s], and resets on welcome', async (t) => {

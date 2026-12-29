@@ -592,4 +592,60 @@ test('HostedPwaManager emits structured telemetry errors for 5xx, network error,
     },
   })
   assert.deepEqual(errCert, [{ subsystem: 'hosted_pwa', errorCode: 'hosted_cert_failed' }])
+
+  // 5. Cert order still validating after 20 poll budget -> ZERO hosted_cert_failed (normal slow issuance)
+  const errPending = await runCase({
+    fetchImpl: async (url) => {
+      const p = new URL(url).pathname
+      if (p === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'tls-passthrough',
+            routeId: 'route-slow',
+            fqdn: 'slow.example.test',
+            homeRelayId: 'edge-1',
+            leaseUntil: Date.now() + 3600_000,
+          },
+        })
+      }
+      if (p === '/api/v1/hosted-pwa/certificate-orders' || p.startsWith('/api/v1/hosted-pwa/certificate-orders/')) {
+        return Response.json({
+          ok: true,
+          data: {
+            order: {
+              orderId: 'ord-slow',
+              routeId: 'route-slow',
+              fqdn: 'slow.example.test',
+              status: 'validating',
+              certId: null,
+              certPem: null,
+              expiresAt: null,
+            },
+          },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  assert.deepEqual(errPending, [], 'pending/validating cert past poll budget must not emit hosted_cert_failed')
+
+  // 6. Grant redeem HTTP 503 -> emits gateway_unavailable (503) and returns reason=gateway-unavailable (no bogus invalid-grant)
+  const grantHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-grant503-'))
+  cleanup.rmTempDir(grantHome)
+  const grantErrors = []
+  const grantMgr = new HostedPwaManager({
+    dshHome: grantHome,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-g', relayId: 'edge-1', generation: 1 }),
+    getLocalGatewayPort: () => 31234,
+    getHostedSecret: () => 'sec',
+    fetchImpl: async () => new Response('down', { status: 503 }),
+    onTelemetryError: (ev) => grantErrors.push(ev),
+  })
+  cleanup.add(() => grantMgr.stop())
+  const redeemRes = await grantMgr.redeemGrant('tok-123', 'route-g')
+  assert.deepEqual(redeemRes, { ok: false, reason: 'gateway-unavailable' })
+  assert.deepEqual(grantErrors, [{ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable', httpStatus: 503 }])
 })

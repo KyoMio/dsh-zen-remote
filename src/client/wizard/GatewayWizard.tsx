@@ -4638,6 +4638,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         <p role="status">{peerView === undefined
                           ? t('wizard.peer.pairing.connecting')
                           : peerStateCopy(peerView.gatewayState, t, peerView.deniedReason, peerView.pauseReason)}</p>
+                        {peerView?.clockSkew === true ? (
+                          <p className="zr-wizard-notice" data-tone="warn" role="status">
+                            {t('wizard.peer.clockSkewBanner')}
+                          </p>
+                        ) : null}
                         <div className="zr-wizard-row">
                           <button type="button" className="zr-wizard-btn" onClick={() => setStep('pick')}>{t('wizard.back')}</button>
                           {peerView?.configured === true && <button

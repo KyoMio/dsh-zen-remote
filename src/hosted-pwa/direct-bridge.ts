@@ -1127,6 +1127,7 @@ export class HostedDirectBridge {
           this.#dcErrors += 1
           this.opts.onLog?.(`dc error session=${sessionId.slice(0, 8)}`)
           this.#emitSessionTelemetry(session, 'webrtc_dc_error')
+          if (!session.everOpened) this.#emitSessionMetric(session, 'failed')
           queueMicrotask(() => {
             if (session.closed || session.dc !== dc) return
             this.#closeOrDiscardSession(session)

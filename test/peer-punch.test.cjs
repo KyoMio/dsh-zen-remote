@@ -1576,19 +1576,19 @@ test('fallback fires exactly once, at exactly 1000ms of virtual time', async () 
     assert.deepEqual(fallbacks, [peer.nodeId], 'fallback at exactly 1000ms')
     clock.advance(2000)
     assert.equal(fallbacks.length, 1, 'fallback fires exactly once per window')
-    // The silent reprobe backs off 5s/15s/60s: the first retry fires at
-    // t=6000 and runs its OWN 1000ms window.
-    clock.advance(3_000)
+    // The silent reprobe backs off 3s/8s/25s/60s/120s/300s: the first retry fires at
+    // t=4000 and runs its OWN 1000ms window.
+    clock.advance(1_000)
     assert.equal(fallbacks.length, 1, 'reprobe start is silent')
     clock.advance(999)
     assert.equal(fallbacks.length, 1)
     clock.advance(1)
     assert.equal(fallbacks.length, 2, 'the reprobe round has its own window')
-    clock.advance(15_000)
+    clock.advance(8_000)
     assert.equal(fallbacks.length, 2, 'second reprobe start is silent')
     clock.advance(1_000)
     assert.equal(fallbacks.length, 3, 'the second reprobe round fires fallback once')
-    clock.advance(60_000)
+    clock.advance(25_000)
     assert.equal(fallbacks.length, 3, 'third reprobe start is silent')
     clock.advance(1_000)
     assert.equal(fallbacks.length, 4, 'the third reprobe round fires fallback once')
@@ -1630,20 +1630,23 @@ test('silent reprobe after fallback upgrades to direct once the endpoint comes a
   const { mgr: mgrB, socket: sockB } = await makeManager(B, manualClock(), {
     onDirectReady: (id, info) => bReady.resolve({ id, info }),
   }, deadPort)
-  mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
-  assert.equal(sockB.address().port, deadPort)
+  try {
+    mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
+    assert.equal(sockB.address().port, deadPort)
 
-  // The first silent reprobe (5s tier) fires and the fresh HELLO reaches B.
-  clockA.advance(5_000)
-  const aInfo = await withTimeout(readyDefer.promise, 250, 'reprobe upgraded to direct')
-  const bInfo = await withTimeout(bReady.promise, 250, 'B saw the reprobe too')
-  assert.equal(events.fallback, 1, 'no extra fallback fired')
-  assert.deepEqual(events.ready.map((entry) => entry.id), [B.nodeId])
-  assert.equal(aInfo.info.endpoint, endpointOf(sockB))
-  assert.equal(bInfo.id, A.nodeId)
-  assert.equal(mgrA.sessionCiphers(B.nodeId).txKeyHex, mgrB.sessionCiphers(A.nodeId).rxKeyHex)
-  await closeManager({ mgr: mgrA, socket: sockA })
-  await closeManager({ mgr: mgrB, socket: sockB })
+    // The first silent reprobe (3s tier) fires and the fresh HELLO reaches B.
+    clockA.advance(3_000)
+    const aInfo = await withTimeout(readyDefer.promise, 250, 'reprobe upgraded to direct')
+    const bInfo = await withTimeout(bReady.promise, 250, 'B saw the reprobe too')
+    assert.equal(events.fallback, 1, 'no extra fallback fired')
+    assert.deepEqual(events.ready.map((entry) => entry.id), [B.nodeId])
+    assert.equal(aInfo.info.endpoint, endpointOf(sockB))
+    assert.equal(bInfo.id, A.nodeId)
+    assert.equal(mgrA.sessionCiphers(B.nodeId).txKeyHex, mgrB.sessionCiphers(A.nodeId).rxKeyHex)
+  } finally {
+    await closeManager({ mgr: mgrA, socket: sockA })
+    await closeManager({ mgr: mgrB, socket: sockB })
+  }
 })
 
 test('keepalive: pings are answered; 3 unanswered cycles trigger onDirectLost; reprobe keeps flying', async () => {
@@ -1675,11 +1678,11 @@ test('keepalive: pings are answered; 3 unanswered cycles trigger onDirectLost; r
     assert.deepEqual(events.aLost.map((entry) => entry.id), [B.nodeId], 'three silent periods (15s) declare the direct path lost')
     assert.equal(events.aFallback, 0, 'keepalive loss is not a punch fallback')
 
-    // The background reprobe survives the lost event and keeps flying HELLOs.
+    // The background reprobe survives the lost event and keeps flying HELLOs (3s first tier).
     const raw = await openSocket('127.0.0.1', bPort)
     const helloDefer = defer()
     raw.once('message', (buf) => helloDefer.resolve(JSON.parse(buf.toString('utf8'))))
-    clockA.advance(5_000)
+    clockA.advance(3_000)
     const hello = await withTimeout(helloDefer.promise, 250, 'reprobe HELLO after direct lost')
     assert.equal(hello.kind, 'zr-hello')
     assert.equal(hello.nodeId, A.nodeId)
@@ -1905,7 +1908,7 @@ test('a keepalive loss fires exactly once; the silent reprobe never re-enters di
     await closeManager({ mgr: mgrB, socket: sockB })
     clockA.advance(15_000)
     assert.deepEqual(events.aLost.map((entry) => entry.id), [B.nodeId], 'loss declared once at the deadline')
-    clockA.advance(5_000)
+    clockA.advance(3_000)
     assert.equal(events.aLost.length, 1, 'loss never fires twice for one direct epoch')
     assert.equal(events.aReady.length, 1, 'no direct re-entry without a successful handshake')
     assert.equal(events.aFallback, 0, 'reprobe HELLOs alone stay silent (window not yet expired)')
@@ -2014,8 +2017,8 @@ test('PC-V1: incoming recovery handshake survives the local reprobe deadline', a
     clockA.advance(1000)
     clockB.advance(1000)
     packets.length = 0
-    clockA.advance(4_999)
-    clockB.advance(5_000)
+    clockA.advance(2_999)
+    clockB.advance(3_000)
     deliver() // B's fresh HELLO reaches A just before A's scheduled reprobe.
     deliver() // A's ACK reaches B; B now has a confirmed path.
     assert.equal(readyB, 1)
@@ -6993,7 +6996,7 @@ test('onHello tail-window single extension prevents ack-timeout race without re-
   }
 })
 
-test('idle HELLO revival backs off [0, 5s, 15s, 60s, 300s] on consecutive ack-timeouts and still replies with single HELLO-ACK during cooldown', async () => {
+test('idle HELLO revival backs off [0, 5s, 15s, 60s, 300s] on consecutive ack-timeouts and stays silent during cooldown', async () => {
   const idLocal = generatePeerIdentity()
   const idRemote = generatePeerIdentity()
   const clock = manualClock(50_000)
@@ -7053,7 +7056,7 @@ test('idle HELLO revival backs off [0, 5s, 15s, 60s, 300s] on consecutive ack-ti
       meta: { isReprobe: false, isIdleRevival: true },
     }])
 
-    // During 5s cooldown: inbound HELLO sends single HELLO-ACK without reviving into punching!
+    // During 5s cooldown: inbound HELLO is silently dropped (no HELLO-ACK while idle without ciphers, preventing one-sided fake direct!)
     const attemptsBeforeBlocked = attempts.length
     sent.length = 0
     clock.advance(2_000)
@@ -7066,7 +7069,7 @@ test('idle HELLO revival backs off [0, 5s, 15s, 60s, 300s] on consecutive ack-ti
     const helloSent = sent.filter((s) => {
       try { return JSON.parse(s.buf.toString('utf8')).kind === 'zr-hello' } catch { return false }
     })
-    assert.equal(ackSent.length, 1, 'blocked revival still replies with single HELLO-ACK')
+    assert.equal(ackSent.length, 0, 'blocked revival must not send HELLO-ACK without establishing ciphers')
     assert.equal(helloSent.length, 0, 'blocked revival sends zero outbound HELLO rounds')
 
     // After remaining 3s (5s total): 2nd revival fires -> expires -> arms 15s cooldown
@@ -7114,7 +7117,7 @@ test('idle HELLO revival backs off [0, 5s, 15s, 60s, 300s] on consecutive ack-ti
   }
 })
 
-test('reprobeBackoffMs advances along [3s, 8s, 25s, 60s, 120s, 300s], flags isReprobe meta, and clamps at 300s', async () => {
+test('PeerPunchManager defaults to [3s, 8s, 25s, 60s, 120s, 300s] reprobe backoff and bidirectional recovery after cooldown causes zero fake-direct drops', async () => {
   const idLocal = generatePeerIdentity()
   const idRemote = generatePeerIdentity()
   const clock = manualClock(0)
@@ -7122,6 +7125,7 @@ test('reprobeBackoffMs advances along [3s, 8s, 25s, 60s, 120s, 300s], flags isRe
   const attemptTimes = []
   const sock = makeStubPunchSocket(50_102, [])
   const schedule = [3_000, 8_000, 25_000, 60_000, 120_000, 300_000]
+  // No reprobeBackoffMs / reprobeInitialDelaysMs / reprobeIntervalMs passed: tests real defaults!
   const mgr = new PeerPunchManager({
     networkId: NET_ID,
     identity: idLocal,
@@ -7129,7 +7133,6 @@ test('reprobeBackoffMs advances along [3s, 8s, 25s, 60s, 120s, 300s], flags isRe
     socket6: null,
     clock,
     interfaces: () => ({}),
-    reprobeBackoffMs: schedule,
     onPunchAttempt: () => attemptTimes.push(clock.now()),
     onPunchFallback: (id, reason, meta) => fallbacks.push({ at: clock.now(), id, reason, meta }),
   })
@@ -7159,5 +7162,92 @@ test('reprobeBackoffMs advances along [3s, 8s, 25s, 60s, 120s, 300s], flags isRe
     }
   } finally {
     mgr.close()
+  }
+
+  // Two-peer simulation: A enters idle-revival cooldown under one-way UDP (B->A only),
+  // then bidirectional UDP recovers while A is in cooldown. B must NEVER suffer fake-direct drops;
+  // once A's cooldown expires, both reach real bidirectional direct cleanly.
+  const idA = generatePeerIdentity()
+  const idB = generatePeerIdentity()
+  const simClock = manualClock(0)
+  let allowAtoB = false
+  let allowBtoA = true
+  let bDirectLost = 0
+  let aDirect = 0
+  let bDirect = 0
+  let mgrA
+  let mgrB
+  const sockA = {
+    address: () => ({ address: '127.0.0.1', port: 51101, family: 'IPv4' }),
+    on: () => {},
+    off: () => {},
+    removeListener: () => {},
+    close: () => {},
+    send(buf, _port, _host, cb) {
+      if (allowAtoB) {
+        const copy = Buffer.from(buf)
+        mgrB.handlePacket(copy, { address: '127.0.0.1', port: 51101 })
+      }
+      if (typeof cb === 'function') cb(null)
+    },
+  }
+  const sockB = {
+    address: () => ({ address: '127.0.0.1', port: 51102, family: 'IPv4' }),
+    on: () => {},
+    off: () => {},
+    removeListener: () => {},
+    close: () => {},
+    send(buf, _port, _host, cb) {
+      if (allowBtoA) {
+        const copy = Buffer.from(buf)
+        mgrA.handlePacket(copy, { address: '127.0.0.1', port: 51102 })
+      }
+      if (typeof cb === 'function') cb(null)
+    },
+  }
+  mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idA,
+    socket: sockA,
+    socket6: null,
+    clock: simClock,
+    interfaces: () => ({}),
+    reprobeIntervalMs: 300_000,
+    reprobeInitialDelaysMs: [300_000, 300_000],
+    onDirectReady: () => { aDirect += 1 },
+  })
+  mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    socket6: null,
+    clock: simClock,
+    interfaces: () => ({}),
+    reprobeIntervalMs: 5_000,
+    reprobeInitialDelaysMs: [5_000, 5_000],
+    onDirectReady: () => { bDirect += 1 },
+    onDirectLost: () => { bDirectLost += 1 },
+  })
+  try {
+    await mgrA.ready()
+    await mgrB.ready()
+    mgrA.beginPunch({ peerNodeId: idB.nodeId, peerPublicKeyHex: idB.publicKeyHex, lanEndpoints: ['127.0.0.1:51102'] })
+    mgrB.beginPunch({ peerNodeId: idA.nodeId, peerPublicKeyHex: idA.publicKeyHex, lanEndpoints: ['127.0.0.1:51101'] })
+    // Drive A into idle-revival 60s cooldown via repeated one-way B->A HELLOs
+    for (let t = 0; t < 35_000; t += 1_000) simClock.advance(1_000)
+    assert.equal(mgrA.peerState(idB.nodeId)?.state, 'idle')
+
+    // Restore bidirectional UDP while A is still in cooldown; B probes repeatedly every 5s.
+    allowAtoB = true
+    for (let t = 0; t < 90_000; t += 1_000) {
+      simClock.advance(1_000)
+      if (aDirect > 0 && bDirect > 0) break
+    }
+    assert.equal(bDirectLost, 0, 'B must suffer ZERO fake-direct drops while A is in cooldown')
+    assert.equal(mgrA.peerState(idB.nodeId)?.state, 'direct', 'A reaches real bidirectional direct after cooldown')
+    assert.equal(mgrB.peerState(idA.nodeId)?.state, 'direct', 'B reaches real bidirectional direct after cooldown')
+  } finally {
+    mgrA.close()
+    mgrB.close()
   }
 })

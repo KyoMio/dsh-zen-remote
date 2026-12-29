@@ -76,6 +76,7 @@ const SOCKET_RECOVER_COOLDOWN_MS = 1_000
 const SOCKET_RETRY_DELAYS_MS = [500, 1_000, 2_000, 5_000] as const
 const HELLO_WINDOW_EXTENSION_MS = 1_000
 const IDLE_REVIVAL_COOLDOWN_MS = [0, 5_000, 15_000, 60_000, 300_000] as const
+export const DEFAULT_REPROBE_BACKOFF_MS = [3_000, 8_000, 25_000, 60_000, 120_000, 300_000] as const
 const FATAL_UDP_SOCKET_ERROR_CODES = new Set(['ENETUNREACH', 'EINVAL', 'EBADF', 'EADDRNOTAVAIL'])
 
 function socketRetryDelayMs(attempt: number): number {
@@ -2344,11 +2345,16 @@ export class PeerPunchManager {
     const backoff = this.options.reprobeBackoffMs
     if (backoff !== undefined && backoff.length > 0) {
       delay = backoff[Math.min(session.reprobeAttempts - 1, backoff.length - 1)]!
-    } else {
+    } else if (
+      this.options.reprobeInitialDelaysMs !== undefined ||
+      this.options.reprobeIntervalMs !== undefined
+    ) {
       const [firstDelayMs, secondDelayMs] = this.options.reprobeInitialDelaysMs ?? [5_000, 15_000]
       delay = session.reprobeAttempts === 1 ? firstDelayMs
         : session.reprobeAttempts === 2 ? secondDelayMs
         : this.reprobeIntervalMsOrDefault()
+    } else {
+      delay = DEFAULT_REPROBE_BACKOFF_MS[Math.min(session.reprobeAttempts - 1, DEFAULT_REPROBE_BACKOFF_MS.length - 1)]!
     }
     this.armTimer(session, () => {
       if (this.closed || session.state !== 'idle') return
@@ -2573,7 +2579,6 @@ export class PeerPunchManager {
     // the reply arrives. Admission still requires the ACK to our fresh nonce.
     if (session.state === 'idle') {
       if (now < session.idleReviveBlockedUntil) {
-        this.sendHelloAck(session, parsed.nonce, parsed.ephPubHex, rinfo)
         return
       }
       this.clearSessionTimers(session)

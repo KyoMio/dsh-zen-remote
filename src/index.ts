@@ -2410,10 +2410,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                     return
                   }
                   const out = await servingHostedGrantRedeemer(grant, routeId)
-                  if (!out.ok) {
+                  const upstreamUnavailable = !out.ok && (out.reason === 'gateway-unavailable' || out.reason === 'network-error')
+                  if (!out.ok && !upstreamUnavailable) {
                     telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_grant_failed', httpStatus: 403 })
                   }
-                  responseJson(res, out.ok ? 200 : 403, out)
+                  responseJson(res, out.ok ? 200 : (upstreamUnavailable ? 503 : 403), out)
                   return
                 }
                 responseJson(res, 404, { ok: false, reason: 'not-found' })
