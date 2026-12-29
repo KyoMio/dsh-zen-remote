@@ -9,7 +9,7 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
-const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const CSR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')).href
 const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href
@@ -251,8 +251,8 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
 
     manager.stop()
   } finally {
-    mockControlGateway.close()
-    mockLanGate.close()
+    await closeServerGracefully(mockControlGateway)
+    await closeServerGracefully(mockLanGate)
   }
 })
 
@@ -363,8 +363,8 @@ test('C-P1-2: HostedPwaManager clears local hosted route on network switch befor
     assert.equal(reloadCalls[2].body.routeId, 'route-2222')
   } finally {
     manager.stop()
-    mockControlGateway.close()
-    mockLanGate.close()
+    await closeServerGracefully(mockControlGateway)
+    await closeServerGracefully(mockLanGate)
   }
 })
 
@@ -752,7 +752,7 @@ test('index /_dsh/zen-remote/hosted/redeem-grant returns HTTP 503 on gateway-una
 
   const server = http.createServer((req, res) => { void route.handler(req, res) })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => closeServerGracefully(server))
   const port = server.address().port
 
   const postGrant = (grant) => new Promise((resolve, reject) => {

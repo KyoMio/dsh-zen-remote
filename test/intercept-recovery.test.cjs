@@ -14,6 +14,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const http = require('node:http')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const { installIntercept } = require('../lib/intercept.js')
 const { createRelayClient } = require('../lib/relay-client.js')
@@ -133,14 +134,6 @@ function createLocalGate(signal) {
 }
 
 /** Poll until the predicate holds, failing loudly. */
-async function waitFor(predicate, ms = 4000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-}
-
 /** One wired scenario: real relay client + real intercept + fake server +
  * manual clock, the merged workspace/follow consumer collecting frames, the
  * remote baseline already flowing. */

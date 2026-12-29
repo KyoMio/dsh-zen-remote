@@ -16,6 +16,7 @@ const http = require('node:http')
 const path = require('node:path')
 const { PassThrough } = require('node:stream')
 const { pathToFileURL } = require('node:url')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 const {
   makeHome,
   cleanup,
@@ -554,7 +555,7 @@ test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMis
       try { fs.chmodSync(eacces.socketPath, 0o600) } catch {}
       await eacces.close()
     }
-    if (fake !== undefined) await new Promise((resolve) => fake.close(resolve))
+    if (fake !== undefined) await closeServerGracefully(fake)
     if (server !== undefined) await server.close()
     cleanup(home); cleanup(fakeHome); cleanup(eaccesHome)
   }

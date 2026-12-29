@@ -12,7 +12,7 @@ const path = require('node:path');
 const { WsClient } = require('../lib/peer/ws-client.js');
 const { createPeerEngine } = require('../lib/peer/engine.js');
 const { ensurePeerIdentity, writePeerNetwork } = require('../lib/state-store.js');
-const { createCleanupStack } = require('./helpers/cleanup.cjs');
+const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs');
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 let certDir, credentials;
 before(() => {
@@ -35,7 +35,7 @@ async function serverFor(tOrCleanup, secure = false) {
   await new Promise(resolve => server.listen(0, resolve));
   const closeServer = async () => {
     for (const socket of sockets) socket.destroy();
-    await new Promise(resolve => server.close(resolve));
+    await closeServerGracefully(server);
   };
   if (typeof tOrCleanup?.add === 'function') {
     tOrCleanup.add(closeServer);
@@ -419,7 +419,7 @@ async function setupAuth(t, { head, timeout = 1234, replyClose = true } = {}) {
     WsClient.prototype.emit = emit;
     WsClient.prototype.send = send;
     for (const socket of sockets) socket.destroy();
-    await new Promise(resolve => server.close(resolve));
+    await closeServerGracefully(server);
     assert.equal(path.dirname(home), path.resolve(tmpdir()));
     assert.ok(path.basename(home).startsWith('zr-auth-test-'));
     rmSync(home, { recursive: true, force: true });
@@ -786,7 +786,7 @@ test('peer engine classifies ws handshake failures instead of reporting generic 
   });
   t.after(async () => {
     engine.stop();
-    await new Promise(resolve => server.close(resolve));
+    await closeServerGracefully(server);
     assert.equal(path.dirname(home), path.resolve(tmpdir()));
     assert.ok(path.basename(home).startsWith('zr-ws-classify-'));
     rmSync(home, { recursive: true, force: true });

@@ -9,6 +9,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
 const { waitFor } = require('./helpers/wait.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 const routes = require('../lib/client-routes.js')
 const { checkGatewayShape } = require('../lib/intercept-shape.js')
 const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite, rewriteFrame, rewriteRemoteEventFrame } = require('../lib/intercept.js')
@@ -1010,8 +1011,9 @@ function serveOnce(registered, requestPath) {
         const chunks = []
         res.on('data', (c) => chunks.push(c))
         res.on('end', () => {
-          server.close()
-          try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch (error) { reject(error) }
+          void closeServerGracefully(server).finally(() => {
+            try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch (error) { reject(error) }
+          })
         })
       }).on('error', reject)
     })

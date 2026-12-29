@@ -24,6 +24,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request, startResetServer } = require('./util.cjs')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const SHARE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'share-export.js')).href
@@ -1449,15 +1450,6 @@ test('PB-1: a row reload swaps in a NEW registry; the old row disposal cannot cl
 })
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function waitFor(fn, timeoutMs, message) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (fn()) return
-    await sleep(50)
-  }
-  assert.ok(fn(), message)
-}
 
 /** Fake ctx with an EXECUTING inject over exactly the given services, for
  * grabbing the routes apply() registers (same shape as the admin test's

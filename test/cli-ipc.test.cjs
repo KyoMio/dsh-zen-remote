@@ -17,6 +17,7 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 const {
   makeHome,
   cleanup,
@@ -539,7 +540,7 @@ test('client 角色：IPC 的 client/status、claim、unpair 直操真实 relayP
   } finally {
     if (server !== undefined) await server.close()
     pool.stop()
-    await new Promise((resolve) => mock.close(resolve))
+    await closeServerGracefully(mock)
     cleanup(home)
   }
 })

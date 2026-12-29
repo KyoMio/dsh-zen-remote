@@ -21,6 +21,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { createRelayHandler, loadServerId } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-relay-stream-'))
 process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
@@ -261,14 +262,6 @@ function openStream(server, body, headers = AUTH) {
 }
 
 /** Poll until the predicate holds; times out loud, never silently. */
-async function waitFor(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
 test('stream: a shared session/follow flows as NDJSON frames and ends', async () => {
   const parts = makeParts('follow-ok', { shared: ['session-a'] })
   const server = await startServer(parts.handler)

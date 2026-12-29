@@ -10,7 +10,7 @@ const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
 const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll } = require('./util.cjs')
-const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 let SHARED_PORT = 0
 let sharedTarget
@@ -157,16 +157,17 @@ test('five wrong codes lock the client out', async () => {
 })
 
 test('origin and referer are rewritten to the upstream origin', async (t) => {
+  const cleanup = createCleanupStack(t)
   const captured = []
   const target = await new Promise((resolve, reject) => {
     const srv = http.createServer((req, res) => { captured.push(req.headers); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{}') })
     srv.on('error', reject)
     srv.listen(0, '127.0.0.1', () => resolve(srv))
   })
-  t.after(() => new Promise((resolve) => target.close(() => resolve())))
+  cleanup.add(() => closeServerGracefully(target))
   const targetPort = target.address().port
   const gw = startGateway(0, targetPort)
-  t.after(() => stopAll(null, gw.child))
+  cleanup.add(() => stopAll(null, gw.child))
   const port = await gw.ready
   try {
     const { cookie } = await pairDevice(port, '市场机')
@@ -231,7 +232,7 @@ test('v1 state file is archived, not loaded', async (t) => {
 test('paired devices survive a gateway restart', async (t) => {
   const cleanup = createCleanupStack(t)
   const target = await startMockTarget(0)
-  cleanup.add(() => new Promise((resolve) => target.close(() => resolve())))
+  cleanup.add(() => closeServerGracefully(target))
   const targetPort = target.address().port
   const gw1 = startGateway(0, targetPort)
   cleanup.rmTempDir(gw1.home)
@@ -254,10 +255,11 @@ test('paired devices survive a gateway restart', async (t) => {
 
 for (const trustedProxies of ['', '127.0.0.1']) {
   test(`same-host tunnel: forwarded headers decide, LAN_GATE_TRUSTED_PROXIES="${trustedProxies}" is not what holds the wall`, async (t) => {
+    const cleanup = createCleanupStack(t)
     const target = await startMockTarget(0)
-    t.after(() => new Promise((resolve) => target.close(() => resolve())))
+    cleanup.add(() => closeServerGracefully(target))
     const gw = startGateway(0, target.address().port, trustedProxies ? { LAN_GATE_TRUSTED_PROXIES: trustedProxies } : undefined)
-    t.after(() => stopAll(null, gw.child))
+    cleanup.add(() => stopAll(null, gw.child))
     const port = await gw.ready
     try {
       const tunnel = { 'x-forwarded-for': '203.0.113.9', 'x-forwarded-proto': 'https' }

@@ -5,6 +5,7 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { waitFor } = require('./wait.cjs')
 
 const createdTmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-intercept-'))
 const prevDshHome = process.env.DSH_HOME
@@ -459,13 +460,7 @@ async function openMergedEvents(relay, overrides = {}) {
   return { controller, gateway, localGate, handle, log, merged, iterator: merged[Symbol.asyncIterator]() }
 }
 
-async function waitUntil(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitUntil timeout')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-}
+const waitUntil = waitFor
 
 module.exports = {
   SERVER_ID,

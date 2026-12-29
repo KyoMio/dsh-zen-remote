@@ -9,6 +9,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const GATEWAY = path.join(__dirname, '..', 'lan-gate-server.cjs')
 
@@ -277,10 +278,10 @@ function startRecordingTarget(port, opts) {
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n')
     socket.on('error', () => {})
   })
-  const close = () => new Promise((resolve) => {
+  const close = () => {
     tunnels.forEach((s) => { try { s.destroy() } catch (e) {} })
-    server.close(resolve)
-  })
+    return closeServerGracefully(server)
+  }
   const p = new Promise((resolve, reject) => {
     server.on('error', reject) // refuse, never hang
     server.listen(port, '127.0.0.1', () => resolve({ server, seen, upgrades, close }))
@@ -379,7 +380,7 @@ function stopAll(target, child, opts) {
       }
       done()
     }
-    if (target) target.close(done)
+    if (target) void closeServerGracefully(target).finally(done)
     if (child) {
       if (child.exitCode !== null || child.signalCode !== null) cleanupHome()
       else {

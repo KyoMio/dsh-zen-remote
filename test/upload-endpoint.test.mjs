@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, symlink } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { createCleanupStack } from './helpers/cleanup.cjs'
+import { createCleanupStack, closeServerGracefully } from './helpers/cleanup.cjs'
 import { UPLOAD_DIR, compactUploadName, handleUpload, safeUploadName, sameOriginPost } from '../lib/index.js'
 import {
   UPLOAD_DIR as CLIENT_UPLOAD_DIR,
@@ -346,7 +346,7 @@ test('upload endpoint compacts long leaf names while preserving extensions and o
     void handleUpload(ctx, MAX_BYTES, req, res)
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => closeServerGracefully(server))
   const base = `http://127.0.0.1:${server.address().port}`
   async function post(name, body) {
     const query = new URLSearchParams({ session: 'session-live', name })
@@ -454,7 +454,7 @@ test('upload endpoint integration: disk writes, caps, symlinks, and admission wa
     void handleUpload(ctx, MAX_BYTES, req, res, admitHandler)
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => closeServerGracefully(server))
   const base = `http://127.0.0.1:${server.address().port}`
 
   async function post(query, body, init = {}) {

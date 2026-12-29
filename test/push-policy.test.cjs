@@ -22,7 +22,7 @@ const os = require('node:os')
 const path = require('node:path')
 const http = require('node:http')
 const { pathToFileURL } = require('node:url')
-const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'dsh-push.mjs')).href
 let pushPromise
@@ -524,7 +524,7 @@ test('T9: dsh-push honors lan-gate-runtime.json port, rejects NaN approval grace
   })
   await new Promise((r) => srv.listen(0, '127.0.0.1', r))
   const actualPort = srv.address().port
-  cleanup.add(() => new Promise((r) => srv.close(r)))
+  cleanup.add(() => closeServerGracefully(srv))
 
   fs.writeFileSync(path.join(home, 'lan-gate-runtime.json'), JSON.stringify({ pid: process.pid, port: actualPort }), 'utf8')
 

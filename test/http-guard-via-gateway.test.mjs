@@ -13,6 +13,10 @@ import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const { guardRemoteConnection, createRemoteConnectionGuard } = await import(pathToFileURL(join(root, 'lib', 'http.js')).href)
@@ -37,7 +41,7 @@ const server = createServer((req, res) => {
 })
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 const port = server.address().port
-test.after(() => new Promise((resolve) => server.close(resolve)))
+test.after(() => closeServerGracefully(server))
 
 async function request({ method = 'GET', path, headers = {}, body }) {
   const response = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -163,7 +167,7 @@ test('createRemoteConnectionGuard refuses adapter-declared viaGatewayRefusals wi
   })
   await new Promise((resolve) => customServer.listen(0, '127.0.0.1', resolve))
   const customPort = customServer.address().port
-  t.after(() => new Promise((resolve) => customServer.close(resolve)))
+  t.after(() => closeServerGracefully(customServer))
 
   const send = async ({ method = 'GET', path, headers = {}, body }) => {
     const response = await fetch(`http://127.0.0.1:${customPort}${path}`, {
@@ -233,7 +237,7 @@ test('native GUARDED_RPCS paths take precedence over extraRefusals rules', async
   })
   await new Promise((resolve) => customServer.listen(0, '127.0.0.1', resolve))
   const customPort = customServer.address().port
-  t.after(() => new Promise((resolve) => customServer.close(resolve)))
+  t.after(() => closeServerGracefully(customServer))
 
   const send = async ({ method = 'GET', path, headers = {}, body }) => {
     const response = await fetch(`http://127.0.0.1:${customPort}${path}`, {

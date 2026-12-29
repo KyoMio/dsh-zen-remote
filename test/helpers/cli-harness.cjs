@@ -12,6 +12,7 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { waitFor } = require('./wait.cjs')
 
 const IPC_SERVER_URL = pathToFileURL(path.join(__dirname, '..', '..', 'lib', 'cli', 'ipc-server.js')).href
 
@@ -44,24 +45,6 @@ function captureStdout() {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function waitFor(fn, timeoutMs, message, intervalMs = 20) {
-  const deadline = performance.now() + timeoutMs
-  let lastError
-  while (performance.now() < deadline) {
-    try {
-      if (await fn()) return
-    } catch (error) {
-      lastError = error
-    }
-    await sleep(intervalMs)
-  }
-  const ok = await Promise.resolve().then(fn).catch((error) => {
-    lastError = error
-    return false
-  })
-  assert.ok(ok, `${message}${lastError === undefined ? '' : ` (last error: ${lastError})`}`)
-}
 
 async function loadModules(...urls) {
   const mods = await Promise.all(urls.flat().map((url) => import(url)))

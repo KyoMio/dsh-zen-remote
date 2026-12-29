@@ -7,6 +7,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { startResetServer } = require('./util.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', 'wizard', rel)).href)
 
@@ -65,7 +66,7 @@ before(async () => {
 })
 
 after(async () => {
-  await new Promise((resolve) => server.close(resolve))
+  await closeServerGracefully(server)
   fs.rmSync(home, { recursive: true, force: true })
 })
 
@@ -150,7 +151,7 @@ test('listAccounts/listTunnels page through result_info and tolerate missing res
     const base = `http://127.0.0.1:${pages.address().port}/v4`
     assert.deepEqual(await cloudflare.createCloudflareApi({ token: 't', baseUrl: base }).listAccounts(), ['a1', 'a2', 'a3'])
   } finally {
-    await new Promise((resolve) => pages.close(resolve))
+    await closeServerGracefully(pages)
   }
 
   const onePage = http.createServer((req, res) => {
@@ -162,7 +163,7 @@ test('listAccounts/listTunnels page through result_info and tolerate missing res
     const base = `http://127.0.0.1:${onePage.address().port}/v4`
     assert.deepEqual(await cloudflare.createCloudflareApi({ token: 't', baseUrl: base }).listAccounts(), ['only'])
   } finally {
-    await new Promise((resolve) => onePage.close(resolve))
+    await closeServerGracefully(onePage)
   }
 })
 
@@ -212,7 +213,7 @@ test('cloudflare error classification: 401, tunnel/DNS conflicts, generic, netwo
   } finally {
     await reset.close()
     for (const s of [refusal, byCode, byMessage, dns, generic, plain]) {
-      await new Promise((resolve) => s.close(resolve))
+      await closeServerGracefully(s)
     }
   }
 })

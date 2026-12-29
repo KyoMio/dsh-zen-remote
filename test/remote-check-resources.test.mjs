@@ -3,6 +3,10 @@ import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 import {
   collectWorkspaceDirectoryPaths,
@@ -1372,7 +1376,7 @@ test('createDesktopOpenInAppGuard blocks disjoint remote paths, replays local/ev
     assert.equal(oversizedJson.error.code, 'payload-too-large')
     assert.equal(upstream.length, 3)
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -1477,7 +1481,7 @@ test('MF-01: createDesktopOpenInAppGuard runs admit before reading body or inspe
     assert.equal(pathChecks, 2)
     assert.equal(upstream.length, 5)
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -1780,7 +1784,7 @@ test('MF-05: noteLocalSavedPath trusts exact local file under broad remote root 
     assert.deepEqual(await okRes.json(), { ok: true })
     assert.deepEqual(noted, ['/Users/me/Downloads/ok.pdf'])
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -3095,7 +3099,7 @@ test('R2-04: canonicalizeSavedPath preserves trailing spaces on POSIX linux file
     assert.equal(res.status, 200)
     assert.deepEqual(noted, ['/Users/me/Downloads/report.pdf '])
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 

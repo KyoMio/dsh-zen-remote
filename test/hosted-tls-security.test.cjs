@@ -12,6 +12,7 @@ const path = require('node:path')
 const test = require('node:test')
 const tls = require('node:tls')
 const { request, startGateway } = require('./util.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 function makeTestCert(dir, cn) {
   const keyPath = path.join(dir, 'leaf.key.pem')
@@ -100,6 +101,7 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
   const certInfo = makeTestCert(tempDir, fqdn)
 
   const seenUpstream = []
+  const upgradedSockets = new Set()
   let wsUpgraded = false
   const upstream = http.createServer((req, res) => {
     const chunks = []
@@ -119,6 +121,10 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
   upstream.on('upgrade', (req, socket) => {
     seenUpstream.push({ upgrade: true, url: req.url, headers: req.headers })
     wsUpgraded = true
+    upgradedSockets.add(socket)
+    socket.on('close', () => upgradedSockets.delete(socket))
+    socket.on('end', () => socket.destroy())
+    socket.on('error', () => {})
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
     socket.on('data', (d) => socket.write(d))
   })
@@ -424,8 +430,9 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
       if (gw.child.exitCode !== null) r()
       else gw.child.once('exit', r)
     })
-    upstream.close()
-    grantServer.close()
+    for (const s of upgradedSockets) s.destroy()
+    await closeServerGracefully(upstream)
+    await closeServerGracefully(grantServer)
     fs.rmSync(tempDir, { recursive: true, force: true })
     fs.rmSync(gw.home, { recursive: true, force: true })
   }

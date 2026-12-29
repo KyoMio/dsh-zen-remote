@@ -11,6 +11,7 @@ const { createHash } = require('node:crypto')
 const { EventEmitter } = require('node:events')
 const { pathToFileURL } = require('node:url')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const { createPeerEngine, arqProfileForPath, parsePeerTuning, DEFAULT_PEER_TUNING } = require('../lib/peer/engine.js')
 const { PeerPunchManager, DELAYED_COORDINATE_HOLD_GRACE_MS } = require('../lib/peer/punch.js')
@@ -63,15 +64,6 @@ async function withTimeout(promise, ms, label) {
   } finally {
     clearTimeout(timer)
   }
-}
-
-async function waitFor(predicate, label = 'condition', ms = 3000) {
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {
-    if (await predicate()) return
-    await sleep(5)
-  }
-  assert.ok(await predicate(), `${label} within ${ms}ms`)
 }
 
 function manualClock(initialMs = 0) {

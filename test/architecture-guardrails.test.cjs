@@ -11,7 +11,7 @@ const { pathToFileURL } = require('node:url')
 const zlib = require('node:zlib')
 const ts = require('typescript')
 const { request } = require('./util.cjs')
-const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const root = path.join(__dirname, '..')
 const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8')
@@ -832,7 +832,7 @@ test('④-behavioral wizard: EVERY route under the prefix rejects via-gateway be
     ...recording,
   })
   const { server, port } = await serve(handler)
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  t.after(() => closeServerGracefully(server))
 
   const bad = []
   for (const [name, routePath] of routes) {
@@ -877,7 +877,7 @@ test('④-behavioral admin: management routes reject via-gateway before same-ori
     res.end(JSON.stringify({ ok: true, pairing: { code: 'LIVECODE' }, lastForwardedSource: { ip: '1.1.1.1' }, lastWebClaim: { id: 'x' }, devices: [] }))
   })
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => gateway.close(resolve)))
+  t.after(() => closeServerGracefully(gateway))
   const gwPort = gateway.address().port
 
   let bridgeCalls = 0
@@ -900,7 +900,7 @@ test('④-behavioral admin: management routes reject via-gateway before same-ori
     timeoutMs: 800,
   })
   const { server, port } = await serve(handler)
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  t.after(() => closeServerGracefully(server))
 
   const POLICY = new Map([
     [admin.ADMIN_PAIR_ROUTE, { methods: ['POST'], expect: 'reject' }],
@@ -986,7 +986,7 @@ test('④-behavioral shares: the documented exception allows the toggle but keep
     res.end(JSON.stringify({ ok: true, devices: [] }))
   })
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve))
-  cleanup.add(() => new Promise((resolve) => gateway.close(resolve)))
+  cleanup.add(() => closeServerGracefully(gateway))
   const handler = admin.createAdminHandler({
     admit: () => ({ peer: {} }),
     gatewayBase: `http://127.0.0.1:${gateway.address().port}`,
@@ -995,7 +995,7 @@ test('④-behavioral shares: the documented exception allows the toggle but keep
     timeoutMs: 800,
   })
   const { server, port } = await serve(handler)
-  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => closeServerGracefully(server))
 
   const noOrigin = await request(port, {
     method: 'POST', path: admin.ADMIN_SHARES_ROUTE, headers: { ...VIA },
@@ -3059,6 +3059,194 @@ function testHygieneScanInputs() {
   return files
 }
 
+function allTestAndHelperScanInputs() {
+  const files = []
+  for (const dir of ['test', 'gateway-server/test']) {
+    for (const rel of walk(path.join(root, dir)).sort()) {
+      if (!/\.(?:cjs|mjs|js|ts)$/.test(rel)) continue
+      const file = `${dir}/${rel}`
+      files.push({ file, text: read(file) })
+    }
+  }
+  return files
+}
+
+const WAIT_HELPER_ALLOWED_FILES = new Set([
+  'test/helpers/wait.cjs',
+  'gateway-server/test/helpers/fixtures.mjs',
+])
+
+const DUPLICATE_WAIT_HELPER_RE = /^(?:waitFor|waitUntil)$/
+
+function scanDuplicateWaitHelpers(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (WAIT_HELPER_ALLOWED_FILES.has(file)) continue
+    const sf = getCachedSourceFile(file, text)
+    const recommended = file.startsWith('gateway-server/')
+      ? 'gateway-server/test/helpers/fixtures.mjs（或 test/helpers/wait.cjs）'
+      : 'test/helpers/wait.cjs'
+    const visit = (node) => {
+      if (ts.isFunctionDeclaration(node) && node.name && DUPLICATE_WAIT_HELPER_RE.test(node.name.text)) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止在测试中重复定义 ${node.name.text}()：`
+          + `本地副本易退化为非单调 Date.now() 或漂移语义。请统一复用 ${recommended} 导出的单调时钟 waitFor。`,
+        )
+      } else if (
+        ts.isVariableDeclaration(node)
+        && ts.isIdentifier(node.name)
+        && DUPLICATE_WAIT_HELPER_RE.test(node.name.text)
+        && node.initializer !== undefined
+      ) {
+        const init = unwrapParens(node.initializer)
+        if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+          offenders.push(
+            `${file}:${lineOf(sf, node)} 禁止在测试中重复定义 ${node.name.text} 函数：`
+            + `本地副本易退化为非单调 Date.now() 或漂移语义。请统一复用 ${recommended} 导出的单调时钟 waitFor。`,
+          )
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+const HTTP_MODULE_SPECIFIERS = new Set(['node:http', 'http', 'node:https', 'https'])
+const SHARED_SERVER_CLEANUP_MODULES = new Map([
+  ['./helpers/client-routes-harness.cjs', new Set(['closeServer'])],
+  ['../helpers/client-routes-harness.cjs', new Set(['closeServer'])],
+  ['./util.cjs', new Set(['stopAll'])],
+  ['../util.cjs', new Set(['stopAll'])],
+])
+
+function scanHttpCreateServerWithoutKeepAliveTeardown(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const sf = getCachedSourceFile(file, text)
+    const httpNamespaceBindings = new Set(['http', 'https'])
+    const httpCreateServerBindings = new Set()
+    const sharedCleanupBindings = new Set()
+
+    const collectImports = (node) => {
+      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+        const spec = node.moduleSpecifier.text
+        const clause = node.importClause
+        if (HTTP_MODULE_SPECIFIERS.has(spec)) {
+          if (clause?.name) httpNamespaceBindings.add(clause.name.text)
+          if (clause?.namedBindings) {
+            if (ts.isNamespaceImport(clause.namedBindings)) {
+              httpNamespaceBindings.add(clause.namedBindings.name.text)
+            } else if (ts.isNamedImports(clause.namedBindings)) {
+              for (const el of clause.namedBindings.elements) {
+                const orig = (el.propertyName ?? el.name).text
+                if (orig === 'createServer') httpCreateServerBindings.add(el.name.text)
+              }
+            }
+          }
+        } else if (SHARED_SERVER_CLEANUP_MODULES.has(spec) && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          const allowed = SHARED_SERVER_CLEANUP_MODULES.get(spec)
+          for (const el of clause.namedBindings.elements) {
+            const orig = (el.propertyName ?? el.name).text
+            if (allowed.has(orig)) sharedCleanupBindings.add(el.name.text)
+          }
+        }
+      } else if (
+        ts.isVariableDeclaration(node)
+        && node.initializer !== undefined
+        && ts.isCallExpression(node.initializer)
+        && ts.isIdentifier(node.initializer.expression)
+        && node.initializer.expression.text === 'require'
+        && node.initializer.arguments.length >= 1
+        && ts.isStringLiteral(node.initializer.arguments[0])
+      ) {
+        const spec = node.initializer.arguments[0].text
+        if (HTTP_MODULE_SPECIFIERS.has(spec)) {
+          if (ts.isIdentifier(node.name)) {
+            httpNamespaceBindings.add(node.name.text)
+          } else if (ts.isObjectBindingPattern(node.name)) {
+            for (const el of node.name.elements) {
+              if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue
+              const orig = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
+              if (orig === 'createServer') httpCreateServerBindings.add(el.name.text)
+            }
+          }
+        } else if (SHARED_SERVER_CLEANUP_MODULES.has(spec) && ts.isObjectBindingPattern(node.name)) {
+          const allowed = SHARED_SERVER_CLEANUP_MODULES.get(spec)
+          for (const el of node.name.elements) {
+            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue
+            const orig = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
+            if (allowed.has(orig)) sharedCleanupBindings.add(el.name.text)
+          }
+        }
+      }
+      ts.forEachChild(node, collectImports)
+    }
+    ts.forEachChild(sf, collectImports)
+
+    const createServerLines = []
+    let hasKeepAliveTeardown = false
+
+    const inspect = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapParens(node.expression)
+        if (callee !== undefined) {
+          if (
+            ts.isPropertyAccessExpression(callee)
+            && callee.name.text === 'createServer'
+            && ts.isIdentifier(unwrapParens(callee.expression))
+            && httpNamespaceBindings.has(unwrapParens(callee.expression).text)
+          ) {
+            createServerLines.push(lineOf(sf, node))
+          } else if (ts.isIdentifier(callee) && httpCreateServerBindings.has(callee.text)) {
+            createServerLines.push(lineOf(sf, node))
+          }
+
+          if (ts.isIdentifier(callee) && (callee.text === 'closeServerGracefully' || sharedCleanupBindings.has(callee.text))) {
+            hasKeepAliveTeardown = true
+          } else if (
+            ts.isPropertyAccessExpression(callee)
+            && (callee.name.text === 'closeAllConnections' || callee.name.text === 'closeServerGracefully')
+          ) {
+            hasKeepAliveTeardown = true
+          }
+        }
+      } else if (
+        ts.isBinaryExpression(node)
+        && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        && ts.isPropertyAccessExpression(unwrapParens(node.left))
+      ) {
+        const prop = unwrapParens(node.left).name.text
+        if (prop === 'keepAliveTimeout' && ts.isNumericLiteral(unwrapParens(node.right)) && Number(unwrapParens(node.right).text) === 0) {
+          hasKeepAliveTeardown = true
+        } else if (prop === 'headersTimeout') {
+          hasKeepAliveTeardown = true
+        }
+      } else if (
+        ts.isPropertyAccessExpression(node)
+        && node.name.text === 'closeAllConnections'
+      ) {
+        hasKeepAliveTeardown = true
+      }
+      ts.forEachChild(node, inspect)
+    }
+    ts.forEachChild(sf, inspect)
+
+    if (createServerLines.length > 0 && !hasKeepAliveTeardown) {
+      const cleanupHint = file.startsWith('gateway-server/')
+        ? 'gateway-server/test/helpers/cleanup.mjs（或 test/helpers/cleanup.cjs）中的 closeServerGracefully()'
+        : 'test/helpers/cleanup.cjs 中的 closeServerGracefully()'
+      offenders.push(
+        `${file}:${createServerLines[0]} 使用 http/https.createServer 但缺少 keep-alive 连接收尾：`
+        + `undici fetch() 的空闲 keep-alive 连接会阻塞 server.close() 导致测试卡死。`
+        + `请改用 ${cleanupHint}、调用 server.closeAllConnections?.() 或设置 server.keepAliveTimeout = 0。`,
+      )
+    }
+  }
+  return offenders
+}
+
 const TEMP_DIR_ALWAYS_REMOVE_CALLEES = new Set(['rmdirSync', 'rmdir', 'rmTempDirSync'])
 const TEMP_DIR_CONDITIONAL_REMOVE_CALLEES = new Set(['rmSync', 'rm'])
 const RESOURCE_TEARDOWN_METHODS = new Set(['stop', 'close', 'kill', 'dispose', 'reset'])
@@ -4081,7 +4269,91 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     'ensureHostedKeyMaterial callers, openssl temp cert helpers, csr unit tests, and API URLs must pass',
   )
 
+  const duplicateWaitSamples = scanDuplicateWaitHelpers([
+    {
+      file: 'test/oauth-renewal.test.cjs',
+      text: 'async function waitFor(fn, ms = 2000) { while (!fn()) await new Promise((r) => setTimeout(r, 10)) }\n',
+    },
+    {
+      file: 'test/admin-routes.test.cjs',
+      text: 'const waitUntil = async (fn, ms = 2000) => { return fn() }\n',
+    },
+    {
+      file: 'gateway-server/test/peer-hub.test.mjs',
+      text: 'async function waitFor(fn) { return fn() }\n',
+    },
+  ])
+  assert.equal(
+    duplicateWaitSamples.length,
+    3,
+    'expected duplicate waitFor/waitUntil scanner to reject local declarations: ' + JSON.stringify(duplicateWaitSamples),
+  )
+  for (const msg of duplicateWaitSamples) {
+    assert.ok(msg.includes('test/helpers/wait.cjs'), 'waitFor error must name test/helpers/wait.cjs: ' + msg)
+  }
+  assert.deepEqual(
+    scanDuplicateWaitHelpers([
+      {
+        file: 'test/helpers/wait.cjs',
+        text: 'async function waitFor(predicate, options) { return predicate() }\nmodule.exports = { waitFor }\n',
+      },
+      {
+        file: 'gateway-server/test/helpers/fixtures.mjs',
+        text: 'export async function waitFor(predicate) { return predicate() }\n',
+      },
+      {
+        file: 'test/oauth-renewal.test.cjs',
+        text: "const { waitFor } = require('./helpers/wait.cjs')\nconst waitUntil = waitFor\n",
+      },
+    ]),
+    [],
+    'canonical wait helpers and re-exports/imports must pass',
+  )
+
+  const unguardedServerSamples = scanHttpCreateServerWithoutKeepAliveTeardown([
+    {
+      file: 'test/hosted-pwa-manager.test.cjs',
+      text: "const http = require('node:http')\nconst srv = http.createServer((req, res) => res.end('ok'))\nt.after(() => new Promise((r) => srv.close(r)))\n",
+    },
+    {
+      file: 'test/peer-ws-client.test.cjs',
+      text: "import { createServer } from 'node:https'\nconst srv = createServer({}, (req, res) => res.end('ok'))\nt.after(() => new Promise((r) => srv.close(r)))\n",
+    },
+  ])
+  assert.equal(
+    unguardedServerSamples.length,
+    2,
+    'expected http/https.createServer scanner to reject servers without keep-alive teardown: ' + JSON.stringify(unguardedServerSamples),
+  )
+  for (const msg of unguardedServerSamples) {
+    assert.ok(msg.includes('closeServerGracefully()'), 'server teardown error must name closeServerGracefully(): ' + msg)
+    assert.ok(msg.includes('test/helpers/cleanup.cjs'), 'server teardown error must name test/helpers/cleanup.cjs: ' + msg)
+  }
+  assert.deepEqual(
+    scanHttpCreateServerWithoutKeepAliveTeardown([
+      {
+        file: 'test/hosted-pwa-manager.test.cjs',
+        text: "const http = require('node:http')\nconst { closeServerGracefully } = require('./helpers/cleanup.cjs')\nconst srv = http.createServer(() => {})\nt.after(() => closeServerGracefully(srv))\n",
+      },
+      {
+        file: 'test/admin-routes.test.cjs',
+        text: "const http = require('node:http')\nconst srv = http.createServer(() => {})\nt.after(() => { srv.closeAllConnections?.(); srv.close() })\n",
+      },
+      {
+        file: 'test/wizard-routes.test.cjs',
+        text: "const http = require('node:http')\nconst srv = http.createServer(() => {})\nsrv.keepAliveTimeout = 0\n",
+      },
+      {
+        file: 'gateway-server/test/web-a11y.test.mjs',
+        text: "import { createServer } from 'vite'\nconst srv = await createServer({})\nawait srv.close()\n",
+      },
+    ]),
+    [],
+    'closeServerGracefully, closeAllConnections, keepAliveTimeout = 0, and non-http createServer (vite) must pass',
+  )
+
   const inputs = testHygieneScanInputs()
+  const allTestInputs = allTestAndHelperScanInputs()
   const shortOffenders = scanShortRealDeadlines(inputs)
   assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
   const budgetOffenders = scanNarrowCloseBudgets(inputs)
@@ -4092,6 +4364,10 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   assert.deepEqual(cleanupOrderOffenders, [], '发现 t.after() 先删临时目录后停资源的先进先出倒置：\n  ' + cleanupOrderOffenders.join('\n  '))
   const hardcodedCertOffenders = scanHardcodedHostedCertPaths(inputs)
   assert.deepEqual(hardcodedCertOffenders, [], '发现测试中手工拼接托管证书存储路径：\n  ' + hardcodedCertOffenders.join('\n  '))
+  const duplicateWaitOffenders = scanDuplicateWaitHelpers(allTestInputs)
+  assert.deepEqual(duplicateWaitOffenders, [], '发现测试中重复定义的 waitFor / waitUntil 助手：\n  ' + duplicateWaitOffenders.join('\n  '))
+  const unguardedServerOffenders = scanHttpCreateServerWithoutKeepAliveTeardown(allTestInputs)
+  assert.deepEqual(unguardedServerOffenders, [], '发现缺少 keep-alive 收尾的 http/https.createServer 测试：\n  ' + unguardedServerOffenders.join('\n  '))
 })
 
 // ---------------------------------------------------------------------------

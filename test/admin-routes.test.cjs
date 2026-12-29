@@ -21,7 +21,9 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { syncBuiltinESMExports } = require('node:module')
 const { request, startResetServer } = require('./util.cjs')
-const { waitFor: waitForCondition } = require('./helpers/wait.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
+const waitForCondition = waitFor
+const waitUntil = waitFor
 
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
@@ -998,14 +1000,6 @@ function defer() {
   return { promise, resolve, reject }
 }
 
-async function waitFor(predicate, timeoutMs = 1500) {
-  const deadline = Date.now() + timeoutMs
-  while (!predicate()) {
-    if (Date.now() >= deadline) throw new Error('waitFor timed out')
-    await new Promise((r) => setTimeout(r, 5))
-  }
-}
-
 test('GET shares (Issue #61 case 1): 10+ shared sessions use single session/list and zero session/projections', async (t) => {
   const parts = makeShareParts({ viewerCount: (id) => (id === 's-0' ? 4 : 0) })
   t.after(() => parts.cleanup())
@@ -1855,15 +1849,6 @@ test('KMN-39: index auto-fills the OAuth account email via hot IPC, never overwr
     return { ctx, record }
   }
 
-  async function waitFor(predicate, timeoutMs = 2500) {
-    const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      if (predicate()) return true
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    }
-    return predicate()
-  }
-
   const routes = []
   const services = {
     webServer: { register: (route) => { routes.push(route); return () => {} } },
@@ -2004,15 +1989,6 @@ function createIndexTestCtx(services) {
     logger: { warn() {}, info() {}, debug() {} },
   }
   return { ctx, record }
-}
-
-async function waitUntil(predicate, timeoutMs = 2500) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-  return predicate()
 }
 
 function writeOAuthRecord(home, port, token) {

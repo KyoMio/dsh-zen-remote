@@ -16,6 +16,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', 'wizard', rel)).href)
 
@@ -162,7 +163,7 @@ async function serveWithTrustProxy() {
     setSource: (source) => { resolvedSource = source },
     setConcurrentChange: (value) => { concurrentChange = value },
     file,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () => closeServerGracefully(server),
   }
 }
 
@@ -227,7 +228,7 @@ test('trust-proxy: walls first, then a typed flow — merge, dedupe, refuse junk
       assert.equal(notWired.status, 501)
       assert.equal(JSON.parse(notWired.body).error.code, 'not-implemented')
     } finally {
-      await new Promise((resolve) => bare.close(resolve))
+      await closeServerGracefully(bare)
     }
 
     const first = await request(port, {
@@ -319,6 +320,6 @@ test('wizard status surfaces the detection through the projection (read-only GET
     assert.deepEqual(body.lastForwardedSource, { ip: '198.51.100.7', at: 1698249600000 })
     assert.equal(body.mode, 'external')
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })

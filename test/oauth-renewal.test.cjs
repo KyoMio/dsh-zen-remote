@@ -15,7 +15,8 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const PAIRING_OAUTH_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer', 'pairing-oauth.js')).href
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
@@ -78,23 +79,6 @@ function sendGatewayJson(res, status, body) {
     connection: 'close',
   })
   res.end(bytes)
-}
-
-function closeServerGracefully(server, timeoutMs = 1000) {
-  return new Promise((resolve) => {
-    let settled = false
-    const finish = () => {
-      if (settled) return
-      settled = true
-      globalThis.clearTimeout(timer)
-      resolve()
-    }
-    const timer = globalThis.setTimeout(() => {
-      server.closeAllConnections?.()
-    }, timeoutMs)
-    if (typeof timer.unref === 'function') timer.unref()
-    server.close(finish)
-  })
 }
 
 function createManualTimers(clock) {
@@ -169,15 +153,6 @@ function createManualTimers(clock) {
       }
     },
   }
-}
-
-async function waitFor(predicate, timeoutMs = 2500, stepMs = 10) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await sleep(stepMs)
-  }
-  return predicate()
 }
 
 /** Real local HTTP gateway with fault injection and refresh-token rotation

@@ -8,6 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { syncBuiltinESMExports } = require('node:module')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const ROOT = path.join(__dirname, '..')
 const libUrl = (rel) => pathToFileURL(path.join(ROOT, 'lib', rel)).href
@@ -908,7 +909,7 @@ test('client-routes: x-zen-remote-via 403 wall, remoteStatusOnly reachability, v
     assert.match(badTeleOut.join(''), /--telemetry/i)
   } finally {
     await ipcHandle.close()
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -990,8 +991,8 @@ test('P0 #1: ZR_TELEMETRY_ENDPOINT ignored, 307 cross-origin redirect rejected, 
     }
     tc.stop()
   } finally {
-    await new Promise((resolve) => officialServer.close(resolve))
-    await new Promise((resolve) => sinkServer.close(resolve))
+    await closeServerGracefully(officialServer)
+    await closeServerGracefully(sinkServer)
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -1116,7 +1117,7 @@ test('P0 #2: opt-out persistence failure leaves prompted=false, returns HTTP 500
       assert.equal(restartCalls, 0)
     } finally {
       await ipcHandle.close()
-      await new Promise((resolve) => server.close(resolve))
+      await closeServerGracefully(server)
       fs.rmSync(dir, { recursive: true, force: true })
     }
   }
@@ -1233,7 +1234,7 @@ test('P1 #6 & #7: multi-day restart counter attribution, 503 zero-backfill, and 
       assert.equal(preview.recentPayloads[0].batch.events[0].flowId, '21'.padStart(16, 'a'))
       assert.equal(preview.recentPayloads[0].outcome, 'ok')
     } finally {
-      await new Promise((resolve) => server.close(resolve))
+      await closeServerGracefully(server)
     }
 
     tc2.stop()
@@ -1550,7 +1551,7 @@ test('R2 P0 #2: persistent telemetryOptOut survives config-write failure on alre
       assert.equal(outboundCalls, 0)
       restarted.stop()
     } finally {
-      await new Promise((resolve) => server.close(resolve))
+      await closeServerGracefully(server)
       fs.rmSync(dir, { recursive: true, force: true })
     }
   }
@@ -2466,7 +2467,7 @@ test('R2 P1 #12 & counter coalescing: rapid increments coalesce to 1 write, stop
       const prevBody = JSON.parse(prevRes.body)
       assert.equal(prevBody.nextSampleBatch.events[0].dailyCounters.remoteUploads, 0)
     } finally {
-      await new Promise((resolve) => server.close(resolve))
+      await closeServerGracefully(server)
     }
   } finally {
     while (disposers.length > 0) {
@@ -2750,7 +2751,7 @@ test('R3 P0 #1: real host-wired opt-out survives row revision conflict across re
     return {
       port: server.address().port,
       close: async () => {
-        await new Promise((resolve) => server.close(resolve))
+        await closeServerGracefully(server)
         while (disposers.length > 0) {
           try { disposers.pop()() } catch {}
         }

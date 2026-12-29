@@ -6,6 +6,7 @@ const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { startResetServer } = require('./util.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', rel)).href)
 
@@ -114,7 +115,7 @@ test('probeHostPath: happy pairing page + admin 403, exposed admin, manual redir
     res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(PAIRING_PAGE)
   })
-  t.after(() => new Promise((resolve) => happy.server.close(resolve)))
+  t.after(() => closeServerGracefully(happy.server))
   const happyOutcome = await probe.probeHostPath(`http://127.0.0.1:${happy.port}`)
   assert.equal(happyOutcome.kind, 'reached')
   assert.equal(happyOutcome.root, 'gateway-pairing-page')
@@ -130,7 +131,7 @@ test('probeHostPath: happy pairing page + admin 403, exposed admin, manual redir
     res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(PAIRING_PAGE)
   })
-  t.after(() => new Promise((resolve) => exposed.server.close(resolve)))
+  t.after(() => closeServerGracefully(exposed.server))
   const exposedOutcome = await probe.probeHostPath(`http://127.0.0.1:${exposed.port}`)
   assert.equal(exposedOutcome.kind, 'reached')
   assert.equal(exposedOutcome.admin, 'admin-exposed')
@@ -139,7 +140,7 @@ test('probeHostPath: happy pairing page + admin 403, exposed admin, manual redir
     res.writeHead(302, { Location: 'https://elsewhere.example/login' })
     res.end()
   })
-  t.after(() => new Promise((resolve) => redir.server.close(resolve)))
+  t.after(() => closeServerGracefully(redir.server))
   const redirOutcome = await probe.probeHostPath(`http://127.0.0.1:${redir.port}`)
   assert.equal(redirOutcome.kind, 'reached')
   assert.equal(redirOutcome.root, 'redirect')
@@ -165,7 +166,7 @@ test('probeHostPath: happy pairing page + admin 403, exposed admin, manual redir
   assert.equal(network.reason, 'network')
 
   const slow = await serve(() => {})
-  t.after(() => new Promise((resolve) => slow.server.close(resolve)))
+  t.after(() => closeServerGracefully(slow.server))
   const timeout = await probe.probeHostPath(`http://127.0.0.1:${slow.port}`, { timeoutMs: 40 })
   assert.equal(timeout.kind, 'unreachable')
   assert.equal(timeout.reason, 'timeout')
@@ -173,7 +174,7 @@ test('probeHostPath: happy pairing page + admin 403, exposed admin, manual redir
 
 test('start: the full happy chain answers the pairing material and mints exactly one code', async (t) => {
   const gw = await startMockGateway({ devices: [{ id: 'dev-old' }] })
-  t.after(() => new Promise((resolve) => gw.server.close(resolve)))
+  t.after(() => closeServerGracefully(gw.server))
   const { manager, probeCalls } = makeManager(gw.port)
   const result = await manager.start({ publicUrl: 'https://dsh.example.com' })
   assert.deepEqual(result, { ok: true, pairingCode: 'VERIFCODE', publicUrl: 'https://dsh.example.com', expiresAt: result.ok ? result.expiresAt : 0 })
@@ -187,7 +188,7 @@ test('start: the full happy chain answers the pairing material and mints exactly
 
 test('start refusals: no url, bad url, runtime gate, dead gateway, failed probe', async (t) => {
   const gw = await startMockGateway()
-  t.after(() => new Promise((resolve) => gw.server.close(resolve)))
+  t.after(() => closeServerGracefully(gw.server))
   const { manager } = makeManager(gw.port)
   assert.equal((await manager.start({ publicUrl: '   ' })).reason, 'no-public-url')
   assert.equal((await manager.start({ publicUrl: 'https://x/path' })).reason, 'bad-public-url')
@@ -213,7 +214,7 @@ test('start refusals: no url, bad url, runtime gate, dead gateway, failed probe'
 
 test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, LAN http, probeOnly, read-only poll, allowUnprobed', async (t) => {
   const gw = await startMockGateway({ devices: [{ id: 'dev-old' }] })
-  t.after(() => new Promise((resolve) => gw.server.close(resolve)))
+  t.after(() => closeServerGracefully(gw.server))
 
   {
     const { manager } = makeManager(gw.port)
@@ -362,7 +363,7 @@ test('D-P2-2: concurrent check() calls snapshot session safely without TypeError
     res.writeHead(404)
     res.end('{}')
   })
-  t.after(() => raceSrv.server.close())
+  t.after(() => closeServerGracefully(raceSrv.server))
 
   const manager = verify.createVerificationManager({
     gatewayBase: `http://127.0.0.1:${raceSrv.port}`,
@@ -507,7 +508,7 @@ test('F-P2-1: wizard route forwards ?code= to verify.check and src/index.ts forw
     },
   })
   const srv = await serve((req, res) => { void handler(req, res) })
-  t.after(() => srv.server.close())
+  t.after(() => closeServerGracefully(srv.server))
 
   const base = `http://127.0.0.1:${srv.port}`
   const started = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}`, {

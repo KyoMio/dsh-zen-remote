@@ -15,7 +15,8 @@ import { createRelayHandler } from '../lib/relay-server.js'
 import { createShareStore } from '../lib/share-store.js'
 
 const require = createRequire(import.meta.url)
-const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const TEST_PLUGIN = 'demo-panel-plugin'
 
@@ -71,15 +72,6 @@ function httpRequest(port, { method = 'GET', path: reqPath, headers = {}, body }
     if (payload !== undefined) req.write(payload)
     req.end()
   })
-}
-
-async function waitFor(predicate, timeoutMs = 2000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise((r) => setTimeout(r, 15))
-  }
-  assert.ok(predicate(), 'timed out waiting for condition')
 }
 
 test('hot update: packageOf version change swaps adapter atomically in BridgeRegistry and fires onChange', () => {
@@ -318,7 +310,7 @@ test('live adapter getters in plugin-route-intercept and relay-server pick up re
   const matched = webServer.match('/demo-panel/data')
   const server = http.createServer((req, res) => { void matched.handler(req, res) })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
-  cleanup.add(() => new Promise((r) => server.close(r)))
+  cleanup.add(() => closeServerGracefully(server))
 
   const res = await httpRequest(server.address().port, {
     method: 'GET',
@@ -355,7 +347,7 @@ test('live adapter getters in plugin-route-intercept and relay-server pick up re
   })
   const relayServer = http.createServer((req, res) => { void relayHandler(req, res) })
   await new Promise((r) => relayServer.listen(0, '127.0.0.1', r))
-  cleanup.add(() => new Promise((r) => relayServer.close(r)))
+  cleanup.add(() => closeServerGracefully(relayServer))
 
   currentPkg = { version: '1.2.0' }
   assert.equal(reconciler.reconcileNow(true), true)
@@ -499,7 +491,7 @@ test('POST /client/reconnect with serverId targets offline entry, returns 404 fo
   })
   const server = http.createServer((req, res) => { void handler(req, res) })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
-  t.after(() => new Promise((r) => server.close(r)))
+  t.after(() => closeServerGracefully(server))
   const port = server.address().port
   const headers = { origin: `http://127.0.0.1:${port}` }
 
@@ -557,7 +549,7 @@ test('GET admin/status forwards stagedVersion from pluginBridge.getStagedVersion
     res.end(JSON.stringify({ ok: true, devices: [], pending: [] }))
   })
   await new Promise((r) => gwServer.listen(0, '127.0.0.1', r))
-  t.after(() => new Promise((r) => gwServer.close(r)))
+  t.after(() => closeServerGracefully(gwServer))
 
   const handler = createAdminHandler({
     admit: () => ({ peer: {} }),
@@ -573,7 +565,7 @@ test('GET admin/status forwards stagedVersion from pluginBridge.getStagedVersion
   })
   const server = http.createServer((req, res) => { void handler(req, res) })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
-  t.after(() => new Promise((r) => server.close(r)))
+  t.after(() => closeServerGracefully(server))
 
   const res = await httpRequest(server.address().port, { method: 'GET', path: ADMIN_STATUS_ROUTE })
   assert.equal(res.status, 200)

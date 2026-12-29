@@ -6,6 +6,7 @@ const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 const routes = require('../lib/client-routes.js')
 const { checkGatewayShape } = require('../lib/intercept-shape.js')
 const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite, rewriteRemoteEventFrame } = require('../lib/intercept.js')
@@ -310,7 +311,7 @@ test('T62/T65 e2e: the REAL client route feeds the intercept — report A, close
     localGate.finish()
     handle.uninstall()
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
