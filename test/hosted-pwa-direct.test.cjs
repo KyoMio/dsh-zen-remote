@@ -9758,3 +9758,345 @@ test('HostedDirectBridge: replacing DataChannel cleans up in-flight HTTP/WS stre
     upstream.close()
   }
 })
+
+test('direct-client.js: AbortSignal after first frame, during chunked drain, and after response headers rejects with AbortError and sends reqCancel without Road B fallback', async () => {
+  // 1. Single-frame request aborted after first frame sent.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200 }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const ac = new AbortController()
+    const reqP = h.fakeWindow.fetch('/api/slow-poll', { signal: ac.signal })
+    await h.flush()
+    assert.equal(dc.sent.length, 1, 'single-frame req sent')
+    const reqMsg = JSON.parse(dc.sent[0])
+    assert.equal(reqMsg.t, 'req')
+
+    ac.abort()
+    await assert.rejects(
+      () => reqP,
+      (err) => err && err.name === 'AbortError',
+      'aborted post-first-frame request immediately rejects with AbortError',
+    )
+    const cancelFrames = dc.sent.map((raw) => JSON.parse(raw)).filter((m) => m.t === 'reqCancel')
+    assert.deepEqual(cancelFrames, [{ t: 'reqCancel', id: reqMsg.id }], 'sends reqCancel for aborted in-flight request')
+    assert.equal(roadBCalls, 0, 'aborting post-first-frame request must not fall back to Road B')
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'stays in direct mode')
+
+    // Late response frames for the aborted id must be silently ignored without throwing.
+    assert.doesNotThrow(() => {
+      dc.onmessage({ data: JSON.stringify({ t: 'res', id: reqMsg.id, status: 200, headers: {} }) })
+      dc.onmessage({ data: JSON.stringify({ t: 'resChunk', id: reqMsg.id, dataB64: Buffer.from('late').toString('base64') }) })
+      dc.onmessage({ data: JSON.stringify({ t: 'resEnd', id: reqMsg.id }) })
+    })
+  }
+
+  // 2. Chunked upload (> 16 KiB) aborted during waitForDcDrain backpressure wait after reqStart.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200 }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.send = (raw) => {
+      dc.sent.push(raw)
+      const msg = JSON.parse(raw)
+      if (msg.t === 'reqStart') dc.bufferedAmount = 300 * 1024
+    }
+
+    const ac = new AbortController()
+    const reqP = h.fakeWindow.fetch('/api/upload-large', {
+      method: 'POST',
+      body: new Uint8Array(40 * 1024),
+      signal: ac.signal,
+    })
+    await h.flush()
+    assert.equal(dc.sent.length, 1, 'reqStart sent before backpressure')
+    const startMsg = JSON.parse(dc.sent[0])
+    assert.equal(startMsg.t, 'reqStart')
+    assert.ok(h.timeoutByMs(15), 'drain timer armed while waiting for chunk drain')
+
+    ac.abort()
+    await assert.rejects(
+      () => reqP,
+      (err) => err && err.name === 'AbortError',
+      'chunked upload aborted during drain rejects with AbortError',
+    )
+    await h.flush()
+    const sentTypes = dc.sent.map((raw) => JSON.parse(raw).t)
+    assert.deepEqual(sentTypes, ['reqStart', 'reqCancel'], 'sends reqCancel and no further chunks')
+    assert.equal(JSON.parse(dc.sent[1]).id, startMsg.id)
+    assert.equal(roadBCalls, 0, 'chunked drain abort must not fall back to Road B')
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'chunked drain abort must not trigger fallbackToRoadB')
+    assert.equal(h.timeoutByMs(15), undefined, 'drain timer cleared after abort')
+
+    // Clearing backpressure afterwards must not transmit any remaining chunks or reqEnd.
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    await h.flush()
+    assert.equal(dc.sent.length, 2, 'no late chunks or reqEnd sent after abort')
+  }
+
+  // 3. Abort after response headers arrive errors the active ReadableStream with AbortError and sends reqCancel.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const ac = new AbortController()
+    const reqP = h.fakeWindow.fetch('/api/stream', { signal: ac.signal })
+    await h.flush()
+    const reqMsg = JSON.parse(dc.sent[0])
+
+    dc.onmessage({ data: JSON.stringify({ t: 'res', id: reqMsg.id, status: 200, headers: { 'content-type': 'text/plain' } }) })
+    const res = await reqP
+    const reader = res.body.getReader()
+    dc.onmessage({ data: JSON.stringify({ t: 'resChunk', id: reqMsg.id, dataB64: Buffer.from('part1').toString('base64') }) })
+    const first = await reader.read()
+    assert.equal(Buffer.from(first.value).toString('utf8'), 'part1')
+
+    const nextReadP = reader.read()
+    ac.abort()
+    await assert.rejects(
+      () => nextReadP,
+      (err) => err && err.name === 'AbortError',
+      'stream reader rejects with AbortError when signal aborts after headers',
+    )
+    const cancelFrames = dc.sent.map((raw) => JSON.parse(raw)).filter((m) => m.t === 'reqCancel')
+    assert.deepEqual(cancelFrames, [{ t: 'reqCancel', id: reqMsg.id }])
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+    assert.doesNotThrow(() => {
+      dc.onmessage({ data: JSON.stringify({ t: 'resChunk', id: reqMsg.id, dataB64: Buffer.from('part2').toString('base64') }) })
+      dc.onmessage({ data: JSON.stringify({ t: 'resEnd', id: reqMsg.id }) })
+    })
+  }
+})
+
+test('direct-client.js: ReadableStream.cancel() guards late chunks/resEnd, sends reqCancel, and preserves 401 direct-auth-rejected fallback', async () => {
+  // 1. Cancelling a normal 200 response stream sends reqCancel and ignores late resChunk/resEnd without TypeError.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const reqP = h.fakeWindow.fetch('/api/stream-cancel')
+    await h.flush()
+    const reqMsg = JSON.parse(dc.sent[0])
+
+    dc.onmessage({ data: JSON.stringify({ t: 'res', id: reqMsg.id, status: 200, headers: { 'content-type': 'text/plain' } }) })
+    const res = await reqP
+    const reader = res.body.getReader()
+    dc.onmessage({ data: JSON.stringify({ t: 'resChunk', id: reqMsg.id, dataB64: Buffer.from('chunk-a').toString('base64') }) })
+    const first = await reader.read()
+    assert.equal(Buffer.from(first.value).toString('utf8'), 'chunk-a')
+
+    await reader.cancel('consumer-done')
+    const cancelFrames = dc.sent.map((raw) => JSON.parse(raw)).filter((m) => m.t === 'reqCancel')
+    assert.deepEqual(cancelFrames, [{ t: 'reqCancel', id: reqMsg.id }])
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+    assert.doesNotThrow(() => {
+      dc.onmessage({ data: JSON.stringify({ t: 'resChunk', id: reqMsg.id, dataB64: Buffer.from('chunk-b').toString('base64') }) })
+      dc.onmessage({ data: JSON.stringify({ t: 'resEnd', id: reqMsg.id }) })
+    }, 'late resChunk and resEnd after reader.cancel() must not throw TypeError')
+  }
+
+  // 2. Cancelling a 401 protected endpoint stream before resEnd still triggers direct-auth-rejected fallback.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const reqP = h.fakeWindow.fetch('/api/sessions')
+    await h.flush()
+    const reqMsg = JSON.parse(dc.sent[0])
+
+    dc.onmessage({ data: JSON.stringify({ t: 'res', id: reqMsg.id, status: 401, headers: { 'content-type': 'application/json' } }) })
+    const res = await reqP
+    assert.equal(res.status, 401)
+
+    await res.body.cancel()
+    const cancelFrames = dc.sent.map((raw) => JSON.parse(raw)).filter((m) => m.t === 'reqCancel')
+    assert.deepEqual(cancelFrames, [{ t: 'reqCancel', id: reqMsg.id }])
+    const st = h.fakeWindow.__DSH_PWA__.directStats()
+    assert.equal(st.mode, 'road-b', '401 stream cancel triggers fallbackToRoadB')
+    assert.equal(st.lastFailureReason, 'direct-auth-rejected')
+  }
+})
+
+test('HostedDirectBridge: reqCancel destroys upstream proxyReq, reqInStreams, and proxyRes without 502/upstream-error and stays idempotent for unknown or duplicate ids', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+
+  let slowReqReceived = false
+  let slowReqClosed = false
+  let uploadReqReceived = false
+  let uploadReqClosed = false
+  let streamResClosed = false
+  let streamInterval = null
+  let streamChunksSentByUpstream = 0
+
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/slow-headers') {
+      slowReqReceived = true
+      req.on('close', () => { slowReqClosed = true })
+      res.on('close', () => { slowReqClosed = true })
+      return
+    }
+    if (req.url === '/chunked-upload') {
+      uploadReqReceived = true
+      req.on('data', () => {})
+      req.on('close', () => { uploadReqClosed = true })
+      res.on('close', () => { uploadReqClosed = true })
+      return
+    }
+    if (req.url === '/stream-body') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.write('chunk-0\n')
+      streamChunksSentByUpstream += 1
+      streamInterval = setInterval(() => {
+        if (res.destroyed || res.writableEnded) {
+          clearInterval(streamInterval)
+          streamInterval = null
+          return
+        }
+        streamChunksSentByUpstream += 1
+        res.write(`chunk-${streamChunksSentByUpstream}\n`)
+      }, 20)
+      res.on('close', () => {
+        streamResClosed = true
+        if (streamInterval) {
+          clearInterval(streamInterval)
+          streamInterval = null
+        }
+      })
+      return
+    }
+    if (req.url === '/healthy') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('ok-healthy')
+      return
+    }
+    res.writeHead(404)
+    res.end('not-found')
+  })
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
+
+  class MockDc {
+    constructor() { this.sent = []; this._open = true }
+    getLabel() { return 'dsh-direct' }
+    isOpen() { return this._open }
+    onOpen(cb) { this._onOpen = cb }
+    onClosed(cb) { this._onClosed = cb }
+    onError(cb) { this._onError = cb }
+    onMessage(cb) { this._onMessage = cb }
+    sendMessage(msg) { this.sent.push(msg); return true }
+    close() { this._open = false }
+    emitMessage(msg) { this._onMessage?.(typeof msg === 'string' ? msg : JSON.stringify(msg)) }
+  }
+
+  let pcRef = null
+  const mockNdc = {
+    PeerConnection: class {
+      constructor() { pcRef = this }
+      onLocalDescription(cb) { this._onDesc = cb }
+      onLocalCandidate() {}
+      onGatheringStateChange(cb) { this._onGather = cb }
+      onStateChange() {}
+      onDataChannel(cb) { this._onDc = cb }
+      emitDataChannel(dc) { this._onDc?.(dc) }
+      setRemoteDescription() {
+        queueMicrotask(() => {
+          this._onDesc?.('v=0', 'answer')
+          this._onGather?.('complete')
+        })
+      }
+      addRemoteCandidate() {}
+      close() {}
+    },
+  }
+
+  const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort, ndcModule: mockNdc })
+  try {
+    const sig = await bridge.handleSignal({ deviceId: 'dev-cancel', offerSdp: 'v=0', candidates: [] })
+    assert.equal(sig.ok, true)
+    const dc = new MockDc()
+    pcRef.emitDataChannel(dc)
+
+    // 1. Cancel single-frame request before response headers arrive -> upstream destroyed, no 502 / resEnd.
+    dc.emitMessage({ t: 'req', id: 'h-slow', method: 'GET', path: '/slow-headers', headers: {} })
+    await waitFor(() => slowReqReceived, { timeoutMs: 2000, intervalMs: 5, label: 'slow request arrived at upstream' })
+    dc.emitMessage({ t: 'reqCancel', id: 'h-slow' })
+    await waitFor(() => slowReqClosed, { timeoutMs: 2000, intervalMs: 5, label: 'slow upstream req destroyed' })
+
+    // 2. Cancel chunked upload mid-stream -> reqInStreams destroyed, late chunks ignored, no 502 / resEnd.
+    dc.emitMessage({ t: 'reqStart', id: 'h-up', method: 'POST', path: '/chunked-upload', headers: {} })
+    dc.emitMessage({ t: 'reqChunk', id: 'h-up', dataB64: Buffer.from('part-1').toString('base64') })
+    await waitFor(() => uploadReqReceived, { timeoutMs: 2000, intervalMs: 5, label: 'chunked upload arrived at upstream' })
+    dc.emitMessage({ t: 'reqCancel', id: 'h-up' })
+    await waitFor(() => uploadReqClosed, { timeoutMs: 2000, intervalMs: 5, label: 'upload upstream req destroyed' })
+    dc.emitMessage({ t: 'reqChunk', id: 'h-up', dataB64: Buffer.from('part-2').toString('base64') })
+    dc.emitMessage({ t: 'reqEnd', id: 'h-up' })
+
+    // 3. Cancel active streaming response -> proxyRes destroyed, no upstream-error or further chunks.
+    dc.emitMessage({ t: 'req', id: 'h-stream', method: 'GET', path: '/stream-body', headers: {} })
+    await waitFor(
+      () => dc.sent.some((raw) => {
+        const m = JSON.parse(raw)
+        return m.t === 'resChunk' && m.id === 'h-stream'
+      }),
+      { timeoutMs: 2000, intervalMs: 5, label: 'first stream chunk received' },
+    )
+    dc.emitMessage({ t: 'reqCancel', id: 'h-stream' })
+    await waitFor(() => streamResClosed, { timeoutMs: 2000, intervalMs: 5, label: 'stream upstream res destroyed' })
+
+    // 4. Duplicate and unknown/invalid reqCancel must stay silent and not affect concurrent healthy requests.
+    dc.emitMessage({ t: 'reqCancel', id: 'h-stream' })
+    dc.emitMessage({ t: 'reqCancel', id: 'h-does-not-exist' })
+    dc.emitMessage({ t: 'reqCancel', id: '' })
+    dc.emitMessage({ t: 'reqCancel' })
+
+    dc.emitMessage({ t: 'req', id: 'h-ok', method: 'GET', path: '/healthy', headers: {} })
+    await waitFor(
+      () => dc.sent.some((raw) => {
+        const m = JSON.parse(raw)
+        return m.t === 'resEnd' && m.id === 'h-ok'
+      }),
+      { timeoutMs: 2000, intervalMs: 5, label: 'healthy request completes' },
+    )
+
+    const parsed = dc.sent.map((raw) => JSON.parse(raw))
+    assert.equal(
+      parsed.some((m) => m.id === 'h-slow'),
+      false,
+      'cancelled pre-header request must not emit 502 or resEnd',
+    )
+    assert.equal(
+      parsed.some((m) => m.id === 'h-up'),
+      false,
+      'cancelled chunked upload must not emit 502 or resEnd',
+    )
+    assert.equal(
+      parsed.some((m) => m.id === 'h-stream' && m.t === 'resEnd'),
+      false,
+      'cancelled streaming response must not emit upstream-error or resEnd',
+    )
+    const healthyBody = parsed
+      .filter((m) => m.id === 'h-ok' && m.t === 'resChunk')
+      .map((m) => Buffer.from(m.dataB64, 'base64').toString('utf8'))
+      .join('')
+    assert.equal(healthyBody, 'ok-healthy')
+  } finally {
+    if (streamInterval) clearInterval(streamInterval)
+    bridge.close()
+    upstream.close()
+  }
+})

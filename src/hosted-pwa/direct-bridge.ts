@@ -477,6 +477,12 @@ interface WsInboundAssembly {
   bytes: number
 }
 
+interface ActiveUpstreamHttp {
+  proxyReq: http.ClientRequest
+  proxyRes: http.IncomingMessage | null
+  cancelled: boolean
+}
+
 interface DirectSession {
   sessionId: string
   deviceId: string
@@ -487,6 +493,7 @@ interface DirectSession {
   wsPendingReqs: Map<string, http.ClientRequest>
   wsInChunks: Map<string, WsInboundAssembly>
   reqInStreams: Map<string, http.ClientRequest>
+  activeHttp: Map<string, ActiveUpstreamHttp>
   upstreamReqs: Set<http.ClientRequest>
   upstreamResponses: Set<http.IncomingMessage>
   pauseTargets: Set<{ pause(): void; resume(): void }>
@@ -841,6 +848,7 @@ export class HostedDirectBridge {
       wsPendingReqs: new Map(),
       wsInChunks: new Map(),
       reqInStreams: new Map(),
+      activeHttp: new Map(),
       upstreamReqs: new Set(),
       upstreamResponses: new Set(),
       pauseTargets: new Set(),
@@ -1258,6 +1266,10 @@ export class HostedDirectBridge {
     s.pumping = false
     s.binaryEnabled = false
     s.helloSent = false
+    for (const entry of s.activeHttp.values()) {
+      entry.cancelled = true
+    }
+    s.activeHttp.clear()
     const responses = [...s.upstreamResponses]
     s.upstreamResponses.clear()
     const reqs = [...s.upstreamReqs]
@@ -1508,7 +1520,17 @@ export class HostedDirectBridge {
     }
     if (contentLength !== undefined) cleanHeaders['content-length'] = String(contentLength)
 
+    if (session.activeHttp.has(id)) {
+      this.#cancelUpstreamHttp(session, id)
+    }
+
     let proxyReq: http.ClientRequest
+    let activeEntry: ActiveUpstreamHttp | null = null
+    const cleanupActiveEntry = (): void => {
+      if (activeEntry && session.activeHttp.get(id) === activeEntry) {
+        session.activeHttp.delete(id)
+      }
+    }
     try {
       proxyReq = http.request({
         host: '127.0.0.1',
@@ -1517,15 +1539,19 @@ export class HostedDirectBridge {
         path: safePath,
         headers: cleanHeaders,
       }, (proxyRes) => {
-        if (session.closed || session.dc !== dc) {
+        if (session.closed || session.dc !== dc || activeEntry?.cancelled) {
+          cleanupActiveEntry()
+          session.upstreamReqs.delete(proxyReq)
           try { proxyRes.destroy() } catch { /* ignore */ }
           return
         }
+        if (activeEntry) activeEntry.proxyRes = proxyRes
         session.upstreamResponses.add(proxyRes)
         const releaseResponse = (): void => {
           session.upstreamResponses.delete(proxyRes)
           session.pauseTargets.delete(proxyRes)
           session.upstreamReqs.delete(proxyReq)
+          cleanupActiveEntry()
         }
         const outHeaders: Record<string, string> = {}
         for (const [hk, hv] of Object.entries(proxyRes.headers)) {
@@ -1534,12 +1560,12 @@ export class HostedDirectBridge {
         }
         if (!this.#sendJson(session, dc, { t: 'res', id, status: proxyRes.statusCode ?? 502, headers: outHeaders })) {
           try { proxyRes.destroy() } catch { /* ignore */ }
-          session.upstreamResponses.delete(proxyRes)
-          session.upstreamReqs.delete(proxyReq)
+          releaseResponse()
           return
         }
         session.pauseTargets.add(proxyRes)
         proxyRes.on('data', (chunk) => {
+          if (activeEntry?.cancelled) return
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           for (let off = 0; off < buf.length; off += MAX_CHUNK_BYTES) {
             const slice = buf.subarray(off, off + MAX_CHUNK_BYTES)
@@ -1549,21 +1575,38 @@ export class HostedDirectBridge {
             }
           }
         })
-        proxyRes.on('end', () => { releaseResponse(); this.#sendJson(session, dc, { t: 'resEnd', id }) })
+        proxyRes.on('end', () => {
+          const wasCancelled = Boolean(activeEntry?.cancelled)
+          releaseResponse()
+          if (!wasCancelled) {
+            this.#sendJson(session, dc, { t: 'resEnd', id })
+          }
+        })
         proxyRes.on('close', releaseResponse)
-        proxyRes.on('error', () => { releaseResponse(); this.#sendJson(session, dc, { t: 'resEnd', id, error: 'upstream-error' }) })
+        proxyRes.on('error', () => {
+          const wasCancelled = Boolean(activeEntry?.cancelled)
+          releaseResponse()
+          if (!wasCancelled) {
+            this.#sendJson(session, dc, { t: 'resEnd', id, error: 'upstream-error' })
+          }
+        })
       })
     } catch {
       this.#sendJson(session, dc, { t: 'res', id, status: 400, headers: { 'content-type': 'text/plain' } })
       this.#sendJson(session, dc, { t: 'resEnd', id })
       return null
     }
+    activeEntry = { proxyReq, proxyRes: null, cancelled: false }
+    session.activeHttp.set(id, activeEntry)
     session.upstreamReqs.add(proxyReq)
     proxyReq.on('error', () => {
+      const wasCancelled = Boolean(activeEntry?.cancelled)
       session.upstreamReqs.delete(proxyReq)
       if (session.reqInStreams.get(id) === proxyReq) {
         session.reqInStreams.delete(id)
       }
+      cleanupActiveEntry()
+      if (wasCancelled) return
       this.#sendJson(session, dc, { t: 'res', id, status: 502, headers: { 'content-type': 'text/plain' } })
       this.#sendJson(session, dc, { t: 'resEnd', id })
     })
@@ -1572,8 +1615,37 @@ export class HostedDirectBridge {
       if (session.reqInStreams.get(id) === proxyReq) {
         session.reqInStreams.delete(id)
       }
+      if (!activeEntry?.proxyRes) {
+        cleanupActiveEntry()
+      }
     })
     return proxyReq
+  }
+
+  #cancelUpstreamHttp(session: DirectSession, id: string): void {
+    if (!id) return
+    const entry = session.activeHttp.get(id)
+    if (!entry) {
+      const reqIn = session.reqInStreams.get(id)
+      if (reqIn) {
+        session.reqInStreams.delete(id)
+        session.upstreamReqs.delete(reqIn)
+        try { reqIn.destroy() } catch { /* ignore */ }
+      }
+      return
+    }
+    entry.cancelled = true
+    session.activeHttp.delete(id)
+    if (session.reqInStreams.get(id) === entry.proxyReq) {
+      session.reqInStreams.delete(id)
+    }
+    session.upstreamReqs.delete(entry.proxyReq)
+    if (entry.proxyRes) {
+      session.upstreamResponses.delete(entry.proxyRes)
+      session.pauseTargets.delete(entry.proxyRes)
+      try { entry.proxyRes.destroy() } catch { /* ignore */ }
+    }
+    try { entry.proxyReq.destroy() } catch { /* ignore */ }
   }
 
   #handleReqChunk(session: DirectSession, id: string, payload: Buffer): void {
@@ -1714,6 +1786,12 @@ export class HostedDirectBridge {
       if (!proxyReq) return
       session.reqInStreams.delete(id)
       proxyReq.end()
+      return
+    }
+    if (t === 'reqCancel') {
+      const id = String(msg['id'] ?? '')
+      if (!id) return
+      this.#cancelUpstreamHttp(session, id)
       return
     }
 
