@@ -13,6 +13,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
 import { useCopyFeedback } from '../use-copy-feedback';
+import { formatDate, formatDateTime } from '../format';
 import { FormError } from './LiveRegion';
 import { ConsoleApiError } from '../store/console-store';
 import type {
@@ -671,7 +672,7 @@ export function ApiKeySection(props: {
         </div>
         <div>
           <dt>{t('admin.apiKeyCreatedAt')}</dt>
-          <dd className="mono">{apiKey.configured && apiKey.createdAt !== null ? apiKey.createdAt.slice(0, 10) : '—'}</dd>
+          <dd className="mono">{apiKey.configured && apiKey.createdAt !== null ? formatDate(apiKey.createdAt) : '—'}</dd>
         </div>
       </dl>
 
@@ -723,19 +724,8 @@ export function ApiKeySection(props: {
 }
 
 function formatTlsDate(iso: string): string {
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return iso;
-  try {
-    return new Intl.DateTimeFormat(readLocale() === 'zh' ? 'zh-CN' : 'en-US', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(ts));
-  } catch {
-    return iso;
-  }
+  const formatted = formatDateTime(iso);
+  return formatted === '—' ? iso : formatted;
 }
 
 function tlsCertDaysLeft(validToIso: string): number {
@@ -1377,10 +1367,7 @@ export function UpdateSettingsSection(props: {
           <span className="field-hint">
             {t('admin.updateLastChecked')}:{' '}
             {updateView?.lastCheckedAt
-              ? new Intl.DateTimeFormat(
-                  document.documentElement.lang || (readLocale() === 'zh' ? 'zh-CN' : 'en-US'),
-                  { dateStyle: 'medium', timeStyle: 'short' },
-                ).format(new Date(updateView.lastCheckedAt))
+              ? formatDateTime(updateView.lastCheckedAt)
               : t('admin.updateNeverChecked')}
           </span>
         </div>
@@ -1613,10 +1600,7 @@ export function PwaTunnelSection(props: {
                 {diag?.externalVerified && diag.externalVerifiedAt && (
                   <span className="field-hint" style={{ marginLeft: 8 }}>
                     {t('admin.pwaExternalVerifiedAt', {
-                      time: new Intl.DateTimeFormat(
-                        document.documentElement.lang || (readLocale() === 'zh' ? 'zh-CN' : 'en-US'),
-                        { dateStyle: 'medium', timeStyle: 'short' },
-                      ).format(new Date(diag.externalVerifiedAt)),
+                      time: formatDateTime(diag.externalVerifiedAt),
                     })}
                   </span>
                 )}

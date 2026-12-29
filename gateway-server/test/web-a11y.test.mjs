@@ -502,11 +502,39 @@ describe('gateway web console accessibility semantics', () => {
     const peerStatusTags = tagsWithClass(peerBody, 'span', 'peer-live-status');
     assert.equal(peerStatusTags.length, 1, 'peer status container renders inside the button');
     assert.notEqual(attrValue(peerStatusTags[0], 'aria-hidden'), 'true', 'peer status stays exposed');
-    assert.ok(
-      tagsWithClass(peerBody, 'span', 'dot').some((attrs) => attrValue(attrs, 'aria-hidden') === 'true'),
-      'decorative peer dot stays aria-hidden',
+    assert.equal(
+      tagsWithClass(peerBody, 'span', 'dot', 'ok').length,
+      0,
+      'healthy online peer renders neutral text without a green dot',
     );
     assertOnlyDecorativeHidden(peerBody, 'DeviceDetail row button');
+
+    // Offline exception peers keep a muted decorative dot with aria-hidden="true".
+    const offlineTopology = makeTopology();
+    offlineTopology.members[1] = { ...offlineTopology.members[1], online: false };
+    const offlineHtml = renderToStaticMarkup(
+      React.createElement(DeviceDetail, {
+        t,
+        locale: 'en',
+        topology: offlineTopology,
+        member: offlineTopology.members[0],
+        isAdmin: true,
+        ui: state.ui,
+        onUi: () => {},
+        busy: false,
+        onBack: () => {},
+        onSelectDevice: () => {},
+        onMemberAction: () => {},
+        onRemoveMember: () => {},
+      }),
+    );
+    const offlineButtons = elementsWithClass(offlineHtml, 'button', 'row-trigger-btn');
+    assert.equal(offlineButtons.length, 1);
+    assert.ok(
+      tagsWithClass(offlineButtons[0][2], 'span', 'dot', 'muted').some((attrs) => attrValue(attrs, 'aria-hidden') === 'true'),
+      'offline exception peer keeps decorative muted dot with aria-hidden',
+    );
+    assertOnlyDecorativeHidden(offlineButtons[0][2], 'DeviceDetail offline row button');
   });
 
   test('DeviceDetail keeps a single <h1> while renaming', () => {
@@ -570,6 +598,171 @@ describe('gateway web console accessibility semantics', () => {
     for (const attrs of requireTag(usersHtml, 'td', { role: 'cell' })) {
       assert.match(attrs, /data-label="[^"]+"/);
     }
+    assert.equal(
+      tagsWithClass(usersHtml, 'span', 'dot', 'ok').length,
+      0,
+      'healthy active verified users render neutral status without a green dot',
+    );
+    assert.ok(tagsWithClass(usersHtml, 'th', 'num-col').length >= 4, 'numeric admin table headers right-align with .num-col');
+    assert.ok(tagsWithClass(usersHtml, 'td', 'num-col').length >= 4, 'numeric admin table cells right-align with .num-col');
+    assert.ok(tagsWithClass(usersHtml, 'div', 'admin-actions-row').length >= 1, 'admin action buttons render in a single-row container');
+
+    // Loading state renders skeletons instead of flashing 0 or empty rows.
+    const loadingUsersHtml = renderToStaticMarkup(
+      React.createElement(AdminUsersGroups, {
+        t,
+        mode: 'users',
+        client,
+        users: [],
+        currentUserId: 'u-admin',
+        groups: [],
+        loading: true,
+        ui: state.ui,
+        onUi: () => {},
+        onSetUserActive: () => {},
+        onRefreshUsers: async () => {},
+        onRefreshGroups: async () => {},
+      }),
+    );
+    assert.ok(tagsWithClass(loadingUsersHtml, 'span', 'skeleton-bar').length > 0, 'loading users table shows skeleton bars');
+    assert.equal(tagsWithClass(loadingUsersHtml, 'span', 'muted-count').length, 0, 'loading users table does not flash a 0 count');
+
+    // Sentinel >= 9999 expiry renders as localized No expiry.
+    const sentinelUser = { ...makeAdminUser('u-2', 'bob@example.com'), groupExpiresAt: '9999-12-31T00:00:00.000Z' };
+    const sentinelHtml = renderToStaticMarkup(
+      React.createElement(AdminUsersGroups, {
+        t,
+        mode: 'users',
+        client,
+        users: [sentinelUser],
+        currentUserId: 'u-admin',
+        groups: [],
+        ui: state.ui,
+        onUi: () => {},
+        onSetUserActive: () => {},
+        onRefreshUsers: async () => {},
+        onRefreshGroups: async () => {},
+      }),
+    );
+    assert.ok(sentinelHtml.includes(t('accountSettings.noExpiry')), 'sentinel >= 9999 expiry shows No expiry');
+    assert.ok(!sentinelHtml.includes('9999-12-31'), 'sentinel 9999 year is never displayed raw');
+  });
+
+  test('UI polish: neutral online status, empty requests collapse, RuntimeStrip skeletons, compressed PwaMobileCard, and specific action labels', async () => {
+    const { NetworkView } = await viteServer.ssrLoadModule('/src/web/components/NetworkView.tsx');
+    const { PwaMobileCard } = await viteServer.ssrLoadModule('/src/web/components/PwaMobileCard.tsx');
+    const { RuntimeStrip } = await viteServer.ssrLoadModule('/src/web/components/AdminView.tsx');
+    const { TopBar } = await viteServer.ssrLoadModule('/src/web/components/TopBar.tsx');
+    const { AccountSettingsModal } = await viteServer.ssrLoadModule('/src/web/components/AccountSettingsModal.tsx');
+
+    const state = createInitialState();
+    const network = makeNetwork();
+    const topology = makeTopology();
+
+    const networkHtml = renderToStaticMarkup(
+      React.createElement(NetworkView, {
+        t,
+        locale: 'en',
+        network,
+        topology,
+        ui: state.ui,
+        onUi: () => {},
+        busy: false,
+        onCopyInvite: () => {},
+        onPatchNetwork: async () => {},
+        onDeleteNetwork: async () => {},
+        onRotateInviteKey: async () => {},
+        onMemberAction: () => {},
+        onRemoveMember: () => {},
+      }),
+    );
+    assert.equal(tagsWithClass(networkHtml, 'span', 'dot', 'ok').length, 0, 'NetworkView removes green dots from healthy online/direct rows');
+    assert.equal(tagsWithClass(networkHtml, 'section', 'cell-requests', 'is-empty').length, 1, 'empty join requests card carries .is-empty for mobile collapse');
+
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(NetworkView, {
+        t,
+        locale: 'en',
+        network,
+        topology,
+        ui: { ...state.ui, dialog: 'network-settings' },
+        onUi: () => {},
+        busy: false,
+        onCopyInvite: () => {},
+        onPatchNetwork: async () => {},
+        onDeleteNetwork: async () => {},
+        onRotateInviteKey: async () => {},
+        onMemberAction: () => {},
+        onRemoveMember: () => {},
+      }),
+    );
+    assert.ok(settingsHtml.includes(t('network.saveSettings')), 'NetworkSettingsModal uses specific Save network settings verb');
+    assert.ok(settingsHtml.includes(t('network.deleteNetwork')), 'NetworkSettingsModal uses specific Delete network verb');
+
+    const pwaHtml = renderToStaticMarkup(
+      React.createElement(PwaMobileCard, {
+        t,
+        locale: 'en',
+        networkId: network.id,
+        pwaTunnel: topology.pwaTunnel,
+        member: { ...topology.members[0], pwaUrl: 'https://alpha.example.com' },
+      }),
+    );
+    assert.ok(!pwaHtml.includes(t('devices.pwaIdleHint')), 'PwaMobileCard removes verbose idle hint');
+    assert.ok(!pwaHtml.includes(t('devices.pwaFirstLoadHint')), 'PwaMobileCard removes verbose first-load hint');
+
+    const runtimeLoadingHtml = renderToStaticMarkup(
+      React.createElement(RuntimeStrip, {
+        t,
+        runtime: null,
+        loading: true,
+        accountsLoading: true,
+      }),
+    );
+    assert.ok(tagsWithClass(runtimeLoadingHtml, 'span', 'skeleton-bar').length >= 4, 'RuntimeStrip renders KPI skeletons while loading');
+
+    const topBarHtml = renderToStaticMarkup(
+      React.createElement(TopBar, {
+        t,
+        user: { id: 'u-admin', email: 'admin@example.com', role: 'admin' },
+        quota: null,
+        networks: [network],
+        topology: {},
+        selectedNetworkId: network.id,
+        onSelectNetwork: () => {},
+        onCreateNetwork: () => {},
+        onGoHome: () => {},
+        view: 'networks',
+        onChangeView: () => {},
+        theme: 'light',
+        onToggleTheme: () => {},
+        onToggleLocale: () => {},
+        onLogout: () => {},
+        onOpenAccountSettings: () => {},
+        ui: { ...state.ui, accountMenuOpen: true },
+        onUi: () => {},
+      }),
+    );
+    assert.ok(topBarHtml.includes(t('view.networks')), 'TopBar keeps Networks nav inside account dropdown');
+    assert.ok(topBarHtml.includes(t('view.admin')), 'TopBar keeps Gateway admin nav inside account dropdown');
+    assert.ok(topBarHtml.includes(`>${t('account.settings')}<`), 'TopBar renders Account settings without ellipsis');
+
+    const accountHtml = renderToStaticMarkup(
+      React.createElement(AccountSettingsModal, {
+        t,
+        user: { id: 'u-1', email: 'alice@example.com', role: 'user' },
+        smtpConfigured: false,
+        onClose: () => {},
+        onChangePassword: async () => {},
+        onRequestEmailChange: async () => ({ otpRequired: false, cooldownSec: 60 }),
+        onConfirmEmailChange: async () => {},
+      }),
+    );
+    assert.ok(
+      accountHtml.includes(`type="submit">${t('accountSettings.changePasswordTitle')}</button>`) ||
+        accountHtml.includes(`>${t('accountSettings.changePasswordTitle')}</button>`),
+      'AccountSettingsModal password submit button uses specific verb',
+    );
   });
 
   test('handleTableRowPointerClick delegates non-interactive cell clicks and ignores buttons and text selection', async () => {
