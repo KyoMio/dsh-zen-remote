@@ -11009,6 +11009,93 @@ test('direct-client.js (R3-M1): reusing RequestInit across concurrent string chu
   }
 })
 
+test('direct-client.js (R4-M1): Road B RequestInit snapshot preserves prototype-inherited, non-enumerable, and getter credentials across old-bridge and delayed-hello', async () => {
+  class GetterCredentialsInit {
+    constructor(body, state) {
+      this.method = 'POST'
+      this.body = body
+      this._state = state
+    }
+    get credentials() {
+      return this._state.value
+    }
+  }
+
+  for (const scenario of ['old-bridge', 'delayed-hello']) {
+    const observed = new Map()
+    const h = createDirectClientHarness({
+      roadBResponder: (url, init) => {
+        const req = new Request(`https://example.test${String(url)}`, init)
+        observed.set(String(url), {
+          rawCredentials: init ? init.credentials : undefined,
+          resolvedCredentials: req.credentials,
+          method: req.method,
+        })
+        return Promise.resolve({ ok: true, status: 200, text: async () => `ok:${String(url)}` })
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    if (scenario === 'old-bridge') {
+      dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: true }) })
+    }
+    dc.sent.length = 0
+
+    // 1. Prototype-inherited credentials
+    const protoInit = Object.assign(Object.create({ credentials: 'omit' }), {
+      method: 'POST',
+      body: 'P'.repeat(20000),
+    })
+
+    // 2. Non-enumerable own property credentials
+    const nonEnumInit = {
+      method: 'POST',
+      body: 'N'.repeat(20000),
+    }
+    Object.defineProperty(nonEnumInit, 'credentials', {
+      value: 'omit',
+      enumerable: false,
+      configurable: true,
+    })
+
+    // 3. Class prototype getter credentials (mutated after synchronous fetch call)
+    const getterState = { value: 'omit' }
+    const getterInit = new GetterCredentialsInit('G'.repeat(20000), getterState)
+
+    const pProto = h.fakeWindow.fetch('/api/cred-proto', protoInit)
+    const pNonEnum = h.fakeWindow.fetch('/api/cred-non-enum', nonEnumInit)
+    const pGetter = h.fakeWindow.fetch('/api/cred-getter', getterInit)
+    getterState.value = 'include'
+
+    const [resProto, resNonEnum, resGetter] = await Promise.all([pProto, pNonEnum, pGetter])
+    assert.equal(await resProto.text(), 'ok:/api/cred-proto')
+    assert.equal(await resNonEnum.text(), 'ok:/api/cred-non-enum')
+    assert.equal(await resGetter.text(), 'ok:/api/cred-getter')
+
+    assert.equal(
+      dc.sent.filter((x) => typeof x === 'string').some((s) => JSON.parse(s).t === 'reqStart'),
+      false,
+      `${scenario}: chunked uploads must route to Road B without sending reqStart`,
+    )
+
+    for (const [path, label] of [
+      ['/api/cred-proto', 'prototype-inherited'],
+      ['/api/cred-non-enum', 'non-enumerable own'],
+      ['/api/cred-getter', 'class prototype getter'],
+    ]) {
+      const entry = observed.get(path)
+      assert.ok(entry, `${scenario}: ${label} request must reach Road B`)
+      assert.equal(entry.rawCredentials, 'omit', `${scenario}: ${label} init.credentials must remain omit`)
+      assert.equal(
+        entry.resolvedCredentials,
+        'omit',
+        `${scenario}: ${label} new Request(url, init).credentials must remain omit`,
+      )
+      assert.equal(entry.method, 'POST', `${scenario}: ${label} method preserved`)
+    }
+  }
+})
+
 test('HostedDirectBridge (M6): early 413 response cleans up unfinished reqInStreams, destroys proxyReq, ignores late reqChunk, and allows clean ID reuse', async () => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const received413Chunks = []

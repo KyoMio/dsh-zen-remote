@@ -1520,6 +1520,12 @@
       if ('body' in init) {
         fallbackInit.body = init.body
       }
+      if (!Object.prototype.hasOwnProperty.call(fallbackInit, 'credentials')) {
+        var initCredentials = init.credentials
+        if (initCredentials !== undefined) {
+          fallbackInit.credentials = initCredentials
+        }
+      }
     }
     if (init && init.body != null) {
       if (typeof init.body === 'string') {
