@@ -3524,6 +3524,58 @@ function isTestRegistrationCall(node) {
   return false
 }
 
+const CSR_UNIT_TEST_FILE_RE = /(?:^|\/)(?:hosted-pwa-)?csr\.test\.(?:cjs|mjs)$/
+const HOSTED_CERT_INLINE_PATH_RE = /(?:^|[/\\])hosted-pwa[/\\](?:leaf\.)?(?:cert|key)\.pem|(?:^|[/\\])hosted-pwa[/\\]cert-meta\.json/i
+
+function isPathJoinOrResolveCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined) return false
+  if (ts.isIdentifier(callee) && (callee.text === 'join' || callee.text === 'resolve')) return true
+  if (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'join' || callee.name.text === 'resolve')) {
+    return true
+  }
+  return false
+}
+
+function scanHardcodedHostedCertPaths(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (!file.startsWith('test/') || CSR_UNIT_TEST_FILE_RE.test(file)) continue
+    if (!text.includes('hosted-pwa') && !text.includes('cert-meta.json')) continue
+    const { sf } = parseTestHygieneSource(file, text)
+    const visit = (node) => {
+      if (isPathJoinOrResolveCall(node)) {
+        const litArgs = node.arguments
+          .map((arg) => unwrapParens(arg))
+          .filter((arg) => arg !== undefined && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)))
+          .map((arg) => arg.text)
+        const isModuleImportPath = litArgs.includes('lib') || litArgs.includes('src')
+          || litArgs.some((arg) => /\.(?:[cm]?js|tsx?)$/.test(arg))
+        const joinsHostedDir = !isModuleImportPath && litArgs.includes('hosted-pwa')
+        const joinsMeta = litArgs.includes('cert-meta.json')
+        if (joinsHostedDir || joinsMeta) {
+          offenders.push(
+            `${file}:${lineOf(sf, node)} 禁止在测试中手工拼接托管证书存储路径（${litArgs.filter((a) => a === 'hosted-pwa' || a === 'cert-meta.json' || a.endsWith('.pem')).join(', ')}）：`
+            + `路径偏移会导致夹具写到错误目录（如在 hosted-pwa 子目录下手写 cert.pem 或 cert-meta.json）。请改用 ensureHostedKeyMaterial(home).certPath / .metaPath / .keyPath / .dir。`,
+          )
+        }
+      } else if (
+        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateTail(node) || ts.isTemplateMiddle(node))
+        && HOSTED_CERT_INLINE_PATH_RE.test(node.text)
+      ) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止在测试中硬编码托管证书路径字面量：`
+          + `请改用 ensureHostedKeyMaterial(home).certPath / .metaPath / .keyPath / .dir。`,
+        )
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
 function scanInvertedCleanupAfterCalls(files) {
   const offenders = []
   for (const { file, text } of files) {
@@ -3982,6 +4034,53 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     'correct t.after order, createCleanupStack(t), plain-file rmSync, mutually exclusive branches, early-return branches, single combined t.after, cleanup-stack helpers, and sibling tests must pass',
   )
 
+  const hardcodedCertSamples = scanHardcodedHostedCertPaths([
+    {
+      // pre-d8483a67 hosted-pwa-manager.test.cjs regression
+      file: 'test/hosted-pwa-manager.test.cjs',
+      text: [
+        "const hostedDir = path.join(home, 'zen-remote', 'hosted-pwa')",
+        "fs.writeFileSync(path.join(hostedDir, 'cert.pem'), 'PEM')",
+        "fs.writeFileSync(path.join(hostedDir, 'cert-meta.json'), '{}')",
+      ].join('\n') + '\n',
+    },
+    {
+      file: 'test/hosted-pwa-manager.test.cjs',
+      text: "const p = path.join(home, 'hosted-pwa', 'cert.pem')\n",
+    },
+    {
+      file: 'test/hosted-pwa-manager.test.cjs',
+      text: 'const p = `${home}/' + ['hosted-pwa', 'cert.pem'].join('/') + '`\n',
+    },
+  ])
+  assert.equal(
+    hardcodedCertSamples.length,
+    4,
+    'expected hardcoded hosted-cert path scanner to catch pre-d8483a67 hosted-pwa/cert-meta.json joins and inline paths: ' + JSON.stringify(hardcodedCertSamples),
+  )
+  for (const msg of hardcodedCertSamples) {
+    assert.ok(msg.includes('ensureHostedKeyMaterial(home).certPath'), 'error must direct to ensureHostedKeyMaterial(home).certPath: ' + msg)
+    assert.ok(msg.includes('.metaPath'), 'error must direct to .metaPath: ' + msg)
+  }
+  assert.deepEqual(
+    scanHardcodedHostedCertPaths([
+      {
+        file: 'test/hosted-pwa-manager.test.cjs',
+        text: "const CSR_URL = path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')\nconst mat = ensureHostedKeyMaterial(home)\nfs.writeFileSync(mat.certPath, pem)\nfs.writeFileSync(mat.metaPath, '{}')\nconst tmpCert = path.join(dir, 'signed.cert.pem')\n",
+      },
+      {
+        file: ['test', 'hosted-pwa-csr.test.cjs'].join('/'),
+        text: "const p = path.join(home, 'hosted-pwa', 'cert-meta.json')\n",
+      },
+      {
+        file: 'test/sw.test.cjs',
+        text: "const url = ORIGIN + '/api/v1/hosted-pwa/status'\n",
+      },
+    ]),
+    [],
+    'ensureHostedKeyMaterial callers, openssl temp cert helpers, csr unit tests, and API URLs must pass',
+  )
+
   const inputs = testHygieneScanInputs()
   const shortOffenders = scanShortRealDeadlines(inputs)
   assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
@@ -3991,6 +4090,8 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
   const cleanupOrderOffenders = scanInvertedCleanupAfterCalls(inputs)
   assert.deepEqual(cleanupOrderOffenders, [], '发现 t.after() 先删临时目录后停资源的先进先出倒置：\n  ' + cleanupOrderOffenders.join('\n  '))
+  const hardcodedCertOffenders = scanHardcodedHostedCertPaths(inputs)
+  assert.deepEqual(hardcodedCertOffenders, [], '发现测试中手工拼接托管证书存储路径：\n  ' + hardcodedCertOffenders.join('\n  '))
 })
 
 // ---------------------------------------------------------------------------

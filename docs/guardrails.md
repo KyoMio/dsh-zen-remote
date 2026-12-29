@@ -29,7 +29,7 @@
 | `isPlainObject` / `isRecord` / `isLoopbackOrPrivateHostname` / `isPwaAuthLost` / `isIosUserAgent` 共享单源；两处顶栏共用 `src/client/frame-scheduler.ts` | `test/architecture-guardrails.test.cjs` ⑭（`pnpm test`） |
 | VAPID 热 IPC 保留本机/via 墙、托管 ICE 不进 `pwaBoot` 只经 `/pwa/direct/ice` 下发、透传线路遥测走公开 API | `test/architecture-guardrails.test.cjs` ⑮（`pnpm test`） |
 | 内置默认 VAPID 接线与 PWA 提醒/WebView/iOS 文案不变量 | `test/architecture-guardrails.test.cjs` ⑯（`pnpm test`） |
-| CI 测试健壮性：禁真实 `<100ms` 微期限、禁 `closeBudgetMs < 300`、POSIX 权限断言守卫 `win32`、禁 `t.after()` 先删临时目录后停资源倒置、并发上限 | `test/architecture-guardrails.test.cjs` ⑰ + `scripts/run-tests.mjs` + `docs/testing.md`（`pnpm test`） |
+| CI 测试健壮性：禁真实 `<100ms` 微期限、禁 `closeBudgetMs < 300`、POSIX 权限断言守卫 `win32`、禁 `t.after()` 先删临时目录后停资源倒置、禁手工拼接托管证书存储路径（须走 `ensureHostedKeyMaterial(home)`）、突变测试基线前置门控（`assertSingleSeamMutation`）与并发上限 | `test/architecture-guardrails.test.cjs` ⑰ + `test/dsh-host-surface.test.mjs` + `scripts/run-tests.mjs` + `docs/testing.md`（`pnpm test`） |
 | 跨平台原子写盘统一走 `src/fs-atomic.ts` / `gateway-server/src/shared/fs-atomic.ts`（`lan-gate-server.cjs` 走其内置 `renameWithRetrySync`），禁在 `src/`、`gateway-server/src/`、`bin/` 与根入口脚本裸调 `renameSync` | `test/architecture-guardrails.test.cjs` ⑱ + `test/shared-core-parity.test.mjs`（`pnpm test`） |
 | 活跃文档本地引用存在且未被 `.gitignore` 忽略，`docs/codebase-map.md` 覆盖全部非测试 `src/` 源码 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
 | 网卡枚举统一走 `src/network-interfaces.ts` 的 `safeNetworkInterfaces()`，禁在 `src/`、`gateway-server/src/`、`bin/` 与根入口脚本直调 `node:os` `networkInterfaces()` | `test/architecture-guardrails.test.cjs` ⑳（`pnpm test`） |

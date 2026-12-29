@@ -515,6 +515,37 @@ function seamIds(result) {
   return [...new Set(result.failures.map((failure) => failure.seamId))].sort();
 }
 
+function assertSingleSeamMutation(baseSurface, mutateFn, expectedSeamId, clientRoot = repoRoot) {
+  const baseline = evaluateClientHostContracts(baseSurface, clientRoot);
+  assert.equal(
+    baseline.ok,
+    true,
+    `mutation precondition failed: base surface must pass evaluateClientHostContracts before mutating (unexpected failures: ${seamIds(baseline).join(', ')})`,
+  );
+  const mutated = structuredClone(baseSurface);
+  mutateFn(mutated);
+  const result = evaluateClientHostContracts(mutated, clientRoot);
+  const expected = Array.isArray(expectedSeamId) ? [...expectedSeamId].sort() : [expectedSeamId];
+  assert.equal(result.ok, false, `expected mutation to fail on ${expected.join(', ')}`);
+  assert.deepEqual(seamIds(result), expected);
+  return result;
+}
+
+test('L1: assertSingleSeamMutation rejects unseeded 0.4.0 snapshot precondition (pre-fc7efbac regression)', () => {
+  const unseeded040 = structuredClone(extractDshHostSurface({ appAsarPath: null, repoRoot }));
+  unseeded040.dshVersion = '0.4.0-rc.1';
+  assert.throws(
+    () => assertSingleSeamMutation(
+      unseeded040,
+      (surfaceCopy) => { surfaceCopy.signals.contextMenu.hasActiveTargetStore = false; },
+      'REMOTE-WS-MEDIATION',
+      repoRoot,
+    ),
+    /mutation precondition failed/,
+    'unseeded 0.4.0 snapshot must fail the precondition gate before mutating',
+  );
+});
+
 test('L1: five upstream-breakage mutations are each caught on their exact seamId', async (t) => {
   const fixtureRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-fixture-'));
   t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
@@ -530,51 +561,62 @@ test('L1: five upstream-breakage mutations are each caught on their exact seamId
   assert.deepEqual(CORE_SLOTS.length, 11);
 
   await t.test('mutation 1: deleting data-session-panel-toggle hits SP-TOGGLE', () => {
-    const surface = structuredClone(clean);
-    surface.packages['dsh-client-ui-session-panel'].dataAttrs = surface.packages['dsh-client-ui-session-panel'].dataAttrs
-      .filter((attr) => attr !== 'data-session-panel-toggle');
-    surface.signals.sessionPanel.hasToggleAttr = false;
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['SP-TOGGLE']);
+    const result = assertSingleSeamMutation(
+      clean,
+      (surface) => {
+        surface.packages['dsh-client-ui-session-panel'].dataAttrs = surface.packages['dsh-client-ui-session-panel'].dataAttrs
+          .filter((attr) => attr !== 'data-session-panel-toggle');
+        surface.signals.sessionPanel.hasToggleAttr = false;
+      },
+      'SP-TOGGLE',
+      fixtureRoot,
+    );
     assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-session-panel');
   });
 
   await t.test('mutation 2: permissionMenu usesDocumentPortal hits CMP-PERM-SHEET', () => {
-    const surface = structuredClone(clean);
-    surface.signals.permissionMenu.usesDocumentPortal = true;
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['CMP-PERM-SHEET']);
+    const result = assertSingleSeamMutation(
+      clean,
+      (surface) => { surface.signals.permissionMenu.usesDocumentPortal = true; },
+      'CMP-PERM-SHEET',
+      fixtureRoot,
+    );
     assert.ok(result.failures.length >= 1);
   });
 
   await t.test('mutation 3: removing sidebar _settingsArea hits HOME-SETTINGS', () => {
-    const surface = structuredClone(clean);
-    surface.packages['dsh-client-ui-sidebar'].classSuffixes = surface.packages['dsh-client-ui-sidebar'].classSuffixes
-      .filter((suffix) => suffix !== '_settingsArea');
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['HOME-SETTINGS']);
+    const result = assertSingleSeamMutation(
+      clean,
+      (surface) => {
+        surface.packages['dsh-client-ui-sidebar'].classSuffixes = surface.packages['dsh-client-ui-sidebar'].classSuffixes
+          .filter((suffix) => suffix !== '_settingsArea');
+      },
+      'HOME-SETTINGS',
+      fixtureRoot,
+    );
     assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-sidebar');
   });
 
   await t.test('mutation 4: overlayLayerZIndex 35 above MobileHome hits HOME-ZINDEX', () => {
-    const surface = structuredClone(clean);
-    surface.signals.appFrame.overlayLayerZIndex = 35;
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['HOME-ZINDEX']);
+    const result = assertSingleSeamMutation(
+      clean,
+      (surface) => { surface.signals.appFrame.overlayLayerZIndex = 35; },
+      'HOME-ZINDEX',
+      fixtureRoot,
+    );
     assert.match(result.failures[0].message, /overlayLayer \(35\).*MobileHome \(30\).*status-bar-cap \(35\)/);
   });
 
   await t.test('mutation 5: deleting conversation data-composer-input hits CMP-INPUT', () => {
-    const surface = structuredClone(clean);
-    surface.packages['dsh-client-ui-conversation'].dataAttrs = surface.packages['dsh-client-ui-conversation'].dataAttrs
-      .filter((attr) => attr !== 'data-composer-input');
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['CMP-INPUT']);
+    const result = assertSingleSeamMutation(
+      clean,
+      (surface) => {
+        surface.packages['dsh-client-ui-conversation'].dataAttrs = surface.packages['dsh-client-ui-conversation'].dataAttrs
+          .filter((attr) => attr !== 'data-composer-input');
+      },
+      'CMP-INPUT',
+      fixtureRoot,
+    );
     assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-conversation');
   });
 });
@@ -594,39 +636,44 @@ test('L1: 0.3.0-rc.5 snapshot passes with 0.4.0-only signals false and 0.4.0 ups
   );
 
   await t.test('open-in-app losing fileFloatBeforeReveal hits REMOTE-WS-MEDIATION', () => {
-    const surface = structuredClone(clean);
-    surface.signals.openInApp.fileFloatBeforeReveal = false;
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    const result = assertSingleSeamMutation(
+      clean,
+      (surface) => { surface.signals.openInApp.fileFloatBeforeReveal = false; },
+      'REMOTE-WS-MEDIATION',
+      fixtureRoot,
+    );
     assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-open-in-app');
   });
 
   await t.test('open-in-app losing hasRevealIcon hits REMOTE-WS-MEDIATION', () => {
-    const surface = structuredClone(clean);
-    surface.signals.openInApp.hasRevealIcon = false;
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    const result = assertSingleSeamMutation(
+      clean,
+      (surface) => { surface.signals.openInApp.hasRevealIcon = false; },
+      'REMOTE-WS-MEDIATION',
+      fixtureRoot,
+    );
     assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-open-in-app');
   });
 
   await t.test('EditProjectDialog dropping data-project-folder hits REMOTE-CHECK-RESOURCES', () => {
-    const surface = structuredClone(clean);
-    surface.signals.workspace.hasProjectFolderAttr = false;
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-CHECK-RESOURCES']);
+    const result = assertSingleSeamMutation(
+      clean,
+      (surface) => { surface.signals.workspace.hasProjectFolderAttr = false; },
+      'REMOTE-CHECK-RESOURCES',
+      fixtureRoot,
+    );
     assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-workspace');
   });
 
   await t.test('0.4.0-rc.1 contextMenu losing hasActiveTargetStore hits REMOTE-WS-MEDIATION', () => {
-    const surface = structuredClone(clean);
-    surface.dshVersion = '0.4.0-rc.1';
-    surface.signals.contextMenu.hasActiveTargetStore = false;
-    const result = evaluateClientHostContracts(surface, fixtureRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    const base040 = structuredClone(clean);
+    base040.dshVersion = '0.4.0-rc.1';
+    const result = assertSingleSeamMutation(
+      base040,
+      (surface) => { surface.signals.contextMenu.hasActiveTargetStore = false; },
+      'REMOTE-WS-MEDIATION',
+      fixtureRoot,
+    );
     assert.equal(result.failures[0].hostPackage, '@deepseek-ai/dsh-client-ui-context-menu');
   });
 });
@@ -705,39 +752,41 @@ test('L1: real client source mutations each fail on their exact seamId', async (
   });
 
   await t.test('removing shell.overlay from slotsRendered (still in slotsRegistered) hits CORE-SLOTS', () => {
-    const surfaceCopy = structuredClone(surface);
-    let removed = 0;
-    let stillRegistered = 0;
-    for (const pkg of Object.values(surfaceCopy.packages)) {
-      if (Array.isArray(pkg.slotsRendered) && pkg.slotsRendered.includes('shell.overlay')) {
-        pkg.slotsRendered = pkg.slotsRendered.filter((slot) => slot !== 'shell.overlay');
-        removed += 1;
-      }
-      if (Array.isArray(pkg.slotsRegistered) && pkg.slotsRegistered.includes('shell.overlay')) {
-        stillRegistered += 1;
-      }
-    }
-    assert.ok(removed > 0, 'real surface must render shell.overlay somewhere');
-    assert.ok(stillRegistered > 0, 'shell.overlay must remain in some slotsRegistered');
-    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['CORE-SLOTS']);
+    assertSingleSeamMutation(
+      surface,
+      (surfaceCopy) => {
+        let removed = 0;
+        let stillRegistered = 0;
+        for (const pkg of Object.values(surfaceCopy.packages)) {
+          if (Array.isArray(pkg.slotsRendered) && pkg.slotsRendered.includes('shell.overlay')) {
+            pkg.slotsRendered = pkg.slotsRendered.filter((slot) => slot !== 'shell.overlay');
+            removed += 1;
+          }
+          if (Array.isArray(pkg.slotsRegistered) && pkg.slotsRegistered.includes('shell.overlay')) {
+            stillRegistered += 1;
+          }
+        }
+        assert.ok(removed > 0, 'real surface must render shell.overlay somewhere');
+        assert.ok(stillRegistered > 0, 'shell.overlay must remain in some slotsRegistered');
+      },
+      'CORE-SLOTS',
+    );
   });
 
   await t.test('breaking contextMenu.rendersDataContextMenu hits REMOTE-EXPORT', () => {
-    const surfaceCopy = structuredClone(surface);
-    surfaceCopy.signals.contextMenu.rendersDataContextMenu = false;
-    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-EXPORT']);
+    assertSingleSeamMutation(
+      surface,
+      (surfaceCopy) => { surfaceCopy.signals.contextMenu.rendersDataContextMenu = false; },
+      'REMOTE-EXPORT',
+    );
   });
 
   await t.test('breaking sessionLogExport.feedbackSeparatorBefore hits REMOTE-EXPORT', () => {
-    const surfaceCopy = structuredClone(surface);
-    surfaceCopy.signals.sessionLogExport.feedbackSeparatorBefore = false;
-    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-EXPORT']);
+    assertSingleSeamMutation(
+      surface,
+      (surfaceCopy) => { surfaceCopy.signals.sessionLogExport.feedbackSeparatorBefore = false; },
+      'REMOTE-EXPORT',
+    );
   });
 
   await t.test('removing data-zr-remote-hide-item CSS rule hits REMOTE-WS-MEDIATION', (st) => {
@@ -839,11 +888,13 @@ test('L1: real client source mutations each fail on their exact seamId', async (
     const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-context-menu'], 'app.asar', '0.4.0-rc.1');
     assert.equal(driftedScan.signals.contextMenu.hasActiveTargetStore, false);
 
-    const surfaceCopy = make040Surface();
-    surfaceCopy.signals.contextMenu.hasActiveTargetStore = driftedScan.signals.contextMenu.hasActiveTargetStore;
-    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    assertSingleSeamMutation(
+      make040Surface(),
+      (surfaceCopy) => {
+        surfaceCopy.signals.contextMenu.hasActiveTargetStore = driftedScan.signals.contextMenu.hasActiveTargetStore;
+      },
+      'REMOTE-WS-MEDIATION',
+    );
   });
 
   await t.test('R2-08a: deleting modelObj[checkResources] = wrappedModelCheck hits REMOTE-CHECK-RESOURCES', (st) => {
@@ -890,11 +941,11 @@ test('L1: real client source mutations each fail on their exact seamId', async (
     const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-open-in-app'], 'app.asar', '0.4.0-rc.1');
     assert.equal(driftedScan.signals.openInApp.hasFloatIcon, false);
 
-    const surfaceCopy = make040Surface();
-    surfaceCopy.signals.openInApp = driftedScan.signals.openInApp;
-    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    assertSingleSeamMutation(
+      make040Surface(),
+      (surfaceCopy) => { surfaceCopy.signals.openInApp = driftedScan.signals.openInApp; },
+      'REMOTE-WS-MEDIATION',
+    );
   });
 
   await t.test('R2-08c: removing rendered data-submenu-layout prop while keeping CSS/querySelector hits REMOTE-WS-MEDIATION', (st) => {
@@ -921,11 +972,13 @@ test('L1: real client source mutations each fail on their exact seamId', async (
     const driftedScan = scanSurfaceFromRoot(fakeRoot, ['dsh-client-ui-primitives'], 'app.asar', '0.4.0-rc.1');
     assert.equal(driftedScan.signals.contextMenu.hasSubmenuLayoutAttr, false);
 
-    const surfaceCopy = make040Surface();
-    surfaceCopy.signals.contextMenu.hasSubmenuLayoutAttr = driftedScan.signals.contextMenu.hasSubmenuLayoutAttr;
-    const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
-    assert.equal(result.ok, false);
-    assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+    assertSingleSeamMutation(
+      make040Surface(),
+      (surfaceCopy) => {
+        surfaceCopy.signals.contextMenu.hasSubmenuLayoutAttr = driftedScan.signals.contextMenu.hasSubmenuLayoutAttr;
+      },
+      'REMOTE-WS-MEDIATION',
+    );
   });
 
   await t.test('R3-05: quoted CSS selectors and querySelector calls for data-submenu-layout without rendered prop hit REMOTE-WS-MEDIATION', (st) => {
@@ -966,11 +1019,13 @@ test('L1: real client source mutations each fail on their exact seamId', async (
         `${item.label} in compiled JS must not satisfy hasSubmenuLayoutAttr`,
       );
 
-      const surfaceCopy = make040Surface();
-      surfaceCopy.signals.contextMenu.hasSubmenuLayoutAttr = scanned.signals.contextMenu.hasSubmenuLayoutAttr;
-      const result = evaluateClientHostContracts(surfaceCopy, repoRoot);
-      assert.equal(result.ok, false, `${item.label} must fail contract check`);
-      assert.deepEqual(seamIds(result), ['REMOTE-WS-MEDIATION']);
+      assertSingleSeamMutation(
+        make040Surface(),
+        (surfaceCopy) => {
+          surfaceCopy.signals.contextMenu.hasSubmenuLayoutAttr = scanned.signals.contextMenu.hasSubmenuLayoutAttr;
+        },
+        'REMOTE-WS-MEDIATION',
+      );
     }
 
     const fakeTsxRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-r305-tsx-'));
