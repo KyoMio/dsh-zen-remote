@@ -43,6 +43,7 @@ declare module '@deepseek-ai/cordis' {
 }
 import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
 import type { VapidSubjectStatus } from './config.js'
+import { injectCompatService } from './cordis-service.js'
 import { resolveCompatPolicy, serializeCompatPolicyBundle } from './compat-policy.js'
 import { safeNetworkInterfaces } from './network-interfaces.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
@@ -739,14 +740,15 @@ type WebRouteWithAuth = Parameters<Context['webServer']['register']>[0] & {
 export function createAdmitFn(routeCtx: Context): (req: IncomingMessage) => AdminAdmission {
   let colonSubFiberAdmit: ((req: IncomingMessage) => AdminAdmission) | undefined
   let dotSubFiberAdmit: ((req: IncomingMessage) => AdminAdmission) | undefined
-  const injectDynamic = routeCtx.inject as (deps: readonly string[], callback: (ctx: Context) => void) => unknown
-  injectDynamic.call(routeCtx, ['connection:authentication'], (authCtx) => {
-    colonSubFiberAdmit = (req) => authCtx.connection.admit(req)
-    authCtx.effect(() => () => { colonSubFiberAdmit = undefined })
-  })
-  routeCtx.inject(['connection.authentication'], (authCtx) => {
-    dotSubFiberAdmit = (req) => authCtx.connection.admit(req)
-    authCtx.effect(() => () => { dotSubFiberAdmit = undefined })
+  injectCompatService(routeCtx, 'connection:authentication', (authCtx, keyKind) => {
+    const admit = (req: IncomingMessage): AdminAdmission => authCtx.connection.admit(req)
+    if (keyKind === 'colon') {
+      colonSubFiberAdmit = admit
+      authCtx.effect(() => () => { colonSubFiberAdmit = undefined })
+    } else {
+      dotSubFiberAdmit = admit
+      authCtx.effect(() => () => { dotSubFiberAdmit = undefined })
+    }
   })
   return (req) => {
     const subFiberAdmit = colonSubFiberAdmit ?? dotSubFiberAdmit

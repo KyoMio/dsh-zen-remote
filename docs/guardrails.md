@@ -36,6 +36,7 @@
 | PWA 192px `any` 与 `maskable` 图标分离、PNG 快捷方式图标、不透明 `maskable` 资产与 `lan-gate-server.cjs` `APPLE_TOUCH` 不变量 | `test/architecture-guardrails.test.cjs` ㉑（`pnpm test`） |
 | `compat-window.json`、`package.json#files`、`src/compat-window-defaults.ts`、`DEFAULT_COMPAT_POLICY` 与 DSH `engines.dsh` / `peerDependencies` 兼容下限同步，以及 `test/compat-sunset-registry.cjs` 兼容垫片退场期限与源码锚点保鲜校验 | `scripts/sync-doc-version.mjs --check` + `test/architecture-guardrails.test.cjs` ㉒（`pnpm test`） |
 | 剪贴板访问收口于 `src/client/clipboard.ts` / `gateway-server/src/web/clipboard.ts` 与 `useCopyFeedback`（禁裸调 `navigator.clipboard` / `document.execCommand('copy')`），且 `.tsx` 禁丢弃 `setTimeout` 返回句柄 | `test/architecture-guardrails.test.cjs` ㉓ + `test/shared-core-parity.test.mjs`（`pnpm test`） |
+| DSH 0.4 Cordis 服务键兼容：非 slot 的 `ctx.get` / `ctx.reflect.get` / `ctx.inject` 使用 `'timer'` 或点号键 `'a.b'` 时须与冒号键 `'std:timer'` / `'a:b'` 配对（优先冒号键回退旧键，或走 `src/cordis-service.ts`） | `test/architecture-guardrails.test.cjs` ㉔ + `test/header-status.test.mjs`（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
 | 会话顶栏共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`；消息顶部渐隐只由手机前台非空会话顶栏 `::after` 绘制 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`、`test/mobile-css-contracts.test.mjs`（`pnpm test`） |
 | 状态栏背衬手机端挂载与独立模式实色、安全区、实色 `sticky` 顶栏与隐藏浮动底部面板开关 | `test/mobile-viewport-compat.test.mjs`、`test/mobile-css-contracts.test.mjs`（`pnpm test`） |

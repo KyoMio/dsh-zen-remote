@@ -63,6 +63,7 @@
 | `src/merge-streams.ts` | 三条全局流/列表的本地 + 远程合并状态机（侧边栏远程分组），含 DSH `0.4.0-alpha.1` `chat` 预设名称映射（聊天模式 / Chat mode）、只读 `workspace/follow` `environments`（含 `defaultEnvironmentId`）同步，以及 `0.4.0-alpha.2` `session/searchStream` 请求拆分、命中虚拟化与 `done` 帧归并 |
 | `src/fingerprint.ts` | DSH 接口指纹：规范化描述符 → 分组 JSON Schema 哈希，供握手比对 |
 | `src/catalog-compat.ts` | 模型目录 RPC 双端点兼容：按握手 `capabilities` 选择 `models/catalog` 或回退旧 `session/modelCatalog`，仅对明确缺端点错误回退 |
+| `src/cordis-service.ts` | DSH 0.4 冒号命名空间 Cordis 服务兼容查找与双子纤程注入单源（`getCompatService` / `injectCompatService`，优先 `std:timer` / `a:b` 并回退旧 `timer` / `a.b`，护栏 ㉔） |
 | `src/fs-atomic.ts` | 跨平台原子写盘单源：`atomicWriteFileSync` 与 `renameWithRetrySync` 对 Windows 临时占用错误（EPERM/EACCES/EBUSY）重试；`src/` 其他文件禁止裸 `renameSync`（护栏 ⑱） |
 | `src/network-interfaces.ts` | 跨平台安全网卡枚举与虚拟网卡过滤单源：`safeNetworkInterfaces()` 捕获 Windows `ERR_SYSTEM_ERROR` 等瞬态故障并返回 `null`（与真实空表 `{}` 区分），`isExcludedVirtualInterface()`（`EXCLUDED_VIRTUAL_INTERFACE_RE`）统一过滤容器桥、Hyper-V/WSL 内部虚拟交换机与 macOS 本地虚拟接口（保留物理网卡、正常 LAN 桥与 Tailscale/utun/WireGuard/ZeroTier 等 overlay VPN 接口）；`src/` 其他文件禁止直接或经别名调用 `networkInterfaces()`（护栏 ⑳） |
 | `src/invoke-binary.ts` | `v1/invoke` 二进制结果线上标记（`$zr-u8`）编解码，`INVOKE_BINARY_RESULT_METHODS` 两端共用单表 |

@@ -6273,3 +6273,319 @@ test('㉓ TSX files never discard setTimeout handles', () => {
     '发现 TSX 中丢弃返回值的未追踪 setTimeout 调用：\n  ' + timerOffenders.join('\n  '),
   )
 })
+
+// ---------------------------------------------------------------------------
+// ㉔ DSH 0.4 冒号命名空间 Cordis 服务键护栏：
+//    扫描 src/、lan-gate.mjs 与 dsh-push.mjs。DSH >=0.4.0 将 'timer' 迁至
+//    'std:timer'，将点号关联服务 'a.b' 迁至冒号键 'a:b'。任何非 slot 的
+//    ctx.get(lit) / ctx.reflect.get(lit) / ctx.inject([...]) 若使用 'timer'
+//    或点号服务键 'a.b'，必须与对应的冒号键配对（优先冒号键回退旧键），
+//    或改用 src/cordis-service.ts 的 getCompatService / injectCompatService。
+// ---------------------------------------------------------------------------
+const CORDIS_SERVICE_HELPER_FILE = 'src/cordis-service.ts'
+const LEGACY_DOTTED_SERVICE_RE = /^[a-z][a-zA-Z0-9]*(?:\.[a-z][a-zA-Z0-9]*)+$/
+const CORDIS_CTX_IDENT_RE = /^(?:.*ctx|context)$/i
+
+function legacyToColonServiceKey(key) {
+  if (key === 'timer') return 'std:timer'
+  if (LEGACY_DOTTED_SERVICE_RE.test(key)) return key.replaceAll('.', ':')
+  return null
+}
+
+function isCordisCtxExpression(expr) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined) return false
+  if (ts.isIdentifier(cur)) return CORDIS_CTX_IDENT_RE.test(cur.text)
+  if (ts.isPropertyAccessExpression(cur)) return CORDIS_CTX_IDENT_RE.test(cur.name.text)
+  return false
+}
+
+function isCordisGetCallee(expr) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined || !ts.isPropertyAccessExpression(cur) || cur.name.text !== 'get') return false
+  const recv = unwrapParens(cur.expression)
+  if (recv === undefined) return false
+  if (isCordisCtxExpression(recv)) return true
+  if (ts.isPropertyAccessExpression(recv) && recv.name.text === 'reflect') {
+    return isCordisCtxExpression(recv.expression)
+  }
+  return false
+}
+
+function extractInjectCallInfo(node) {
+  if (!ts.isCallExpression(node)) return null
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined || !ts.isPropertyAccessExpression(callee)) return null
+  if (callee.name.text === 'inject') {
+    const recv = unwrapParens(callee.expression)
+    if (recv === undefined) return null
+    if (ts.isPropertyAccessExpression(recv) && recv.name.text === 'slots') return null
+    if (!isCordisCtxExpression(recv)) return null
+    return { depsArg: node.arguments[0], node }
+  }
+  if (
+    callee.name.text === 'call'
+    && node.arguments.length >= 2
+    && isCordisCtxExpression(node.arguments[0])
+    && ts.isIdentifier(unwrapParens(callee.expression))
+    && /inject/i.test(unwrapParens(callee.expression).text)
+  ) {
+    return { depsArg: node.arguments[1], node }
+  }
+  return null
+}
+
+function extractStringKeysFromInjectArg(arg) {
+  const cur = unwrapParens(arg)
+  if (cur === undefined) return []
+  if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur)) {
+    return [{ key: cur.text, node: cur }]
+  }
+  if (ts.isArrayLiteralExpression(cur)) {
+    const out = []
+    for (const elem of cur.elements) {
+      const inner = unwrapParens(elem)
+      if (inner !== undefined && (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner))) {
+        out.push({ key: inner.text, node: inner })
+      }
+    }
+    return out
+  }
+  if (ts.isObjectLiteralExpression(cur)) {
+    const out = []
+    for (const prop of cur.properties) {
+      if (ts.isPropertyAssignment(prop) && prop.name !== undefined) {
+        const text = getPropertyNameText(prop.name)
+        if (text !== null) out.push({ key: text, node: prop.name })
+      }
+    }
+    return out
+  }
+  return []
+}
+
+function enclosingScopeNode(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (
+      ts.isBlock(cur)
+      || ts.isFunctionLike(cur)
+      || ts.isSourceFile(cur)
+    ) {
+      return cur
+    }
+    cur = cur.parent
+  }
+  return node
+}
+
+function collectScopeCordisLookups(scopeNode) {
+  const getCalls = []
+  const injectCalls = []
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      if (isCordisGetCallee(node.expression) && node.arguments.length >= 1) {
+        const arg = unwrapParens(node.arguments[0])
+        if (arg !== undefined && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+          getCalls.push({ key: arg.text, node })
+        }
+      } else {
+        const injectInfo = extractInjectCallInfo(node)
+        if (injectInfo !== null) {
+          for (const entry of extractStringKeysFromInjectArg(injectInfo.depsArg)) {
+            injectCalls.push({ key: entry.key, node: injectInfo.node })
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(scopeNode, visit)
+  return { getCalls, injectCalls }
+}
+
+function scanCordisLegacyServiceKeyViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (file === CORDIS_SERVICE_HELPER_FILE) continue
+    const sf = getCachedSourceFile(file, text)
+    const scopeCache = new WeakMap()
+    const getScopeData = (scopeNode) => {
+      let cached = scopeCache.get(scopeNode)
+      if (cached === undefined) {
+        cached = collectScopeCordisLookups(scopeNode)
+        scopeCache.set(scopeNode, cached)
+      }
+      return cached
+    }
+
+    const visit = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapParens(node.expression)
+        if (
+          callee !== undefined
+          && ts.isIdentifier(callee)
+          && (callee.text === 'getCompatService' || callee.text === 'injectCompatService')
+          && node.arguments.length >= 2
+        ) {
+          const keyArg = unwrapParens(node.arguments[1])
+          if (keyArg !== undefined && (ts.isStringLiteral(keyArg) || ts.isNoSubstitutionTemplateLiteral(keyArg))) {
+            const colon = legacyToColonServiceKey(keyArg.text)
+            if (colon !== null) {
+              offenders.push(
+                `${file}:${lineOf(sf, node)} ${callee.text}() 必须以 DSH 0.4 冒号键 '${colon}' 作为主键（勿传旧键 '${keyArg.text}'）。`,
+              )
+            }
+          }
+        } else if (isCordisGetCallee(node.expression) && node.arguments.length >= 1) {
+          const arg = unwrapParens(node.arguments[0])
+          if (arg !== undefined && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+            const colon = legacyToColonServiceKey(arg.text)
+            if (colon !== null) {
+              const scope = enclosingScopeNode(node)
+              const { getCalls } = getScopeData(scope)
+              const legacyStart = node.getStart(sf)
+              const hasPairedColonFirst = getCalls.some(
+                (entry) => entry.key === colon && entry.node.getStart(sf) < legacyStart,
+              )
+              if (!hasPairedColonFirst) {
+                offenders.push(
+                  `${file}:${lineOf(sf, node)} 禁止单独或优先使用旧 Cordis 服务键 '${arg.text}'：`
+                  + `DSH >=0.4.0 已迁至 '${colon}'。请优先查询 '${colon}' 再回退 '${arg.text}'（例如 ctx.get('${colon}') ?? ctx.get('${arg.text}') 或 src/cordis-service.ts 的 getCompatService）。`,
+                )
+              }
+            }
+          }
+        } else {
+          const injectInfo = extractInjectCallInfo(node)
+          if (injectInfo !== null) {
+            const keys = extractStringKeysFromInjectArg(injectInfo.depsArg)
+            const scope = enclosingScopeNode(node)
+            const { injectCalls } = getScopeData(scope)
+            for (const entry of keys) {
+              const colon = legacyToColonServiceKey(entry.key)
+              if (colon === null) continue
+              const hasSameCallColon = keys.some((other) => other.key === colon)
+              if (hasSameCallColon) {
+                offenders.push(
+                  `${file}:${lineOf(sf, node)} 禁止在同一次 inject() 中同时声明 '${colon}' 与 '${entry.key}'：`
+                  + `同一宿主不会同时提供新旧键会导致子纤程永不触发。请拆成双子纤程或改用 src/cordis-service.ts 的 injectCompatService。`,
+                )
+                continue
+              }
+              const hasPairedColon = injectCalls.some(
+                (other) => other.key === colon && other.node !== node,
+              )
+              if (!hasPairedColon) {
+                offenders.push(
+                  `${file}:${lineOf(sf, node)} 禁止单独注入旧 Cordis 服务键 '${entry.key}'：`
+                  + `DSH >=0.4.0 已迁至 '${colon}'。请与 '${colon}' 成对注入（优先 '${colon}' 回退 '${entry.key}'），或改用 src/cordis-service.ts 的 injectCompatService。`,
+                )
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+test('㉔ DSH 0.4 colon-namespaced Cordis service keys are always paired ahead of legacy timer/dotted keys', () => {
+  const pastMistakes = [
+    // pre-0fb7a248 lan-gate.mjs
+    {
+      file: 'lan-gate.mjs',
+      text: "export function apply(ctx) { const timer = ctx.get('timer'); return timer }\n",
+      expectColon: 'std:timer',
+    },
+    // pre-acf38220 src/client/effects/header-status.ts
+    {
+      file: 'src/client/effects/header-status.ts',
+      text: "export function resolve(ctx) { return ctx.get('uiSession.sessionStatus') }\n",
+      expectColon: 'uiSession:sessionStatus',
+    },
+    // pre-acf38220 src/index.ts
+    {
+      file: 'src/index.ts',
+      text: "export function createAdmitFn(routeCtx) { routeCtx.inject(['connection.authentication'], () => {}) }\n",
+      expectColon: 'connection:authentication',
+    },
+    // bare ctx.reflect.get('timer')
+    {
+      file: 'dsh-push.mjs',
+      text: "export function apply(ctx) { return ctx.reflect.get('timer') }\n",
+      expectColon: 'std:timer',
+    },
+    // bare dotted remote.workspaceFiles
+    {
+      file: 'src/client/remote-file-save.ts',
+      text: "export function resolve(ctx) { return ctx.get('remote.workspaceFiles') }\n",
+      expectColon: 'remote:workspaceFiles',
+    },
+    // legacy-first ordering (wrong precedence)
+    {
+      file: 'lan-gate.mjs',
+      text: "export function apply(ctx) { const timer = ctx.get('timer') ?? ctx.get('std:timer'); return timer }\n",
+      expectColon: 'std:timer',
+    },
+    // both colon and legacy inside the same inject array (blocks forever)
+    {
+      file: 'src/index.ts',
+      text: "export function createAdmitFn(routeCtx) { routeCtx.inject(['connection:authentication', 'connection.authentication'], () => {}) }\n",
+      expectColon: 'connection:authentication',
+    },
+    // legacy key passed as primary key to getCompatService
+    {
+      file: 'src/client/effects/header-status.ts',
+      text: "export function resolve(ctx) { return getCompatService(ctx, 'uiSession.sessionStatus') }\n",
+      expectColon: 'uiSession:sessionStatus',
+    },
+  ]
+  for (const sample of pastMistakes) {
+    const hits = scanCordisLegacyServiceKeyViolations([{ file: sample.file, text: sample.text }])
+    assert.equal(hits.length, 1, `expected 1 violation for ${sample.file}, got: ${JSON.stringify(hits)}`)
+    assert.ok(hits[0].includes(sample.expectColon), `error must name colon key ${sample.expectColon}: ${hits[0]}`)
+  }
+
+  assert.deepEqual(
+    scanCordisLegacyServiceKeyViolations([
+      {
+        file: 'lan-gate.mjs',
+        text: "export function apply(ctx) { const timer = ctx.get('std:timer') ?? ctx.get('timer'); return timer }\n",
+      },
+      {
+        file: 'src/client/effects/header-status.ts',
+        text: "import { getCompatService } from '../../cordis-service.ts'\nexport function resolve(ctx) { return getCompatService(ctx, 'uiSession:sessionStatus') }\n",
+      },
+      {
+        file: 'src/index.ts',
+        text: "import { injectCompatService } from './cordis-service.ts'\nexport function createAdmitFn(routeCtx) { injectCompatService(routeCtx, 'connection:authentication', () => {}) }\n",
+      },
+      {
+        file: 'src/client/index.tsx',
+        text: "export function apply(ctx) { ctx.slots.inject(['conversation.header'], () => null); return ctx.get('connection') }\n",
+      },
+      {
+        file: 'src/http.ts',
+        text: "export function read(headers, map) { return [headers.get('x.custom'), map.get('timer')] }\n",
+      },
+      {
+        file: 'src/cordis-service.ts',
+        text: "export function getCompatService(ctx, colon, legacy) { return ctx.get(colon) ?? ctx.get(legacy) }\n",
+      },
+    ]),
+    [],
+    'paired colon-first lookups, compat helpers, ctx.slots.inject, non-Cordis .get(), and plain keys must pass',
+  )
+
+  const cordisScanFiles = [...srcFiles, 'lan-gate.mjs', 'dsh-push.mjs']
+  const offenders = scanCordisLegacyServiceKeyViolations(cordisScanFiles.map((file) => ({ file, text: read(file) })))
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现未与 DSH 0.4 冒号服务键配对的旧 Cordis 服务键查找：\n  ' + offenders.join('\n  '),
+  )
+})

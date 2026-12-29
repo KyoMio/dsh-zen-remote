@@ -24,6 +24,7 @@
  * is driven directly by test/remote-file-save.test.cjs.
  */
 import type { ClientContext, SessionId } from './compat/types.ts'
+import { getCompatService } from '../cordis-service.ts'
 import { isVirtual } from '../virtual-id.ts'
 import {
   isPwaGatewayContext,
@@ -588,10 +589,8 @@ function errorNameOf(error: unknown): string {
 const workspaceFilesWireStyle = new WeakMap<object, WorkspaceFilesWireStyle>()
 
 function resolveFilesFace(ctx: ClientContext): RemoteFilesFace | undefined {
-  const colon = ctx.get('remote:workspaceFiles') as RemoteFilesFace | undefined
-  if (colon !== undefined && colon !== null) return colon
-  const dot = ctx.get('remote.workspaceFiles') as RemoteFilesFace | undefined
-  if (dot !== undefined && dot !== null) return dot
+  const direct = getCompatService<RemoteFilesFace>(ctx, 'remote:workspaceFiles')
+  if (direct !== undefined) return direct
   const remote = ctx.get('remote') as { workspaceFiles?: RemoteFilesFace } | undefined
   return remote?.workspaceFiles
 }

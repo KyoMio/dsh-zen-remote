@@ -1,3 +1,4 @@
+import { getCompatService } from '../../cordis-service.ts'
 import type { ClientContext, SessionId } from '../compat/types.ts'
 import { mainSessionIdOf } from '../compat/types.ts'
 import { dotState } from '../session-dot.ts'
@@ -25,9 +26,7 @@ export type PendingStatusSource =
  * @returns The resolved status or pending-interaction store, or undefined when unavailable.
  */
 export function resolvePendingStatusSource(ctx: ClientContext): PendingStatusSource | undefined {
-  const directStatus = (
-    ctx.get('uiSession:sessionStatus') ?? ctx.get('uiSession.sessionStatus')
-  ) as PendingStatusStore | undefined
+  const directStatus = getCompatService<PendingStatusStore>(ctx, 'uiSession:sessionStatus')
   if (directStatus !== undefined) {
     return { kind: 'status', source: directStatus }
   }
