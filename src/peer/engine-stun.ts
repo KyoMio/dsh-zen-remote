@@ -103,6 +103,8 @@ export interface PeerStunController {
     stunProbeStatus: PeerStunProbeStatus
     stunProbeLatencyMs: number | null
   }
+  resetLanState(): void
+  resetProbeState(): void
   resetSession(): void
   stop(): void
 }
@@ -503,11 +505,14 @@ export function createPeerStunController(deps: PeerStunControllerDeps): PeerStun
     return changed
   }
 
-  const resetSession = (): void => {
+  const resetLanState = (): void => {
     stopAddressWatch()
     selfLanReanchorEpoch = 0
     lastSelfLanKey = null
     lastReportedLanEndpointsKey = null
+  }
+
+  const resetProbeState = (): void => {
     nextStunRefreshAt = 0
     nextStunKeepFreshAt = 0
     resetEpoch()
@@ -517,6 +522,11 @@ export function createPeerStunController(deps: PeerStunControllerDeps): PeerStun
     stunProbeStatus = 'idle'
     stunProbeLatencyMs = null
     lastWelcomeStun = null
+  }
+
+  const resetSession = (): void => {
+    resetLanState()
+    resetProbeState()
   }
 
   const stop = (): void => {
@@ -552,6 +562,8 @@ export function createPeerStunController(deps: PeerStunControllerDeps): PeerStun
       stunProbeStatus,
       stunProbeLatencyMs,
     }),
+    resetLanState,
+    resetProbeState,
     resetSession,
     stop,
   }

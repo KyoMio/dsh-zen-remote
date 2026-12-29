@@ -182,62 +182,120 @@ describe('createPeerStunController', () => {
     }
   })
 
-  test('cancelFlight aborts in-flight probe and epoch mismatch discards stale results', async () => {
+  test('STUN probe writes same-epoch result and discards stale results independently on cancelFlight, connEpoch bump, or socket swap', async () => {
     const tmp = makeTempStateFile()
     try {
       seedNetwork(tmp.stateFile)
-      const clock = makeFakeClock(10_000)
-      const identity = generatePeerIdentity()
-      const counters = makeCounters()
-      let connEpoch = 1
-      let capturedSignal = null
-      let resolveProbe = null
-      const fakePunch = {
-        getPrimarySocket: () => ({}),
-        lanEndpoints: () => [],
+      const flushProbes = async () => {
+        await Promise.resolve()
+        await Promise.resolve()
       }
-      const stun = createPeerStunController({
-        stateFile: tmp.stateFile,
-        identity,
-        clock,
-        readNetworkInterfaces: () => ({}),
-        getNetworkId: () => '0123456789abcdef',
-        isStopped: () => false,
-        getGatewayState: () => 'authorized',
-        isForceRelay: () => false,
-        getConnEpoch: () => connEpoch,
-        getPunch: () => fakePunch,
-        isEdgeRelayEnabled: () => false,
-        getEdgeGeneration: () => undefined,
-        getEdgeStunRoute: () => null,
-        refreshEdgeRelay: () => {},
-        setEdgeLocalEgressTag: () => {},
-        sendControl: () => true,
-        punchCounters: counters,
-        onLocalNatPredictabilityChanged: () => {},
-        onSelfLanChangedForPeers: () => {},
-        log: () => {},
-        probeStunNatTypeImpl: (opts) => {
-          capturedSignal = opts.signal
-          return new Promise((resolve) => {
-            resolveProbe = resolve
-          })
-        },
-      })
+      const createCase = () => {
+        const clock = makeFakeClock(10_000)
+        const identity = generatePeerIdentity()
+        const counters = makeCounters()
+        const metrics = []
+        let connEpoch = 1
+        let primarySocket = { id: 'sock-1' }
+        const fakePunch = {
+          getPrimarySocket: () => primarySocket,
+          lanEndpoints: () => [],
+        }
+        const flights = []
+        const stun = createPeerStunController({
+          stateFile: tmp.stateFile,
+          identity,
+          clock,
+          readNetworkInterfaces: () => ({}),
+          getNetworkId: () => '0123456789abcdef',
+          isStopped: () => false,
+          getGatewayState: () => 'authorized',
+          isForceRelay: () => false,
+          getConnEpoch: () => connEpoch,
+          getPunch: () => fakePunch,
+          isEdgeRelayEnabled: () => false,
+          getEdgeGeneration: () => undefined,
+          getEdgeStunRoute: () => null,
+          refreshEdgeRelay: () => {},
+          setEdgeLocalEgressTag: () => {},
+          sendControl: () => true,
+          punchCounters: counters,
+          onLocalNatPredictabilityChanged: () => {},
+          onSelfLanChangedForPeers: () => {},
+          onTelemetryMetric: (ev) => metrics.push(ev),
+          log: () => {},
+          probeStunNatTypeImpl: (opts) => new Promise((resolve, reject) => {
+            flights.push({ signal: opts.signal, resolve, reject })
+          }),
+        })
+        return {
+          stun,
+          flights,
+          metrics,
+          bumpEpoch: () => { connEpoch += 1 },
+          swapSocket: () => { primarySocket = { id: `sock-${Date.now()}-${Math.random()}` } },
+        }
+      }
 
-      stun.probeOnce({ primaryPort: 3478, altPort: null })
-      assert.ok(capturedSignal !== null)
-      assert.equal(capturedSignal.aborted, false)
+      // 1. Positive control: same epoch, same flight, same socket -> writes result
+      {
+        const ctx = createCase()
+        ctx.stun.probeOnce({ primaryPort: 3478, altPort: null })
+        assert.equal(ctx.flights.length, 1)
+        assert.equal(ctx.flights[0].signal.aborted, false)
+        ctx.flights[0].resolve({ natType: 'public', reflexiveEndpoint: '198.51.100.1:4000' })
+        await flushProbes()
+        assert.equal(ctx.stun.statusSnapshot().natType, 'public')
+        assert.equal(ctx.stun.statusSnapshot().stunProbeStatus, 'ok')
+      }
 
-      connEpoch = 2
-      stun.cancelFlight()
-      assert.equal(capturedSignal.aborted, true)
+      // 2. cancelFlight ONLY (same epoch, same socket) -> aborts signal & ignores resolved result
+      {
+        const ctx = createCase()
+        ctx.stun.probeOnce({ primaryPort: 3478, altPort: null })
+        ctx.stun.cancelFlight()
+        assert.equal(ctx.flights[0].signal.aborted, true)
+        ctx.flights[0].resolve({ natType: 'public', reflexiveEndpoint: '198.51.100.1:4000' })
+        await flushProbes()
+        assert.equal(ctx.stun.statusSnapshot().natType, null)
+        assert.equal(ctx.stun.statusSnapshot().stunProbeStatus, 'idle')
+      }
 
-      resolveProbe({ natType: 'public', reflexiveEndpoint: '198.51.100.1:4000' })
-      await Promise.resolve()
-      await Promise.resolve()
-      assert.equal(stun.statusSnapshot().natType, null)
-      assert.equal(stun.statusSnapshot().stunProbeStatus, 'idle')
+      // 3a. connEpoch bump ONLY on resolve path (no cancelFlight, same socket) -> discards stale result
+      {
+        const ctx = createCase()
+        ctx.stun.probeOnce({ primaryPort: 3478, altPort: null })
+        ctx.bumpEpoch()
+        assert.equal(ctx.flights[0].signal.aborted, false)
+        ctx.flights[0].resolve({ natType: 'cone', reflexiveEndpoint: '198.51.100.2:4001' })
+        await flushProbes()
+        assert.equal(ctx.stun.statusSnapshot().natType, null)
+        assert.equal(ctx.stun.statusSnapshot().stunProbeStatus, 'idle')
+        assert.equal(ctx.metrics.length, 0)
+      }
+
+      // 3b. connEpoch bump ONLY on reject path (no cancelFlight, same socket) -> discards stale error
+      {
+        const ctx = createCase()
+        ctx.stun.probeOnce({ primaryPort: 3478, altPort: null })
+        ctx.bumpEpoch()
+        ctx.flights[0].reject(new Error('stale probe failure'))
+        await flushProbes()
+        assert.equal(ctx.stun.statusSnapshot().natType, null)
+        assert.equal(ctx.stun.statusSnapshot().stunProbeStatus, 'idle')
+        assert.equal(ctx.metrics.length, 0)
+      }
+
+      // 4. Socket replacement ONLY (no cancelFlight, same epoch) -> discards stale result
+      {
+        const ctx = createCase()
+        ctx.stun.probeOnce({ primaryPort: 3478, altPort: null })
+        ctx.swapSocket()
+        ctx.flights[0].resolve({ natType: 'cone', reflexiveEndpoint: '198.51.100.3:4002' })
+        await flushProbes()
+        assert.equal(ctx.stun.statusSnapshot().natType, null)
+        assert.equal(ctx.stun.statusSnapshot().stunProbeStatus, 'idle')
+      }
     } finally {
       tmp.cleanup()
     }

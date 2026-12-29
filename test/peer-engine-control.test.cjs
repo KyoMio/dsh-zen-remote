@@ -7,7 +7,7 @@ const os = require('node:os')
 const path = require('node:path')
 
 const { createPeerControlDispatcher } = require('../lib/peer/engine-control.js')
-const { generatePeerIdentity } = require('../lib/peer/crypto.js')
+const { generatePeerIdentity, verifyGatewayChallenge } = require('../lib/peer/crypto.js')
 const {
   readPeerNetwork,
   readPeerRevokedNotice,
@@ -31,7 +31,7 @@ function makeHarness(stateFile, overrides = {}) {
   const calls = []
   const state = {
     networkId: '0123456789abcdef',
-    pendingJoinPermit: 'permit-token',
+    pendingJoinPermit: undefined,
     gatewayState: 'connecting',
     deniedReason: null,
     pauseReason: null,
@@ -148,30 +148,82 @@ function makeHarness(stateFile, overrides = {}) {
 }
 
 describe('createPeerControlDispatcher', () => {
-  test('challenge sends signed auth frame with runtimeId, joinKeyProofHex, and marks reported LAN endpoints', () => {
+  test('challenge sends signed auth frame with mutually-exclusive joinKeyProofHex or joinPermit and verifies signature', () => {
     const tmp = makeTempStateFile()
     try {
+      const challengeHex = 'deadbeef01020304'
+      const networkId = '0123456789abcdef'
+
+      // 1. Join-key path (no pendingJoinPermit)
       writePeerNetwork(tmp.stateFile, {
-        networkId: '0123456789abcdef',
+        networkId,
         gatewayWsUrl: 'wss://gw.example.com/peer/v1/ws',
         gatewayHttpOrigin: 'https://gw.example.com',
         joinedAt: 1_700_000_000_000,
         joinKey: 'secret-join-key',
       })
-      const { dispatcher, calls } = makeHarness(tmp.stateFile)
-      dispatcher.handleControl({
+      const h1 = makeHarness(tmp.stateFile)
+      h1.dispatcher.handleControl({
         type: 'challenge',
-        challengeHex: 'deadbeef01020304',
+        challengeHex,
         peerReconnectVersion: 1,
       })
 
-      const authCall = calls.find(([name]) => name === 'sendControl')
-      assert.ok(authCall !== undefined)
-      assert.equal(authCall[1].type, 'auth')
-      assert.equal(authCall[1].runtimeId, 'a'.repeat(32))
-      assert.equal(typeof authCall[1].joinKeyProofHex, 'string')
-      assert.equal(authCall[1].joinPermit, 'permit-token')
-      assert.ok(calls.some(([name]) => name === 'markReportedLanEndpoints'))
+      const authCall1 = h1.calls.find(([name]) => name === 'sendControl')
+      assert.ok(authCall1 !== undefined)
+      const auth1 = authCall1[1]
+      assert.equal(auth1.type, 'auth')
+      assert.equal(auth1.runtimeId, 'a'.repeat(32))
+      assert.equal(typeof auth1.joinKeyProofHex, 'string')
+      assert.equal('joinPermit' in auth1, false)
+      assert.equal(
+        verifyGatewayChallenge({
+          publicKeyHex: h1.identity.publicKeyHex,
+          challengeHex,
+          networkId,
+          nodeId: h1.identity.nodeId,
+          timestamp: auth1.timestamp,
+          signatureHex: auth1.signatureHex,
+          runtimeId: auth1.runtimeId,
+        }),
+        true,
+      )
+      assert.ok(h1.calls.some(([name]) => name === 'markReportedLanEndpoints'))
+
+      // 2. Join-permit path (no joinKey)
+      const permit = 'A'.repeat(43)
+      writePeerNetwork(tmp.stateFile, {
+        networkId,
+        gatewayWsUrl: 'wss://gw.example.com/peer/v1/ws',
+        gatewayHttpOrigin: 'https://gw.example.com',
+        joinedAt: 1_700_000_000_000,
+      })
+      const h2 = makeHarness(tmp.stateFile)
+      h2.state.pendingJoinPermit = permit
+      h2.dispatcher.handleControl({
+        type: 'challenge',
+        challengeHex,
+        peerReconnectVersion: 1,
+      })
+
+      const authCall2 = h2.calls.find(([name]) => name === 'sendControl')
+      assert.ok(authCall2 !== undefined)
+      const auth2 = authCall2[1]
+      assert.equal(auth2.type, 'auth')
+      assert.equal(auth2.joinPermit, permit)
+      assert.equal('joinKeyProofHex' in auth2, false)
+      assert.equal(
+        verifyGatewayChallenge({
+          publicKeyHex: h2.identity.publicKeyHex,
+          challengeHex,
+          networkId,
+          nodeId: h2.identity.nodeId,
+          timestamp: auth2.timestamp,
+          signatureHex: auth2.signatureHex,
+          runtimeId: auth2.runtimeId,
+        }),
+        true,
+      )
     } finally {
       tmp.cleanup()
     }
@@ -193,7 +245,25 @@ describe('createPeerControlDispatcher', () => {
         reason: 'old',
         revokedAt: 1,
       })
-      const { dispatcher, state, members, calls } = makeHarness(tmp.stateFile)
+      let snapshotAtFirstAnnounce = null
+      let harnessRef = null
+      const h = makeHarness(tmp.stateFile, {
+        announcePeer: (info) => {
+          if (snapshotAtFirstAnnounce === null) {
+            snapshotAtFirstAnnounce = {
+              maxPeers: harnessRef.state.maxPeers,
+              capFromGateway: harnessRef.state.capFromGateway,
+              hasReceivedWelcome: harnessRef.state.hasReceivedWelcome,
+              persisted: readPeerNetwork(tmp.stateFile),
+              revokedNotice: readPeerRevokedNotice(tmp.stateFile),
+              welcomeAcceptedSeen: harnessRef.calls.some(([n]) => n === 'onWelcomeAccepted'),
+            }
+          }
+          harnessRef.calls.push(['announcePeer', info.nodeId.toLowerCase(), info.startPunch])
+        },
+      })
+      harnessRef = h
+      const { dispatcher, state, members, calls } = h
       members.set('direct01', { nodeId: 'direct01', directActive: true, path: 'p2p' })
       members.set('relay002', { nodeId: 'relay002', directActive: false, path: 'relay' })
 
@@ -209,16 +279,24 @@ describe('createPeerControlDispatcher', () => {
         ],
       })
 
+      // Step 1 metadata + persistence must already be committed BEFORE step 2 announcePeer runs
+      assert.ok(snapshotAtFirstAnnounce !== null)
+      assert.equal(snapshotAtFirstAnnounce.welcomeAcceptedSeen, true)
+      assert.equal(snapshotAtFirstAnnounce.hasReceivedWelcome, true)
+      assert.equal(snapshotAtFirstAnnounce.maxPeers, 12)
+      assert.equal(snapshotAtFirstAnnounce.capFromGateway, 250)
+      assert.equal(snapshotAtFirstAnnounce.persisted.everAdmitted, true)
+      assert.equal(snapshotAtFirstAnnounce.persisted.maxPeersFromGateway, 12)
+      assert.equal(snapshotAtFirstAnnounce.persisted.peerDirectMaxRttMsFromGateway, 250)
+      assert.equal(snapshotAtFirstAnnounce.revokedNotice, undefined)
+
       assert.equal(state.gatewayState, 'authorized')
       assert.equal(state.maxPeers, 12)
       assert.equal(state.capFromGateway, 250)
-      const persisted = readPeerNetwork(tmp.stateFile)
-      assert.equal(persisted.everAdmitted, true)
-      assert.equal(persisted.maxPeersFromGateway, 12)
-      assert.equal(persisted.peerDirectMaxRttMsFromGateway, 250)
-      assert.equal(readPeerRevokedNotice(tmp.stateFile), undefined)
 
-      // Check step order: emitConnectedMetric after authorized, announcePeer + armGoneGrace + memberGone + refreshMounts, then probeStunOnce + armPathReport
+      // Check step order: onWelcomeAccepted -> startAddressWatch -> emitConnectedMetric -> announcePeer -> armGoneGrace/memberGone -> refreshMounts -> probeStunOnce -> armPathReport
+      const idxWelcomeAccepted = calls.findIndex(([n]) => n === 'onWelcomeAccepted')
+      const idxAddressWatch = calls.findIndex(([n]) => n === 'startAddressWatch')
       const idxConnected = calls.findIndex(([n]) => n === 'emitConnectedMetric')
       const idxAnnounce = calls.findIndex(([n, id]) => n === 'announcePeer' && id === 'peer0003')
       const idxGrace = calls.findIndex(([n, id]) => n === 'armGoneGrace' && id === 'direct01')
@@ -227,10 +305,39 @@ describe('createPeerControlDispatcher', () => {
       const idxProbe = calls.findIndex(([n]) => n === 'probeStunOnce')
       const idxPathReport = calls.findIndex(([n]) => n === 'armPathReport')
       assert.equal(calls[idxConnected][1], 'authorized')
-      assert.ok(idxConnected < idxAnnounce)
+      assert.ok(idxWelcomeAccepted >= 0 && idxWelcomeAccepted < idxAddressWatch)
+      assert.ok(idxAddressWatch < idxConnected && idxConnected < idxAnnounce)
       assert.ok(idxAnnounce < idxGrace && idxAnnounce < idxGone)
       assert.ok(idxGrace < idxMounts && idxGone < idxMounts)
       assert.ok(idxMounts < idxProbe && idxProbe < idxPathReport)
+    } finally {
+      tmp.cleanup()
+    }
+  })
+
+  test('handleControl ignores prototype-chain property names and unknown types safely', () => {
+    const tmp = makeTempStateFile()
+    try {
+      const { dispatcher, state, calls } = makeHarness(tmp.stateFile)
+      const trickyTypes = ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'valueOf', 'unknown-control']
+
+      // Unauthorized: safely ignored, never throws, never invokes edgeRelay
+      state.gatewayState = 'connecting'
+      for (const type of trickyTypes) {
+        assert.doesNotThrow(() => dispatcher.handleControl({ type }))
+      }
+      assert.equal(calls.length, 0)
+
+      // Authorized with edgeRelay enabled: falls through to handleEdgeRelay without invoking Object.prototype methods
+      state.gatewayState = 'authorized'
+      state.edgeRelayEnabled = true
+      for (const type of trickyTypes) {
+        assert.doesNotThrow(() => dispatcher.handleControl({ type }))
+      }
+      assert.deepEqual(
+        calls.filter(([n]) => n === 'handleEdgeRelay').map(([, type]) => type),
+        trickyTypes,
+      )
     } finally {
       tmp.cleanup()
     }

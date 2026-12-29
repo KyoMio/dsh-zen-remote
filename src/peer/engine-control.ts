@@ -29,8 +29,8 @@ export interface PeerControlDispatcherDeps {
   identity: PeerIdentityKeyPair
   clock: { now(): number }
   serverName: () => string
-  pluginVersion?: () => string
-  recommendedGatewayVersion?: () => string
+  pluginVersion?: () => string | undefined
+  recommendedGatewayVersion?: () => string | undefined
   readNetworkInterfaces: () => NetworkInterfacesDict | null
   getNetworkId: () => string | null
   setNetworkId: (networkId: string | null) => void
@@ -564,29 +564,29 @@ export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): Pe
     deps.refreshMounts()
   }
 
-  const handlers: Record<string, (message: Record<string, unknown>) => void> = {
-    challenge: handleChallenge,
-    welcome: handleWelcome,
-    'hosted-pwa-updated': handleHostedPwaUpdated,
-    'relay-catalog': handleEdgeRelayControl,
-    'relay-ticket': handleEdgeRelayControl,
-    'relay-residence': handleEdgeRelayControl,
-    'nat-updated': handleNatUpdated,
-    denied: handleDenied,
-    paused: handlePaused,
-    'relay-quota-status': handleRelayQuotaStatus,
-    'peer-joined': handlePeerJoined,
-    'peer-renamed': handlePeerRenamed,
-    'peer-left': handlePeerLeftOrPaused,
-    'peer-paused': handlePeerLeftOrPaused,
-    'punch-coordinate': handlePunchCoordinate,
-    'network-updated': handleNetworkUpdated,
-  }
+  const handlers = new Map<string, (message: Record<string, unknown>) => void>([
+    ['challenge', handleChallenge],
+    ['welcome', handleWelcome],
+    ['hosted-pwa-updated', handleHostedPwaUpdated],
+    ['relay-catalog', handleEdgeRelayControl],
+    ['relay-ticket', handleEdgeRelayControl],
+    ['relay-residence', handleEdgeRelayControl],
+    ['nat-updated', handleNatUpdated],
+    ['denied', handleDenied],
+    ['paused', handlePaused],
+    ['relay-quota-status', handleRelayQuotaStatus],
+    ['peer-joined', handlePeerJoined],
+    ['peer-renamed', handlePeerRenamed],
+    ['peer-left', handlePeerLeftOrPaused],
+    ['peer-paused', handlePeerLeftOrPaused],
+    ['punch-coordinate', handlePunchCoordinate],
+    ['network-updated', handleNetworkUpdated],
+  ])
 
   const handleControl = (message: Record<string, unknown>): void => {
     const type = message['type']
     if (typeof type !== 'string') return
-    const handler = handlers[type]
+    const handler = handlers.get(type)
     if (handler !== undefined) {
       handler(message)
       return

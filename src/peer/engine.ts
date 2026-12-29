@@ -292,7 +292,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const runtimeId = randomBytes(16).toString('hex')
   const clock = options.clock ?? realClock
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
-  const log = options.log ?? (() => {})
+  const log = (line: string): void => { options.log?.(line) }
   const readNetworkInterfaces = (): NetworkInterfacesDict | null => safeNetworkInterfaces(options.networkInterfaces)
   const identity: PeerIdentityKeyPair = {
     publicKeyHex: options.identity.publicKeyHex,
@@ -384,7 +384,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     identity,
     control: (message) => wsSession.sendControl(message),
     receive: receiveRelayFrame,
-    onHostedFrame: options.onHostedFrame,
+    onHostedFrame: (bytes) => options.onHostedFrame?.(bytes),
     routeChanged: (nodeId) => {
       relayLineReporter?.routeChanged(nodeId)
       mux?.relayRouteChanged(nodeId)
@@ -454,8 +454,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     punchCounters,
     onLocalNatPredictabilityChanged: () => directPolicy.refreshSymmetricPeersForLocalNat(),
     onSelfLanChangedForPeers: (nets) => directPolicy.reconcilePeersForSelfLanChange(undefined, nets),
-    onTelemetryError: options.onTelemetryError,
-    onTelemetryMetric: options.onTelemetryMetric,
+    onTelemetryError: (event) => options.onTelemetryError?.(event),
+    onTelemetryMetric: (event) => options.onTelemetryMetric?.(event),
     log,
   }
   stun = createPeerStunController(stunDeps)
@@ -495,8 +495,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     unmountPeer,
     deleteOfflinePeer: (nodeId) => mounts.deleteOfflinePeer(nodeId),
     updateMountedName: (nodeId, name) => mounts.updateMountedName(nodeId, name),
-    onTelemetryError: options.onTelemetryError,
-    onTelemetryMetric: options.onTelemetryMetric,
+    onTelemetryError: (event) => options.onTelemetryError?.(event),
+    onTelemetryMetric: (event) => options.onTelemetryMetric?.(event),
     log,
   }
   directPolicy = createPeerDirectPolicy(directPolicyDeps)
@@ -514,7 +514,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     setGatewayState: (state) => { gatewayState = state },
     onControlMessage: (message) => control.handleControl(message),
     onBinaryRelayFrame: receiveRelayFrame,
-    onHostedFrame: options.onHostedFrame,
+    onHostedFrame: (bytes) => options.onHostedFrame?.(bytes),
     hasMux: () => mux !== null,
     onWsOpenResetStunEpoch: () => stun.resetEpoch(),
     onWsCloseCleanup: () => {
@@ -525,8 +525,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       stun.cancelFlight()
       stun.clearLossProbeCooldown()
     },
-    onTelemetryError: options.onTelemetryError,
-    onTelemetryMetric: options.onTelemetryMetric,
+    onTelemetryError: (event) => options.onTelemetryError?.(event),
+    onTelemetryMetric: (event) => options.onTelemetryMetric?.(event),
     log,
   }
   wsSession = createPeerWsSession(wsSessionDeps)
@@ -573,15 +573,18 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     members.clear()
     mounts.clearOfflinePeers(true)
+    wsSession.cancelScheduling()
     directPolicy.resetSession()
     stopEdgeHealth()
+    stun.resetLanState()
     activePeerTuning = { ...DEFAULT_PEER_TUNING }
-    wsSession.resetSession()
+    wsSession.closeTransport()
     mux?.close()
     mux = null
     punch?.close()
     punch = null
-    stun.resetSession()
+    wsSession.resetPostCloseState()
+    stun.resetProbeState()
     maxPeers = null
     deniedReason = null
     hasReceivedWelcome = false
@@ -596,9 +599,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     runtimeId,
     identity,
     clock,
-    serverName: options.serverName,
-    pluginVersion: options.pluginVersion,
-    recommendedGatewayVersion: options.recommendedGatewayVersion,
+    serverName: () => options.serverName(),
+    pluginVersion: () => options.pluginVersion?.(),
+    recommendedGatewayVersion: () => options.recommendedGatewayVersion?.(),
     readNetworkInterfaces,
     getNetworkId: () => networkId,
     setNetworkId: (id) => { networkId = id },
@@ -672,9 +675,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     setMuxPeerName: (nodeId, name) => mux?.setPeerName(nodeId, name),
     updateVirtualName: (nodeId, name) => options.relayPool.updateVirtualName(nodeId, name),
     resetActiveSession,
-    onHostedGuidance: options.onHostedGuidance,
-    onHostedUpdated: options.onHostedUpdated,
-    onTelemetryError: options.onTelemetryError,
+    onHostedGuidance: (guidance) => options.onHostedGuidance?.(guidance),
+    onHostedUpdated: () => options.onHostedUpdated?.(),
+    onTelemetryError: (event) => options.onTelemetryError?.(event),
     log,
   }
   control = createPeerControlDispatcher(controlDeps)
@@ -1106,23 +1109,31 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     stop() {
       if (stopped) return
       stopped = true
+      stun.stopAddressWatch()
+      wsSession.clearAuthDeadline()
+      directPolicy.clearAllPendingPunchTimers()
       deniedReason = null
       pauseReason = null
       relayQuotaExhausted = false
       edgeRelay.reset()
       relayLineReporter?.reset()
-      for (const member of [...members.values()]) unmountPeer(member, false)
-      members.clear()
-      mounts.clearOfflinePeers(false)
-      directPolicy.dispose()
-      stopEdgeHealth()
-      wsSession.stop()
-      stun.stop()
-      mux?.close()
-      mux = null
-      punch?.close()
-      punch = null
-      gatewayState = 'unconfigured'
+      try {
+        for (const member of [...members.values()]) unmountPeer(member, false)
+      } finally {
+        members.clear()
+        mounts.clearOfflinePeers(false)
+        wsSession.disposeScheduling()
+        directPolicy.dispose()
+        stopEdgeHealth()
+        stun.cancelFlight()
+        stun.clearLossProbeCooldown()
+        wsSession.closeTransport()
+        mux?.close()
+        mux = null
+        punch?.close()
+        punch = null
+        gatewayState = 'unconfigured'
+      }
     },
   }
 }

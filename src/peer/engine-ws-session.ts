@@ -67,6 +67,10 @@ export interface PeerWsSession {
   setReconnectable(reconnectable: boolean): void
   recordClockSkew(): number
   isClockSkewDetected(): boolean
+  cancelScheduling(): void
+  disposeScheduling(): void
+  closeTransport(): void
+  resetPostCloseState(): void
   resetSession(): void
   stop(): void
 }
@@ -297,8 +301,7 @@ export function createPeerWsSession(deps: PeerWsSessionDeps): PeerWsSession {
     return connEpoch
   }
 
-  const resetSession = (): void => {
-    clearAuthDeadline()
+  const cancelScheduling = (): void => {
     wsReconnectSlot.cancel()
     incompatibleRetrySlot.cancel()
     wsReconnectable = false
@@ -307,8 +310,22 @@ export function createPeerWsSession(deps: PeerWsSessionDeps): PeerWsSession {
     selfWsReanchorEpoch = 0
     selfContinuityId = null
     selfWsResumed = false
+  }
+
+  const disposeScheduling = (): void => {
+    clearAuthDeadline()
+    clockSkewDetected = false
+    clockSkewStreak = 0
+    wsReconnectSlot.dispose()
+    incompatibleRetrySlot.dispose()
+  }
+
+  const closeTransport = (): void => {
     try { ws?.close() } catch {}
     ws = null
+  }
+
+  const resetPostCloseState = (): void => {
     // 换代：resetActiveSession 先把 ws 置 null，旧连接的 close 事件因此不会
     // 走到 close 回调里的换代（ws !== client 早退）——这里必须自己换代，
     // 换网/leave 之后在途探测的迟到结果才不会写进新会话。
@@ -318,14 +335,16 @@ export function createPeerWsSession(deps: PeerWsSessionDeps): PeerWsSession {
     wsAttemptMetric.reset()
   }
 
-  const stop = (): void => {
+  const resetSession = (): void => {
     clearAuthDeadline()
-    clockSkewDetected = false
-    clockSkewStreak = 0
-    wsReconnectSlot.dispose()
-    incompatibleRetrySlot.dispose()
-    try { ws?.close() } catch {}
-    ws = null
+    cancelScheduling()
+    closeTransport()
+    resetPostCloseState()
+  }
+
+  const stop = (): void => {
+    disposeScheduling()
+    closeTransport()
   }
 
   return {
@@ -365,6 +384,10 @@ export function createPeerWsSession(deps: PeerWsSessionDeps): PeerWsSession {
       return clockSkewStreak
     },
     isClockSkewDetected: () => clockSkewDetected,
+    cancelScheduling,
+    disposeScheduling,
+    closeTransport,
+    resetPostCloseState,
     resetSession,
     stop,
   }

@@ -191,6 +191,7 @@ describe('createPeerWsSession', () => {
       const relayFrames = []
       const metrics = []
       let gatewayState = 'unconfigured'
+      let stopped = false
 
       const session = createPeerWsSession({
         stateFile: tmp.stateFile,
@@ -199,7 +200,7 @@ describe('createPeerWsSession', () => {
         wsBaseMs: 1_000,
         wsMaxMs: 30_000,
         wsAuthTimeoutMs: 5_000,
-        isStopped: () => false,
+        isStopped: () => stopped,
         setNetworkId: () => {},
         getGatewayState: () => gatewayState,
         setGatewayState: (s) => { gatewayState = s },
@@ -219,6 +220,9 @@ describe('createPeerWsSession', () => {
 
       session.connect()
       clients[0].triggerOpen()
+      // Auth deadline timer must be armed upon open
+      assert.equal(clock.pendingCount(), 1)
+      assert.equal(clock.nextDelay(), 5_000)
 
       // Control JSON routed; malformed JSON ignored
       clients[0].emit('message', Buffer.from('{"type":"challenge"}'), false)
@@ -229,8 +233,14 @@ describe('createPeerWsSession', () => {
       clients[0].emit('message', Buffer.from([1, 2, 3, 4]), true)
       assert.equal(relayFrames.length, 0)
 
+      // Welcome clears the active auth deadline timer; advancing past 5s must not timeout
       session.onWelcomeAccepted('authorized', 'c'.repeat(32))
+      assert.equal(clock.pendingCount(), 0)
       gatewayState = 'authorized'
+      clock.advance(10_000)
+      assert.equal(clients[0].closedWith, null)
+      assert.equal(gatewayState, 'authorized')
+
       session.emitConnectedMetric()
       session.emitConnectedMetric()
       assert.deepEqual(metrics, [{ metricKey: 'peer_ws', dimension: 'connected' }])
@@ -243,13 +253,36 @@ describe('createPeerWsSession', () => {
       gatewayState = 'incompatible'
       session.closeCurrent()
       session.scheduleIncompatibleRetry()
+      assert.equal(clock.pendingCount(), 1)
       assert.equal(clock.nextDelay(), 5 * 60_000)
       clock.advance(5 * 60_000)
       assert.equal(clients.length, 2)
       assert.equal(gatewayState, 'connecting')
 
+      // resetSession() clears active auth deadline + scheduled incompatible retry and bumps connEpoch
+      clients[1].triggerOpen()
+      session.scheduleIncompatibleRetry()
+      assert.equal(clock.pendingCount(), 2)
+      const epochBeforeReset = session.getConnEpoch()
+      session.resetSession()
+      assert.equal(clock.pendingCount(), 0)
+      assert.ok(session.getConnEpoch() > epochBeforeReset)
+      clock.advance(10 * 60_000)
+      assert.equal(clients.length, 2)
+
+      // stop() clears active auth deadline + pending incompatible retry; no late timeout or reconnect
+      session.prepareJoinOrResume()
+      session.connect()
+      assert.equal(clients.length, 3)
+      clients[2].triggerOpen()
+      session.scheduleIncompatibleRetry()
+      assert.equal(clock.pendingCount(), 2)
+      stopped = true
       session.stop()
       assert.equal(clock.pendingCount(), 0)
+      clock.advance(10 * 60_000)
+      assert.equal(clients.length, 3)
+      assert.equal(gatewayState, 'connecting')
     } finally {
       tmp.cleanup()
     }

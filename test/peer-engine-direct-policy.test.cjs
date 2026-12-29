@@ -11,7 +11,7 @@ const {
   DEFAULT_PEER_TUNING,
 } = require('../lib/peer/engine-direct-policy.js')
 const { generatePeerIdentity } = require('../lib/peer/crypto.js')
-const { verifyOrPinPeerKey, writePeerNetwork } = require('../lib/state-store.js')
+const { readPinnedPeers, verifyOrPinPeerKey, writePeerNetwork } = require('../lib/state-store.js')
 
 function makeTempStateFile() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-direct-policy-test-'))
@@ -173,7 +173,7 @@ function makeHarness(stateFile, overrides = {}) {
 }
 
 describe('createPeerDirectPolicy', () => {
-  test('announcePeer blocks TOFU key-mismatch, starts punch for eligible peer, and respects connEpoch on delayed coordinate', () => {
+  test('announcePeer blocks invalid-self-cert and real TOFU key-mismatch, starts punch for eligible peer, and respects connEpoch on delayed coordinate', () => {
     const tmp = makeTempStateFile()
     try {
       const peerA = generatePeerIdentity()
@@ -186,9 +186,13 @@ describe('createPeerDirectPolicy', () => {
       })
       verifyOrPinPeerKey(tmp.stateFile, peerA.nodeId, peerA.publicKeyHex)
 
-      const { policy, state, members, clock, errors, punchCalls, controlSent } = makeHarness(tmp.stateFile)
+      const { policy, state, members, clock, errors, punchCalls, muxCalls, controlSent } = makeHarness(tmp.stateFile)
 
-      // TOFU mismatch -> blocked
+      // 1. invalid-self-cert (nodeId does not match announced publicKeyHex) -> blocked
+      assert.deepEqual(
+        verifyOrPinPeerKey(tmp.stateFile, peerA.nodeId, peerB.publicKeyHex),
+        { ok: false, code: 'invalid-self-cert' },
+      )
       policy.announcePeer({
         nodeId: peerA.nodeId,
         publicKeyHex: peerB.publicKeyHex,
@@ -198,6 +202,49 @@ describe('createPeerDirectPolicy', () => {
       assert.equal(members.get(peerA.nodeId).state, 'identity-mismatch')
       assert.equal(members.get(peerA.nodeId).path, 'blocked')
       assert.equal(errors[0].errorCode, 'key_mismatch')
+      assert.equal(punchCalls.some(([n, id]) => n === 'beginPunch' && id === peerA.nodeId), false)
+      assert.equal(muxCalls.some(([n, id]) => n === 'ensureSession' && id === peerA.nodeId), false)
+      assert.equal(readPinnedPeers(tmp.stateFile)[peerA.nodeId].publicKeyHex, peerA.publicKeyHex.toLowerCase())
+
+      // 2. Real TOFU key-mismatch (self-certifying peerC.nodeId/publicKeyHex conflicts with pre-pinned key)
+      const tmpTofu = makeTempStateFile()
+      try {
+        const peerC = generatePeerIdentity()
+        const anchoredKey = 'aa'.repeat(32)
+        writePeerNetwork(tmpTofu.stateFile, {
+          networkId: '0123456789abcdef',
+          gatewayWsUrl: 'wss://gw.example.com/peer/v1/ws',
+          gatewayHttpOrigin: 'https://gw.example.com',
+          joinedAt: 1_700_000_000_000,
+        })
+        const rawState = JSON.parse(fs.readFileSync(tmpTofu.stateFile, 'utf8'))
+        rawState.pinnedPeers = {
+          ...(rawState.pinnedPeers ?? {}),
+          [peerC.nodeId]: { publicKeyHex: anchoredKey, firstSeenAt: 1_700_000_000_000, updatedAt: 1_700_000_000_000 },
+        }
+        fs.writeFileSync(tmpTofu.stateFile, JSON.stringify(rawState))
+        assert.deepEqual(
+          verifyOrPinPeerKey(tmpTofu.stateFile, peerC.nodeId, peerC.publicKeyHex),
+          { ok: false, code: 'key-mismatch', expectedPublicKeyHex: anchoredKey },
+        )
+
+        const tofuHarness = makeHarness(tmpTofu.stateFile)
+        tofuHarness.policy.announcePeer({
+          nodeId: peerC.nodeId,
+          publicKeyHex: peerC.publicKeyHex,
+          name: 'Rekeyed Peer C',
+          lanEndpoints: ['192.168.1.50:5000'],
+          startPunch: true,
+        })
+        assert.equal(tofuHarness.members.get(peerC.nodeId).state, 'identity-mismatch')
+        assert.equal(tofuHarness.members.get(peerC.nodeId).path, 'blocked')
+        assert.equal(tofuHarness.errors[0].errorCode, 'key_mismatch')
+        assert.equal(tofuHarness.punchCalls.some(([n, id]) => n === 'beginPunch' && id === peerC.nodeId), false)
+        assert.equal(tofuHarness.muxCalls.some(([n, id]) => n === 'ensureSession' && id === peerC.nodeId), false)
+        assert.equal(readPinnedPeers(tmpTofu.stateFile)[peerC.nodeId].publicKeyHex, anchoredKey)
+      } finally {
+        tmpTofu.cleanup()
+      }
 
       // Eligible peer B -> starts punch
       policy.announcePeer({
@@ -238,10 +285,11 @@ describe('createPeerDirectPolicy', () => {
     }
   })
 
-  test('direct promotion, RTT-cap demotion, keepalive ×2 demotion, and switchAllPeersToRelay', () => {
+  test('direct promotion, sustained RTT-cap demotion, keepalive ×2 demotion, and switchAllPeersToRelay', () => {
     const tmp = makeTempStateFile()
     try {
       const peer = generatePeerIdentity()
+      const peerKeepalive = generatePeerIdentity()
       writePeerNetwork(tmp.stateFile, {
         networkId: '0123456789abcdef',
         gatewayWsUrl: 'wss://gw.example.com/peer/v1/ws',
@@ -275,12 +323,49 @@ describe('createPeerDirectPolicy', () => {
       policy.applyArqProfile(m, 'p2p', false)
       assert.equal(muxCalls.filter(([n]) => n === 'setPeerTransportProfile').length, profCountBefore)
 
-      // 2 consecutive unanswered pings demote active direct path
-      policy.onPingUnanswered(peer.nodeId)
+      // Single over-cap RTT spike (300ms > 200ms) must NOT demote while prevSmoothed <= 200
+      policy.onRttSample(peer.nodeId, 300)
       assert.equal(m.directActive, true)
-      policy.onPingUnanswered(peer.nodeId)
+      assert.equal(m.path, 'p2p')
+      assert.equal(counters.directDemotions.rttCap, 0)
+
+      // Sustained over-cap RTT samples push EWMA above cap (200ms), then next over-cap sample demotes
+      policy.onRttSample(peer.nodeId, 400)
+      assert.equal(m.directActive, true)
+      assert.equal(counters.directDemotions.rttCap, 0)
+      const relayCallsBefore = muxCalls.filter(([n, id, en]) => n === 'setRelayPath' && id === peer.nodeId && en === true).length
+      policy.onRttSample(peer.nodeId, 400)
       assert.equal(m.directActive, false)
       assert.equal(m.path, 'relay')
+      assert.equal(m.directDemoted, true)
+      assert.equal(m.directDemoteReason, 'rtt-cap')
+      assert.equal(m.lastDirectDemoteReason, 'rtt-cap')
+      assert.equal(counters.directDemotions.rttCap, 1)
+      assert.equal(errors[errors.length - 1].errorCode, 'direct_demoted_rtt')
+      assert.equal(
+        muxCalls.filter(([n, id, en]) => n === 'setRelayPath' && id === peer.nodeId && en === true).length,
+        relayCallsBefore + 1,
+      )
+
+      // Separate peer for 2 consecutive unanswered pings demoting active direct path
+      policy.announcePeer({
+        nodeId: peerKeepalive.nodeId,
+        publicKeyHex: peerKeepalive.publicKeyHex,
+        lanEndpoints: ['192.168.1.10:5000'],
+        startPunch: true,
+      })
+      policy.onPunchAttempt(peerKeepalive.nodeId)
+      policy.onDirectReady(peerKeepalive.nodeId, { mode: 'p2p', endpoint: '198.51.100.2:4000', rttMs: 40 })
+      policy.onRttSample(peerKeepalive.nodeId, 50)
+      policy.onRttSample(peerKeepalive.nodeId, 60)
+      const mk = members.get(peerKeepalive.nodeId)
+      assert.equal(mk.directActive, true)
+
+      policy.onPingUnanswered(peerKeepalive.nodeId)
+      assert.equal(mk.directActive, true)
+      policy.onPingUnanswered(peerKeepalive.nodeId)
+      assert.equal(mk.directActive, false)
+      assert.equal(mk.path, 'relay')
       assert.equal(counters.udpKeepaliveTimeouts, 1)
       assert.equal(errors[errors.length - 1].errorCode, 'udp_keepalive_timeout')
 
@@ -288,6 +373,8 @@ describe('createPeerDirectPolicy', () => {
       policy.switchAllPeersToRelay()
       assert.equal(m.peerRelayHoldUntil, 0)
       assert.equal(m.directDemoted, false)
+      assert.equal(mk.peerRelayHoldUntil, 0)
+      assert.equal(mk.directDemoted, false)
       policy.dispose()
     } finally {
       tmp.cleanup()
