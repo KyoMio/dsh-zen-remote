@@ -25,6 +25,7 @@ import { shareFailText } from '../client-data/shares.ts'
 import type { SharesStore } from '../client-data/shares.ts'
 import { isVirtual } from '../virtual-id.ts'
 import { NS } from './locales.ts'
+import { alertDialog } from './ConfirmDialog.tsx'
 
 export interface RemoteShareMenuProps extends PropsRuntime<'sidebar.workspaces.session.menu.item'>, PropsLocale<typeof NS> {
   shares: SharesStore
@@ -48,7 +49,13 @@ export function RemoteShareMenuItem({ sessionId, shares, useSessions, useMenuOpe
         setMenuOpen(false)
         const action = shared ? 'unshare' as const : 'share' as const
         void (shared ? shares.unshare(sessionId) : shares.share(sessionId)).then((outcome) => {
-          if (!outcome.ok) window.alert(shareFailText(outcome, action, t))
+          if (!outcome.ok) {
+            void alertDialog({
+              title: t('confirmDialog.noticeTitle'),
+              body: shareFailText(outcome, action, t),
+              confirmLabel: t('confirmDialog.ok'),
+            })
+          }
         })
       }}
     >

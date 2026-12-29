@@ -136,14 +136,16 @@ test('MS-7: pool header, red limit alert, paired-server rows, per-row actions, a
   assert.ok(repairBlock.includes('.focus()'))
 
   const remove = fnBody('runUnpairEntry')
-  assert.ok(remove.includes("window.confirm(t('settings.client.unpairServerConfirm'))"))
+  assert.ok(remove.includes('confirmDialog('))
+  assert.ok(remove.includes("t('settings.client.unpairServerConfirm')"))
   assert.ok(remove.includes('CLIENT_UNPAIR_ROUTE'))
   assert.ok(remove.includes('JSON.stringify({ entryId })'))
   assert.ok(remove.includes('loadClientStatus()'))
   assert.ok(source.includes('runUnpairEntry(server.entryId)'))
 
   const removeAll = fnBody('runUnpairAllServers')
-  assert.ok(removeAll.includes("window.confirm(t('settings.client.unpairAllServersConfirm'))"))
+  assert.ok(removeAll.includes('confirmDialog('))
+  assert.ok(removeAll.includes("t('settings.client.unpairAllServersConfirm')"))
   assert.ok(removeAll.includes('JSON.stringify({ all: true })'))
   assert.ok(source.includes("t('settings.client.unpairAllServers')"))
   assert.ok(source.includes('serverRows.length > 0 && ('))

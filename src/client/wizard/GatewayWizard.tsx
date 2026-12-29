@@ -19,6 +19,7 @@ import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { ConfirmDialogHost, confirmDialog } from '../ConfirmDialog.tsx'
 import { useLatestAsyncAction } from '../use-latest-async-action.ts'
 import { useVisibilityClock, useVisibilityPolling } from '../visibility-polling.ts'
 import { FormField } from '../FormField.tsx'
@@ -3685,8 +3686,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   className="zr-wizard-btn zr-wizard-btnDanger"
                   disabled={disabled || peerView?.configured !== true}
                   onClick={() => {
-                    if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
-                    void runPeerLeave()
+                    void confirmDialog({
+                      title: t('wizard.peer.leave'),
+                      body: t('wizard.peer.leaveConfirm'),
+                      confirmLabel: t('wizard.peer.leave'),
+                      cancelLabel: t('confirmDialog.cancel'),
+                      tone: 'danger',
+                    }).then((confirmed) => {
+                      if (confirmed) void runPeerLeave()
+                    })
                   }}
                 >
                   {t('wizard.peer.leave')}
@@ -4885,47 +4893,50 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </div>
 
                 <div className="zr-wizard-modalFooter">
-                  <button
-                    type="button"
-                    className="zr-wizard-btn"
-                    disabled={disabled || savingConfig || clientClaimBusy || peerBusy}
-                    onClick={() => {
-                      setFormError(null)
-                      setStep('pick')
-                    }}
-                  >
-                    {t('wizard.back')}
-                  </button>
-                  {wizardRole === 'host' ? (
+                  <div className="zr-wizard-row" />
+                  <div className="zr-wizard-row">
                     <button
                       type="button"
-                      className="zr-wizard-btn zr-wizard-btnPrimary"
-                      disabled={disabled || savingConfig}
-                      onClick={() => { void advanceFromConfigure() }}
+                      className="zr-wizard-btn"
+                      disabled={disabled || savingConfig || clientClaimBusy || peerBusy}
+                      onClick={() => {
+                        setFormError(null)
+                        setStep('pick')
+                      }}
                     >
-                      {t('wizard.modal.saveAndNext')}
+                      {t('wizard.back')}
                     </button>
-                  ) : (
-                    <div className="zr-wizard-row">
-                      {roleSnapshot.deviceToken.configured ? (
-                        <button type="button" className="zr-wizard-btn" disabled={clientClaimBusy} onClick={() => setStep('verify')}>
-                          {t('wizard.client.skipToStatus')}
-                        </button>
-                      ) : null}
-                      {/* MS-8: at a full pool only an already-paired address
-                          may pass — the gate lifts the moment the typed URL
-                          names one (覆盖重配), so a revoked token at 8/8 can
-                          still re-pair its own server. */}
+                    {wizardRole === 'host' ? (
                       <button
                         type="button"
                         className="zr-wizard-btn zr-wizard-btnPrimary"
-                        disabled={clientClaimBusy || claimGate.blockedByLimit}
-                        onClick={() => { void runClientClaim() }}
+                        disabled={disabled || savingConfig}
+                        onClick={() => { void advanceFromConfigure() }}
                       >
-                        {clientClaimBusy ? t('wizard.client.pairingBusy') : t('wizard.client.pairAndConnect')}
+                        {t('wizard.modal.saveAndNext')}
                       </button>
-                    </div>
-                  )}
+                    ) : (
+                      <>
+                        {roleSnapshot.deviceToken.configured ? (
+                          <button type="button" className="zr-wizard-btn" disabled={clientClaimBusy} onClick={() => setStep('verify')}>
+                            {t('wizard.client.skipToStatus')}
+                          </button>
+                        ) : null}
+                        {/* MS-8: at a full pool only an already-paired address
+                            may pass — the gate lifts the moment the typed URL
+                            names one (覆盖重配), so a revoked token at 8/8 can
+                            still re-pair its own server. */}
+                        <button
+                          type="button"
+                          className="zr-wizard-btn zr-wizard-btnPrimary"
+                          disabled={clientClaimBusy || claimGate.blockedByLimit}
+                          onClick={() => { void runClientClaim() }}
+                        >
+                          {clientClaimBusy ? t('wizard.client.pairingBusy') : t('wizard.client.pairAndConnect')}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               </>
             ) : null}
@@ -4979,8 +4990,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             className="zr-wizard-btn"
                             disabled={peerBusyNode !== null}
                             onClick={() => {
-                              if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
-                              void runPeerLeave().then(() => setModalOpen(false))
+                              void confirmDialog({
+                                title: t('wizard.peer.leave'),
+                                body: t('wizard.peer.leaveConfirm'),
+                                confirmLabel: t('wizard.peer.leave'),
+                                cancelLabel: t('confirmDialog.cancel'),
+                                tone: 'danger',
+                              }).then((confirmed) => {
+                                if (confirmed) void runPeerLeave().then(() => setModalOpen(false))
+                              })
                             }}
                           >{t('wizard.peer.leave')}</button>}
                         </div>
@@ -4993,19 +5011,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </div>
                 {peerView?.configured === true && peerView.gatewayState === 'authorized' && (
                   <div className="zr-wizard-modalFooter">
-                    <button
-                      type="button"
-                      className="zr-wizard-btn"
-                      onClick={() => {
-                        setStep('pick')
-                        setPeerSelfHosted(true)
-                      }}
-                    >
-                      {t(peerJoinMode === 'gateway' ? 'wizard.peer.pairing.backSelfHosted' : 'wizard.peer.pairing.backInvite')}
-                    </button>
-                    <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={() => setModalOpen(false)}>
-                      {t('wizard.peer.pairing.done')}
-                    </button>
+                    <div className="zr-wizard-row" />
+                    <div className="zr-wizard-row">
+                      <button
+                        type="button"
+                        className="zr-wizard-btn"
+                        onClick={() => {
+                          setStep('pick')
+                          setPeerSelfHosted(true)
+                        }}
+                      >
+                        {t(peerJoinMode === 'gateway' ? 'wizard.peer.pairing.backSelfHosted' : 'wizard.peer.pairing.backInvite')}
+                      </button>
+                      <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={() => setModalOpen(false)}>
+                        {t('wizard.peer.pairing.done')}
+                      </button>
+                    </div>
                   </div>
                 )}
               </>
@@ -5307,10 +5328,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                   className="zr-wizard-btn"
                                   disabled={serverBusyEntry !== null}
                                   onClick={() => {
-                                    if (!window.confirm(t('settings.client.unpairServerConfirm'))) return
                                     const entryId = activeServer.entryId
-                                    void runServerAction(CLIENT_UNPAIR_ROUTE, entryId, { entryId }).then(() => {
-                                      setActiveClientEntryId((current) => (current === entryId ? undefined : current))
+                                    void confirmDialog({
+                                      title: t('settings.client.serverRemove'),
+                                      body: t('settings.client.unpairServerConfirm'),
+                                      confirmLabel: t('settings.client.serverRemove'),
+                                      cancelLabel: t('confirmDialog.cancel'),
+                                      tone: 'danger',
+                                    }).then((confirmed) => {
+                                      if (!confirmed) return
+                                      void runServerAction(CLIENT_UNPAIR_ROUTE, entryId, { entryId }).then(() => {
+                                        setActiveClientEntryId((current) => (current === entryId ? undefined : current))
+                                      })
                                     })
                                   }}
                                 >
@@ -5359,15 +5388,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </div>
 
                 <div className="zr-wizard-modalFooter">
-                  <button
-                    type="button"
-                    className="zr-wizard-btn"
-                    disabled={disabled}
-                    onClick={() => setStep('configure')}
-                  >
-                    {t('wizard.back')}
-                  </button>
+                  <div className="zr-wizard-row" />
                   <div className="zr-wizard-row">
+                    <button
+                      type="button"
+                      className="zr-wizard-btn"
+                      disabled={disabled}
+                      onClick={() => setStep('configure')}
+                    >
+                      {t('wizard.back')}
+                    </button>
                     {wizardRole === 'host' && resolvedVerifyUrl !== '' ? (
                       <button
                         type="button"
@@ -5378,6 +5408,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         {probingUrl ? t('wizard.light.probing') : t('wizard.devicesModal.retest')}
                       </button>
                     ) : null}
+                    <button
+                      type="button"
+                      className="zr-wizard-btn"
+                      onClick={() => setModalOpen(false)}
+                    >
+                      {t('wizard.modal.finish')}
+                    </button>
                     {wizardRole === 'host' && pairTarget === 'web' ? (
                       <button
                         type="button"
@@ -5409,13 +5446,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         {t('wizard.client.continueAdd')}
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      className="zr-wizard-btn"
-                      onClick={() => setModalOpen(false)}
-                    >
-                      {t('wizard.modal.finish')}
-                    </button>
                   </div>
                 </div>
               </>
@@ -5526,9 +5556,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           className="zr-wizard-linkBtn"
                           disabled={disabled || deviceBusy}
                           onClick={() => {
-                            if (window.confirm(t('settings.revokeConfirm'))) {
-                              void runDeviceAction({ action: 'revoke', id: device.id })
-                            }
+                            const deviceId = device.id
+                            void confirmDialog({
+                              title: t('settings.deviceRevoke'),
+                              body: t('settings.revokeConfirm'),
+                              confirmLabel: t('settings.deviceRevoke'),
+                              cancelLabel: t('confirmDialog.cancel'),
+                              tone: 'danger',
+                            }).then((confirmed) => {
+                              if (confirmed) void runDeviceAction({ action: 'revoke', id: deviceId })
+                            })
                           }}
                         >
                           {t('settings.deviceRevoke')}
@@ -5591,12 +5628,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 {allDevices.length > 0 ? (
                   <button
                     type="button"
-                    className="zr-wizard-btn"
+                    className="zr-wizard-btn zr-wizard-btnDanger"
                     disabled={disabled || deviceBusy}
                     onClick={() => {
-                      if (window.confirm(t('settings.revokeAllConfirm'))) {
-                        void runDeviceAction({ action: 'revoke-all' })
-                      }
+                      void confirmDialog({
+                        title: t('settings.revokeAll'),
+                        body: t('settings.revokeAllConfirm'),
+                        confirmLabel: t('settings.revokeAll'),
+                        cancelLabel: t('confirmDialog.cancel'),
+                        tone: 'danger',
+                      }).then((confirmed) => {
+                        if (confirmed) void runDeviceAction({ action: 'revoke-all' })
+                      })
                     }}
                   >
                     {t('settings.revokeAll')}
@@ -5604,6 +5647,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 ) : null}
               </div>
               <div className="zr-wizard-row">
+                <button
+                  type="button"
+                  className="zr-wizard-btn"
+                  disabled={deviceBusy}
+                  onClick={() => setDevicesModalOpen(false)}
+                >
+                  {t('wizard.card.close')}
+                </button>
                 <button
                   type="button"
                   className="zr-wizard-btn"
@@ -5625,14 +5676,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   }}
                 >
                   {t('wizard.overview.pairPhone')}
-                </button>
-                <button
-                  type="button"
-                  className="zr-wizard-btn"
-                  disabled={deviceBusy}
-                  onClick={() => setDevicesModalOpen(false)}
-                >
-                  {t('wizard.card.close')}
                 </button>
               </div>
             </div>
@@ -5749,10 +5792,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             className="zr-wizard-linkBtn"
                             disabled={serverBusyEntry !== null}
                             onClick={() => {
-                              if (!window.confirm(t('settings.client.unpairServerConfirm'))) return
                               const entryId = server.entryId
-                              void runServerAction(CLIENT_UNPAIR_ROUTE, entryId, { entryId }).then(() => {
-                                setActiveClientEntryId((current) => (current === entryId ? undefined : current))
+                              void confirmDialog({
+                                title: t('settings.client.serverRemove'),
+                                body: t('settings.client.unpairServerConfirm'),
+                                confirmLabel: t('settings.client.serverRemove'),
+                                cancelLabel: t('confirmDialog.cancel'),
+                                tone: 'danger',
+                              }).then((confirmed) => {
+                                if (!confirmed) return
+                                void runServerAction(CLIENT_UNPAIR_ROUTE, entryId, { entryId }).then(() => {
+                                  setActiveClientEntryId((current) => (current === entryId ? undefined : current))
+                                })
                               })
                             }}
                           >
@@ -5771,14 +5822,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 {serverRows.length > 0 ? (
                   <button
                     type="button"
-                    className="zr-wizard-btn"
+                    className="zr-wizard-btn zr-wizard-btnDanger"
                     disabled={serverBusyEntry !== null}
                     onClick={() => {
-                      if (window.confirm(t('settings.client.unpairAllServersConfirm'))) {
+                      void confirmDialog({
+                        title: t('settings.client.unpairAllServers'),
+                        body: t('settings.client.unpairAllServersConfirm'),
+                        confirmLabel: t('settings.client.unpairAllServers'),
+                        cancelLabel: t('confirmDialog.cancel'),
+                        tone: 'danger',
+                      }).then((confirmed) => {
+                        if (!confirmed) return
                         void runServerAction(CLIENT_UNPAIR_ROUTE, 'all', { all: true }).then(() => {
                           setActiveClientEntryId(undefined)
                         })
-                      }
+                      })
                     }}
                   >
                     {t('settings.client.unpairAllServers')}
@@ -5786,6 +5844,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 ) : null}
               </div>
               <div className="zr-wizard-row">
+                <button
+                  type="button"
+                  className="zr-wizard-btn"
+                  disabled={serverBusyEntry !== null}
+                  onClick={() => setServersModalOpen(false)}
+                >
+                  {t('wizard.card.close')}
+                </button>
                 <button
                   type="button"
                   className="zr-wizard-btn zr-wizard-btnPrimary"
@@ -5796,14 +5862,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   }}
                 >
                   {t('wizard.overview.addServer')}
-                </button>
-                <button
-                  type="button"
-                  className="zr-wizard-btn"
-                  disabled={serverBusyEntry !== null}
-                  onClick={() => setServersModalOpen(false)}
-                >
-                  {t('wizard.card.close')}
                 </button>
               </div>
             </div>
@@ -5951,15 +6009,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
 
             <div className="zr-wizard-modalFooter">
+              <div className="zr-wizard-row" />
               <div className="zr-wizard-row">
-                <button
-                  type="button"
-                  className="zr-wizard-btn"
-                  disabled={peerBusyNode !== null}
-                  onClick={() => { void runPeerNodeAction(CLIENT_PEER_REPROBE_ROUTE, 'all', {}) }}
-                >
-                  {t('wizard.devicesModal.retest')}
-                </button>
                 <button
                   type="button"
                   className="zr-wizard-btn"
@@ -5967,6 +6018,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   onClick={() => setPeerDevicesModalOpen(false)}
                 >
                   {t('wizard.card.close')}
+                </button>
+                <button
+                  type="button"
+                  className="zr-wizard-btn"
+                  disabled={peerBusyNode !== null}
+                  onClick={() => { void runPeerNodeAction(CLIENT_PEER_REPROBE_ROUTE, 'all', {}) }}
+                >
+                  {t('wizard.devicesModal.retest')}
                 </button>
               </div>
             </div>
@@ -6553,6 +6612,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         </div>
       ) : null}
       {announcer}
+      <ConfirmDialogHost />
     </div>
   )
 }

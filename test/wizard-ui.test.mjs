@@ -1453,6 +1453,8 @@ function createComponentHarness(t, opts) {
   const dispose = () => {
     if (disposed) return
     disposed = true
+    if (confirmModalHooks !== null) cleanupHooks(confirmModalHooks)
+    cleanupHooks(confirmHooks)
     if (childHooks !== null) cleanupHooks(childHooks)
     cleanupHooks(mainHooks)
     for (const cleanup of cleanups) cleanup?.()
@@ -1476,6 +1478,8 @@ function createComponentHarness(t, opts) {
   })
   const mainHooks = makeHooks()
   let childHooks = null
+  const confirmHooks = makeHooks()
+  let confirmModalHooks = null
   let activeHooks = mainHooks
   let dirty = false
   const depsChanged = (prev, next) => {
@@ -1578,10 +1582,11 @@ function createComponentHarness(t, opts) {
   const extraEntries = (opts.extraEntries ?? []).map((entry) => JSON.stringify(entry)).join(', ')
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return { entry: __localRequire(${JSON.stringify(opts.entry)}), focusTrap: __localRequire("./client/a11y/useFocusTrap.js"), extras: [${extraEntries}].map((id) => __localRequire(id)) };`,
+    `return { entry: __localRequire(${JSON.stringify(opts.entry)}), focusTrap: __localRequire("./client/a11y/useFocusTrap.js"), confirmDialog: __localRequire("./client/ConfirmDialog.js"), extras: [${extraEntries}].map((id) => __localRequire(id)) };`,
   )
   let mod
   let focusTrapMod
+  let confirmDialogMod
   let extraModules = []
   new Function('window', patched)({
     __ModuleLoader__: {
@@ -1589,6 +1594,7 @@ function createComponentHarness(t, opts) {
         const loaded = reg.factory((id) => stubs[id] ?? {})
         mod = loaded.entry
         focusTrapMod = loaded.focusTrap
+        confirmDialogMod = loaded.confirmDialog
         extraModules = loaded.extras
       },
     },
@@ -1628,6 +1634,7 @@ function createComponentHarness(t, opts) {
 
   let tree = null
   let childTree = null
+  let confirmTree = null
   const renderCycle = () => {
     dirty = false
     tree = renderWithHooks(mainHooks, () => opts.render(mod))
@@ -1644,6 +1651,21 @@ function createComponentHarness(t, opts) {
         childTree = null
       }
     }
+    if (confirmDialogMod?.ConfirmDialogHost) {
+      const hostEl = renderWithHooks(confirmHooks, () => confirmDialogMod.ConfirmDialogHost())
+      flushHooks(confirmHooks)
+      if (hostEl !== null && hostEl !== undefined && typeof hostEl.type === 'function') {
+        if (confirmModalHooks === null) confirmModalHooks = makeHooks()
+        confirmTree = renderWithHooks(confirmModalHooks, () => hostEl.type(hostEl.props))
+        flushHooks(confirmModalHooks)
+      } else {
+        if (confirmModalHooks !== null) {
+          cleanupHooks(confirmModalHooks)
+          confirmModalHooks = null
+        }
+        confirmTree = hostEl ?? null
+      }
+    }
   }
   const flushAsync = async () => {
     await Promise.resolve()
@@ -1658,6 +1680,13 @@ function createComponentHarness(t, opts) {
     }
     renderCycle()
   }
+  const clickConfirmAction = async (action) => {
+    renderCycle()
+    const btn = collectNodes(confirmTree, (n) => n.type === 'button' && n.props?.['data-confirm-action'] === action)[0]
+    assert.ok(btn, `expected confirm dialog button data-confirm-action="${action}"`)
+    btn.props.onClick()
+    await settle()
+  }
 
   return {
     SwitchStub,
@@ -1665,6 +1694,10 @@ function createComponentHarness(t, opts) {
     textOf,
     getTree: () => tree,
     getChildTree: () => childTree,
+    getConfirmTree: () => confirmTree,
+    acceptConfirm: () => clickConfirmAction('confirm'),
+    cancelConfirm: () => clickConfirmAction('cancel'),
+    confirmDialogMod,
     getActiveFocusTrapCount: () => focusTrapMod?.getActiveFocusTrapCount?.() ?? -1,
     settle,
     renderCycle,
@@ -8286,7 +8319,6 @@ test('Inline error feedback: SettingsSection shows and clears FormError for host
       return rootEl.type(rootEl.props)
     },
   })
-  if (globalThis.window) globalThis.window.confirm = () => true
 
   await hClient.settle()
   const actionFailAlerts = () => hClient.collectNodes(
@@ -8317,6 +8349,7 @@ test('Inline error feedback: SettingsSection shows and clears FormError for host
   assert.ok(unpairBtn())
   unpairBtn().props.onClick()
   await hClient.settle()
+  await hClient.acceptConfirm()
   assert.equal(actionFailAlerts().length, 1, 'clearDeviceToken() === false must show inline settings.actionFail')
   assert.equal(hClient.textOf(hClient.getTree()).includes('settings.client.unpairDone'), false)
 
@@ -8324,12 +8357,14 @@ test('Inline error feedback: SettingsSection shows and clears FormError for host
   clearMode = 'throw'
   unpairBtn().props.onClick()
   await hClient.settle()
+  await hClient.acceptConfirm()
   assert.equal(actionFailAlerts().length, 1, 'clearDeviceToken() throw must show inline settings.actionFail')
 
   // Legacy unpair succeeding -> clears error and shows unpairDone
   clearMode = 'true'
   unpairBtn().props.onClick()
   await hClient.settle()
+  await hClient.acceptConfirm()
   assert.equal(actionFailAlerts().length, 0, 'successful unpair retry must clear inline error')
   assert.equal(hClient.textOf(hClient.getTree()).includes('settings.client.unpairDone'), true)
   hClient.dispose()
@@ -9123,6 +9158,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   // M3c: unpair pending -> token cleared externally -> old clearDeviceToken returns false -> no residual error
   m3UnpairBtn().props.onClick()
   await hM3Client.settle()
+  await hM3Client.acceptConfirm()
   const staleUnpair = m3UnpairDeferred
   m3HasToken = false
   emitM3Scope()
@@ -9140,6 +9176,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   await hM3Client.settle()
   m3UnpairBtn().props.onClick()
   await hM3Client.settle()
+  await hM3Client.acceptConfirm()
   const staleUnpairAfterRefresh = m3UnpairDeferred
   m3ClientState = 'online'
   m3RefreshBtn().props.onClick()
@@ -9161,6 +9198,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
 
   m3UnpairBtn().props.onClick()
   await hM3Client.settle()
+  await hM3Client.acceptConfirm()
   const realUnpairDeferred = m3UnpairDeferred
   // Host config controller publishes configured:false snapshot BEFORE clearDeviceToken() resolves true
   m3HasToken = false
@@ -9219,10 +9257,6 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   const m3aShares = { subscribe: () => () => {}, getSnapshot: () => ({ ready: true, role: 'client', entries: [] }), unshare: async () => ({ ok: true }), unshareAll: async () => ({ ok: true }) }
   const hM3a = createComponentHarness(t, {
     entry: './client/settings/SettingsSection.js',
-    confirm: () => {
-      m3aConfirmCalls += 1
-      return true
-    },
     fetch: async (url) => {
       const target = String(url)
       if (target.endsWith('/client/status')) {
@@ -9252,6 +9286,9 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   // 1) Start unpair: host scope.mutate() is now pending and form.saving === true.
   m3aUnpairBtn().props.onClick()
   await hM3a.settle()
+  assert.ok(hM3a.getConfirmTree(), 'clicking unpair opens in-app ConfirmDialog')
+  m3aConfirmCalls += 1
+  await hM3a.acceptConfirm()
   assert.equal(m3aConfirmCalls, 1)
   assert.equal(m3aMutateCalls, 1)
   assert.equal(m3aForm.getSnapshot().saving, true, 'real directWrite() must hold form.saving while scope.mutate() is pending')
@@ -9267,6 +9304,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   // Even a direct onClick invocation must be ignored by runUnpair without confirming or triggering settings.actionFail.
   m3aUnpairBtn().props.onClick()
   await hM3a.settle()
+  assert.equal(hM3a.getConfirmTree(), null, 'runUnpair must ignore clicks without opening ConfirmDialog while form.saving is true')
   assert.equal(m3aConfirmCalls, 1, 'runUnpair must ignore clicks while form.saving is true')
   assert.equal(m3aMutateCalls, 1, 'runUnpair must not re-enter clearDeviceToken() while directWrite() lock is held')
   assert.equal(m3aActionFails().length, 0, 'manual refresh during in-flight mutate() must not allow duplicate confirm to trigger settings.actionFail')
@@ -9281,6 +9319,9 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   // 4) Retry unpair succeeds with real controller ordering (configured:false snapshot before mutate resolves true).
   m3aUnpairBtn().props.onClick()
   await hM3a.settle()
+  assert.ok(hM3a.getConfirmTree(), 'retrying unpair opens in-app ConfirmDialog again')
+  m3aConfirmCalls += 1
+  await hM3a.acceptConfirm()
   assert.equal(m3aConfirmCalls, 2)
   assert.equal(m3aMutateCalls, 2)
   const retryMutate = m3aMutateDeferred
@@ -10726,6 +10767,139 @@ test('Clipboard copy failure feedback: WizardCard, PeerSuccess, and GatewayWizar
   }
   hDesktop.dispose()
   hostGwForm.dispose()
+})
+
+test('P5: unified in-app ConfirmDialog, right-aligned modal footers, and settings.fieldRemoteWorkspaceRoots wording', async (t) => {
+  assert.equal(zh['settings.fieldRemoteWorkspaceRoots'], '允许访问的根目录')
+  assert.equal(en['settings.fieldRemoteWorkspaceRoots'], 'Allowed workspace root directories')
+
+  // ConfirmDialog controller + ModalDialog host: accept, cancel, Escape, alertDialog notice, and GatewayWizard leave flow.
+  let leaveCalls = 0
+  const hPeer = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-p5',
+          networkName: 'Studio Mesh',
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        leaveCalls += 1
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted/status')) {
+        return new Response(JSON.stringify({ configured: false }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            port: 3088,
+            devices: [{ id: 'dev-1', name: 'My iPhone', role: 'web', kind: 'phone', pushEnabled: true, hasPush: true, lastSeen: Date.now() }],
+          },
+          config: { values: { role: 'peer', serverName: 'mac-mini' }, sources: {} },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k, p) => {
+        let s = zh[k] ?? k
+        if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+        return s
+      },
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+      },
+      saveRowFields: async () => true,
+    }),
+  })
+  await hPeer.settle()
+
+  // 1) Clicking Leave Network opens the in-app ConfirmDialog (danger tone, secondary Cancel left, primary danger Leave right).
+  const leaveBtn = hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'button' && hPeer.textOf(n) === zh['wizard.peer.leave'])[0]
+  assert.ok(leaveBtn)
+  leaveBtn.props.onClick()
+  await hPeer.settle()
+  const dlg = hPeer.getConfirmTree()
+  assert.ok(dlg, 'ConfirmDialogHost renders modal on leave click')
+  assert.ok(hPeer.textOf(dlg).includes(zh['wizard.peer.leaveConfirm']))
+  const footerBtns = hPeer.collectNodes(dlg, (n) => n.type === 'button')
+  assert.deepEqual(footerBtns.map((b) => b.props['data-confirm-action']), ['cancel', 'confirm'])
+  assert.ok(String(footerBtns[1].props.className).includes('zr-confirm-btnDanger'))
+
+  // Cancel aborts leave without calling /client/peer/leave.
+  await hPeer.cancelConfirm()
+  assert.equal(hPeer.getConfirmTree(), null)
+  assert.equal(leaveCalls, 0)
+
+  // Reopen and dismiss via Escape -> also aborts leave.
+  leaveBtn.props.onClick()
+  await hPeer.settle()
+  assert.ok(hPeer.getConfirmTree())
+  for (const listener of hPeer.docListeners.get('keydown') ?? []) {
+    listener({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  }
+  await hPeer.settle()
+  assert.equal(hPeer.getConfirmTree(), null)
+  assert.equal(leaveCalls, 0)
+
+  // Reopen and click Confirm -> calls /client/peer/leave.
+  leaveBtn.props.onClick()
+  await hPeer.settle()
+  await hPeer.acceptConfirm()
+  assert.equal(hPeer.getConfirmTree(), null)
+  assert.equal(leaveCalls, 1)
+
+  // alertDialog renders a single right-aligned confirm button without Cancel.
+  let noticeDone = false
+  const noticePromise = hPeer.confirmDialogMod.alertDialog({
+    title: zh['confirmDialog.noticeTitle'],
+    body: 'Test alert body',
+    confirmLabel: zh['confirmDialog.ok'],
+  }).then(() => { noticeDone = true })
+  await hPeer.settle()
+  const alertTree = hPeer.getConfirmTree()
+  assert.ok(alertTree)
+  const alertBtns = hPeer.collectNodes(alertTree, (n) => n.type === 'button')
+  assert.deepEqual(alertBtns.map((b) => b.props['data-confirm-action']), ['confirm'])
+  await hPeer.acceptConfirm()
+  await noticePromise
+  assert.equal(noticeDone, true)
+
+  // 2) Devices modal footer places Close left of primary Pair Phone (secondary-left, primary-right).
+  const manageBtn = hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'button' && hPeer.textOf(n) === zh['wizard.peer.managePairedDevices'])[0]
+  assert.ok(manageBtn)
+  manageBtn.props.onClick()
+  await hPeer.settle()
+  const devicesFooter = hPeer.collectNodes(hPeer.getTree(), (n) => n.props?.className === 'zr-wizard-modalFooter').pop()
+  assert.ok(devicesFooter)
+  const rightGroup = devicesFooter.props.children[1]
+  const rightBtns = hPeer.collectNodes(rightGroup, (n) => n.type === 'button')
+  assert.deepEqual(
+    rightBtns.map((b) => hPeer.textOf(b)),
+    [zh['wizard.card.close'], zh['wizard.overview.pairDesktop'], zh['wizard.overview.pairPhone']],
+    'devices modal right footer group places secondary actions left and primary CTA rightmost',
+  )
+  assert.ok(String(rightBtns[rightBtns.length - 1].props.className).includes('zr-wizard-btnPrimary'))
+
+  hPeer.dispose()
 })
 
 

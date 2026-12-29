@@ -78,6 +78,7 @@ import { createRemoteFileActions } from './remote-file-save.ts'
 import { DESKTOP_ONBOARDING_CSS, DesktopOnboardingPill } from './DesktopOnboardingPill.tsx'
 import { A11Y_TOKENS_CSS } from './styles/a11y-tokens.css.ts'
 import { NOTIFICATION_CSS } from './notifications/notification-css.ts'
+import { CONFIRM_DIALOG_CSS, ConfirmDialogHost } from './ConfirmDialog.tsx'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -418,6 +419,27 @@ export function apply(ctx: ClientContext): void {
       tag.remove()
     }
   }, 'dsh-zen-remote: notification tokens and primitives')
+
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = 'dsh-zen-remote-confirm-dialog'
+    tag.textContent = CONFIRM_DIALOG_CSS
+    document.head.appendChild(tag)
+    return () => {
+      tag.remove()
+    }
+  }, 'dsh-zen-remote: confirm dialog styles')
+
+  ctx.slots.inject('shell.overlay', () =>
+    ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'zr-confirm-dialog',
+        order: 95,
+      },
+      ConfirmDialogHost,
+    ),
+  )
 
   // 2.0.0 设置页：必须在桌面门之前注册——桌面端 App 里手机外壳整体不生效，
   // 但设置页必须生效（主服务端就是桌面端）。字典、设置页样式与设置表单服务

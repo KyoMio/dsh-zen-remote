@@ -65,6 +65,7 @@ import {
 import type { MobileWorkspaceGroups, MobileWorkspaceRow } from './mobile-workspace-list.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig, refreshClientConfig, type ClientConfig } from './client-config.ts'
 import { useFocusTrap } from './a11y/useFocusTrap.ts'
+import { ConfirmDialogHost, confirmDialog } from './ConfirmDialog.tsx'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
   filterCachedSessionRows,
@@ -882,13 +883,18 @@ export function MobileHome({
   const pendingHook = useSessionPendingInteraction ?? EMPTY_PENDING_HOOK
   const pending = pendingHook((m) => m)
 
-  /** Archive with the same confirm gate the session-info card uses. */
   const onArchiveRow = (id: SessionId): void => {
-    if (!window.confirm(t('infoArchiveConfirm'))) { setSwipeOpen(null); return }
     setSwipeOpen(null)
-    // The store removes the row reactively (archivedSessionIds frame echo);
-    // failures leave the row in place, which is the honest outcome.
-    void archiveSession(id)
+    void confirmDialog({
+      title: t('infoArchive'),
+      body: t('infoArchiveConfirm'),
+      confirmLabel: t('infoArchive'),
+      cancelLabel: t('confirmDialog.cancel'),
+      tone: 'danger',
+    }).then((confirmed) => {
+      if (!confirmed) return
+      void archiveSession(id)
+    })
   }
 
   // 0.1.7: SessionListState.current is gone — the main-view session derives
@@ -2271,6 +2277,7 @@ export function MobileHome({
           </div>
         </div>
       )}
+      <ConfirmDialogHost />
     </div>
     </>
   )
