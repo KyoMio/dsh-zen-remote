@@ -46,6 +46,8 @@
   var dc = null
   var dcBinaryEnabled = false
   var dcHelloSent = false
+  var dcHelloReceived = false
+  var dcReqCancelSupported = false
   var sessionId = null
   var pendingHttp = new Map() // id -> { resolve, reject, controller, writer }
   var pendingWs = new Map()   // id -> wrapper
@@ -552,7 +554,7 @@
     }
   }
 
-  function waitForDcDrain(channel, signal) {
+  function waitForDcDrain(channel, signal, onCancel) {
     return new Promise(function (resolve, reject) {
       if (signal && signal.aborted) {
         reject(makeAbortError(signal))
@@ -588,6 +590,12 @@
           reject(err)
         }
       }
+      function cancelWaiter() {
+        if (settled) return
+        settled = true
+        cleanup()
+        removeDcDrainWaiter(waiter)
+      }
       if (signal && typeof signal.addEventListener === 'function') {
         onAbort = function () {
           if (settled) return
@@ -599,6 +607,7 @@
         signal.addEventListener('abort', onAbort, { once: true })
       }
       dcDrainWaiters.push(waiter)
+      if (typeof onCancel === 'function') onCancel(cancelWaiter)
       armDcDrainTimer(channel)
     })
   }
@@ -650,6 +659,8 @@
     pc = null
     dcBinaryEnabled = false
     dcHelloSent = false
+    dcHelloReceived = false
+    dcReqCancelSupported = false
     var httpList = []
     pendingHttp.forEach(function (entry) { httpList.push(entry) })
     pendingHttp.clear()
@@ -658,8 +669,23 @@
       if (typeof entry.cleanup === 'function') {
         try { entry.cleanup() } catch (e0) {}
       }
+      if (entry.signal && entry.signal.aborted) {
+        var abortErr = makeAbortError(entry.signal)
+        entry.streamClosed = true
+        if (entry.started) {
+          var abortCtrl = entry.controller
+          entry.controller = null
+          try { abortCtrl && abortCtrl.error(abortErr) } catch (e) {}
+        } else {
+          try { entry.reject(abortErr) } catch (e) {}
+        }
+        continue
+      }
       if (entry.started) {
-        try { entry.controller && entry.controller.error(new Error('direct-fallback:' + reason)) } catch (e) {}
+        var entryCtrl = entry.controller
+        entry.streamClosed = true
+        entry.controller = null
+        try { entryCtrl && entryCtrl.error(new Error('direct-fallback:' + reason)) } catch (e) {}
       } else if (entry.nonIdempotent && entry.firstFrameSent) {
         try { entry.reject(new Error('direct-fallback-non-idempotent:' + reason)) } catch (e) {}
       } else {
@@ -772,10 +798,21 @@
     }, HEARTBEAT_INTERVAL_MS)
   }
 
+  function sendReqCancel(channel, id) {
+    if (mode !== 'direct' || !channel || dc !== channel || channel.readyState !== 'open') return
+    try {
+      channel.send(JSON.stringify({ t: 'reqCancel', id: id }))
+    } catch (e) {}
+  }
+
   function handleResChunk(id, bytes) {
     var hc = pendingHttp.get(id)
-    if (hc && hc.controller && bytes && bytes.byteLength > 0) {
+    if (!hc || hc.streamClosed || !hc.controller || !bytes || bytes.byteLength <= 0) return
+    try {
       hc.controller.enqueue(bytes)
+    } catch (e) {
+      hc.streamClosed = true
+      hc.controller = null
     }
   }
 
@@ -885,17 +922,21 @@
         }
       } catch (e) {}
       dcBinaryEnabled = canBin && ackSent
+      dcHelloReceived = true
+      dcReqCancelSupported = msg.reqCancel === true
       return
     }
     if (t === 'helloAck') {
       if (!dcHelloSent) return
       dcBinaryEnabled = msg.v === BINARY_PROTOCOL_VERSION && msg.binary === true
+      dcHelloReceived = true
+      dcReqCancelSupported = msg.reqCancel === true
       return
     }
     var id = msg.id
     if (t === 'res') {
       var h = pendingHttp.get(id)
-      if (!h) return
+      if (!h || h.started || h.streamClosed) return
       h.started = true
       var status = msg.status || 200
       if (status === 401 && h.path && (h.path.indexOf('/api/') === 0 ||
@@ -910,7 +951,20 @@
         return
       }
       var stream = new ReadableStream({
-        start: function (controller) { h.controller = controller }
+        start: function (controller) { h.controller = controller },
+        cancel: function () {
+          if (h.streamClosed) return
+          h.streamClosed = true
+          h.controller = null
+          pendingHttp.delete(id)
+          if (typeof h.cleanup === 'function') {
+            try { h.cleanup() } catch (e) {}
+          }
+          sendReqCancel(h.channel, id)
+          if (h.authRejected && mode === 'direct') {
+            fallbackToRoadB('direct-auth-rejected', true)
+          }
+        }
       })
       h.resolve(new Response(stream, { status: status, headers: headers }))
       return
@@ -925,9 +979,18 @@
       var he = pendingHttp.get(id)
       if (!he) return
       pendingHttp.delete(id)
-      if (he.controller) {
-        if (msg.error) he.controller.error(new Error(msg.error))
-        else he.controller.close()
+      if (typeof he.cleanup === 'function') {
+        try { he.cleanup() } catch (e) {}
+      }
+      var endCtrl = he.controller
+      var wasStreamClosed = he.streamClosed
+      he.streamClosed = true
+      he.controller = null
+      if (endCtrl && !wasStreamClosed) {
+        try {
+          if (msg.error) endCtrl.error(new Error(msg.error))
+          else endCtrl.close()
+        } catch (e) {}
       }
       if (he.authRejected && mode === 'direct') {
         fallbackToRoadB('direct-auth-rejected', true)
@@ -1129,6 +1192,8 @@
     dc = channel
     dcBinaryEnabled = false
     dcHelloSent = false
+    dcHelloReceived = false
+    dcReqCancelSupported = false
     clearDcOutbound('channel-replaced')
     try { channel.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD } catch (e) {}
 
@@ -1429,16 +1494,49 @@
       stats.roadBRequests += 1
       return NativeFetch(input, init)
     }
+    if (init && typeof init === 'object') {
+      fallbackInit = Object.assign({}, init)
+      if (init.headers != null) {
+        if (typeof Headers === 'function' && init.headers instanceof Headers) {
+          fallbackInit.headers = new Headers(init.headers)
+        } else if (Array.isArray(init.headers)) {
+          fallbackInit.headers = init.headers.map(function (entry) {
+            return Array.isArray(entry) ? entry.slice() : entry
+          })
+        } else if (typeof init.headers.forEach === 'function') {
+          var copiedHeaders = {}
+          init.headers.forEach(function (v, k) { copiedHeaders[k] = v })
+          fallbackInit.headers = copiedHeaders
+        } else if (typeof init.headers === 'object') {
+          fallbackInit.headers = Object.assign({}, init.headers)
+        }
+      }
+      if ('signal' in init) {
+        fallbackInit.signal = init.signal
+      }
+      if ('method' in init) {
+        fallbackInit.method = init.method
+      }
+      if ('body' in init) {
+        fallbackInit.body = init.body
+      }
+      if (!Object.prototype.hasOwnProperty.call(fallbackInit, 'credentials')) {
+        var initCredentials = init.credentials
+        if (initCredentials !== undefined) {
+          fallbackInit.credentials = initCredentials
+        }
+      }
+    }
     if (init && init.body != null) {
       if (typeof init.body === 'string') {
         bodyPromise = Promise.resolve(getTextEncoder().encode(init.body))
       } else if (init.body instanceof Uint8Array) {
         var copiedUint8 = init.body.slice()
-        fallbackInit = Object.assign({}, init, { body: copiedUint8 })
+        fallbackInit.body = copiedUint8
         bodyPromise = Promise.resolve(copiedUint8)
       } else if (init.body instanceof ArrayBuffer) {
         var copiedAb = new Uint8Array(init.body.slice(0))
-        fallbackInit = Object.assign({}, init, { body: copiedAb.buffer })
+        fallbackInit.body = copiedAb.buffer
         bodyPromise = Promise.resolve(copiedAb)
       } else {
         stats.roadBRequests += 1
@@ -1457,10 +1555,30 @@
           NativeFetch(input, fallbackInit).then(resolve, reject)
           return
         }
+        if (bodyBytes && bodyBytes.length > MAX_CHUNK_BYTES && !dcReqCancelSupported) {
+          if (!dcHelloReceived && !dcHelloSent) {
+            try {
+              dc.send(JSON.stringify({ t: 'hello', v: BINARY_PROTOCOL_VERSION, binary: true, reqCancel: true }))
+              dcHelloSent = true
+            } catch (e) {}
+          }
+          stats.roadBRequests += 1
+          NativeFetch(input, fallbackInit).then(resolve, reject)
+          return
+        }
         var channel = dc
         var firstFrameSent = false
         var onHttpAbort = null
+        var cancelDrainWaiter = null
+        function clearDrainWaiter() {
+          var cancelFn = cancelDrainWaiter
+          cancelDrainWaiter = null
+          if (typeof cancelFn === 'function') {
+            try { cancelFn() } catch (e) {}
+          }
+        }
         function cleanupSignal() {
+          clearDrainWaiter()
           if (signal && onHttpAbort && typeof signal.removeEventListener === 'function') {
             try { signal.removeEventListener('abort', onHttpAbort) } catch (e) {}
           }
@@ -1471,6 +1589,10 @@
           started: false,
           nonIdempotent: !isIdempotent,
           firstFrameSent: false,
+          authRejected: false,
+          streamClosed: false,
+          signal: signal || null,
+          channel: channel,
           resolve: resolve,
           reject: reject,
           controller: null,
@@ -1484,12 +1606,30 @@
         stats.directRequests += 1
         pendingHttp.set(id, httpEntry)
 
+        function abortPendingHttp() {
+          if (!pendingHttp.has(id)) return
+          pendingHttp.delete(id)
+          cleanupSignal()
+          httpEntry.streamClosed = true
+          var abortErr = makeAbortError(signal)
+          if (!httpEntry.started) {
+            try { reject(abortErr) } catch (e) {}
+          } else if (httpEntry.controller) {
+            var ctrl = httpEntry.controller
+            httpEntry.controller = null
+            try { ctrl.error(abortErr) } catch (e) {}
+          }
+          if (firstFrameSent) {
+            sendReqCancel(channel, id)
+          }
+          if (httpEntry.authRejected && mode === 'direct') {
+            fallbackToRoadB('direct-auth-rejected', true)
+          }
+        }
+
         if (signal && typeof signal.addEventListener === 'function') {
           onHttpAbort = function () {
-            if (!pendingHttp.has(id) || firstFrameSent) return
-            pendingHttp.delete(id)
-            cleanupSignal()
-            reject(makeAbortError(signal))
+            abortPendingHttp()
           }
           signal.addEventListener('abort', onHttpAbort, { once: true })
         }
@@ -1509,6 +1649,26 @@
           NativeFetch(input, fallbackInit).then(resolve, reject)
         }
 
+        function handleHttpDrainError() {
+          cancelDrainWaiter = null
+          if (signal && signal.aborted) {
+            abortPendingHttp()
+            return
+          }
+          if (!pendingHttp.has(id)) return
+          handleHttpSendError()
+        }
+
+        function waitHttpDrain(nextStep) {
+          clearDrainWaiter()
+          waitForDcDrain(channel, signal, function (cancelFn) {
+            cancelDrainWaiter = cancelFn
+          }).then(function () {
+            cancelDrainWaiter = null
+            nextStep()
+          }, handleHttpDrainError)
+        }
+
         function sendHttpPayload(payload, markFirst) {
           if (!pendingHttp.has(id)) return true
           if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
@@ -1520,7 +1680,6 @@
             if (markFirst) {
               firstFrameSent = true
               httpEntry.firstFrameSent = true
-              cleanupSignal()
             }
             return true
           } catch (e) {
@@ -1534,13 +1693,8 @@
           var startSent = false
           var sendNextHttpStep = function () {
             if (!pendingHttp.has(id)) return
-            if (!startSent && signal && signal.aborted) {
-              if (onHttpAbort) onHttpAbort()
-              else {
-                pendingHttp.delete(id)
-                cleanupSignal()
-                reject(makeAbortError(signal))
-              }
+            if (signal && signal.aborted) {
+              abortPendingHttp()
               return
             }
             if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
@@ -1549,7 +1703,7 @@
             }
             if (!startSent) {
               if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-                waitForDcDrain(channel, signal).then(sendNextHttpStep, handleHttpSendError)
+                waitHttpDrain(sendNextHttpStep)
                 return
               }
               if (!sendHttpPayload(JSON.stringify({ t: 'reqStart', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs }), true)) {
@@ -1559,12 +1713,16 @@
             }
             while (off < bodyBytes.length) {
               if (!pendingHttp.has(id)) return
+              if (signal && signal.aborted) {
+                abortPendingHttp()
+                return
+              }
               if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
                 handleHttpSendError()
                 return
               }
               if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-                waitForDcDrain(channel).then(sendNextHttpStep, handleHttpSendError)
+                waitHttpDrain(sendNextHttpStep)
                 return
               }
               var slice = bodyBytes.subarray(off, Math.min(bodyBytes.length, off + MAX_CHUNK_BYTES))
@@ -1575,8 +1733,12 @@
               off += MAX_CHUNK_BYTES
             }
             if (!pendingHttp.has(id)) return
+            if (signal && signal.aborted) {
+              abortPendingHttp()
+              return
+            }
             if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-              waitForDcDrain(channel).then(sendNextHttpStep, handleHttpSendError)
+              waitHttpDrain(sendNextHttpStep)
               return
             }
             sendHttpPayload(JSON.stringify({ t: 'reqEnd', id: id }), false)
@@ -1586,12 +1748,7 @@
           var sendSingleHttp = function () {
             if (!pendingHttp.has(id)) return
             if (signal && signal.aborted) {
-              if (onHttpAbort) onHttpAbort()
-              else {
-                pendingHttp.delete(id)
-                cleanupSignal()
-                reject(makeAbortError(signal))
-              }
+              abortPendingHttp()
               return
             }
             if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
@@ -1599,7 +1756,7 @@
               return
             }
             if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-              waitForDcDrain(channel, signal).then(sendSingleHttp, handleHttpSendError)
+              waitHttpDrain(sendSingleHttp)
               return
             }
             var bodyB64 = bodyBytes && bodyBytes.length > 0 ? bytesToB64(bodyBytes) : ''
