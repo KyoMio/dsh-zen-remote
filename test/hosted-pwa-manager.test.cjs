@@ -648,4 +648,146 @@ test('HostedPwaManager emits structured telemetry errors for 5xx, network error,
   const redeemRes = await grantMgr.redeemGrant('tok-123', 'route-g')
   assert.deepEqual(redeemRes, { ok: false, reason: 'gateway-unavailable' })
   assert.deepEqual(grantErrors, [{ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable', httpStatus: 503 }])
+
+  // 7. Grant redeem fetch network throw -> emits network_error and returns reason=network-error (does NOT reject)
+  grantErrors.length = 0
+  const grantNetMgr = new HostedPwaManager({
+    dshHome: grantHome,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-g', relayId: 'edge-1', generation: 1 }),
+    getLocalGatewayPort: () => 31234,
+    getHostedSecret: () => 'sec',
+    fetchImpl: async () => { throw new Error('ECONNRESET') },
+    onTelemetryError: (ev) => grantErrors.push(ev),
+  })
+  cleanup.add(() => grantNetMgr.stop())
+  const redeemNetRes = await grantNetMgr.redeemGrant('tok-net', 'route-g')
+  assert.deepEqual(redeemNetRes, { ok: false, reason: 'network-error' })
+  assert.deepEqual(grantErrors, [{ subsystem: 'hosted_pwa', errorCode: 'network_error' }])
+
+  // 8. Grant redeem body read abort -> emits network_error and returns reason=network-error (does NOT reject)
+  grantErrors.length = 0
+  const grantBodyMgr = new HostedPwaManager({
+    dshHome: grantHome,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-g', relayId: 'edge-1', generation: 1 }),
+    getLocalGatewayPort: () => 31234,
+    getHostedSecret: () => 'sec',
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => { throw new Error('aborted body stream') },
+    }),
+    onTelemetryError: (ev) => grantErrors.push(ev),
+  })
+  cleanup.add(() => grantBodyMgr.stop())
+  const redeemBodyRes = await grantBodyMgr.redeemGrant('tok-body', 'route-g')
+  assert.deepEqual(redeemBodyRes, { ok: false, reason: 'network-error' })
+  assert.deepEqual(grantErrors, [{ subsystem: 'hosted_pwa', errorCode: 'network_error' }])
+})
+
+test('index /_dsh/zen-remote/hosted/redeem-grant returns HTTP 503 on gateway-unavailable/network-error and 403 on invalid-grant', async (t) => {
+  const http = require('node:http')
+  const index = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href)
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const cleanup = createCleanupStack(t)
+
+  const origRedeem = HostedPwaManager.prototype.redeemGrant
+  let nextRedeemResult = { ok: false, reason: 'gateway-unavailable' }
+  HostedPwaManager.prototype.redeemGrant = async function () {
+    return nextRedeemResult
+  }
+  cleanup.add(() => { HostedPwaManager.prototype.redeemGrant = origRedeem })
+
+  const prevHome = process.env.DSH_HOME
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-grant-route-'))
+  process.env.DSH_HOME = home
+  const routes = []
+  const effects = []
+  const plugins = []
+  const services = {
+    logger: { warn() {}, info() {}, debug() {} },
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    connection: { admit: () => ({ peer: {} }) },
+  }
+  const scoped = (deps, cb) => {
+    if (!deps.every((dep) => services[dep] !== undefined)) return
+    cb({
+      get: (name) => services[name],
+      reflect: { get: (name) => services[name] },
+      inject: scoped,
+      effect: (fn) => {
+        const stop = fn()
+        if (typeof stop === 'function') effects.push(stop)
+        return stop
+      },
+      webServer: services.webServer,
+      connection: services.connection,
+    })
+  }
+  const ctx = {
+    plugin: (module, config) => { plugins.push({ module, config }) },
+    provide: () => () => {},
+    on: () => () => {},
+    inject: (deps, cb) => scoped(deps, cb),
+    effect: (fn) => {
+      const stop = fn()
+      if (typeof stop === 'function') effects.push(stop)
+    },
+    get: (name) => services[name],
+    reflect: { get: (name) => services[name] },
+    logger: { warn() {}, info() {}, debug() {} },
+  }
+  cleanup.add(() => {
+    for (const stop of effects) { try { stop() } catch {} }
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  index.apply(ctx, { role: 'peer' })
+  const route = routes.find((r) => r.path === '/_dsh/zen-remote/hosted')
+  const gateway = plugins.find((p) => p.module.name === 'dsh-zen-remote-gateway')
+  assert.ok(route && gateway)
+
+  const server = http.createServer((req, res) => { void route.handler(req, res) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
+  const port = server.address().port
+
+  const postGrant = (grant) => new Promise((resolve, reject) => {
+    const payload = JSON.stringify({ grant, routeId: 'route-1' })
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: `${route.path}/redeem-grant`,
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+        'x-zen-remote-hosted-secret': gateway.config.hostedSecret,
+      },
+    }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }))
+    })
+    req.on('error', reject)
+    req.end(payload)
+  })
+
+  nextRedeemResult = { ok: false, reason: 'gateway-unavailable' }
+  const r503a = await postGrant('tok-503')
+  assert.equal(r503a.status, 503)
+  assert.deepEqual(r503a.body, { ok: false, reason: 'gateway-unavailable' })
+
+  nextRedeemResult = { ok: false, reason: 'network-error' }
+  const r503b = await postGrant('tok-net')
+  assert.equal(r503b.status, 503)
+  assert.deepEqual(r503b.body, { ok: false, reason: 'network-error' })
+
+  nextRedeemResult = { ok: false, reason: 'invalid-grant' }
+  const r403 = await postGrant('tok-bad')
+  assert.equal(r403.status, 403)
+  assert.deepEqual(r403.body, { ok: false, reason: 'invalid-grant' })
 })

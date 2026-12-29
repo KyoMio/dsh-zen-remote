@@ -584,9 +584,9 @@ export class HostedPwaManager {
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(15_000),
       })
-    } catch (err) {
+    } catch {
       this.#emitTelemetryError('network_error')
-      throw err
+      return { ok: false, kind: 'network' }
     }
     if (!res.ok) {
       if (res.status >= 500 && res.status <= 599) {
@@ -595,10 +595,16 @@ export class HostedPwaManager {
       }
       return { ok: false, kind: 'http_4xx', status: res.status }
     }
-    const parsed = (await res.json()) as { ok?: boolean; data?: T } & T
+    let parsed: ({ ok?: boolean; data?: T } & T) | null
+    try {
+      parsed = (await res.json()) as { ok?: boolean; data?: T } & T
+    } catch {
+      this.#emitTelemetryError('network_error')
+      return { ok: false, kind: 'network' }
+    }
     if (parsed && typeof parsed === 'object' && 'data' in parsed && parsed.data !== undefined) {
       return { ok: true, data: parsed.data }
     }
-    return { ok: true, data: parsed }
+    return { ok: true, data: parsed as T }
   }
 }

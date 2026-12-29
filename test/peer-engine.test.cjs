@@ -10026,31 +10026,38 @@ test('telemetry overhaul: STUN backoff [15s,30s,60s,120s,300s], transition-only 
 test('telemetry overhaul: STUN keep-fresh path (known NAT, no pending peers) honors 120s/300s failure backoff, WS auth timeout emits handshake_failed, and clock-skew jitter never drops below 60s', async (t) => {
   const cleanup = createCleanupStack(t)
 
-  // 1. Keep-fresh path with known NAT and zero peers must back off to 120s/300s (not probe every 60s).
+  // 1. Keep-fresh path with KNOWN NAT ('cone', dual-port STUN) and zero peers must back off to 120s/300s (not probe every 60s).
   const gateway = await startFakeWsGateway({ challenge: true })
   cleanup.add(() => gateway.close())
   gateway.welcome = authorizedWelcome({ peers: [] })
 
   let stunReplyEnabled = true
-  const stunSock = dgram.createSocket('udp4')
-  await new Promise((r) => stunSock.bind(0, '127.0.0.1', r))
-  cleanup.add(() => { try { stunSock.close() } catch {} })
+  const stunSockPrimary = dgram.createSocket('udp4')
+  const stunSockAlt = dgram.createSocket('udp4')
+  await new Promise((r) => stunSockPrimary.bind(0, '127.0.0.1', r))
+  await new Promise((r) => stunSockAlt.bind(0, '127.0.0.1', r))
+  cleanup.add(() => { try { stunSockPrimary.close() } catch {} })
+  cleanup.add(() => { try { stunSockAlt.close() } catch {} })
   const probeTimes = []
   const clock = manualClock(0)
-  stunSock.on('message', (msg, rinfo) => {
-    let parsed
-    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
-    if (parsed.type !== 'stun-probe') return
-    probeTimes.push(clock.now())
-    if (!stunReplyEnabled) return
-    stunSock.send(Buffer.from(JSON.stringify({
-      type: 'stun-reply',
-      nonce: parsed.nonce,
-      reflexiveIp: '127.0.0.1',
-      reflexivePort: rinfo.port,
-      serverPortRole: 'primary',
-    })), rinfo.port, rinfo.address)
-  })
+  const attachStunResponder = (sock, role) => {
+    sock.on('message', (msg, rinfo) => {
+      let parsed
+      try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+      if (parsed.type !== 'stun-probe') return
+      if (role === 'primary') probeTimes.push(clock.now())
+      if (!stunReplyEnabled) return
+      sock.send(Buffer.from(JSON.stringify({
+        type: 'stun-reply',
+        nonce: parsed.nonce,
+        reflexiveIp: '203.0.113.88',
+        reflexivePort: rinfo.port,
+        serverPortRole: role,
+      })), rinfo.port, rinfo.address)
+    })
+  }
+  attachStunResponder(stunSockPrimary, 'primary')
+  attachStunResponder(stunSockAlt, 'alt')
 
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stun-kf-')), 'state.json')
   cleanup.rmTempDir(path.dirname(stateFile))
@@ -10065,21 +10072,23 @@ test('telemetry overhaul: STUN keep-fresh path (known NAT, no pending peers) hon
     clock,
     pathReportMs: 15_000,
     stunProbeTimeoutMs: 50,
-    udpProbe: { primaryPort: stunSock.address().port },
+    udpProbe: { primaryPort: stunSockPrimary.address().port, altPort: stunSockAlt.address().port },
   })
   cleanup.add(() => engine.stop())
   await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
-  await waitFor(() => engine.status().gatewayState === 'authorized' && probeTimes.length >= 1, 'initial STUN ok')
+  await waitFor(() => engine.status().gatewayState === 'authorized' && engine.status().natType === 'cone', 'initial dual-port STUN classifies known NAT cone')
   await sleep(60)
+  assert.equal(engine.status().natType, 'cone', 'must enter keep-fresh (non-urgent) path with known NAT')
 
-  // Now break STUN and advance 480s in 15s ticks: keep-fresh must back off (60s, +15s, +30s, +60s, +120s, +300s) -> at most 5 failures in 480s, never 8!
+  // Now break STUN and advance 480s in 15s ticks: keep-fresh path MUST back off to 120s/300s -> <= 5 failures in 480s (pre-fix was 8!).
   stunReplyEnabled = false
   for (let i = 0; i < 32; i += 1) {
     clock.advance(15_000)
     await sleep(65)
   }
   const failCount = engine.status().punchCounters.stunFailures
-  assert.ok(failCount >= 3 && failCount <= 5, `keep-fresh failure backoff must cap retries over 480s (got ${failCount})`)
+  assert.equal(engine.status().natType, 'cone', 'NAT stays known so every retry used keep-fresh branch')
+  assert.ok(failCount >= 3 && failCount <= 5, `keep-fresh failure backoff must cap retries over 480s to <= 5 (got ${failCount})`)
   engine.stop()
 
   // 2. WS open + auth timeout (silent gateway never sends welcome) emits peer_ws:handshake_failed once.
