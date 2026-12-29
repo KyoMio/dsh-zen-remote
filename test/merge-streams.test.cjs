@@ -1707,12 +1707,43 @@ test('MS-3 parts(): a local-only frame keeps remote workspaces empty until carri
   assert.deepEqual(unpaired.parts().remote.workspaces, [], 'an unpaired server never-shown workspace is withheld')
 })
 
-test('virtualizeModelSelectionValue & mergeSessionList: remoteDefault seeds only 0-event blank sessions (asOfSeq === -1 or blank: true)', () => {
-  const { virtualizeModelSelectionValue, mergeSessionList } = require('../lib/merge-streams.js')
+test('rewriteRemoteProjectionValue, virtualizeProjectionValue, virtualizeProjectionValues & mergeSessionList: fail closed when default missing and seed across all asOfSeq values', () => {
+  const {
+    isUnselectedModelSelection,
+    rewriteRemoteProjectionValue,
+    virtualizeProjectionValue,
+    virtualizeProjectionValues,
+    virtualizeModelSelectionValue,
+    mergeSessionList,
+  } = require('../lib/merge-streams.js')
   const { toVirtual } = require('../lib/virtual-id.js')
   const SID = 'a1b2c3d4'
   const remoteDefault = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }
   const expectedNext = { provider: toVirtual(SID, 'deepseek'), model: 'deepseek-chat', reasoningEffort: 'high' }
+
+  assert.equal(isUnselectedModelSelection({ lastUsed: null, next: null }), true)
+  assert.equal(isUnselectedModelSelection({ lastUsed: { provider: 'codex', model: 'sol' }, next: null }), false)
+
+  assert.deepEqual(
+    rewriteRemoteProjectionValue('modelSelection', { lastUsed: null, next: null }, SID, remoteDefault),
+    { kind: 'value', value: { lastUsed: null, next: expectedNext } },
+  )
+  assert.deepEqual(
+    rewriteRemoteProjectionValue('modelSelection', { lastUsed: null, next: null }, SID, undefined),
+    { kind: 'omit' },
+  )
+  assert.equal(
+    virtualizeProjectionValue('modelSelection', { lastUsed: null, next: null }, SID, undefined),
+    undefined,
+    'virtualizeProjectionValue must never silently pass through raw { lastUsed: null, next: null } without a default',
+  )
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      virtualizeProjectionValues({ modelSelection: { lastUsed: null, next: null }, title: 'T' }, SID, undefined),
+      'modelSelection',
+    ),
+    false,
+  )
 
   assert.deepEqual(
     virtualizeModelSelectionValue({ lastUsed: null, next: null }, SID, remoteDefault),
@@ -1727,13 +1758,12 @@ test('virtualizeModelSelectionValue & mergeSessionList: remoteDefault seeds only
     { lastUsed: { provider: toVirtual(SID, 'codex'), model: 'sol' }, next: null },
   )
 
-  // mergeSessionList gates unselectedDefault strictly by asOfSeq === -1 (or legacy blank: true without projections)
   const merged = mergeSessionList(
     { items: [] },
     {
       items: [
-        { sessionId: 's-seq-blank', updatedAt: 4, projections: { asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } } },
-        { sessionId: 's-settled', updatedAt: 3, projections: { asOfSeq: 5, values: { modelSelection: { lastUsed: null, next: null } } } },
+        { sessionId: 's-seq-blank', updatedAt: 4, projections: { kind: 'sequenced', asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } } },
+        { sessionId: 's-settled-unselected', updatedAt: 3, projections: { kind: 'sequenced', asOfSeq: 5, values: { modelSelection: { lastUsed: null, next: null } } } },
         { sessionId: 's-legacy-blank', updatedAt: 2, blank: true, projectionValues: { modelSelection: { lastUsed: null, next: null } } },
         { sessionId: 's-legacy-nonblank', updatedAt: 1, blank: false, projectionValues: { modelSelection: { lastUsed: null, next: null } } },
       ],
@@ -1742,9 +1772,27 @@ test('virtualizeModelSelectionValue & mergeSessionList: remoteDefault seeds only
     remoteDefault,
   )
   assert.deepEqual(merged.items[0].projections.values.modelSelection, { lastUsed: null, next: expectedNext })
-  assert.deepEqual(merged.items[1].projections.values.modelSelection, { lastUsed: null, next: null })
+  assert.equal(merged.items[0].projections.kind, 'cached')
+  assert.deepEqual(merged.items[1].projections.values.modelSelection, { lastUsed: null, next: expectedNext })
+  assert.equal(merged.items[1].projections.kind, 'cached')
   assert.deepEqual(merged.items[2].projectionValues.modelSelection, { lastUsed: null, next: expectedNext })
-  assert.deepEqual(merged.items[3].projectionValues.modelSelection, { lastUsed: null, next: null })
+  assert.deepEqual(merged.items[3].projectionValues.modelSelection, { lastUsed: null, next: expectedNext })
+
+  const mergedMissing = mergeSessionList(
+    { items: [] },
+    {
+      items: [
+        { sessionId: 's-seq-blank', updatedAt: 2, projections: { kind: 'sequenced', asOfSeq: 5, values: { modelSelection: { lastUsed: null, next: null }, title: 'A' } } },
+        { sessionId: 's-legacy', updatedAt: 1, projectionValues: { modelSelection: { lastUsed: null, next: null }, title: 'B' } },
+      ],
+    },
+    SID,
+    undefined,
+  )
+  assert.equal(Object.prototype.hasOwnProperty.call(mergedMissing.items[0].projections.values, 'modelSelection'), false)
+  assert.equal(mergedMissing.items[0].projections.values.title, 'A')
+  assert.equal(Object.prototype.hasOwnProperty.call(mergedMissing.items[1].projectionValues, 'modelSelection'), false)
+  assert.equal(mergedMissing.items[1].projectionValues.title, 'B')
 })
 
 test('MS-3 localWorkspaceLists(): reads the cumulative local lists one workspace/follow frame observes', () => {

@@ -974,6 +974,7 @@ export interface ControlMergerOptions {
   serverId: string
   serverName?: string
   onDiagnostic?: (message: string) => void
+  getRemoteDefault?: (serverId: string) => unknown
 }
 
 export interface ControlMerger {
@@ -1082,7 +1083,11 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
           continue
         }
         recordNativeKeys(sessionId, Object.keys(values))
-        const virtualValues = virtualizeProjectionValues(values, identity.serverId)
+        const virtualValues = virtualizeProjectionValues(
+          values,
+          identity.serverId,
+          options.getRemoteDefault?.(identity.serverId),
+        )
         for (const key of Object.keys(virtualValues)) {
           out.push(
             controlProjectionFrame(
@@ -1117,8 +1122,11 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
       const seq = frame.seq
       const nativeKeys = recordNativeKeys(rawSessionId, changes.map((change) => change.key))
       const out: unknown[] = []
+      const remoteDefault = options.getRemoteDefault?.(identity.serverId)
       for (const { key, value } of changes) {
-        const virtualized = virtualizeProjectionValue(key, value, identity.serverId)
+        const resolved = rewriteRemoteProjectionValue(key, value, identity.serverId, remoteDefault)
+        if (resolved.kind === 'omit') continue
+        const virtualized = resolved.value
         out.push(controlProjectionFrame(sessionId, key, virtualized, seq))
         const mirrorKey =
           key === 'sessionWorktree'
@@ -1239,15 +1247,22 @@ export function mergeSessionList(
     const out: Record<string, unknown> = { ...item, sessionId: virtualize(item.sessionId) }
     if (typeof item.parentSessionId === 'string') out.parentSessionId = virtualize(item.parentSessionId)
     if (isPlainObject(item.projections) && isPlainObject(item.projections.values)) {
-      const unselectedDefault = item.projections.asOfSeq === -1 ? remoteDefault : undefined
-      const nextValues = virtualizeProjectionValues(item.projections.values, serverId, unselectedDefault)
-      if (nextValues !== item.projections.values) {
-        out.projections = { ...item.projections, values: nextValues }
+      const nextValues = virtualizeProjectionValues(item.projections.values, serverId, remoteDefault)
+      const synthesizedUnselectedDefault =
+        item.projections.kind === 'sequenced' &&
+        isUnselectedModelSelection(item.projections.values.modelSelection) &&
+        isPlainObject(nextValues.modelSelection) &&
+        !isUnselectedModelSelection(nextValues.modelSelection)
+      if (nextValues !== item.projections.values || synthesizedUnselectedDefault) {
+        out.projections = {
+          ...item.projections,
+          ...(synthesizedUnselectedDefault ? { kind: 'cached' } : {}),
+          values: nextValues,
+        }
       }
     }
     if (isPlainObject(item.projectionValues)) {
-      const unselectedDefault = !isPlainObject(item.projections) && item.blank === true ? remoteDefault : undefined
-      const nextValues = virtualizeProjectionValues(item.projectionValues, serverId, unselectedDefault)
+      const nextValues = virtualizeProjectionValues(item.projectionValues, serverId, remoteDefault)
       if (nextValues !== item.projectionValues) {
         out.projectionValues = nextValues
       }
@@ -1356,6 +1371,14 @@ export function mergeModelCatalogs(localValue: unknown, remoteValue: unknown, id
  * entries pass through untouched; `model` and `reasoningEffort` are
  * group-agnostic ids and stay as they are.
  */
+export type RemoteProjectionRewriteResult =
+  | { kind: 'value'; value: unknown }
+  | { kind: 'omit' }
+
+export function isUnselectedModelSelection(value: unknown): boolean {
+  return isPlainObject(value) && value.lastUsed === null && value.next === null
+}
+
 function virtualizeDefaultSelection(remoteDefault: unknown, serverId: string): Record<string, unknown> | undefined {
   if (
     !isPlainObject(remoteDefault) ||
@@ -1388,7 +1411,7 @@ export function virtualizeModelSelectionValue(
       out[key] = { ...selection, provider: toVirtual(serverId, selection.provider) }
     }
   }
-  if (out.lastUsed === null && out.next === null && unselectedDefault !== undefined) {
+  if (isUnselectedModelSelection(out) && unselectedDefault !== undefined) {
     const fallback = virtualizeDefaultSelection(unselectedDefault, serverId)
     if (fallback !== undefined) out.next = fallback
   }
@@ -1501,44 +1524,67 @@ export function createForgeStatesMerger(): ForgeStatesMerger {
   }
 }
 
+export function rewriteRemoteProjectionValue(
+  key: string,
+  value: unknown,
+  serverId: string,
+  unselectedDefault?: unknown,
+): RemoteProjectionRewriteResult {
+  if (key === 'modelSelection') {
+    if (isUnselectedModelSelection(value)) {
+      const fallback = virtualizeDefaultSelection(unselectedDefault, serverId)
+      if (fallback === undefined) return { kind: 'omit' }
+      return { kind: 'value', value: { ...(value as Record<string, unknown>), next: fallback } }
+    }
+    return { kind: 'value', value: virtualizeModelSelectionValue(value, serverId, unselectedDefault) }
+  }
+  if (key === 'subagentCatalog') {
+    if (!Array.isArray(value)) return { kind: 'value', value }
+    return {
+      kind: 'value',
+      value: value.map((entry) =>
+        isPlainObject(entry) && typeof entry.id === 'string' && entry.id !== ''
+          ? { ...entry, id: toVirtual(serverId, entry.id) }
+          : entry,
+      ),
+    }
+  }
+  if (key === 'agentTeam') {
+    if (!isPlainObject(value) || !Array.isArray(value.tasks)) return { kind: 'value', value }
+    return {
+      kind: 'value',
+      value: {
+        ...value,
+        tasks: value.tasks.map((task) =>
+          isPlainObject(task) && typeof task.ownerId === 'string' && task.ownerId !== ''
+            ? { ...task, ownerId: toVirtual(serverId, task.ownerId) }
+            : task,
+        ),
+      },
+    }
+  }
+  if (key === 'agentPreset') {
+    return { kind: 'value', value: typeof value === 'string' && value !== '' ? toVirtual(serverId, value) : value }
+  }
+  if (key === 'sideConversations') {
+    if (!Array.isArray(value)) return { kind: 'value', value }
+    return { kind: 'value', value: value.map((id) => (typeof id === 'string' && id !== '' ? toVirtual(serverId, id) : id)) }
+  }
+  if (key === 'workingDirectoryEnvironment' || key === 'workingDirectoryHost') {
+    if (!isPlainObject(value) || typeof value.id !== 'string' || value.id === '') return { kind: 'value', value }
+    return { kind: 'value', value: { ...value, id: toVirtual(serverId, value.id) } }
+  }
+  return { kind: 'value', value }
+}
+
 export function virtualizeProjectionValue(
   key: string,
   value: unknown,
   serverId: string,
   unselectedDefault?: unknown,
 ): unknown {
-  if (key === 'modelSelection') return virtualizeModelSelectionValue(value, serverId, unselectedDefault)
-  if (key === 'subagentCatalog') {
-    if (!Array.isArray(value)) return value
-    return value.map((entry) =>
-      isPlainObject(entry) && typeof entry.id === 'string' && entry.id !== ''
-        ? { ...entry, id: toVirtual(serverId, entry.id) }
-        : entry,
-    )
-  }
-  if (key === 'agentTeam') {
-    if (!isPlainObject(value) || !Array.isArray(value.tasks)) return value
-    return {
-      ...value,
-      tasks: value.tasks.map((task) =>
-        isPlainObject(task) && typeof task.ownerId === 'string' && task.ownerId !== ''
-          ? { ...task, ownerId: toVirtual(serverId, task.ownerId) }
-          : task,
-      ),
-    }
-  }
-  if (key === 'agentPreset') {
-    return typeof value === 'string' && value !== '' ? toVirtual(serverId, value) : value
-  }
-  if (key === 'sideConversations') {
-    if (!Array.isArray(value)) return value
-    return value.map((id) => (typeof id === 'string' && id !== '' ? toVirtual(serverId, id) : id))
-  }
-  if (key === 'workingDirectoryEnvironment' || key === 'workingDirectoryHost') {
-    if (!isPlainObject(value) || typeof value.id !== 'string' || value.id === '') return value
-    return { ...value, id: toVirtual(serverId, value.id) }
-  }
-  return value
+  const resolved = rewriteRemoteProjectionValue(key, value, serverId, unselectedDefault)
+  return resolved.kind === 'omit' ? undefined : resolved.value
 }
 
 export function virtualizeProjectionValues(
@@ -1549,9 +1595,12 @@ export function virtualizeProjectionValues(
   const out: Record<string, unknown> = { ...values }
   let changed = false
   for (const key of Object.keys(out)) {
-    const next = virtualizeProjectionValue(key, out[key], serverId, unselectedDefault)
-    if (next !== out[key]) {
-      out[key] = next
+    const resolved = rewriteRemoteProjectionValue(key, out[key], serverId, unselectedDefault)
+    if (resolved.kind === 'omit') {
+      delete out[key]
+      changed = true
+    } else if (resolved.value !== out[key]) {
+      out[key] = resolved.value
       changed = true
     }
   }

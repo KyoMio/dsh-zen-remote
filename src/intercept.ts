@@ -123,6 +123,7 @@ import {
   createForgeStatesMerger,
   createSessionStatusMerger,
   createWorkspaceMerger,
+  isUnselectedModelSelection,
   localWorkspaceLists,
   mergeAgentPresetRosters,
   mergeModelCatalogs,
@@ -132,16 +133,16 @@ import {
   normalizeLegacySearchItem,
   parseWorkspaceEpoch,
   resolveRemotePresetName,
+  rewriteRemoteProjectionValue,
   sessionSummaryAddedFrames,
   splitSearchStreamRequest,
   virtualSessionIdsInWorkspaceFrames,
-  virtualizeModelSelectionValue,
   virtualizeProjectionValues,
   virtualizeSearchStreamFrame,
   virtualizeWorkspace,
 } from './merge-streams.js'
 export { virtualizeProjectionValues }
-import type { ControlMerger, MergerAnnotation, MergerIdentity, MergerLang, RemoteWorkspaceContribution, SearchStreamDoneState, WorkspaceMerger } from './merge-streams.js'
+import type { ControlMerger, MergerAnnotation, MergerIdentity, MergerLang, RemoteProjectionRewriteResult, RemoteWorkspaceContribution, SearchStreamDoneState, WorkspaceMerger } from './merge-streams.js'
 
 /** The session-locating argument fields, as registered per method. Identical
  * in name and meaning to relay-access.ts's `SessionField`; a field named
@@ -839,6 +840,65 @@ export interface InstallInterceptOptions {
   historyCache?: SessionHistoryCache | SessionHistoryCacheOptions | false
   prewarm?: SessionPrewarmOptions | false
   localPlatform?: RemotePlatform
+  remoteCatalogWaitMs?: number
+}
+
+const REMOTE_CATALOG_WAIT_MS = 2_500
+
+interface ServerCatalogSlot {
+  generation: number
+  cached?: { identity: MergerIdentity; value: unknown }
+  inflight?: { generation: number; promise: Promise<unknown | undefined> }
+}
+
+function hasUnselectedModelSelectionValues(values: unknown): boolean {
+  return isPlainObject(values) && isUnselectedModelSelection(values.modelSelection)
+}
+
+function hasUnselectedModelSelectionInSnapshot(frame: unknown): boolean {
+  return (
+    isPlainObject(frame) &&
+    (frame.type === 'snapshot' || frame.type === 'snapshot-sync') &&
+    isPlainObject(frame.projections) &&
+    hasUnselectedModelSelectionValues(frame.projections.values)
+  )
+}
+
+function hasUnselectedModelSelectionInSessionList(remoteResult: unknown): boolean {
+  if (!isPlainObject(remoteResult) || !Array.isArray(remoteResult.items)) return false
+  for (const item of remoteResult.items) {
+    if (!isPlainObject(item)) continue
+    if (isPlainObject(item.projections) && hasUnselectedModelSelectionValues(item.projections.values)) return true
+    if (hasUnselectedModelSelectionValues(item.projectionValues)) return true
+  }
+  return false
+}
+
+function hasUnselectedModelSelectionInControlFrame(frame: unknown): boolean {
+  if (!isPlainObject(frame)) return false
+  if (frame.type === 'baseline') {
+    const value = isPlainObject(frame.value) ? frame.value : undefined
+    const projections = value !== undefined && isPlainObject(value.projections) ? value.projections : undefined
+    if (projections === undefined) return false
+    for (const projection of Object.values(projections)) {
+      if (
+        isPlainObject(projection) &&
+        typeof projection.asOfSeq === 'number' &&
+        Number.isSafeInteger(projection.asOfSeq) &&
+        projection.asOfSeq >= 0 &&
+        hasUnselectedModelSelectionValues(projection.values)
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+  if (frame.type === 'projection') {
+    const changes = controlProjectionChanges(frame)
+    if (changes === undefined) return false
+    return changes.some((change) => change.key === 'modelSelection' && isUnselectedModelSelection(change.value))
+  }
+  return false
 }
 
 export interface PoolEventDetail {
@@ -1231,8 +1291,7 @@ export function rewriteFrame(endpoint: string, frame: unknown, serverId: string,
     if (typeof header.parentSession === 'string') header.parentSession = virtualize(header.parentSession)
     const out: Record<string, unknown> = { ...frame, header }
     if (isPlainObject(frame.projections) && isPlainObject(frame.projections.values)) {
-      const unselectedDefault = frame.projections.asOfSeq === -1 ? remoteDefault : undefined
-      const nextValues = virtualizeProjectionValues(frame.projections.values, serverId, unselectedDefault)
+      const nextValues = virtualizeProjectionValues(frame.projections.values, serverId, remoteDefault)
       if (nextValues !== frame.projections.values) {
         out.projections = { ...frame.projections, values: nextValues }
       }
@@ -1309,8 +1368,7 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
   }
   if (endpoint === 'session/projections') {
     if (!isPlainObject(value) || !isPlainObject(value.values)) return value
-    const unselectedDefault = value.asOfSeq === -1 ? remoteDefault : undefined
-    const nextValues = virtualizeProjectionValues(value.values, serverId, unselectedDefault)
+    const nextValues = virtualizeProjectionValues(value.values, serverId, remoteDefault)
     const withKind = typeof value.kind === 'string'
       ? value
       : (typeof value.asOfSeq === 'number' ? { ...value, kind: 'sequenced' as const } : value)
@@ -1575,6 +1633,8 @@ interface MergedGlobalStreamDeps {
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteServerGone?: (serverId: string) => void
   onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => readonly string[]
+  getRemoteDefault?: (serverId: string) => unknown
+  ensureRemoteDefault?: (serverId: string, signal?: AbortSignal) => Promise<void>
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
 
@@ -1588,7 +1648,12 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
   const sessionSlot = deps.createSessionInventorySlot?.()
   const makeMerger = (identity: MergerIdentity): WorkspaceMerger | ControlMerger =>
     endpoint === 'session/control'
-      ? createControlMerger({ serverId: identity.serverId, serverName: identity.serverName, onDiagnostic })
+      ? createControlMerger({
+          serverId: identity.serverId,
+          serverName: identity.serverName,
+          onDiagnostic,
+          getRemoteDefault: deps.getRemoteDefault,
+        })
       : createWorkspaceMerger({
           serverId: identity.serverId,
           serverName: identity.serverName,
@@ -1830,6 +1895,14 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
                 currentRemoteLeg = attemptLeg
               }
             }
+            if (
+              endpoint === 'session/control' &&
+              hasUnselectedModelSelectionInControlFrame(frame) &&
+              deps.getRemoteDefault?.(identity.serverId) === undefined
+            ) {
+              await deps.ensureRemoteDefault?.(identity.serverId, controller.signal)
+              if (!alive || controller.signal.aborted) break
+            }
             informCurrentSession()
             attemptLeg?.noteFrame(frame)
             deps.onRemoteFrame?.(identity.serverId, endpoint, frame)
@@ -1959,6 +2032,7 @@ interface MergedEventsStreamDeps {
   clock: RelayClock
   summarySync: SessionSummarySync
   getRemoteDefault: (serverId: string) => unknown
+  ensureRemoteDefault?: (serverId: string, signal?: AbortSignal) => Promise<void>
   onWorkspaceSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
   getPurgeSeq?: () => number
   getServerInvalidationEpoch?: (serverId: string) => number
@@ -2086,7 +2160,16 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     askingNow = [...new Set(triggerIds)]
     for (const id of askingNow) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
     void relay.invoke('session', 'list', { _request: {} }, undefined).then(
-      (value) => {
+      async (value) => {
+        if (alive && !isServerInvalidated()) {
+          const preview =
+            deps.filterSessionList !== undefined
+              ? deps.filterSessionList(value, identity.serverId, seqAtStart)
+              : value
+          if (hasUnselectedModelSelectionInSessionList(preview) && deps.getRemoteDefault(identity.serverId) === undefined) {
+            await deps.ensureRemoteDefault?.(identity.serverId, signal)
+          }
+        }
         summarySyncInFlight = false
         if (!alive) return
         const round = askingNow
@@ -2545,6 +2628,8 @@ interface MergedGlobalStreamMultiDeps {
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteServerGone?: (serverId: string) => void
   onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => readonly string[]
+  getRemoteDefault?: (serverId: string) => unknown
+  ensureRemoteDefault?: (serverId: string, signal?: AbortSignal) => Promise<void>
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
 
@@ -2800,6 +2885,14 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
                 slot.remoteLeg = attemptLeg
               }
             }
+            if (
+              endpoint === 'session/control' &&
+              hasUnselectedModelSelectionInControlFrame(frame) &&
+              deps.getRemoteDefault?.(slot.serverId) === undefined
+            ) {
+              await deps.ensureRemoteDefault?.(slot.serverId, controller.signal)
+              if (!alive || slot.removed || slot.pausedOffline || controller.signal.aborted) break
+            }
             informCurrentSession()
             attemptLeg?.noteFrame(frame)
             deps.onRemoteFrame?.(slot.serverId, endpoint, frame)
@@ -2900,7 +2993,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
               ? { onWorkspaceRemoved: (_rawWsId: string, rawSessionIds: readonly string[]) => deps.onWorkspaceRemoved!(serverId, rawSessionIds) }
               : {}),
           })
-        : createControlMerger({ serverId, serverName: entry.displayName, onDiagnostic })
+        : createControlMerger({
+            serverId,
+            serverName: entry.displayName,
+            onDiagnostic,
+            getRemoteDefault: deps.getRemoteDefault,
+          })
       const slot: PoolGlobalSlot = {
         kind: isWorkspace ? 'workspace' : 'control',
         serverId,
@@ -3418,6 +3516,7 @@ interface MergedEventsStreamMultiDeps {
   clock: RelayClock
   summarySync: SessionSummarySync
   getRemoteDefault: (serverId: string) => unknown
+  ensureRemoteDefault?: (serverId: string, signal?: AbortSignal) => Promise<void>
   watchPool(fn: () => void): () => void
   isServerTransientOffline?: (serverId: string) => boolean
   onServerSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
@@ -3604,7 +3703,25 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             (error: unknown) => ({ round, serverEpochAtStart, value: undefined, error }),
           )
       }),
-    ).then((results) => {
+    ).then(async (results) => {
+      if (alive) {
+        const catalogWaits: Promise<void>[] = []
+        for (const result of results) {
+          if (result.error !== undefined) continue
+          const sid = result.round.slot.serverId
+          if ((deps.getServerInvalidationEpoch?.(sid) ?? 0) !== result.serverEpochAtStart) continue
+          if (result.round.slot.removed || slots.get(sid) !== result.round.slot) continue
+          if (deps.getRemoteDefault(sid) !== undefined) continue
+          const preview =
+            deps.filterSessionList !== undefined
+              ? deps.filterSessionList(result.value, sid, seqAtStart)
+              : result.value
+          if (hasUnselectedModelSelectionInSessionList(preview) && deps.ensureRemoteDefault !== undefined) {
+            catalogWaits.push(deps.ensureRemoteDefault(sid, signal))
+          }
+        }
+        if (catalogWaits.length > 0) await Promise.all(catalogWaits)
+      }
       summarySyncInFlight = false
       if (!alive) return
       askingNow = []
@@ -5453,55 +5570,145 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     return undefined
   }
-  let serverCatalogCache: { identity: MergerIdentity; value: unknown } | undefined
-  let catalogGeneration = 0
-  const rememberServerCatalog = (identity: MergerIdentity, value: unknown, generation: number): void => {
-    if (generation !== catalogGeneration) return
-    serverCatalogCache = { identity, value }
+  const remoteCatalogWaitMs = options.remoteCatalogWaitMs ?? REMOTE_CATALOG_WAIT_MS
+  const serverCatalogSlots = new Map<string, ServerCatalogSlot>()
+  const getCatalogSlot = (serverId: string): ServerCatalogSlot => {
+    let slot = serverCatalogSlots.get(serverId)
+    if (slot === undefined) {
+      slot = { generation: 0 }
+      serverCatalogSlots.set(serverId, slot)
+    }
+    return slot
   }
-  const serverCatalogCaches = new Map<string, { identity: MergerIdentity; value: unknown }>()
-  const catalogGenerations = new Map<string, number>()
+  const invalidateCatalog = (serverId: string, opts?: { keepCached?: boolean }): void => {
+    const slot = serverCatalogSlots.get(serverId)
+    if (slot === undefined) return
+    slot.generation += 1
+    slot.inflight = undefined
+    if (opts?.keepCached !== true) delete slot.cached
+  }
   const remoteDefaultOf = (serverId: string): unknown => {
+    const cached = serverCatalogSlots.get(serverId)?.cached
+    return isPlainObject(cached?.value) ? cached.value.default : undefined
+  }
+  const resolveOnlineCatalogTarget = (
+    serverId: string,
+  ): { identity: MergerIdentity; client: RelayClient; capabilities?: readonly string[] } | undefined => {
     if (pool !== undefined) {
-      const cached = serverCatalogCaches.get(serverId)
-      return isPlainObject(cached?.value) ? cached.value.default : undefined
+      const entry = pool.getByServerId(serverId)
+      if (entry === undefined || entry.serverId === undefined || entry.client.state !== 'online') return undefined
+      let capabilities: readonly string[] | undefined
+      try {
+        capabilities = entry.client.handshakeInfo?.capabilities
+      } catch (error) {
+        recordFailure('models/catalog', error instanceof RelayError ? error.code : 'internal')
+        return undefined
+      }
+      return {
+        identity: { serverId: entry.serverId, serverName: entry.displayName },
+        client: entry.client,
+        ...(capabilities !== undefined ? { capabilities } : {}),
+      }
     }
-    return serverCatalogCache?.identity.serverId === serverId && isPlainObject(serverCatalogCache.value)
-      ? serverCatalogCache.value.default
-      : undefined
-  }
-  const fetchServerCatalog = (identity: MergerIdentity, capabilities?: readonly string[]): void => {
-    const generation = catalogGeneration
-    const attempted = capabilities?.includes(CATALOG_V2_CAPABILITY) === true ? 'models/catalog' : 'session/modelCatalog'
-    void invokeCatalogCompat((ns, m, a, s) => singleRelay.invoke(ns, m, a, s), {}, undefined, capabilities).then(
-      ({ value }) => {
-        rememberServerCatalog(identity, value, generation)
-      },
-      (error: unknown) => {
-        recordFailure(attempted, error instanceof RelayError ? error.code : 'internal')
-      },
-    )
-  }
-  const fetchServerCatalogFor = (entry: { serverId: string; displayName: string; client: RelayClient }): void => {
-    const serverId = entry.serverId
-    const generation = catalogGenerations.get(serverId) ?? 0
-    let capabilities: readonly string[] | undefined
-    try {
-      capabilities = entry.client.handshakeInfo?.capabilities
-    } catch (error) {
-      recordFailure('models/catalog', error instanceof RelayError ? error.code : 'internal')
-      return
+    if (singleRelay.state !== 'online') return undefined
+    const snap = relaySnapshotOf(singleRelay)
+    if (snap === undefined || snap.identity.serverId !== serverId) return undefined
+    return {
+      identity: snap.identity,
+      client: singleRelay,
+      ...(snap.capabilities !== undefined ? { capabilities: snap.capabilities } : {}),
     }
-    const attempted = capabilities?.includes(CATALOG_V2_CAPABILITY) === true ? 'models/catalog' : 'session/modelCatalog'
-    void invokeCatalogCompat((ns, m, a, s) => entry.client.invoke(ns, m, a, s), {}, undefined, capabilities).then(
-      ({ value }) => {
-        if ((catalogGenerations.get(serverId) ?? 0) !== generation) return
-        serverCatalogCaches.set(serverId, { identity: { serverId, serverName: entry.displayName }, value })
-      },
-      (error: unknown) => {
-        recordFailure(attempted, error instanceof RelayError ? error.code : 'internal')
-      },
-    )
+  }
+  const waitWithBounds = (
+    promise: Promise<unknown | undefined>,
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+  ): Promise<unknown | undefined> => {
+    if (signal?.aborted === true) return Promise.resolve(undefined)
+    if (signal === undefined && !Number.isFinite(timeoutMs)) return promise
+    return new Promise<unknown | undefined>((resolve) => {
+      let settled = false
+      let timer: unknown = undefined
+      const finish = (value: unknown | undefined): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) {
+          clock.clearTimeout(timer)
+          timer = undefined
+        }
+        if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      }
+      const onAbort = (): void => finish(undefined)
+      if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
+      if (Number.isFinite(timeoutMs)) {
+        timer = clock.setTimeout(() => finish(undefined), Math.max(0, timeoutMs))
+      }
+      void promise.then(
+        (value) => finish(value),
+        () => finish(undefined),
+      )
+    })
+  }
+  const ensureCatalog = (
+    serverId: string,
+    opts?: {
+      force?: boolean
+      keepCachedOnForce?: boolean
+      signal?: AbortSignal
+      timeoutMs?: number
+      target?: { identity: MergerIdentity; client: RelayClient; capabilities?: readonly string[] }
+    },
+  ): Promise<unknown | undefined> => {
+    const slot = getCatalogSlot(serverId)
+    if (opts?.force !== true && slot.cached !== undefined) {
+      return Promise.resolve(slot.cached.value)
+    }
+    const target = opts?.target ?? resolveOnlineCatalogTarget(serverId)
+    if (target === undefined) {
+      if (opts?.force === true) invalidateCatalog(serverId, { keepCached: opts.keepCachedOnForce })
+      return Promise.resolve(undefined)
+    }
+    if (opts?.force === true) invalidateCatalog(serverId, { keepCached: opts.keepCachedOnForce })
+    let inflight = slot.inflight
+    if (inflight === undefined || inflight.generation !== slot.generation) {
+      const gen = slot.generation
+      const attempted = target.capabilities?.includes(CATALOG_V2_CAPABILITY) === true
+        ? 'models/catalog'
+        : 'session/modelCatalog'
+      const promise = invokeCatalogCompat(
+        (ns, m, a, s) => target.client.invoke(ns, m, a, s),
+        {},
+        undefined,
+        target.capabilities,
+      ).then(
+        ({ value }) => {
+          if (slot.generation === gen) {
+            slot.cached = { identity: target.identity, value }
+          }
+          if (slot.inflight?.generation === gen) slot.inflight = undefined
+          return slot.generation === gen ? value : undefined
+        },
+        (error: unknown) => {
+          recordFailure(attempted, error instanceof RelayError ? error.code : 'internal')
+          if (slot.inflight?.generation === gen) slot.inflight = undefined
+          return undefined
+        },
+      )
+      inflight = { generation: gen, promise }
+      slot.inflight = inflight
+    }
+    return waitWithBounds(inflight.promise, opts?.signal, opts?.timeoutMs ?? remoteCatalogWaitMs)
+  }
+  const ensureCatalogIfUnselected = async (
+    serverId: string,
+    hasUnselected: boolean,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    if (!hasUnselected) return
+    if (remoteDefaultOf(serverId) !== undefined) return
+    if (serverCatalogSlots.get(serverId)?.cached !== undefined) return
+    await ensureCatalog(serverId, { signal })
   }
   let offCatalogWatch: (() => void) | undefined
   const catalogWatched = new Map<string, () => void>()
@@ -5614,8 +5821,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
     }
     clearServerSessionState(oldServerId)
-    catalogGenerations.set(oldServerId, (catalogGenerations.get(oldServerId) ?? 0) + 1)
-    serverCatalogCaches.delete(oldServerId)
+    invalidateCatalog(oldServerId)
     bumpServerInvalidationEpoch(oldServerId)
     if (permanent) bumpServerFollowInvalidationEpoch(oldServerId)
     historyCache?.deleteServer(oldServerId)
@@ -5727,14 +5933,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     )
     return toVirtual(serverId, epoch > 0 ? `#${epoch}~${rawWorkspaceId}` : rawWorkspaceId)
   }
+  let lastSingleServerId: string | undefined = pool === undefined ? singleGetServerId() : undefined
   if (pool === undefined) {
-    let lastSingleServerId = singleGetServerId()
     try {
       offCatalogWatch = singleRelay.subscribe((state) => {
         const sid = singleRelay.handshakeInfo?.serverId ?? singleGetServerId() ?? lastSingleServerId
         if (state === 'unpaired' || state === 'revoked') {
-          catalogGeneration += 1
-          serverCatalogCache = undefined
+          for (const key of serverCatalogSlots.keys()) invalidateCatalog(key)
           if (sid !== undefined) {
             clearServerSessionState(sid)
             bumpServerInvalidationEpoch(sid)
@@ -5763,18 +5968,39 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
         if (state !== 'online') return
         if (sid !== undefined) {
+          if (lastSingleServerId !== undefined && lastSingleServerId !== sid) {
+            invalidateCatalog(lastSingleServerId)
+          }
           lastSingleServerId = sid
           historyCache?.markServerOnline(sid)
           prewarmScheduler?.onServerOnline(sid)
         }
         const snap = relaySnapshotOf(singleRelay)
-        if (snap !== undefined) fetchServerCatalog(snap.identity, snap.capabilities)
+        if (snap !== undefined) {
+          void ensureCatalog(snap.identity.serverId, {
+            force: true,
+            keepCachedOnForce: true,
+            timeoutMs: Infinity,
+            target: {
+              identity: snap.identity,
+              client: singleRelay,
+              ...(snap.capabilities !== undefined ? { capabilities: snap.capabilities } : {}),
+            },
+          })
+        }
       })
       if (singleRelay.state === 'online') {
         const snap = relaySnapshotOf(singleRelay)
         if (snap !== undefined) {
           lastSingleServerId = snap.identity.serverId
-          fetchServerCatalog(snap.identity, snap.capabilities)
+          void ensureCatalog(snap.identity.serverId, {
+            timeoutMs: Infinity,
+            target: {
+              identity: snap.identity,
+              client: singleRelay,
+              ...(snap.capabilities !== undefined ? { capabilities: snap.capabilities } : {}),
+            },
+          })
         }
       }
     } catch (error) {
@@ -5813,8 +6039,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           }
           entryServerIds.set(entry.entryId, serverId)
           if (state === 'unpaired' || state === 'revoked') {
-            catalogGenerations.set(serverId, (catalogGenerations.get(serverId) ?? 0) + 1)
-            serverCatalogCaches.delete(serverId)
+            invalidateCatalog(serverId)
             clearServerSessionState(serverId)
             bumpServerInvalidationEpoch(serverId)
             historyCache?.deleteServer(serverId)
@@ -5834,14 +6059,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           prewarmScheduler?.onServerOnline(serverId)
           const current = live ?? entry
           if (current.serverId !== undefined) {
-            fetchServerCatalogFor({ serverId: current.serverId, displayName: current.displayName, client: current.client })
+            void ensureCatalog(current.serverId, { force: true, keepCachedOnForce: true, timeoutMs: Infinity })
           }
         })
         catalogWatched.set(entry.entryId, unsubscribe)
         if (entry.client.state === 'online' && entry.serverId !== undefined) {
           historyCache?.markServerOnline(entry.serverId)
           prewarmScheduler?.onServerOnline(entry.serverId)
-          fetchServerCatalogFor({ serverId: entry.serverId, displayName: entry.displayName, client: entry.client })
+          void ensureCatalog(entry.serverId, { timeoutMs: Infinity })
         }
       }
       for (const [entryId, unsubscribe] of [...catalogWatched]) {
@@ -6209,6 +6434,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           return { ok: true, value: structuredClone(cachedPage) }
         }
       }
+      const catalogReady = endpoint === 'session/create' ? ensureCatalog(serverId, { signal }) : undefined
       const epochSnapshot = snapshotInvalidationEpochs(serverId, targetIds)
       const leaveFg = enterForeground(serverId)
       let value: unknown
@@ -6217,6 +6443,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       } finally {
         leaveFg()
       }
+      if (catalogReady !== undefined) await catalogReady
       const invalidatedDuringFlight = hasInvalidatedSince(epochSnapshot)
       if (!invalidatedDuringFlight) {
         clearClosed(targetIds)
@@ -6272,6 +6499,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             name: resolveRemotePresetName(restored.id, restored.name, displayName, lang),
           },
         }
+      }
+      if (endpoint === 'session/projections' && isPlainObject(restored) && hasUnselectedModelSelectionValues(restored.values)) {
+        await ensureCatalogIfUnselected(serverId, true, signal)
       }
       const rewrittenValue = rewriteResult(endpoint, restored, serverId, remoteDefaultOf(serverId))
       if (pageEntry !== undefined && !invalidatedDuringFlight) {
@@ -6679,6 +6909,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               }
               noteRemoteFollowSnapshotHost(serverId, frame, primarySessionId)
             }
+            if (endpoint === 'session/follow' && hasUnselectedModelSelectionInSnapshot(frame)) {
+              await ensureCatalogIfUnselected(serverId, true, signal)
+              if (callerAborted() || purged()) {
+                throwIfPairingLoss()
+                return
+              }
+            }
             yield rewriteFrame(endpoint, frame, serverId, remoteDefaultOf(serverId))
           }
           throwIfPairingLoss()
@@ -6882,6 +7119,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       signal?.addEventListener('abort', abortParked, { once: true })
       try {
+        if (hasUnselectedModelSelectionInSnapshot(snapToYield)) {
+          await ensureCatalogIfUnselected(serverId, true, signal)
+          if (isFrameHeaderPurged(snapToYield, serverId, purgeSeqAtStart)) return
+          if (isStoppedOrPurged()) {
+            throwIfPairingLoss()
+            return
+          }
+        }
         yield rewriteFrame('session/follow', snapToYield, serverId, remoteDefaultOf(serverId))
         releaseFg()
         const yieldedRev = isPlainObject(snapToYield.assistantStream) && typeof snapToYield.assistantStream.revision === 'number'
@@ -6955,12 +7200,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       let pendingFirstStep: Promise<IteratorResult<unknown>> | undefined = isStoppedOrPurged() ? undefined : kickOffBg()
       pendingFirstStep?.catch(() => {})
 
+      if (hasUnselectedModelSelectionInSnapshot(cachedSnapYield)) {
+        await ensureCatalogIfUnselected(serverId, true, signal)
+      }
       if (isFrameHeaderPurged(cachedSnapYield, serverId, purgeSeqAtStart)) return
       if (isStoppedOrPurged()) {
         throwIfPairingLoss()
         return
       }
-      yield rewriteFrame('session/follow', cachedSnapYield, serverId, remoteDefaultOf(serverId))
+      const cachedSnapRewritten = rewriteFrame('session/follow', cachedSnapYield, serverId, remoteDefaultOf(serverId))
+      const cachedOmittedUnselectedModelSelection =
+        hasUnselectedModelSelectionInSnapshot(cachedSnapYield) &&
+        isPlainObject(cachedSnapRewritten) &&
+        isPlainObject(cachedSnapRewritten.projections) &&
+        isPlainObject(cachedSnapRewritten.projections.values) &&
+        !Object.prototype.hasOwnProperty.call(cachedSnapRewritten.projections.values, 'modelSelection')
+      yield cachedSnapRewritten
       if (isStoppedOrPurged()) {
         throwIfPairingLoss()
         return
@@ -7002,13 +7257,38 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             return
           }
 
+          const effectiveFirstProjections =
+            firstFrame.projections !== undefined ? firstFrame.projections : cachedInitial.snapshot.projections
+          if (
+            isPlainObject(effectiveFirstProjections) &&
+            hasUnselectedModelSelectionValues(effectiveFirstProjections.values)
+          ) {
+            await ensureCatalogIfUnselected(serverId, true, signal)
+            if (isStoppedOrPurged()) {
+              throwIfPairingLoss()
+              return
+            }
+          }
+          const recoveredSelection: RemoteProjectionRewriteResult | undefined =
+            cachedOmittedUnselectedModelSelection &&
+            isPlainObject(effectiveFirstProjections) &&
+            isPlainObject(effectiveFirstProjections.values)
+              ? rewriteRemoteProjectionValue(
+                  'modelSelection',
+                  effectiveFirstProjections.values.modelSelection,
+                  serverId,
+                  remoteDefaultOf(serverId),
+                )
+              : undefined
+          const remoteDefaultRecovered = recoveredSelection?.kind === 'value'
           const upstreamAsstRev =
             isPlainObject(firstFrame.assistantStream) && typeof firstFrame.assistantStream.revision === 'number'
               ? firstFrame.assistantStream.revision
               : 0
           const hasActiveAttempt =
             isPlainObject(firstFrame.assistantStream) && firstFrame.assistantStream.activeAttempt !== undefined
-          const projectionsSame = deepEqualJson(cachedInitial.snapshot.projections, firstFrame.projections)
+          const projectionsSame =
+            !remoteDefaultRecovered && deepEqualJson(cachedInitial.snapshot.projections, firstFrame.projections)
           const revOffset = 0 - upstreamAsstRev
 
           const isUnchangedSync =
@@ -7205,7 +7485,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           )
         }),
       )
-      let value = localEnvelope.value
+      const readyResults: Array<{ serverId: string; serverEpochAtStart: number; filtered: unknown }> = []
+      const catalogWaits: Promise<void>[] = []
       for (const result of settled) {
         if (!result.ok) {
           recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
@@ -7215,7 +7496,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const filtered = filterSessionListSince(result.value, result.serverId, seqAtStart)
         noteRemoteSessionListCwds(filtered, result.serverId)
         prewarmScheduler?.noteSessionList(result.serverId, filtered)
-        value = mergeSessionList(value, filtered, result.serverId, remoteDefaultOf(result.serverId))
+        readyResults.push({ serverId: result.serverId, serverEpochAtStart: result.serverEpochAtStart, filtered })
+        if (hasUnselectedModelSelectionInSessionList(filtered)) {
+          catalogWaits.push(ensureCatalogIfUnselected(result.serverId, true, signal))
+        }
+      }
+      if (catalogWaits.length > 0) await Promise.all(catalogWaits)
+      let value = localEnvelope.value
+      for (const item of readyResults) {
+        if (getServerInvalidationEpoch(item.serverId) !== item.serverEpochAtStart) continue
+        value = mergeSessionList(value, item.filtered, item.serverId, remoteDefaultOf(item.serverId))
       }
       return { ok: true, value }
     }
@@ -7229,6 +7519,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const filtered = filterSessionListSince(remote, identity.serverId, seqAtStart)
       noteRemoteSessionListCwds(filtered, identity.serverId)
       prewarmScheduler?.noteSessionList(identity.serverId, filtered)
+      if (hasUnselectedModelSelectionInSessionList(filtered)) {
+        await ensureCatalogIfUnselected(identity.serverId, true, signal)
+        if (getServerInvalidationEpoch(identity.serverId) !== serverEpochAtStart) return localEnvelope
+      }
       return { ok: true, value: mergeSessionList(localEnvelope.value, filtered, identity.serverId, remoteDefaultOf(identity.serverId)) }
     } catch (error) {
       recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
@@ -7258,8 +7552,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         online.length === 0
           ? []
           : await Promise.all(
-              online.map((entry) =>
-                Promise.resolve()
+              online.map((entry) => {
+                const serverId = entry.serverId as string
+                const generation = getCatalogSlot(serverId).generation
+                return Promise.resolve()
                   .then(() =>
                     invokeCatalogCompat(
                       (ns, m, a, s) => entry.client.invoke(ns, m, a, s),
@@ -7269,10 +7565,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                     ),
                   )
                   .then(
-                    ({ value }) => ({ ok: true as const, value, serverId: entry.serverId as string }),
-                    (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
-                  ),
-              ),
+                    ({ value }) => ({ ok: true as const, value, serverId, generation }),
+                    (error: unknown) => ({ ok: false as const, error, serverId, generation }),
+                  )
+              }),
             )
       const resultsByServer = new Map(settled.map((result) => [result.serverId, result]))
       let acc = localEnvelope.value
@@ -7281,21 +7577,24 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const identity: MergerIdentity = { serverId, serverName: entry.displayName }
         const result = resultsByServer.get(serverId)
         if (result === undefined) {
-          const cached = serverCatalogCaches.get(serverId)
+          const cached = serverCatalogSlots.get(serverId)?.cached
           if (cached !== undefined) acc = mergeModelCatalogs(acc, cached.value, cached.identity)
           continue
         }
         if (!result.ok) {
           recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
-          const cached = serverCatalogCaches.get(serverId)
+          const cached = serverCatalogSlots.get(serverId)?.cached
           if (cached !== undefined) acc = mergeModelCatalogs(acc, cached.value, cached.identity)
           continue
         }
-        serverCatalogCaches.set(serverId, { identity, value: result.value })
+        const slot = getCatalogSlot(serverId)
+        if (slot.generation === result.generation) {
+          slot.cached = { identity, value: result.value }
+        }
         acc = mergeModelCatalogs(acc, result.value, identity)
       }
-      for (const serverId of [...serverCatalogCaches.keys()]) {
-        if (!entries.some((entry) => entry.serverId === serverId)) serverCatalogCaches.delete(serverId)
+      for (const serverId of [...serverCatalogSlots.keys()]) {
+        if (!entries.some((entry) => entry.serverId === serverId)) serverCatalogSlots.delete(serverId)
       }
       return { ok: true, value: acc }
     }
@@ -7303,9 +7602,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const identity = snap?.identity
     if (identity !== undefined && singleRelay.state === 'online') {
       try {
-        const generation = catalogGeneration
+        const slot = getCatalogSlot(identity.serverId)
+        const generation = slot.generation
         const { value: remote } = await invokeCatalogCompat((ns, m, a, s) => singleRelay.invoke(ns, m, a, s), {}, signal, snap?.capabilities)
-        rememberServerCatalog(identity, remote, generation)
+        if (slot.generation === generation) {
+          slot.cached = { identity, value: remote }
+        }
         return { ok: true, value: mergeModelCatalogs(localEnvelope.value, remote, identity) }
       } catch (error) {
         recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
@@ -7313,10 +7615,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
     }
     if (singleRelay.state === 'unpaired' || singleRelay.state === 'revoked') {
-      serverCatalogCache = undefined
+      for (const key of serverCatalogSlots.keys()) invalidateCatalog(key)
       return localEnvelope
     }
-    const cached = serverCatalogCache
+    const fallbackServerId = identity?.serverId ?? lastSingleServerId
+    const cached = fallbackServerId !== undefined ? serverCatalogSlots.get(fallbackServerId)?.cached : undefined
     if (cached !== undefined && (identity === undefined || identity.serverId === cached.identity.serverId)) {
       return { ok: true, value: mergeModelCatalogs(localEnvelope.value, cached.value, cached.identity) }
     }
@@ -8137,6 +8440,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             clock,
             summarySync,
             getRemoteDefault: remoteDefaultOf,
+            ensureRemoteDefault: (sid, sig) => ensureCatalogIfUnselected(sid, true, sig),
             watchPool,
             isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
             onServerSessionsRemoved: (fn) => {
@@ -8169,6 +8473,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           clock,
           summarySync,
           getRemoteDefault: remoteDefaultOf,
+          ensureRemoteDefault: (sid, sig) => ensureCatalogIfUnselected(sid, true, sig),
           onWorkspaceSessionsRemoved: (fn) => {
             workspaceSessionRemovalSinks.add(fn)
             return () => {
@@ -8375,6 +8680,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 remoteWorkspacePathsByServer.delete(sid)
               },
               onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
+              getRemoteDefault: remoteDefaultOf,
+              ensureRemoteDefault: (sid, sig) => ensureCatalogIfUnselected(sid, true, sig),
             })
           }
           return mergedGlobalStream({
@@ -8409,6 +8716,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               remoteWorkspacePathsByServer.delete(sid)
             },
             onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
+            getRemoteDefault: remoteDefaultOf,
+            ensureRemoteDefault: (sid, sig) => ensureCatalogIfUnselected(sid, true, sig),
             ...(createSessionInventorySlot !== undefined
               ? { createSessionInventorySlot: () => createSessionInventorySlot(undefined) }
               : {}),
@@ -8797,6 +9106,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       offCatalogWatch = undefined
       for (const unsubscribe of catalogWatched.values()) unsubscribe()
       catalogWatched.clear()
+      for (const key of serverCatalogSlots.keys()) invalidateCatalog(key)
+      serverCatalogSlots.clear()
       for (const name of ['openWireStream', 'dispatchRpc']) {
         if (gateway[name] !== wrappers[name]) continue
         if (saved[name].existed) gateway[name] = saved[name].value
