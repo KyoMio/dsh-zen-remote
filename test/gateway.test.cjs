@@ -127,13 +127,20 @@ test('gateway pairing page: styled shell with Zen Remote logo and the original f
   }
 })
 
-test('gateway pairing page: shows the settings hint once in each language', async () => {
-  for (const [lang, settings] of [['en', 'DSH Plugins page'], ['zh-CN', 'DSH「插件」页']]) {
+test('gateway pairing page: shows the settings hint once in each language with explicit labels and Connect CTA', async () => {
+  for (const [lang, settings, cta] of [
+    ['en', 'DeepSeek Harness Plugins page', 'Connect'],
+    ['zh-CN', 'DeepSeek Harness「插件」页', '确认连接'],
+  ]) {
     const page = await request(SHARED_PORT, { path: '/', headers: { ...REMOTE_HEADERS, 'accept-language': lang } })
     assert.strictEqual(page.status, 401)
     const visibleHtml = page.body.split('<script>')[0]
     assert.ok(visibleHtml.match(/<p class="sub">[^<]+<\/p>/)?.[0].includes(settings), lang)
     assert.strictEqual(visibleHtml.split(settings).length - 1, 1, lang)
+    assert.ok(visibleHtml.includes('<label for="code">'), lang + ' has explicit code label')
+    assert.ok(visibleHtml.includes('<label for="name">'), lang + ' has explicit name label')
+    assert.ok(visibleHtml.includes('id="go">' + cta + '</button>'), lang + ' uses updated submit CTA')
+    assert.ok(!visibleHtml.includes('data-pwa-load-hint'), lang + ' omits repeated bottom first-load disclaimer')
   }
 })
 
