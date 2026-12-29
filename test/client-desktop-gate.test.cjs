@@ -487,6 +487,86 @@ test('T7 mountLegacyGatewayUpgradePrompt: host/via-gateway silent, 0.2.0+ silent
   assert.equal(createdButtons[0].className, 'zr-lgw-primary')
   assert.equal(createdButtons[1].className, '')
   assert.equal(createdButtons[2].className, '')
+
+  // Verify copy failure displays error alert, selects <code> safely, and clears on successful retry.
+  const copyBtn = createdButtons[0]
+  const codeNode = dialog.children
+    .flatMap((child) => (Array.isArray(child.children) ? [child, ...child.children] : [child]))
+    .find((child) => child.tagName === 'CODE')
+  const copyErrorNode = dialog.children.find((child) => child.className === 'zr-lgw-copy-error')
+  assert.notEqual(codeNode, undefined)
+  assert.notEqual(copyErrorNode, undefined)
+  assert.equal(copyErrorNode.hidden, true)
+
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const prevSecure = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext')
+  let clipboardOk = false
+  let selectedNode = null
+  let throwSelection = false
+  Object.defineProperty(globalThis, 'isSecureContext', { configurable: true, value: true })
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      language: 'en-US',
+      clipboard: {
+        writeText: async () => {
+          if (!clipboardOk) throw new Error('denied')
+        },
+      },
+    },
+  })
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      getSelection: () => {
+        if (throwSelection) throw new Error('selection blocked')
+        return {
+          removeAllRanges() {},
+          addRange(range) { selectedNode = range.node },
+        }
+      },
+    },
+  })
+  fakeDoc.createRange = () => ({
+    node: null,
+    selectNodeContents(node) { this.node = node },
+  })
+  t.after(() => {
+    delete fakeDoc.createRange
+    if (prevWindow === undefined) delete globalThis.window
+    else Object.defineProperty(globalThis, 'window', prevWindow)
+    if (prevNavigator === undefined) delete globalThis.navigator
+    else Object.defineProperty(globalThis, 'navigator', prevNavigator)
+    if (prevSecure === undefined) delete globalThis.isSecureContext
+    else Object.defineProperty(globalThis, 'isSecureContext', prevSecure)
+  })
+
+  copyBtn.dispatchEvent({ type: 'click' })
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(copyErrorNode.hidden, false, 'copy failure shows error paragraph')
+  assert.ok(copyErrorNode.textContent.length > 0)
+  assert.equal(selectedNode, codeNode, 'copy failure selects command code element')
+
+  // Restricted WebView where getSelection throws must still show error paragraph without throwing.
+  throwSelection = true
+  selectedNode = null
+  copyBtn.dispatchEvent({ type: 'click' })
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(copyErrorNode.hidden, false, 'error paragraph still shown when selection throws')
+
+  // Retry succeeds -> hides error paragraph and updates button label to Copied.
+  throwSelection = false
+  clipboardOk = true
+  copyBtn.dispatchEvent({ type: 'click' })
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(copyErrorNode.hidden, true, 'successful retry hides error paragraph')
+  assert.equal(copyErrorNode.textContent, '')
+  assert.notEqual(copyBtn.textContent, 'Copy command')
+
   disposeLegacy?.()
   assert.equal(dialog.removed, true)
   assert.equal(style.removed, true)

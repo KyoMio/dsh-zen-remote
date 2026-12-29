@@ -168,7 +168,7 @@ dsh-zen-remote plugin on the target computer (per-method allowlist + share-table
   <-> Local DSH workspaces, terminals, and plugin panels
 ```
 
-- **Direct-first transport with 1-second fallback.** Peers try LAN direct first, then dual-stack UDP hole punching, then encrypted relay forwarding. If a direct path fails to connect within 1 second or exceeds latency limits, traffic switches to the relay without dropping the session while background probes retry at 3s, 8s, and 25s to upgrade back to direct.
+- **Direct-first transport with 1-second fallback.** Peers try LAN direct first, then dual-stack UDP hole punching, then encrypted relay forwarding. If a direct path fails to connect within 1 second or exceeds latency limits, traffic switches to the relay without dropping the session while background probes retry at 3s, 8s, 25s, 60s, 120s, and 300s (capped at 300s) to upgrade back to direct.
 - **Blind ciphertext relay.** Session traffic is sealed with per-session ephemeral `X25519 + AES-256-GCM` keys bound to each device's long-term `Ed25519` identity. Relayed DATA frames carry only a 28-byte cleartext routing header and encrypted payload; neither the gateway nor relay edges hold decryption keys.
 - **Local TOFU identity pinning and trusted device scope.** Each machine pins peer public-key fingerprints locally so even a gateway-side identity reset stays blocked until explicitly trusted on each peer. Paired desktop clients run remote terminals and file previews as the serving machine's OS user, and remote workspace management (`allowRemoteWorkspaceManage`, enabled by default) can be disabled or restricted to specific directories via `remoteWorkspaceRoots` on each host—pair only trusted devices.
 

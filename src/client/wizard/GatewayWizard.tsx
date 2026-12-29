@@ -126,7 +126,6 @@ import {
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
 import { clientConfig, notifyClientConfigChanged } from '../client-config.ts'
-import { copyTextToClipboard } from '../clipboard.ts'
 import { useCopyFeedback } from '../use-copy-feedback.ts'
 import { FormError, StatusNotice, useAnnouncer } from '../LiveRegion.tsx'
 import {
@@ -421,7 +420,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [desktopPairFailed, setDesktopPairFailed] = useState(false)
   const desktopPairAction = useLatestAsyncAction([modalOpen, step, pairTarget, wizardRole])
   const clientUnpairAction = useLatestAsyncAction([modalOpen, step, pairTarget, wizardRole])
-  const [desktopCopied, setDesktopCopied] = useState(false)
+  const desktopCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
   const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
   const [hostedGuidance, setHostedGuidance] = useState<HostedPwaGuidance | null>(null)
   const [hostedTicketModal, setHostedTicketModal] = useState<HostedSuccessTicket | null>(null)
@@ -776,6 +775,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setInlineHostedTicketFailed(false)
     setDesktopPairBusy(false)
     setDesktopPairFailed(false)
+    desktopCopy.reset()
     setClientUnpairBusy(false)
     setClientUnpairFailed(false)
     setPeerSelfHosted(false)
@@ -786,15 +786,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setPeerSelectionToken('')
     setPeerCandidateNetworks([])
     setPeerSelectedNetId('')
-  }, [modalOpen])
+  }, [modalOpen, desktopCopy.reset])
 
   useEffect(() => {
     setInlineHostedTicketFailed(false)
     setDesktopPairBusy(false)
     setDesktopPairFailed(false)
+    desktopCopy.reset()
     setClientUnpairBusy(false)
     setClientUnpairFailed(false)
-  }, [step, pairTarget, wizardRole])
+  }, [step, pairTarget, wizardRole, desktopCopy.reset])
 
   useEffect(() => {
     if (!effectivePeer) return
@@ -1211,6 +1212,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     )
     ? hostedTicketModal
     : null
+  const activeHostedTicketLoginUrl = activeHostedTicketModal?.loginUrl ?? null
+  const activeHostedWebPairCode = hostedWebPair !== null && hostedWebPair.expiresAt > now ? hostedWebPair.code : null
+  const closeHostedTicketModal = useCallback((): void => {
+    hostedTicketCopy.reset()
+    setHostedTicketModal(null)
+  }, [hostedTicketCopy.reset])
+
+  useEffect(() => {
+    hostedTicketCopy.reset()
+  }, [activeHostedTicketLoginUrl, hostedTicketCopy.reset])
+
+  useEffect(() => {
+    hostedWebPairCopy.reset()
+  }, [activeHostedWebPairCode, hostedWebPairCopy.reset])
+
+  useEffect(() => {
+    hostedUrlCopy.reset()
+  }, [overviewReadyUrl, peerView?.networkId, hostedStatus?.networkId, hostedStatus?.routeId, hostedUrlCopy.reset])
 
   const advancedModalBusy = allowRemoteEnvsBusy || hostedAutoApproveBusy || bridgeBusyPlugin !== null
   const mainModalRef = useRef<HTMLDivElement>(null)
@@ -1253,7 +1272,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   })
   useFocusTrap(hostedTicketModalRef, {
     active: activeHostedTicketModal !== null,
-    onEscape: () => setHostedTicketModal(null),
+    onEscape: closeHostedTicketModal,
   })
 
   // Seed the entry step AND the configure forms from the FIRST ready
@@ -1759,7 +1778,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const runDesktopPair = async (): Promise<void> => {
     const attempt = desktopPairAction.begin()
     setDesktopPairBusy(true)
-    setDesktopCopied(false)
+    desktopCopy.reset()
     setDesktopPairFailed(false)
     try {
       const response = await fetch(ADMIN_PAIR_ROUTE, {
@@ -1773,6 +1792,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const body = (await response.json()) as { ok?: unknown; code?: unknown; expiresAt?: unknown }
         if (!attempt.isCurrent()) return
         if (body?.ok === true && typeof body.code === 'string' && typeof body.expiresAt === 'number') {
+          desktopCopy.reset()
           setDesktopPairing({ code: body.code, expiresAt: body.expiresAt })
         } else {
           setDesktopPairFailed(true)
@@ -1804,13 +1824,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     return t('wizard.desktop.addressFallback', { port: String(port) })
   }, [path, serverUrl, readiness, wizardStatus, t])
 
+  const activeDesktopPairingCode = desktopPairing !== undefined && desktopPairing.expiresAt > now
+    ? desktopPairing.code
+    : null
+
+  useEffect(() => {
+    desktopCopy.reset()
+  }, [activeDesktopPairingCode, resolvedHostEndpoint, desktopCopy.reset])
+
   const copyDesktopInfo = async (): Promise<void> => {
-    if (desktopPairing === undefined) return
+    if (desktopPairBusy || desktopPairing === undefined || desktopPairing.expiresAt <= now) return
     const text = t('wizard.desktop.copiedText', { address: resolvedHostEndpoint, code: desktopPairing.code })
-    if (await copyTextToClipboard(text)) {
-      setDesktopCopied(true)
-      announce(t('wizard.card.copied'))
-    }
+    await desktopCopy.copy(text)
   }
 
   const runClientClaim = async (): Promise<void> => {
@@ -2208,13 +2233,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       activeOAuthNetworkRef.current = nextNetworkId
       setInlineHostedTicket(null)
       setInlineHostedTicketFailed(false)
+      hostedTicketCopy.reset()
+      hostedWebPairCopy.reset()
+      hostedUrlCopy.reset()
       setHostedTicketModal(null)
       setHostedTicketFailed(false)
       setHostedWebPair(null)
       setHostedWebPairBusy(false)
       setHostedWebPairFailed(false)
     }
-  }, [])
+  }, [hostedTicketCopy.reset, hostedWebPairCopy.reset, hostedUrlCopy.reset])
 
   useEffect(() => {
     const nextId = peerView?.configured === true ? peerView.networkId : undefined
@@ -2224,6 +2252,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       modalTicketSeqRef.current += 1
       hostedWebPairSeqRef.current += 1
       hostedOverviewErrorSeqRef.current += 1
+      hostedTicketCopy.reset()
+      hostedWebPairCopy.reset()
+      hostedUrlCopy.reset()
       setHostedTicketModal(null)
       setHostedTicketFailed(false)
       setHostedWebPair(null)
@@ -2235,29 +2266,34 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setInlineHostedTicketFailed(false)
       }
     }
-  }, [peerView?.configured, peerView?.networkId])
+  }, [peerView?.configured, peerView?.networkId, hostedTicketCopy.reset, hostedWebPairCopy.reset, hostedUrlCopy.reset])
 
   useEffect(() => {
     modalTicketSeqRef.current += 1
     hostedWebPairSeqRef.current += 1
     hostedOverviewErrorSeqRef.current += 1
+    hostedTicketCopy.reset()
+    hostedWebPairCopy.reset()
+    hostedUrlCopy.reset()
     setHostedTicketModal(null)
     setHostedTicketFailed(false)
     setHostedWebPair(null)
     setHostedWebPairBusy(false)
     setHostedWebPairFailed(false)
-  }, [peerView?.networkId, hostedStatus?.networkId, hostedStatus?.routeId, hostedStatus?.ready])
+  }, [peerView?.networkId, hostedStatus?.networkId, hostedStatus?.routeId, hostedStatus?.ready, hostedTicketCopy.reset, hostedWebPairCopy.reset, hostedUrlCopy.reset])
 
   useEffect(() => {
     if (!higherOverlayOpen) return
     modalTicketSeqRef.current += 1
     hostedWebPairSeqRef.current += 1
     hostedOverviewErrorSeqRef.current += 1
+    hostedTicketCopy.reset()
+    hostedWebPairCopy.reset()
     setHostedTicketModal(null)
     setHostedTicketFailed(false)
     setHostedWebPairBusy(false)
     setHostedWebPairFailed(false)
-  }, [higherOverlayOpen])
+  }, [higherOverlayOpen, hostedTicketCopy.reset, hostedWebPairCopy.reset])
 
   const mintInlineHostedTicket = async (): Promise<void> => {
     if (hostedStatus === null) return
@@ -2310,6 +2346,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const body = (await response.json()) as { ok?: unknown; code?: unknown; expiresAt?: unknown }
         if (seq !== hostedWebPairSeqRef.current) return
         if (body?.ok === true && typeof body.code === 'string' && typeof body.expiresAt === 'number') {
+          hostedWebPairCopy.reset()
           setHostedWebPair({ code: body.code, expiresAt: body.expiresAt })
           setNow(Date.now())
         } else if (errorSeq === hostedOverviewErrorSeqRef.current) {
@@ -3554,6 +3591,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       {hostedUrlCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                     </button>
                   </div>
+                  {hostedUrlCopy.failed ? (
+                    <p className="zr-wizard-notice" data-tone="error" role="alert">
+                      {t('wizard.card.copyFailed')}
+                    </p>
+                  ) : null}
                   <p className="zr-wizard-hint">
                     {allDevices.length > 0
                       ? t('wizard.overview.devicesSummary', { web: String(webDeviceCount), desktop: String(desktopDevices.length) })
@@ -3604,13 +3646,20 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         <button
                           type="button"
                           className="zr-wizard-btn"
+                          disabled={disabled || hostedWebPairBusy}
                           onClick={() => {
+                            if (hostedWebPairBusy) return
                             void hostedWebPairCopy.copy(hostedWebPair.code)
                           }}
                         >
                           {hostedWebPairCopy.copied ? t('wizard.card.copied') : t('wizard.card.copy')}
                         </button>
                       </div>
+                      {hostedWebPairCopy.failed ? (
+                        <p className="zr-wizard-notice" data-tone="error" role="alert">
+                          {t('wizard.card.copyFailed')}
+                        </p>
+                      ) : null}
                       <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.pwaPairCodeHint')}</p>
                     </div>
                   ) : null}
@@ -4885,13 +4934,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               <button
                                 type="button"
                                 className="zr-wizard-btn"
-                                disabled={disabled}
+                                disabled={disabled || desktopPairBusy}
                                 onClick={() => { void copyDesktopInfo() }}
                               >
-                                {desktopCopied ? t('wizard.card.copied') : t('wizard.desktop.copyInfo')}
+                                {desktopCopy.copied ? t('wizard.card.copied') : t('wizard.desktop.copyInfo')}
                               </button>
                             ) : null}
                           </div>
+                          {desktopPairing !== undefined && desktopPairing.expiresAt > now && desktopCopy.failed ? (
+                            <p className="zr-wizard-notice" data-tone="error" role="alert">
+                              {t('wizard.card.copyFailed')}
+                            </p>
+                          ) : null}
                           <FormError className="zr-wizard-notice" data-tone="error">
                             {desktopPairFailed ? t('wizard.peer.actionFailed') : null}
                           </FormError>
@@ -6203,7 +6257,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       {activeHostedTicketModal !== null ? (
         <div
           data-zen-remote="wizard-modal"
-          onClick={() => setHostedTicketModal(null)}
+          onClick={closeHostedTicketModal}
         >
           <div
             ref={hostedTicketModalRef}
@@ -6223,7 +6277,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 type="button"
                 className="zr-wizard-cardCloseIcon"
                 aria-label={t('wizard.card.close')}
-                onClick={() => setHostedTicketModal(null)}
+                onClick={closeHostedTicketModal}
               >
                 ×
               </button>
@@ -6256,6 +6310,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       {hostedTicketCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
                     </button>
                   </div>
+                  {hostedTicketCopy.failed ? (
+                    <p className="zr-wizard-notice" data-tone="error" role="alert">
+                      {t('wizard.card.copyFailed')}
+                    </p>
+                  ) : null}
                 </div>
               </div>
             </div>

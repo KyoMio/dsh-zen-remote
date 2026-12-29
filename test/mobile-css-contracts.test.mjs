@@ -1534,9 +1534,64 @@ test('unified header-height and overlay-top clearance tokens align session-conn-
   const phoneBanner = ruleBody(HOME_CSS.slice(phoneStart, tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS phone session-conn-banner')
   const tabletBanner = ruleBody(HOME_CSS.slice(tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS tablet session-conn-banner')
   for (const [label, rule] of [['phone', phoneBanner], ['tablet', tabletBanner]]) {
-    assert.match(rule, /top:\s*var\(--mnav-overlay-top\);/, `${label} session-conn-banner must use --mnav-overlay-top`)
+    assert.match(
+      rule,
+      /top:\s*calc\(var\(--mnav-overlay-top\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/,
+      `${label} session-conn-banner must use --mnav-overlay-top + --mnav-vvt`,
+    )
+    assert.match(
+      rule,
+      /left:\s*calc\(50%\s*\+\s*\(env\(safe-area-inset-left,\s*0px\)\s*-\s*env\(safe-area-inset-right,\s*0px\)\)\s*\/\s*2\);/,
+      `${label} session-conn-banner must center within asymmetric horizontal safe-area insets`,
+    )
+    assert.match(
+      rule,
+      /max-width:\s*calc\(100vw\s*-\s*32px\s*-\s*env\(safe-area-inset-left,\s*0px\)\s*-\s*env\(safe-area-inset-right,\s*0px\)\);/,
+      `${label} session-conn-banner max-width must subtract left and right safe-area insets`,
+    )
     assert.match(rule, /box-sizing:\s*border-box;/, `${label} session-conn-banner must declare box-sizing: border-box`)
   }
+
+  const tabletBlock = HOME_CSS.slice(tabletStart)
+  const tabletCompatCoexist = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"]',
+    'HOME_CSS tablet session-conn-banner + tablet-compat-wrap',
+  )
+  assert.match(
+    tabletCompatCoexist,
+    /top:\s*calc\(var\(--mnav-overlay-top\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\s*\+\s*46px\);/,
+    'tablet-compat-wrap must offset below session-conn-banner and follow --mnav-vvt when both coexist',
+  )
+  assert.match(
+    tabletCompatCoexist,
+    /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*var\(--mnav-overlay-top\)\s*-\s*var\(--mnav-sab,\s*0px\)\s*-\s*62px\);/,
+    'tablet-compat-wrap must bound max-height by visual viewport height, top occupancy, and bottom safe area when coexisting',
+  )
+  const tabletCompatCoexistPill = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-pill"]',
+    'HOME_CSS tablet coexistence compat-pill',
+  )
+  assert.match(tabletCompatCoexistPill, /flex:\s*0 0 auto;/, 'coexistence compat-pill must not shrink')
+  const tabletCompatCoexistCard = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-card"]',
+    'HOME_CSS tablet coexistence compat-card',
+  )
+  assert.match(tabletCompatCoexistCard, /flex:\s*0 1 auto;/, 'coexistence compat-card must allow shrinking inside bounded wrapper')
+  assert.match(tabletCompatCoexistCard, /max-height:\s*none;/, 'coexistence compat-card must defer height cap to bounded wrapper')
+  assert.match(tabletCompatCoexistCard, /overflow-y:\s*auto;/, 'coexistence compat-card must own single-layer vertical scrolling')
+  assert.match(tabletCompatCoexistCard, /overscroll-behavior:\s*contain;/, 'coexistence compat-card must contain scroll chaining')
+  assert.match(tabletCompatCoexistCard, /-webkit-overflow-scrolling:\s*touch;/, 'coexistence compat-card must keep momentum touch scrolling')
+  const tabletCompatCoexistList = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-list"]',
+    'HOME_CSS tablet coexistence compat-list',
+  )
+  assert.match(tabletCompatCoexistList, /flex:\s*0 0 auto;/, 'coexistence compat-list must not shrink to 0px under keyboard compression')
+  assert.match(tabletCompatCoexistList, /max-height:\s*none;/, 'coexistence compat-list must expand naturally inside single-layer scrolling compat-card')
+  assert.match(tabletCompatCoexistList, /overflow-y:\s*visible;/, 'coexistence compat-list must delegate scrolling to compat-card without nested scroll trap')
 
   const agentTeamsFloater = ruleBody(
     COMPAT_CSS,
@@ -1547,6 +1602,109 @@ test('unified header-height and overlay-top clearance tokens align session-conn-
   const afterFloater = COMPAT_CSS.slice(COMPAT_CSS.indexOf(agentTeamsFloater) + agentTeamsFloater.length)
   const agentTeamsPanel = ruleBody(afterFloater, '[data-agent-teams-host] [class$="_panel"]', 'COMPAT_CSS agent-teams panel')
   assert.match(agentTeamsPanel, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-overlay-top\)\s*-\s*var\(--mnav-sab\)\s*-\s*76px\)\s*!important;/)
+})
+
+test('tablet coexistence compat-card preserves readable list body and actions under landscape keyboard compression (vvh=180px / vvh=220px)', () => {
+  const tabletStart = HOME_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  assert.ok(tabletStart > 0)
+  const sharedBlock = HOME_CSS.slice(0, tabletStart)
+  const tabletBlock = HOME_CSS.slice(tabletStart)
+
+  const baseCard = ruleBody(sharedBlock, '[data-mobile-nav="compat-card"]', 'HOME_CSS base compat-card')
+  const baseHead = ruleBody(sharedBlock, '[data-mobile-nav="compat-head"]', 'HOME_CSS base compat-head')
+  const baseActions = ruleBody(sharedBlock, '[data-mobile-nav="compat-actions"]', 'HOME_CSS base compat-actions')
+  const coexistWrap = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"]',
+    'HOME_CSS tablet coexist wrap',
+  )
+  const coexistCard = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-card"]',
+    'HOME_CSS tablet coexist compat-card',
+  )
+  const coexistList = ruleBody(
+    tabletBlock,
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-list"]',
+    'HOME_CSS tablet coexist compat-list',
+  )
+
+  // Extract the exact height budget constants from CSS:
+  // wrap max-height = vvh - overlayTop - sab - 62px; card padding = 12px * 2, border = 1px * 2.
+  const wrapOffset = Number(/-\s*(\d+)px\);/.exec(coexistWrap)?.[1])
+  const cardPadding = Number(/padding:\s*(\d+)px;/.exec(baseCard)?.[1])
+  const cardBorder = Number(/border:\s*(\d+)px\s+solid/.exec(baseCard)?.[1])
+  assert.equal(wrapOffset, 62)
+  assert.equal(cardPadding, 12)
+  assert.equal(cardBorder, 1)
+
+  // Base head and actions are non-shrinking (flex: 0 0 auto); compat-list MUST also be non-shrinking
+  // with overflow-y: visible so compat-card owns a single scroll layer and never collapses the list to 0px.
+  assert.match(baseHead, /flex:\s*0 0 auto;/)
+  assert.match(baseActions, /flex:\s*0 0 auto;/)
+  assert.match(coexistCard, /flex:\s*0 1 auto;/)
+  assert.match(coexistCard, /overflow-y:\s*auto;/)
+  assert.match(coexistList, /flex:\s*0 0 auto;/)
+  assert.match(coexistList, /max-height:\s*none;/)
+  assert.match(coexistList, /overflow-y:\s*visible;/)
+
+  const listFlexShrink = Number(/flex:\s*\d+\s+(\d+)\s+auto;/.exec(coexistList)?.[1])
+  assert.equal(listFlexShrink, 0, 'coexistence compat-list must have flex-shrink: 0 so flex layout never shrinks it to 0px')
+
+  // Simulate 844x390 landscape with soft keyboard open (vvt=96px, overlayTop=56px, sab=0px):
+  // - vvh=180px: wrap=62px, pill+gap=36px -> cardOuter=26px, cardInnerContent=0px, scrollport=24px.
+  // - vvh=220px: wrap=102px, pill+gap=36px -> cardOuter=66px, cardInnerContent=40px (hard head+gaps+actions=62px > 40px).
+  // In both cases, because listFlexShrink === 0 and compat-card has overflow-y: auto,
+  // compat-list keeps its full natural height (> 0px) and both list items and compat-actions
+  // remain reachable via compat-card.scrollTop.
+  const overlayTop = 56
+  const sab = 0
+  const pillPlusGap = 28 + 8
+  const naturalListHeight = 149 // 2 items with plugin title + version detail
+  const naturalActionsHeight = 26
+  const naturalHeadHeight = 18
+  const gap = 8
+
+  for (const scenario of [
+    { vvh: 180, vvt: 96, hard: true },
+    { vvh: 180, vvt: 96, hard: false },
+    { vvh: 220, vvt: 96, hard: true },
+    { vvh: 220, vvt: 96, hard: false },
+  ]) {
+    const wrapTop = overlayTop + scenario.vvt + 46
+    const wrapMaxHeight = scenario.vvh - overlayTop - sab - wrapOffset
+    const cardOuterHeight = wrapMaxHeight - pillPlusGap
+    const cardScrollportHeight = cardOuterHeight - cardBorder * 2
+    const cardInnerContentBudget = cardOuterHeight - (cardPadding + cardBorder) * 2
+    const nonListContentHeight = (scenario.hard ? naturalHeadHeight + gap : 0) + gap + naturalActionsHeight
+
+    // Confirm these scenarios really exhaust the inner content budget (would collapse a flex-shrink: 1 list to 0px)
+    if (scenario.vvh === 180 || scenario.hard) {
+      assert.ok(
+        cardInnerContentBudget - nonListContentHeight <= 0,
+        `expected vvh=${scenario.vvh} hard=${scenario.hard} to exhaust inner flex budget`,
+      )
+    }
+
+    // Wrap stays within the visual viewport [vvt, vvt + vvh]
+    assert.ok(wrapTop >= scenario.vvt && wrapTop + wrapMaxHeight <= scenario.vvt + scenario.vvh)
+    // Card has a positive scrollport height (padding box) for single-layer scrolling
+    assert.ok(cardScrollportHeight >= 24, `expected positive card scrollport height at vvh=${scenario.vvh}`)
+
+    // With flex-shrink: 0 on compat-list, its rendered height stays equal to naturalListHeight (never 0px)
+    const renderedListHeight = listFlexShrink === 0 ? naturalListHeight : Math.max(0, cardInnerContentBudget - nonListContentHeight)
+    assert.equal(renderedListHeight, naturalListHeight, `compat-list must not shrink at vvh=${scenario.vvh} hard=${scenario.hard}`)
+
+    // Total scroll height inside compat-card covers padding + head (if hard) + list + actions
+    const totalScrollHeight = cardPadding * 2 + nonListContentHeight + renderedListHeight
+    const maxScrollTop = Math.max(0, totalScrollHeight - cardScrollportHeight)
+    assert.ok(maxScrollTop > 0, `compat-card must be scrollable at vvh=${scenario.vvh} hard=${scenario.hard}`)
+    // Scrolling compat-card reaches both the list body and the bottom actions row
+    const listTopInCard = cardPadding + (scenario.hard ? naturalHeadHeight + gap : 0)
+    const actionsBottomInCard = totalScrollHeight - cardPadding
+    assert.ok(listTopInCard <= maxScrollTop + cardScrollportHeight, 'list body must be reachable by scrolling compat-card')
+    assert.ok(actionsBottomInCard <= maxScrollTop + cardScrollportHeight, 'actions row must be reachable by scrolling compat-card')
+  }
 })
 
 test('aionui explorer, preview drawer, and fullscreen preview reserve --mnav-sab bottom safe area', () => {

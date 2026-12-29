@@ -4,6 +4,7 @@ import { copyTextToClipboard } from './clipboard.js';
 interface UseCopyFeedbackOptions {
   resetMs?: number;
   onCopied?: () => void;
+  onCopyFailed?: () => void;
 }
 
 interface CopyFeedbackHandle {
@@ -26,6 +27,8 @@ export function useCopyFeedback(options?: UseCopyFeedbackOptions): CopyFeedbackH
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onCopiedRef = useRef(options?.onCopied);
   onCopiedRef.current = options?.onCopied;
+  const onCopyFailedRef = useRef(options?.onCopyFailed);
+  onCopyFailedRef.current = options?.onCopyFailed;
 
   const clearTimer = (): void => {
     if (timerRef.current !== null) {
@@ -75,6 +78,7 @@ export function useCopyFeedback(options?: UseCopyFeedbackOptions): CopyFeedbackH
     } else {
       setCopied(false);
       setFailed(true);
+      onCopyFailedRef.current?.();
     }
     return ok;
   }, [resetMs]);

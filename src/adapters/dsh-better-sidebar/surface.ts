@@ -35,7 +35,7 @@ export interface BetterSidebarSurface {
   methods: string[]
 }
 
-/** The dispatcher namespaces the plugin has used across 0.25.0–0.36.0.
+/** The dispatcher namespaces the plugin has used across 0.25.0–0.37.0.
  * The same object-key regex also matches unrelated tables in the bundle, so
  * only these prefixes count (the PB-12 test's filter, verbatim, plus the
  * 0.34.0-alpha.0 additions `clues` and `selection`, and 0.36.0's `media`).

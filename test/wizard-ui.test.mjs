@@ -10060,3 +10060,568 @@ test('PeerOAuthPairing skips execCommand fallback when stale copy rejects after 
   assert.equal(copyTimers.length, timersBeforeUnmount, 'stale rejection after unmount must not schedule timers')
 })
 
+test('Clipboard copy failure feedback: WizardCard, PeerSuccess, and GatewayWizard render visible error notices and clear on retry', async (t) => {
+  const savedNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedSecureDesc = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext')
+  let clipboardShouldSucceed = false
+  Object.defineProperty(globalThis, 'isSecureContext', {
+    value: true,
+    configurable: true,
+    writable: true,
+  })
+  const createDeferred = () => {
+    let resolve
+    let reject
+    const promise = new Promise((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+  let clipboardHandler = async () => {
+    if (!clipboardShouldSucceed) throw new Error('clipboard denied')
+  }
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      clipboard: {
+        writeText: (text) => clipboardHandler(text),
+      },
+    },
+    configurable: true,
+    writable: true,
+  })
+  t.after(() => {
+    if (savedNavigatorDesc) Object.defineProperty(globalThis, 'navigator', savedNavigatorDesc)
+    else delete globalThis.navigator
+    if (savedSecureDesc) Object.defineProperty(globalThis, 'isSecureContext', savedSecureDesc)
+    else delete globalThis.isSecureContext
+  })
+
+  let execCommandCalls = 0
+  const installFallbackDeny = () => {
+    const doc = globalThis.document
+    doc.body = { appendChild(n) { return n }, removeChild(n) { return n } }
+    doc.activeElement = null
+    doc.querySelectorAll = () => []
+    doc.createElement = (tag) => {
+      if (tag === 'textarea') {
+        return {
+          value: '',
+          readOnly: false,
+          style: { position: '', top: '', left: '', opacity: '', pointerEvents: '' },
+          setAttribute() {},
+          focus() {},
+          select() {},
+          setSelectionRange() {},
+        }
+      }
+      return { style: {}, setAttribute() {} }
+    }
+    doc.execCommand = (cmd) => {
+      if (cmd === 'copy') execCommandCalls += 1
+      return false
+    }
+  }
+
+  // 1. WizardCard (runtime): failure runs execCommand fallback, displays error notice, retry clears it, changing copyText resets it.
+  let currentCopyText = 'server { listen 443; }'
+  const hCard = createComponentHarness(t, {
+    entry: './client/wizard/WizardCard.js',
+    render(mod) {
+      return mod.WizardCard({
+        title: 'Reverse Proxy',
+        children: 'snippet',
+        copyText: currentCopyText,
+        copyLabel: zh['wizard.card.copy'],
+        copiedLabel: zh['wizard.card.copied'],
+        copyFailedLabel: zh['wizard.card.copyFailed'],
+        closeLabel: zh['wizard.card.close'],
+        onClose() {},
+      })
+    },
+  })
+  installFallbackDeny()
+  await hCard.settle()
+  const cardCopyBtn = () => hCard.collectNodes(
+    hCard.getTree(),
+    (n) => n.type === 'button' && (hCard.textOf(n) === zh['wizard.card.copy'] || hCard.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  const cardErrorNotices = () => hCard.collectNodes(
+    hCard.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hCard.textOf(n) === zh['wizard.card.copyFailed'],
+  )
+
+  assert.equal(cardErrorNotices().length, 0)
+  const execBeforeCard = execCommandCalls
+  cardCopyBtn().props.onClick()
+  await hCard.settle()
+  assert.equal(execCommandCalls, execBeforeCard + 1, 'WizardCard failure actually executes execCommand fallback')
+  assert.equal(cardErrorNotices().length, 1, 'WizardCard renders visible error notice when copy fails')
+  assert.equal(hCard.textOf(cardCopyBtn()), zh['wizard.card.copy'])
+
+  // Switching snippet text (e.g. nginx -> caddy tab) clears stale failure notice.
+  currentCopyText = 'example.com { reverse_proxy 127.0.0.1:3080 }'
+  await hCard.settle()
+  assert.equal(cardErrorNotices().length, 0, 'WizardCard clears failure notice when copyText changes')
+
+  // Failing again then retrying with clipboard succeeding clears error and shows copied label.
+  cardCopyBtn().props.onClick()
+  await hCard.settle()
+  assert.equal(cardErrorNotices().length, 1)
+  clipboardShouldSucceed = true
+  cardCopyBtn().props.onClick()
+  await hCard.settle()
+  assert.equal(cardErrorNotices().length, 0, 'WizardCard clears error notice after successful retry')
+  assert.equal(hCard.textOf(cardCopyBtn()), zh['wizard.card.copied'])
+  hCard.dispose()
+
+  // 2. ProxyCard (runtime, M7): copy failure selects <pre class="zr-wizard-cardCode">, and stale failure after tab switch does not select new tab.
+  {
+    const {
+      createHookRuntime,
+      findAll,
+      loadClientModule,
+      makeJsxRuntime,
+      textOf: harnessTextOf,
+    } = await import('./helpers/client-bundle-harness.mjs')
+    clipboardShouldSucceed = false
+    let removeRangeCalls = 0
+    const selectedNodes = []
+    let addedRanges = 0
+    const proxyCodeNode = { tagName: 'PRE', isConnected: true }
+    const savedWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    const savedDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+    const proxyDoc = {
+      body: { appendChild(n) { return n }, removeChild(n) { return n } },
+      activeElement: null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+      createElement(tag) {
+        if (tag === 'textarea') {
+          return {
+            value: '',
+            readOnly: false,
+            style: { position: '', top: '', left: '', opacity: '', pointerEvents: '' },
+            setAttribute() {},
+            focus() {},
+            select() {},
+            setSelectionRange() {},
+          }
+        }
+        return { style: {}, setAttribute() {} }
+      },
+      createRange() {
+        return {
+          node: null,
+          selectNodeContents(node) { this.node = node },
+        }
+      },
+      execCommand(cmd) {
+        if (cmd === 'copy') execCommandCalls += 1
+        return false
+      },
+    }
+    const proxyWin = {
+      getSelection: () => ({
+        removeAllRanges() { removeRangeCalls += 1 },
+        addRange(range) { addedRanges += 1; selectedNodes.push(range.node) },
+      }),
+      setTimeout: (...args) => globalThis.setTimeout(...args),
+      clearTimeout: (id) => globalThis.clearTimeout(id),
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    Object.defineProperty(globalThis, 'window', { value: proxyWin, configurable: true, writable: true })
+    Object.defineProperty(globalThis, 'document', { value: proxyDoc, configurable: true, writable: true })
+    const proxyRuntime = createHookRuntime({ expand: new Set(['WizardCard', 'ModalDialog', 'TabList', 'TabPanel']) })
+    try {
+      const proxyMod = loadClientModule('./client/wizard/cards/ProxyCard.js', {
+        react: proxyRuntime.react,
+        'react/jsx-runtime': makeJsxRuntime(),
+      }, proxyWin)
+      let proxyTree = null
+      const renderProxy = () => {
+        proxyTree = proxyRuntime.render(proxyMod.ProxyCard, {
+          t: (k) => zh[k] ?? k,
+          domain: 'remote.example.test',
+          upstreamPort: 3080,
+          onCheck() {},
+          onClose() {},
+        })
+        const pre = findAll(proxyTree, (n) => n.type === 'pre' && n.props?.className === 'zr-wizard-cardCode')[0]
+        if (pre?.props?.ref) pre.props.ref.current = proxyCodeNode
+        return proxyTree
+      }
+      await proxyRuntime.settle(renderProxy, 6)
+      const proxyCopyBtn = () => findAll(
+        proxyTree,
+        (n) => n.type === 'button' && (harnessTextOf(n) === zh['wizard.card.copy'] || harnessTextOf(n) === zh['wizard.card.copied']),
+      )[0]
+      const proxyErrorNotices = () => findAll(
+        proxyTree,
+        (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && harnessTextOf(n) === zh['wizard.card.copyFailed'],
+      )
+      assert.ok(proxyCopyBtn(), 'ProxyCard renders Copy button via WizardCard')
+      proxyCopyBtn().props.onClick()
+      await proxyRuntime.settle(renderProxy, 6)
+      assert.equal(proxyErrorNotices().length, 1, 'ProxyCard renders error notice on copy failure')
+      assert.equal(removeRangeCalls, 1)
+      assert.equal(addedRanges, 1, 'ProxyCard selects code block via selection.addRange on copy failure')
+      assert.equal(selectedNodes[0], proxyCodeNode)
+
+      // Stale request from nginx tab resolving after switching to caddy must NOT select caddy code block or set error.
+      const pendingProxyCopy = createDeferred()
+      clipboardHandler = () => pendingProxyCopy.promise
+      proxyCopyBtn().props.onClick()
+      const caddyTab = findAll(proxyTree, (n) => n.type === 'button' && harnessTextOf(n) === 'caddy')[0]
+      assert.ok(caddyTab)
+      caddyTab.props.onClick()
+      await proxyRuntime.settle(renderProxy, 6)
+      const addedBeforeStale = addedRanges
+      const execBeforeStale = execCommandCalls
+      pendingProxyCopy.reject(new Error('stale nginx copy failed'))
+      await proxyRuntime.settle(renderProxy, 6)
+      assert.equal(execCommandCalls, execBeforeStale, 'stale ProxyCard attempt after tab switch aborts execCommand fallback')
+      assert.equal(addedRanges, addedBeforeStale, 'stale ProxyCard attempt after tab switch must not select new tab code')
+      assert.equal(proxyErrorNotices().length, 0, 'switching ProxyCard tab clears error notice')
+    } finally {
+      proxyRuntime.cleanup()
+      clipboardHandler = async () => {
+        if (!clipboardShouldSucceed) throw new Error('clipboard denied')
+      }
+      if (savedWindowDesc) Object.defineProperty(globalThis, 'window', savedWindowDesc)
+      else delete globalThis.window
+      if (savedDocDesc) Object.defineProperty(globalThis, 'document', savedDocDesc)
+      else delete globalThis.document
+    }
+  }
+
+  // 3. PeerSuccess (runtime, M4): ticketCopy & urlCopy error/retry, plus urlCopy error clears when hidden by activeTicket and ticket later expires.
+  clipboardShouldSucceed = false
+  let currentTicket = {
+    loginUrl: 'https://d-neta.example.test/lan-gate/hosted/redeem?ticket=t1',
+    qrDataUrl: null,
+    expiresAt: Date.now() + 60_000,
+    readyUrl: 'https://d-neta.example.test',
+    networkId: 'net-1',
+    routeId: 'route-1',
+  }
+  const hSuccess = createComponentHarness(t, {
+    entry: './client/wizard/PeerSuccess.js',
+    render(mod) {
+      return mod.PeerSuccess({
+        t: (key) => zh[key] ?? key,
+        status: {
+          configured: true,
+          nodeId: 'n1',
+          networkId: 'net-1',
+          networkName: 'MyNet',
+          gatewayState: 'authorized',
+          peers: [],
+          relayEdgeProbes: [],
+        },
+        hostedStatus: { enabled: true, routeId: 'route-1' },
+        hostedStatusNetworkId: 'net-1',
+        hostedPresentation: { readyUrl: 'https://d-neta.example.test' },
+        hostedTicket: currentTicket,
+        hostedTicketBusy: false,
+        hostedTicketFailed: false,
+      })
+    },
+  })
+  installFallbackDeny()
+  await hSuccess.settle()
+  const successErrorNotices = () => hSuccess.collectNodes(
+    hSuccess.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hSuccess.textOf(n) === zh['wizard.card.copyFailed'],
+  )
+  const ticketCopyBtn = () => hSuccess.collectNodes(
+    hSuccess.getTree(),
+    (n) => n.type === 'button' && (hSuccess.textOf(n) === zh['wizard.peer.pwaTicketCopy'] || hSuccess.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  ticketCopyBtn().props.onClick()
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 1, 'PeerSuccess renders error notice when ticketCopy fails')
+
+  clipboardShouldSucceed = true
+  ticketCopyBtn().props.onClick()
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 0, 'PeerSuccess clears error notice when ticketCopy succeeds on retry')
+  assert.equal(hSuccess.textOf(ticketCopyBtn()), zh['wizard.card.copied'])
+
+  // Fallback URL branch (no activeTicket): urlCopy fails -> ticket arrives (hiding URL branch) -> ticket expires -> URL branch must NOT reshow stale error (M4).
+  clipboardShouldSucceed = false
+  currentTicket = null
+  await hSuccess.settle()
+  const urlCopyBtn = () => hSuccess.collectNodes(
+    hSuccess.getTree(),
+    (n) => n.type === 'button' && (hSuccess.textOf(n) === zh['wizard.peer.pwaCopyUrl'] || hSuccess.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  urlCopyBtn().props.onClick()
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 1, 'PeerSuccess renders error notice when urlCopy fails')
+
+  currentTicket = {
+    loginUrl: 'https://d-neta.example.test/lan-gate/hosted/redeem?ticket=t2',
+    qrDataUrl: null,
+    expiresAt: Date.now() + 60_000,
+    readyUrl: 'https://d-neta.example.test',
+    networkId: 'net-1',
+    routeId: 'route-1',
+  }
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 0)
+
+  currentTicket = { ...currentTicket, expiresAt: Date.now() - 1000 }
+  await hSuccess.settle()
+  assert.equal(successErrorNotices().length, 0, 'PeerSuccess must not reshow stale urlCopy error after ticket expires')
+  hSuccess.dispose()
+
+  // 4. GatewayWizard (runtime, M2 + M3 + M4 + M8): hostedTicket modal close aborts fallback, hostedWebPair regen disables/resets, overview network switch clears hostedUrlCopy error.
+  let regenPairDef = null
+  let regenNet = 'net-A'
+  const peerGwForm = new ZenRemoteSettingsForm({
+    getSnapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  })
+  const hGwM23 = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: regenNet,
+          gatewayOrigin: 'https://self.example.test',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              ready: true,
+              networkId: regenNet,
+              routeId: `route-${regenNet}`,
+              fqdn: `d-${regenNet}.example.test`,
+            },
+          },
+          config: { values: { role: 'peer' }, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          loginUrl: `https://d-${regenNet}.example.test/lan-gate/hosted/redeem?ticket=m2-t1`,
+          expiresAt: Date.now() + 60_000,
+          networkId: regenNet,
+          routeId: `route-${regenNet}`,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/pair')) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.role === 'web') {
+          if (regenPairDef !== null) return await regenPairDef.promise
+          return new Response(JSON.stringify({ ok: true, code: '123456', expiresAt: Date.now() + 60_000 }), { status: 200 })
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => zh[k] ?? k,
+      config: peerGwForm,
+      disabled: false,
+    }),
+  })
+  installFallbackDeny()
+  await hGwM23.settle()
+  const btnM23 = (label) => hGwM23.collectNodes(hGwM23.getTree(), (n) => n.type === 'button' && hGwM23.textOf(n) === label)[0]
+
+  // M3: generate 123456, copy succeeds, start regenerate (deferred), verify button disabled, resolve 654321, verify copied reset.
+  clipboardShouldSucceed = true
+  btnM23(zh['wizard.peer.pwaPairCode']).props.onClick()
+  await hGwM23.settle()
+  const pairCardM23 = () => hGwM23.collectNodes(hGwM23.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-hosted-pair-code')[0]
+  const pairCopyBtnM23 = () => hGwM23.collectNodes(
+    pairCardM23(),
+    (n) => n.type === 'button' && (hGwM23.textOf(n) === zh['wizard.card.copy'] || hGwM23.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  pairCopyBtnM23().props.onClick()
+  await hGwM23.settle()
+  assert.equal(hGwM23.textOf(pairCopyBtnM23()), zh['wizard.card.copied'])
+
+  regenPairDef = createDeferred()
+  btnM23(zh['wizard.peer.pwaPairCode']).props.onClick()
+  await hGwM23.settle()
+  assert.equal(pairCopyBtnM23().props.disabled, true, 'hostedWebPair copy button disabled while regenerating')
+  regenPairDef.resolve(new Response(JSON.stringify({ ok: true, code: '654321', expiresAt: Date.now() + 60_000 }), { status: 200 }))
+  regenPairDef = null
+  await hGwM23.settle()
+  assert.equal(hGwM23.textOf(pairCopyBtnM23()), zh['wizard.card.copy'], 'new pair code 654321 must not show stale copied state')
+  assert.equal(pairCopyBtnM23().props.disabled, false)
+
+  // M2: open hosted ticket modal, click copy (pending writeText), close modal, then reject writeText -> execCommand('copy') must NOT execute!
+  btnM23(zh['wizard.peer.pwaDirectQr']).props.onClick()
+  await hGwM23.settle()
+  const ticketModalCopyBtn = () => hGwM23.collectNodes(
+    hGwM23.getTree(),
+    (n) => n.type === 'button' && (hGwM23.textOf(n) === zh['wizard.peer.pwaTicketCopy'] || hGwM23.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  assert.ok(ticketModalCopyBtn(), 'hosted ticket modal opens')
+  const pendingTicketWrite = createDeferred()
+  clipboardHandler = () => pendingTicketWrite.promise
+  ticketModalCopyBtn().props.onClick()
+  const closeTicketBtn = hGwM23.collectNodes(
+    hGwM23.getTree(),
+    (n) => n.type === 'button' && n.props?.className === 'zr-wizard-cardCloseIcon' && n.props?.['aria-label'] === zh['wizard.card.close'],
+  )[0]
+  assert.ok(closeTicketBtn)
+  const execBeforeModalClose = execCommandCalls
+  closeTicketBtn.props.onClick()
+  pendingTicketWrite.reject(new Error('late reject after ticket modal closed'))
+  await hGwM23.settle()
+  assert.equal(execCommandCalls, execBeforeModalClose, 'closing ticket modal aborts late execCommand fallback (M2)')
+
+  // M4: overview hostedUrlCopy error clears when switching network net-A -> net-B.
+  clipboardShouldSucceed = false
+  clipboardHandler = async () => {
+    if (!clipboardShouldSucceed) throw new Error('clipboard denied')
+  }
+  btnM23(zh['wizard.peer.pwaCopyUrl']).props.onClick()
+  await hGwM23.settle()
+  const m23Errors = () => hGwM23.collectNodes(
+    hGwM23.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hGwM23.textOf(n) === zh['wizard.card.copyFailed'],
+  )
+  assert.equal(m23Errors().length, 1)
+  regenNet = 'net-B'
+  hGwM23.runIntervals()
+  await hGwM23.settle()
+  assert.equal(m23Errors().length, 0, 'switching overview network net-A -> net-B clears hostedUrlCopy error (M4)')
+  hGwM23.dispose()
+  peerGwForm.dispose()
+
+  // 5. GatewayWizard desktop pairing (runtime, M3 + M4): error clears on modal close/reopen and on code expiry; copy button disabled while regenerating.
+  let desktopPairDef = null
+  let desktopPairExpiresAt = Date.now() + 60_000
+  let desktopPairCode = '111222'
+  const hostGwForm = new ZenRemoteSettingsForm({
+    getSnapshot: () => ({
+      status: 'ready',
+      value: { role: 'host', publicUrl: 'http://192.168.1.10:3088' },
+      base: {},
+      user: { role: 'host', publicUrl: 'http://192.168.1.10:3088' },
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  })
+  const hDesktop = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'lan', lanAddress: '192.168.1.10', publicUrl: 'http://192.168.1.10:3088', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] }, config: { values: { role: 'host' }, sources: {} } }), { status: 200 })
+      }
+      if (target.endsWith('/admin/pair')) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (body.role === 'desktop-client') {
+          if (desktopPairDef !== null) return await desktopPairDef.promise
+          return new Response(JSON.stringify({ ok: true, code: desktopPairCode, expiresAt: desktopPairExpiresAt }), { status: 200 })
+        }
+      }
+      if (target.endsWith('/wizard/verify')) {
+        return new Response(JSON.stringify({ ok: true, publicUrl: 'http://192.168.1.10:3088' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => zh[k] ?? k,
+      config: hostGwForm,
+      roleSnapshot: { role: { effective: 'host', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      disabled: false,
+    }),
+  })
+  installFallbackDeny()
+  await hDesktop.settle()
+  const btnDesk = (label) => hDesktop.collectNodes(hDesktop.getTree(), (n) => n.type === 'button' && hDesktop.textOf(n) === label)[0]
+  const deskErrors = () => hDesktop.collectNodes(
+    hDesktop.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error' && hDesktop.textOf(n) === zh['wizard.card.copyFailed'],
+  )
+
+  // Open desktop pairing modal -> generate code -> fail copy -> close & reopen modal -> error must be cleared (M4).
+  const openPairBtn = btnDesk(zh['wizard.overview.pairDesktop'])
+  assert.ok(openPairBtn, 'host overview renders pair desktop button')
+  openPairBtn.props.onClick()
+  await hDesktop.settle()
+  btnDesk(zh['wizard.desktop.generate']).props.onClick()
+  await hDesktop.settle()
+  const deskCopyBtn = () => hDesktop.collectNodes(
+    hDesktop.getTree(),
+    (n) => n.type === 'button' && (hDesktop.textOf(n) === zh['wizard.desktop.copyInfo'] || hDesktop.textOf(n) === zh['wizard.card.copied']),
+  )[0]
+  clipboardShouldSucceed = false
+  deskCopyBtn().props.onClick()
+  await hDesktop.settle()
+  assert.equal(deskErrors().length, 1, 'desktop copy failure renders error notice')
+
+  const closeMainBtn = hDesktop.collectNodes(
+    hDesktop.getTree(),
+    (n) => n.type === 'button' && n.props?.className === 'zr-wizard-cardCloseIcon',
+  )[0]
+  closeMainBtn.props.onClick()
+  await hDesktop.settle()
+  btnDesk(zh['wizard.overview.pairDesktop']).props.onClick()
+  await hDesktop.settle()
+  assert.equal(deskErrors().length, 0, 'closing and reopening desktop pairing modal clears stale copy error (M4)')
+
+  // Regenerating disables desktop copy button and resets copied state on new code (M3).
+  clipboardShouldSucceed = true
+  deskCopyBtn().props.onClick()
+  await hDesktop.settle()
+  assert.equal(hDesktop.textOf(deskCopyBtn()), zh['wizard.card.copied'])
+  desktopPairDef = createDeferred()
+  btnDesk(zh['wizard.desktop.regenerate']).props.onClick()
+  await hDesktop.settle()
+  assert.equal(deskCopyBtn().props.disabled, true, 'desktop copy button disabled while regenerating (M3)')
+  desktopPairDef.resolve(new Response(JSON.stringify({ ok: true, code: '333444', expiresAt: Date.now() + 60_000 }), { status: 200 }))
+  desktopPairDef = null
+  await hDesktop.settle()
+  assert.equal(hDesktop.textOf(deskCopyBtn()), zh['wizard.desktop.copyInfo'], 'new desktop code resets copied state (M3)')
+
+  // Desktop pairing code expiry hides stale desktopCopy error notice (M4).
+  clipboardShouldSucceed = false
+  deskCopyBtn().props.onClick()
+  await hDesktop.settle()
+  assert.equal(deskErrors().length, 1)
+  const realDateNow = Date.now
+  Date.now = () => realDateNow() + 120_000
+  try {
+    hDesktop.runIntervals()
+    await hDesktop.settle()
+    assert.equal(deskErrors().length, 0, 'expired desktop pairing code must not retain stale copy error notice (M4)')
+  } finally {
+    Date.now = realDateNow
+  }
+  hDesktop.dispose()
+  hostGwForm.dispose()
+})
+
+

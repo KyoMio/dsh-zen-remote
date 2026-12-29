@@ -8,6 +8,7 @@ on:
       - 'gateway-server/**'
       - 'src/**'
       - 'lan-gate-server.cjs'
+      - 'lan-gate/**'
       - '.github/workflows/gateway-ci.yml'
   workflow_dispatch:
 

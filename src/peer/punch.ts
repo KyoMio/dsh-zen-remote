@@ -39,6 +39,7 @@
  */
 
 import dgram from 'node:dgram'
+import { createRequire } from 'node:module'
 import { isIP } from 'node:net'
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from 'node:crypto'
 import type { Socket as DgramSocket } from 'node:dgram'
@@ -203,31 +204,13 @@ function parsePort(portPart: string): number | null {
   return port >= 1 && port <= 65535 ? port : null
 }
 
+const loadIpv6Core = createRequire(import.meta.url)
+const ipv6Core = loadIpv6Core('../../lan-gate/ipv6-core.cjs') as {
+  parseIpv6Groups(address: string, options?: { allowZone?: boolean; allowEmbeddedIpv4?: boolean }): number[] | null
+}
+
 function parseIpv6Groups(address: string): number[] | null {
-  const lower = address.toLowerCase()
-  if (lower.includes('%') || lower.includes('.')) return null
-  const dbl = lower.indexOf('::')
-  if (dbl !== -1 && lower.indexOf('::', dbl + 2) !== -1) return null
-  const parseSide = (part: string): number[] | null => {
-    if (part === '') return []
-    const tokens = part.split(':')
-    const out: number[] = []
-    for (const token of tokens) {
-      if (!/^[0-9a-f]{1,4}$/.test(token)) return null
-      out.push(Number.parseInt(token, 16))
-    }
-    return out
-  }
-  if (dbl === -1) {
-    const groups = parseSide(lower)
-    return groups !== null && groups.length === 8 ? groups : null
-  }
-  const head = parseSide(lower.slice(0, dbl))
-  const tail = parseSide(lower.slice(dbl + 2))
-  if (head === null || tail === null) return null
-  const fill = 8 - head.length - tail.length
-  if (fill < 1) return null
-  return [...head, ...new Array<number>(fill).fill(0), ...tail]
+  return ipv6Core.parseIpv6Groups(address, { allowZone: false, allowEmbeddedIpv4: false })
 }
 
 function canonicalIpv6(address: string): string | null {
