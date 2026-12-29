@@ -822,11 +822,12 @@ function makeGate(realSocket) {
   return gate
 }
 
-function makePingSniffer(realSocket, clock) {
+function makePingSniffer(realSocket, clock, options = {}) {
   const sniff = {
     lastPingAt: -1,
     lastPingBuf: null,
     pings: [],
+    shouldDropSend: options.shouldDropSend ?? null,
     send(buf, offset, length, port, host, cb) {
       if (typeof length === 'string') {
         cb = port; host = length; port = offset; offset = 0; length = buf.length
@@ -835,6 +836,10 @@ function makePingSniffer(realSocket, clock) {
         sniff.lastPingAt = clock.now()
         sniff.lastPingBuf = Buffer.from(buf.slice(offset, offset + length))
         sniff.pings.push({ port, host, at: sniff.lastPingAt })
+      }
+      if (sniff.shouldDropSend?.(buf, offset, length, port, host)) {
+        if (typeof cb === 'function') cb()
+        return
       }
       realSocket.send(buf, offset, length, port, host, cb)
     },
@@ -913,13 +918,16 @@ async function buildRttPair(tOrCleanup, { cap, rttCap, engineOptions, welcomeExt
   const capRef = { value: cap }
   const stateFileA = path.join(home, 'a-state.json')
   const socketA = await openUdp()
-  const sniffA = makePingSniffer(socketA, clock)
+  const socketB = await openUdp()
+  const gateB = makeGate(socketB)
+  const portB = socketB.address().port
+  const sniffA = makePingSniffer(socketA, clock, {
+    shouldDropSend: (_buf, _offset, _length, port) => gateB.dropAll && port === portB,
+  })
   let targetPongBuf = null
   let targetPongArrived = false
   let pongWaiter = null
   const identityA = ensurePeerIdentity(stateFileA)
-  const socketB = await openUdp()
-  const gateB = makeGate(socketB)
   const identityB = generatePeerIdentity()
   const gateway = await startRttGateway({
     rttCap,
@@ -8643,9 +8651,6 @@ test('addressWatch NIC change consumes selfLanReanchorEpoch so later unrelated r
   assert.equal(env.peerOf().path, 'relay', 'B demoted to relay with 30s cooldown')
   const demotedAt = env.clock.now()
 
-  // Drain any in-flight loopback PINGs emitted during the outage while dropAll is still true.
-  await sleep(20)
-
   // Restore UDP and deliver an endpoint-unchanged punch-coordinate while relay hold is active.
   env.gateB.dropAll = false
   env.logs.length = 0
@@ -8682,6 +8687,158 @@ test('addressWatch NIC change consumes selfLanReanchorEpoch so later unrelated r
   await env.sample(40)
   await env.sample(40)
   assert.equal(env.peerOf().path, 'lan', 'B promotes back to direct LAN after relay hold expires')
+})
+
+test('makePingSniffer + makeGate: send-time dropAll isolates delayed outage PINGs without sleep draining', async (t) => {
+  const clock = manualClock()
+  const deliveryDelayMs = 40
+  const pendingTimers = new Set()
+  const schedule = (fn, delayMs) => {
+    const timer = setTimeout(() => {
+      pendingTimers.delete(timer)
+      fn()
+    }, delayMs)
+    pendingTimers.add(timer)
+  }
+  const makeDelayedSocket = (localPort, getPeerSocket, getDelayMs) => {
+    const sock = new EventEmitter()
+    let closed = false
+    sock.address = () => ({ address: '127.0.0.1', port: localPort, family: 'IPv4' })
+    sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+    sock.unref = () => sock
+    sock.ref = () => sock
+    sock.close = (cb) => {
+      if (closed) return
+      closed = true
+      if (typeof cb === 'function') cb()
+      sock.emit('close')
+    }
+    sock.send = (buf, offset, length, port, host, cb) => {
+      if (typeof length === 'string') {
+        cb = port; host = length; port = offset; offset = 0; length = buf.length
+      }
+      const packet = Buffer.from(buf.slice(offset, offset + length))
+      if (typeof cb === 'function') cb()
+      const peer = getPeerSocket()
+      if (!closed && peer && port === peer.address().port) {
+        schedule(() => {
+          if (!closed) peer.emit('message', packet, { address: '127.0.0.1', port: localPort })
+        }, getDelayMs())
+      }
+    }
+    return sock
+  }
+
+  let rawSockA = null
+  let rawSockB = null
+  let aToBDelayMs = 0
+  rawSockA = makeDelayedSocket(41001, () => rawSockB, () => aToBDelayMs)
+  rawSockB = makeDelayedSocket(41002, () => rawSockA, () => 0)
+
+  const gateB = makeGate(rawSockB)
+  gateB.dropFirstPing = false
+  gateB.pongDelayMs = PONG_DELAY_MS
+  const portB = rawSockB.address().port
+  const sniffA = makePingSniffer(rawSockA, clock, {
+    shouldDropSend: (_buf, _offset, _length, port) => gateB.dropAll && port === portB,
+  })
+
+  const identityA = generatePeerIdentity()
+  const identityB = generatePeerIdentity()
+  const rttSamples = []
+  const mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityA,
+    socket: sniffA,
+    socket6: null,
+    clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 5,
+    punchWindowMs: 1000,
+    fastConfirmDelayMs: 0,
+    enableIpv6: false,
+    onRttSample: (_peerId, rttMs) => { rttSamples.push(rttMs) },
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityB,
+    socket: gateB,
+    socket6: null,
+    clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 5,
+    punchWindowMs: 1000,
+    fastConfirmDelayMs: 0,
+    enableIpv6: false,
+  })
+  await mgrA.ready()
+  await mgrB.ready()
+  t.after(() => {
+    for (const timer of pendingTimers) clearTimeout(timer)
+    pendingTimers.clear()
+    mgrA.close()
+    mgrB.close()
+  })
+
+  mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
+  mgrA.beginPunch({
+    peerNodeId: identityB.nodeId,
+    peerPublicKeyHex: identityB.publicKeyHex,
+    lanEndpoints: [`127.0.0.1:${portB}`],
+  })
+  await waitFor(
+    () => mgrA.peerState(identityB.nodeId)?.state === 'direct' && mgrB.peerState(identityA.nodeId)?.state === 'direct',
+    'direct handshake completed on delayed socket pair',
+  )
+
+  const sampleOnce = async (rtt) => {
+    const beforePingAt = sniffA.lastPingAt
+    const beforeSamples = rttSamples.length
+    gateB.onPing = () => {
+      const delta = sniffA.lastPingAt + rtt - clock.now()
+      if (delta > 0) clock.advance(delta)
+    }
+    try {
+      clock.advanceUntil(() => sniffA.lastPingAt !== beforePingAt, KEEPALIVE_MS * 2)
+      assert.ok(sniffA.lastPingAt !== beforePingAt, 'keepalive ping emitted')
+      await waitFor(() => rttSamples.length === beforeSamples + 1, 'A recorded PONG RTT sample', 500)
+    } finally {
+      gateB.onPing = null
+    }
+  }
+
+  await sampleOnce(40)
+  await sampleOnce(40)
+  assert.deepEqual(rttSamples, [40, 40])
+
+  // Enable 40ms A->B delivery delay (> old sleep(20)), trigger outage, emit outage PINGs,
+  // and immediately restore dropAll=false without any sleep draining.
+  aToBDelayMs = deliveryDelayMs
+  gateB.dropAll = true
+  const pingsBeforeOutage = sniffA.pings.length
+  clock.advance(KEEPALIVE_MS * 2)
+  assert.ok(sniffA.pings.length >= pingsBeforeOutage + 2, 'A emitted outage PINGs while dropAll=true')
+  const rxAgeBeforeRestore = mgrA.peerState(identityB.nodeId)?.recentRxAgeMs
+  assert.ok(rxAgeBeforeRestore >= KEEPALIVE_MS * 2, `expected aged lastSeen during outage, got ${rxAgeBeforeRestore}`)
+
+  gateB.dropAll = false
+  await sleep(deliveryDelayMs + 25)
+
+  assert.deepEqual(
+    rttSamples,
+    [40, 40],
+    'outage PINGs must be isolated at send time so delayed delivery cannot emit bogus 0ms RTT samples after recovery',
+  )
+  assert.equal(
+    mgrA.peerState(identityB.nodeId)?.recentRxAgeMs,
+    rxAgeBeforeRestore,
+    'outage PINGs must not refresh lastSeen after dropAll=false',
+  )
+
+  // Post-recovery PINGs still deliver cleanly across the 40ms delayed transport.
+  await sampleOnce(40)
+  assert.deepEqual(rttSamples, [40, 40, 40])
+  assert.equal(mgrA.peerState(identityB.nodeId)?.recentRxAgeMs, 0)
 })
 
 test('symmetric NAT direct session auto-recovers after primary NIC / public-IP change without manual reprobe', async (t) => {
