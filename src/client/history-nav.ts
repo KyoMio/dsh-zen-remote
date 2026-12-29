@@ -100,6 +100,12 @@ function onPopState(event: PopStateEvent): void {
 function wire(): void {
   if (wired) return
   wired = true
+  if (typeof history !== 'undefined' && typeof history.replaceState === 'function' && depthOf(history.state) > 0) {
+    try {
+      history.replaceState({ dshNav: 0 } satisfies NavState, '', location.href)
+    } catch {
+    }
+  }
   window.addEventListener('popstate', onPopState)
 }
 

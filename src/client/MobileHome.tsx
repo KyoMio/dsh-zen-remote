@@ -2100,6 +2100,13 @@ export function MobileHome({
             aria-modal="true"
             aria-labelledby="dsh-pwa-install-title"
             tabIndex={-1}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape') return
+              event.preventDefault()
+              event.stopPropagation()
+              event.nativeEvent?.stopPropagation?.()
+              dismissPwaInstall()
+            }}
           >
             <div data-mobile-nav="pwa-install-head">
               <div data-mobile-nav="pwa-install-badge" aria-hidden="true">
@@ -2243,8 +2250,6 @@ export function MobileHome({
                 </p>
               </div>
             )}
-            <div data-mobile-nav="pwa-install-note">{t('pwaInstallContinueHint')}</div>
-            <div data-mobile-nav="pwa-install-note">{t('pwaInstallFirstLoad')}</div>
             <div data-mobile-nav="pwa-install-actions">
               {installPlatform === 'native-prompt' && (
                 <button

@@ -3,10 +3,12 @@
 const COPY = {
   zh: {
     pairH1: '设备配对',
-    pairSub: '请在电脑端 DSH「插件」页的 Zen Remote 中生成配对码，或通过网关控制台的一次性二维码直接登录',
-    pairCode: '配对码',
-    pairName: '设备名（可选），如：我的手机',
-    pairGo: '配对',
+    pairSub: '请在电脑端 DeepSeek Harness「插件」页的 Zen Remote 中生成配对码，或通过网关控制台的一次性二维码直接登录',
+    pairCodeLabel: '配对码',
+    pairCode: '输入 8 位配对码',
+    pairNameLabel: '设备名（可选）',
+    pairName: '如：我的手机',
+    pairGo: '确认连接',
     pairLoadHint: '首次加载需耐心等待，后续加载将会更快',
     errRate: '尝试次数过多，请 15 分钟后再试',
     errCode: '配对码不正确或已过期',
@@ -18,13 +20,13 @@ const COPY = {
     deviceFallback: '设备 ',
     adminTitle: 'Zen Remote · 管理',
     adminH1: '网关管理',
-    adminMoved: '管理功能已移到 DSH「插件」页里 dsh-zen-remote 的设置页。',
+    adminMoved: '管理功能已移到 DeepSeek Harness「插件」页里 dsh-zen-remote 的设置页。',
     turnEnd: 'Zen Remote 任务完成',
     tapH1: '需要再点一次',
     tapBody: '从外部应用打开的链接还没登录这个浏览器。点下面的站内链接一次即可进入。',
     tapOpen: '打开 Zen Remote',
     hostedWaitH1: '等待桌面端确认',
-    hostedWaitBody: '请在电脑端 DSH 设置里批准本次登录，本页面会自动跳转。',
+    hostedWaitBody: '请在电脑端 DeepSeek Harness 设置里批准本次登录，本页面会自动跳转。',
     hostedRejectedH1: '登录已拒绝',
     hostedRejectedBody: '桌面端拒绝了本次访问请求。',
     hostedBadH1: '链接无效或已过期',
@@ -37,10 +39,12 @@ const COPY = {
   },
   en: {
     pairH1: 'Device Pairing',
-    pairSub: 'Generate a pairing code in Zen Remote on the DSH Plugins page, or use a one-time QR login link from the gateway console',
-    pairCode: 'Pairing code',
-    pairName: 'Device name (optional), e.g. My phone',
-    pairGo: 'Pair',
+    pairSub: 'Generate a pairing code in Zen Remote on the DeepSeek Harness Plugins page, or use a one-time QR login link from the gateway console',
+    pairCodeLabel: 'Pairing code',
+    pairCode: 'Enter 8-character code',
+    pairNameLabel: 'Device name (optional)',
+    pairName: 'e.g. My phone',
+    pairGo: 'Connect',
     pairLoadHint: 'First load may take a moment. Subsequent visits will be much faster.',
     errRate: 'Too many attempts, please try again in 15 minutes',
     errCode: 'Incorrect or expired pairing code',
@@ -52,13 +56,13 @@ const COPY = {
     deviceFallback: 'Device ',
     adminTitle: 'Zen Remote · Admin',
     adminH1: 'Gateway Admin',
-    adminMoved: 'Gateway administration has moved to the dsh-zen-remote settings page in the DSH Plugins page.',
+    adminMoved: 'Gateway administration has moved to the dsh-zen-remote settings page in the DeepSeek Harness Plugins page.',
     turnEnd: 'Zen Remote task finished',
     tapH1: 'Tap once to continue',
     tapBody: 'A link opened from another app has not logged this browser in yet. Tap the in-page link below once to enter.',
     tapOpen: 'Open Zen Remote',
     hostedWaitH1: 'Waiting for desktop approval',
-    hostedWaitBody: 'Approve this sign-in in DSH on your computer. This page will continue automatically.',
+    hostedWaitBody: 'Approve this sign-in in DeepSeek Harness on your computer. This page will continue automatically.',
     hostedRejectedH1: 'Sign-in rejected',
     hostedRejectedBody: 'The desktop host rejected this access request.',
     hostedBadH1: 'Invalid or expired link',
@@ -145,10 +149,14 @@ function gatePage(lang, title, body) {
     + 'h1{font-size:21px;font-weight:700;margin:0 0 8px}'
     + '.sub{font-size:14px;line-height:1.6;color:var(--t2);margin:0 0 20px}'
     + 'p{font-size:14px;line-height:1.8;color:var(--t2);margin:10px 0}'
-    + 'input{width:100%;padding:13px 14px;margin:6px 0;font-size:16px;border:1px solid var(--ib);border-radius:12px;background:var(--card);color:var(--t1);text-align:center}'
+    + '.field{margin:12px 0 0;text-align:left}'
+    + '.field label{display:block;font-size:13px;font-weight:600;color:var(--t2);margin:0 0 6px;text-align:left}'
+    + 'input{width:100%;padding:13px 14px;margin:0;font-size:16px;border:1px solid var(--ib);border-radius:12px;background:var(--card);color:var(--t1);text-align:left}'
     + 'input:focus{outline:none;border-color:var(--fc);box-shadow:0 0 0 3px var(--fg)}'
-    + 'input#code{font-family:ui-monospace,Consolas,monospace;font-size:22px;letter-spacing:6px;text-transform:uppercase}'
-    + 'input.url{font-family:ui-monospace,Consolas,monospace;font-size:12px;text-align:left;letter-spacing:0;text-transform:none;padding:10px 12px;word-break:break-all}'
+    + 'input#code{font-family:ui-monospace,Consolas,monospace;font-size:22px;letter-spacing:6px;text-transform:uppercase;text-align:center}'
+    + 'input#code::placeholder{font-family:-apple-system,"system-ui","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;font-size:15px;letter-spacing:0;text-transform:none;color:var(--t3)}'
+    + 'input#code:placeholder-shown{font-family:-apple-system,"system-ui","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;font-size:15px;letter-spacing:0;text-transform:none}'
+    + 'input.url{font-family:ui-monospace,Consolas,monospace;font-size:12px;text-align:left;letter-spacing:0;text-transform:none;margin:6px 0;padding:10px 12px;word-break:break-all}'
     + '.btn{display:block;width:100%;margin-top:16px;padding:13px 30px;font-size:15px;font-weight:600;border:none;border-radius:12px;background:var(--btn);color:var(--btn-t);cursor:pointer;text-align:center;text-decoration:none;touch-action:manipulation;user-select:none}'
     + '.btn:hover{background:var(--btn-h)}'
     + '.btn:disabled{background:var(--btn-d);color:var(--t3);cursor:default}'
@@ -216,9 +224,9 @@ function createPages(ctx) {
   function pairingPage(lang) {
     var C = copyOf(lang)
     return gatePage(lang, C.pairH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.pairH1 + '</h1><p class="sub">' + C.pairSub + '</p>' +
-      '<input id="code" maxlength="8" autocomplete="one-time-code" inputmode="text" autocapitalize="characters" spellcheck="false" placeholder="' + C.pairCode + '">' +
-      '<input id="name" maxlength="40" placeholder="' + C.pairName + '">' +
-      '<button class="btn" id="go">' + C.pairGo + '</button><p class="bad" id="err"></p><p class="hint" data-pwa-load-hint="1">' + C.pairLoadHint + '</p>' +
+      '<div class="field"><label for="code">' + C.pairCodeLabel + '</label><input id="code" maxlength="8" autocomplete="one-time-code" inputmode="text" autocapitalize="characters" spellcheck="false" placeholder="' + C.pairCode + '"></div>' +
+      '<div class="field"><label for="name">' + C.pairNameLabel + '</label><input id="name" maxlength="40" placeholder="' + C.pairName + '"></div>' +
+      '<button class="btn" id="go">' + C.pairGo + '</button><p class="bad" id="err"></p>' +
       '<script>' + copyScript(lang) + 'var ci=document.getElementById("code");ci.addEventListener("input",function(){var v=this.value.toUpperCase().replace(/[^ABCDEFGHJKMNPQRSTUVWXYZ23456789]/g,"").slice(0,8);if(this.value!==v)this.value=v;});document.getElementById("go").addEventListener("click",function(){var b=this;b.disabled=true;fetch("/lan-gate/pair/claim",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.getElementById("code").value,name:document.getElementById("name").value})}).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.ok){location.replace("/");return}b.disabled=false;var e=document.getElementById("err");e.textContent=r.s===429?C.errRate:((r.j&&r.j.reason==="role-mismatch"&&r.j.message)?r.j.message:C.errCode)}).catch(function(){b.disabled=false;document.getElementById("err").textContent=C.errNet})});</script>')
   }
 

@@ -1191,16 +1191,6 @@ export const HOME_CSS = `/* ---------- compat notices (<= 1023px) ---------- */
     font-size: 13px;
     line-height: 1.5;
   }
-  [data-mobile-nav="pwa-install-note"] {
-    margin: 0 0 14px;
-    padding: 10px 12px;
-    border-radius: 11px;
-    border: 1px solid var(--zr-install-note-border, rgba(61, 92, 255, .24));
-    background: var(--zr-install-note-bg, rgba(61, 92, 255, .08));
-    font-size: 12.5px;
-    line-height: 1.5;
-    color: var(--dsw-alias-label-primary, inherit);
-  }
   [data-mobile-nav="pwa-install-switch"] {
     margin: 0 0 12px;
   }

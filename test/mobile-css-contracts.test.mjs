@@ -1261,9 +1261,7 @@ test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles wi
   assert.doesNotMatch(connBanner, /#3D5CFF|#d97706/i)
   assert.doesNotMatch(connBannerWarn[1], /#3D5CFF|#d97706/i)
 
-  const installNote = ruleBody(phoneBlock, '[data-mobile-nav="pwa-install-note"]', 'HOME_CSS phone pwa-install-note')
-  assert.match(installNote, /border:\s*1px solid var\(--zr-install-note-border, rgba\(61, 92, 255, \.24\)\);/)
-  assert.match(installNote, /background:\s*var\(--zr-install-note-bg, rgba\(61, 92, 255, \.08\)\);/)
+  assert.doesNotMatch(phoneBlock, /\[data-mobile-nav="pwa-install-note"\]/, 'removed stacked blue callout note CSS rule')
 
   const homeSwipe = ruleBody(phoneBlock, '[data-mobile-nav="home-swipe"]', 'HOME_CSS phone home-swipe')
   assert.match(homeSwipe, /box-shadow:\s*var\(--zr-home-swipe-shadow,/)
