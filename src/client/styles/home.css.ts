@@ -1499,9 +1499,12 @@ export const HOME_CSS = `/* ---------- compat notices (<= 1023px) ---------- */
     max-height: none;
     overflow-y: auto;
     overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
   }
   [data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-list"] {
-    max-height: 280px;
+    flex: 0 0 auto;
+    max-height: none;
+    overflow-y: visible;
   }
   @keyframes dsh-conn-pulse {
     0%, 100% { opacity: 1; }
