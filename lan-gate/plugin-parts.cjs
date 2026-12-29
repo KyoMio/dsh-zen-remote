@@ -952,6 +952,7 @@ function createPluginParts(ctx) {
     if (!deviceStillAllowed(device)) { ctx.json(req, res, 401, { ok: false, reason: 'device-revoked' }); return }
     var manifest = bootManifest
     if (!manifest) { ctx.json(req, res, 409, { ok: false, reason: 'manifest-unavailable' }); return }
+    var capturedGeneration = bootManifestGeneration
     var queryRev = ''
     try {
       queryRev = new URL(String(req.url || ''), 'http://gateway.invalid/').searchParams.get('rev') || ''
@@ -1033,7 +1034,7 @@ function createPluginParts(ctx) {
           rec.buf = null
         }
       }
-      function clearSettledBuffer() {
+      function releaseAllPendingBufs() {
         settledByIdx.forEach(function (rec) {
           if (rec && rec.buf) {
             pendingHashCommitBytes -= rec.buf.length
@@ -1041,6 +1042,9 @@ function createPluginParts(ctx) {
             rec.buf = null
           }
         })
+      }
+      function clearSettledBuffer() {
+        releaseAllPendingBufs()
         settledByIdx.clear()
       }
       function onHashAbort() {
@@ -1113,7 +1117,9 @@ function createPluginParts(ctx) {
             rec.buf = null
             pendingHashCommitBytes -= buf.length
             pendingHashCommitEntries -= 1
-            putPluginPart(rec.entry.id, rec.entry.rev, buf, rec.hash)
+            if (capturedGeneration === bootManifestGeneration) {
+              putPluginPart(rec.entry.id, rec.entry.rev, buf, rec.hash)
+            }
           }
         }
       }
@@ -1139,15 +1145,25 @@ function createPluginParts(ctx) {
             }
             if (!err && Buffer.isBuffer(val) && val.length) {
               var computedHash = computePluginContentHash(entry.id, val)
-              putPluginContentHash(entry.id, entry.rev, computedHash)
+              var isCurrentGeneration = capturedGeneration === bootManifestGeneration
+              if (isCurrentGeneration) {
+                putPluginContentHash(entry.id, entry.rev, computedHash)
+              }
               hashes[entry.id] = computedHash
               if (idx === nextCommitIdx) {
                 nextCommitIdx += 1
-                putPluginPart(entry.id, entry.rev, val, computedHash)
+                if (isCurrentGeneration) {
+                  putPluginPart(entry.id, entry.rev, val, computedHash)
+                }
                 flushOrderedCommits()
                 return
               }
-              tryRetainPendingBuf(idx, entry, val, computedHash)
+              if (isCurrentGeneration) {
+                tryRetainPendingBuf(idx, entry, val, computedHash)
+              } else {
+                releaseAllPendingBufs()
+                settledByIdx.set(idx, null)
+              }
             } else if (!err && val && typeof val.cachedHash === 'string') {
               hashes[entry.id] = val.cachedHash
               settledByIdx.set(idx, null)

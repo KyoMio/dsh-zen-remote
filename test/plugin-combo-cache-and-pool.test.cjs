@@ -1247,6 +1247,213 @@ test('pluginHashesHandler (R2-M1): overlapping requests reuse completed hashes, 
   assert.equal(abortCase.instance.getHashCommitBufferStats().entries, 0, 'abort must release all pending buffer entries')
 })
 
+test('pluginHashesHandler (R3-M1): stale generation A->B->A cannot poison shared content hash or part cache across immediate publish, direct commit, and deferred commit', async () => {
+  const entriesA = [
+    { id: 'alpha', rev: 'aaaaaaaa' },
+    { id: 'beta', rev: 'bbbbbbbb' },
+  ]
+  const entriesB = [
+    { id: 'gamma', rev: 'cccccccc' },
+  ]
+  const manifestA = makeManifest('1111aaaa', entriesA)
+  const manifestB = makeManifest('2222bbbb', entriesB)
+
+  // Case 1: Exact A->B->A disconnect scenario (immediate publish guard)
+  // Gen 1 blocks alpha and keeps beta in-flight; manifest switches A->B->A; Gen 3 caches new bodies;
+  // Gen 1 beta returns old body and Gen 1 disconnects. Subsequent /plugin-hashes & combo must serve Gen 3 hash + body.
+  {
+    const oldAlpha = Buffer.from('/* old-alpha-gen1 */', 'utf8')
+    const oldBeta = Buffer.from('/* old-beta-gen1 */', 'utf8')
+    const newAlpha = Buffer.from('/* new-alpha-gen3-content */', 'utf8')
+    const newBeta = Buffer.from('/* new-beta-gen3-content */', 'utf8')
+    const oldBetaHash = pluginPartsMod.computePluginContentHash('beta', oldBeta)
+    const newAlphaHash = pluginPartsMod.computePluginContentHash('alpha', newAlpha)
+    const newBetaHash = pluginPartsMod.computePluginContentHash('beta', newBeta)
+    assert.notEqual(oldBetaHash, newBetaHash)
+
+    let phase = 'gen1'
+    const gen1AlphaDeferred = createDeferred()
+    const gen1BetaDeferred = createDeferred()
+    let gen1Started = 0
+    const gen1AllStarted = createDeferred()
+
+    const { instance } = createTestPluginParts({
+      upstreamRequest: createFakeUpstream((opts, _uReq, cb) => {
+        const m = /^\/plugins\/\?\?([^/]+)\/client\.js/.exec(opts.path)
+        const id = m[1]
+        const uRes = new EventEmitter()
+        uRes.statusCode = 200
+        uRes.headers = { 'content-type': 'application/javascript' }
+        uRes.resume = () => {}
+        uRes.destroy = () => {}
+        cb(uRes)
+        if (phase === 'gen1') {
+          gen1Started += 1
+          if (gen1Started === 2) gen1AllStarted.resolve()
+          const d = id === 'alpha' ? gen1AlphaDeferred : gen1BetaDeferred
+          d.promise.then((buf) => {
+            if (!buf) return
+            uRes.emit('data', buf)
+            uRes.emit('end')
+          })
+          return
+        }
+        const buf = id === 'alpha' ? newAlpha : newBeta
+        setImmediate(() => {
+          uRes.emit('data', buf)
+          uRes.emit('end')
+        })
+      }),
+    })
+
+    instance.setBootManifest(manifestA) // Gen 1
+    const ac1 = new AbortController()
+    const req1 = makeMockReq()
+    req1.url = '/lan-gate/plugin-hashes?rev=1111aaaa'
+    const res1 = makeMockRes()
+    instance.pluginHashesHandler(req1, res1, { ip: '127.0.0.1', https: false }, null, ac1.signal)
+    await gen1AllStarted.promise
+
+    // Switch A -> B -> A (Gen 2 -> Gen 3)
+    phase = 'gen3'
+    instance.setBootManifest(manifestB)
+    instance.setBootManifest(manifestA)
+
+    // Gen 3 completes and caches new bodies & hashes
+    const req3 = makeMockReq()
+    req3.url = '/lan-gate/plugin-hashes?rev=1111aaaa'
+    const res3 = makeMockRes()
+    instance.pluginHashesHandler(req3, res3, { ip: '127.0.0.1', https: false }, null, null)
+    await res3.done
+    assert.equal(res3.statusCode, 200)
+    assert.deepEqual(JSON.parse(res3.body.toString('utf8')).hashes, {
+      alpha: newAlphaHash,
+      beta: newBetaHash,
+    })
+
+    // Gen 1's beta returns OLD body out-of-order while alpha is still blocked, then Gen 1 disconnects
+    gen1BetaDeferred.resolve(oldBeta)
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    ac1.abort()
+    gen1AlphaDeferred.resolve(null)
+    await res1.done
+
+    // Shared caches must NOT be overwritten by Gen 1's stale hash/body
+    assert.equal(instance.getPluginContentHash('beta', 'bbbbbbbb'), newBetaHash, 'stale Gen 1 immediate publish must not overwrite Gen 3 hash')
+    assert.equal(instance.getPluginPart('beta', 'bbbbbbbb').toString('utf8'), newBeta.toString('utf8'))
+    assert.equal(instance.getHashCommitBufferStats().bytes, 0)
+    assert.equal(instance.getHashCommitBufferStats().entries, 0)
+
+    // Subsequent /plugin-hashes must return Gen 3 hashes
+    const reqCheck = makeMockReq()
+    reqCheck.url = '/lan-gate/plugin-hashes?rev=1111aaaa'
+    const resCheck = makeMockRes()
+    instance.pluginHashesHandler(reqCheck, resCheck, { ip: '127.0.0.1', https: false }, null, null)
+    await resCheck.done
+    assert.equal(resCheck.statusCode, 200)
+    assert.deepEqual(JSON.parse(resCheck.body.toString('utf8')).hashes, {
+      alpha: newAlphaHash,
+      beta: newBetaHash,
+    })
+
+    // Subsequent combo response must have matching X-DSH-Part-Hashes and body for Gen 3
+    const comboReq = makeMockReq({ headers: { 'accept-encoding': 'identity' } })
+    comboReq.url = '/plugins/??alpha/client.js,beta/client.js&rev=1111aaaa'
+    const comboRes = makeMockRes()
+    instance.handlePluginComboRequest(comboReq, comboRes, { ip: '127.0.0.1', https: false }, null, () => {
+      throw new Error('unexpected fallback')
+    }, null)
+    await comboRes.done
+    assert.equal(comboRes.statusCode, 200)
+    assert.equal(comboRes.headers['X-DSH-Part-Hashes'], `${newAlphaHash},${newBetaHash}`)
+    assert.equal(comboRes.body.toString('utf8'), `${newAlpha.toString('utf8')}\n;\n${newBeta.toString('utf8')}`)
+  }
+
+  // Case 2: Direct commit (idx === nextCommitIdx) and Deferred commit (buffered before switch, flushed after switch)
+  {
+    const oldAlpha = Buffer.from('/* old-alpha-direct */', 'utf8')
+    const oldBeta = Buffer.from('/* old-beta-deferred */', 'utf8')
+    const newAlpha = Buffer.from('/* new-alpha-gen3 */', 'utf8')
+    const newBeta = Buffer.from('/* new-beta-gen3 */', 'utf8')
+    const oldAlphaHash = pluginPartsMod.computePluginContentHash('alpha', oldAlpha)
+    const oldBetaHash = pluginPartsMod.computePluginContentHash('beta', oldBeta)
+    const newAlphaHash = pluginPartsMod.computePluginContentHash('alpha', newAlpha)
+    const newBetaHash = pluginPartsMod.computePluginContentHash('beta', newBeta)
+
+    let phase = 'gen1'
+    const gen1AlphaDeferred = createDeferred()
+    const gen1BetaBuffered = createDeferred()
+
+    const { instance } = createTestPluginParts({
+      upstreamRequest: createFakeUpstream((opts, _uReq, cb) => {
+        const m = /^\/plugins\/\?\?([^/]+)\/client\.js/.exec(opts.path)
+        const id = m[1]
+        const uRes = new EventEmitter()
+        uRes.statusCode = 200
+        uRes.headers = { 'content-type': 'application/javascript' }
+        uRes.resume = () => {}
+        uRes.destroy = () => {}
+        cb(uRes)
+        if (phase === 'gen1') {
+          if (id === 'beta') {
+            setImmediate(() => {
+              uRes.emit('data', oldBeta)
+              uRes.emit('end')
+              setImmediate(() => gen1BetaBuffered.resolve())
+            })
+          } else {
+            gen1AlphaDeferred.promise.then((buf) => {
+              uRes.emit('data', buf)
+              uRes.emit('end')
+            })
+          }
+          return
+        }
+        const buf = id === 'alpha' ? newAlpha : newBeta
+        setImmediate(() => {
+          uRes.emit('data', buf)
+          uRes.emit('end')
+        })
+      }),
+    })
+
+    instance.setBootManifest(manifestA) // Gen 1
+    const req1 = makeMockReq()
+    req1.url = '/lan-gate/plugin-hashes?rev=1111aaaa'
+    const res1 = makeMockRes()
+    instance.pluginHashesHandler(req1, res1, { ip: '127.0.0.1', https: false }, null, null)
+
+    // Wait until Gen 1 beta settles and is buffered in settledByIdx BEFORE manifest switch
+    await gen1BetaBuffered.promise
+    assert.equal(instance.getHashCommitBufferStats().entries, 1)
+
+    // Switch A -> B -> A (Gen 2 -> Gen 3), and populate Gen 3 caches directly via putPluginPart (simulating Gen 3 load)
+    phase = 'gen3'
+    instance.setBootManifest(manifestB)
+    instance.setBootManifest(manifestA)
+    instance.putPluginPart('alpha', 'aaaaaaaa', newAlpha, newAlphaHash)
+    instance.putPluginPart('beta', 'bbbbbbbb', newBeta, newBetaHash)
+
+    // Now Gen 1 alpha resolves (direct commit path idx===0) AND flushes buffered Gen 1 beta (deferred commit path)
+    gen1AlphaDeferred.resolve(oldAlpha)
+    await res1.done
+    assert.equal(res1.statusCode, 200)
+    assert.deepEqual(JSON.parse(res1.body.toString('utf8')).hashes, {
+      alpha: oldAlphaHash,
+      beta: oldBetaHash,
+    }, 'stale Gen 1 request may complete its own response with its fetched hashes')
+
+    // Neither direct commit (alpha) nor deferred flush (beta) may overwrite Gen 3's cached parts or hashes
+    assert.equal(instance.getPluginContentHash('alpha', 'aaaaaaaa'), newAlphaHash, 'stale direct commit must not overwrite Gen 3 alpha hash')
+    assert.equal(instance.getPluginPart('alpha', 'aaaaaaaa').toString('utf8'), newAlpha.toString('utf8'), 'stale direct commit must not overwrite Gen 3 alpha part')
+    assert.equal(instance.getPluginContentHash('beta', 'bbbbbbbb'), newBetaHash, 'stale deferred commit must not overwrite Gen 3 beta hash')
+    assert.equal(instance.getPluginPart('beta', 'bbbbbbbb').toString('utf8'), newBeta.toString('utf8'), 'stale deferred commit must not overwrite Gen 3 beta part')
+    assert.equal(instance.getHashCommitBufferStats().bytes, 0)
+    assert.equal(instance.getHashCommitBufferStats().entries, 0)
+  }
+})
+
 test('fs-atomic-core (M5): loops on short fs.writeSync and aborts safely without replacing target on zero-progress write', (t) => {
   const cleanup = createCleanupStack(t)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-fs-atomic-short-write-'))
