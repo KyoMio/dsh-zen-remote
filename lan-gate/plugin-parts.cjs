@@ -13,6 +13,8 @@ const PLUGIN_PART_CONCURRENCY = 16
 const MAX_PLUGIN_PART_HEADERS_BYTES = 12288
 const PLUGIN_COMBO_CACHE_MAX_ENTRIES = 16
 const PLUGIN_COMBO_CACHE_MAX_BYTES = 48 * 1024 * 1024
+const PLUGIN_HASH_COMMIT_BUFFER_MAX_ENTRIES = 32
+const PLUGIN_HASH_COMMIT_BUFFER_MAX_BYTES = 16 * 1024 * 1024
 const PLUGIN_CHUNK_PATH_RE = /^\/plugins\/(@[^/]+\/[^/]+|[^@/][^/]*)\/(client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js)$/
 const PLUGIN_QUERY_REV_RE = /[?&]rev=([0-9a-f]{8,})(?:&|$)/i
 
@@ -240,6 +242,12 @@ function createPluginParts(ctx) {
   var partConcurrency = ctx.partConcurrency || PLUGIN_PART_CONCURRENCY
   var comboCacheMaxEntries = ctx.comboCacheMaxEntries || PLUGIN_COMBO_CACHE_MAX_ENTRIES
   var comboCacheMaxBytes = ctx.comboCacheMaxBytes || PLUGIN_COMBO_CACHE_MAX_BYTES
+  var hashCommitBufferMaxEntries = typeof ctx.hashCommitBufferMaxEntries === 'number' && ctx.hashCommitBufferMaxEntries >= 0
+    ? ctx.hashCommitBufferMaxEntries
+    : Math.min(partCacheMaxEntries, Math.max(partConcurrency * 2, PLUGIN_HASH_COMMIT_BUFFER_MAX_ENTRIES))
+  var hashCommitBufferMaxBytes = typeof ctx.hashCommitBufferMaxBytes === 'number' && ctx.hashCommitBufferMaxBytes >= 0
+    ? ctx.hashCommitBufferMaxBytes
+    : Math.min(partCacheMaxBytes, PLUGIN_HASH_COMMIT_BUFFER_MAX_BYTES)
   var gzipFn = typeof ctx.gzipFn === 'function' ? ctx.gzipFn : function (buf, opts, cb) { zlib.gzip(buf, opts, cb) }
 
   var bootManifest = null
@@ -248,6 +256,8 @@ function createPluginParts(ctx) {
   var pluginPartCache = new Map()
   var pluginContentHashCache = new Map()
   var pluginPartCacheBytes = 0
+  var pendingHashCommitBytes = 0
+  var pendingHashCommitEntries = 0
 
   // Bounded LRU pre-compressed response cache for combo & delta bundles.
   // Entries NEVER store Set-Cookie or device-specific headers.
@@ -386,9 +396,9 @@ function createPluginParts(ctx) {
     return hit
   }
 
-  function putPluginPart(id, rev, buf) {
+  function putPluginPart(id, rev, buf, precomputedHash) {
     if (!buf || !buf.length) return
-    putPluginContentHash(id, rev, computePluginContentHash(id, buf))
+    putPluginContentHash(id, rev, precomputedHash || computePluginContentHash(id, buf))
     var key = pluginPartCacheKey(id, rev)
     var existing = pluginPartCache.get(key)
     if (existing) {
@@ -1015,15 +1025,95 @@ function createPluginParts(ctx) {
       }
       var nextCommitIdx = 0
       var settledByIdx = new Map()
+      function releasePendingRecord(idx) {
+        var rec = settledByIdx.get(idx)
+        if (rec && rec.buf) {
+          pendingHashCommitBytes -= rec.buf.length
+          pendingHashCommitEntries -= 1
+          rec.buf = null
+        }
+      }
+      function clearSettledBuffer() {
+        settledByIdx.forEach(function (rec) {
+          if (rec && rec.buf) {
+            pendingHashCommitBytes -= rec.buf.length
+            pendingHashCommitEntries -= 1
+            rec.buf = null
+          }
+        })
+        settledByIdx.clear()
+      }
+      function onHashAbort() {
+        clearSettledBuffer()
+      }
+      function detachHashAbort() {
+        if (signal && typeof signal.removeEventListener === 'function') {
+          try { signal.removeEventListener('abort', onHashAbort) } catch (e) {}
+        }
+      }
+      if (signal && typeof signal.addEventListener === 'function') {
+        try { signal.addEventListener('abort', onHashAbort, { once: true }) } catch (e) {}
+      }
+      function canFitPendingBuf(len) {
+        return (
+          len <= partCacheMaxBytes &&
+          len <= hashCommitBufferMaxBytes &&
+          hashCommitBufferMaxEntries > 0 &&
+          pendingHashCommitEntries + 1 <= hashCommitBufferMaxEntries &&
+          pendingHashCommitBytes + len <= hashCommitBufferMaxBytes
+        )
+      }
+      function tryRetainPendingBuf(idx, entry, buf, computedHash) {
+        if (!buf || !buf.length) {
+          settledByIdx.set(idx, null)
+          return false
+        }
+        if (buf.length > partCacheMaxBytes || buf.length > hashCommitBufferMaxBytes || hashCommitBufferMaxEntries <= 0) {
+          settledByIdx.set(idx, null)
+          return false
+        }
+        if (!canFitPendingBuf(buf.length)) {
+          var lowerIdxs = []
+          var reclaimableBytes = 0
+          settledByIdx.forEach(function (rec, existingIdx) {
+            if (existingIdx < idx && rec && rec.buf) {
+              lowerIdxs.push(existingIdx)
+              reclaimableBytes += rec.buf.length
+            }
+          })
+          var canFitAfterEvict =
+            lowerIdxs.length > 0 &&
+            (pendingHashCommitEntries - lowerIdxs.length + 1) <= hashCommitBufferMaxEntries &&
+            (pendingHashCommitBytes - reclaimableBytes + buf.length) <= hashCommitBufferMaxBytes
+          if (!canFitAfterEvict) {
+            settledByIdx.set(idx, null)
+            return false
+          }
+          lowerIdxs.sort(function (a, b) { return a - b })
+          for (var i = 0; i < lowerIdxs.length && !canFitPendingBuf(buf.length); i++) {
+            releasePendingRecord(lowerIdxs[i])
+          }
+        }
+        if (!canFitPendingBuf(buf.length)) {
+          settledByIdx.set(idx, null)
+          return false
+        }
+        settledByIdx.set(idx, { entry: entry, buf: buf, hash: computedHash })
+        pendingHashCommitBytes += buf.length
+        pendingHashCommitEntries += 1
+        return true
+      }
       function flushOrderedCommits() {
         while (settledByIdx.has(nextCommitIdx)) {
           var rec = settledByIdx.get(nextCommitIdx)
           settledByIdx.delete(nextCommitIdx)
           nextCommitIdx += 1
           if (rec && rec.buf) {
-            putPluginPart(rec.entry.id, rec.entry.rev, rec.buf)
-            var h = getPluginContentHash(rec.entry.id, rec.entry.rev)
-            if (h) hashes[rec.entry.id] = h
+            var buf = rec.buf
+            rec.buf = null
+            pendingHashCommitBytes -= buf.length
+            pendingHashCommitEntries -= 1
+            putPluginPart(rec.entry.id, rec.entry.rev, buf, rec.hash)
           }
         }
       }
@@ -1031,6 +1121,10 @@ function createPluginParts(ctx) {
         missing,
         partConcurrency,
         function (entry) {
+          var existingHash = getPluginContentHash(entry.id, entry.rev)
+          if (existingHash) return Promise.resolve({ cachedHash: existingHash })
+          var existingPart = getPluginPart(entry.id, entry.rev)
+          if (existingPart) return Promise.resolve(existingPart)
           return fetchPluginPartFromUpstream(entry.id, entry.rev, headers, signal, null)
         },
         {
@@ -1039,11 +1133,24 @@ function createPluginParts(ctx) {
           },
           onItemSettled: function (entry, idx, val, err) {
             if (checkAbortOrRevoked()) {
-              settledByIdx.clear()
+              clearSettledBuffer()
+              detachHashAbort()
               return
             }
             if (!err && Buffer.isBuffer(val) && val.length) {
-              settledByIdx.set(idx, { entry: entry, buf: val })
+              var computedHash = computePluginContentHash(entry.id, val)
+              putPluginContentHash(entry.id, entry.rev, computedHash)
+              hashes[entry.id] = computedHash
+              if (idx === nextCommitIdx) {
+                nextCommitIdx += 1
+                putPluginPart(entry.id, entry.rev, val, computedHash)
+                flushOrderedCommits()
+                return
+              }
+              tryRetainPendingBuf(idx, entry, val, computedHash)
+            } else if (!err && val && typeof val.cachedHash === 'string') {
+              hashes[entry.id] = val.cachedHash
+              settledByIdx.set(idx, null)
             } else {
               settledByIdx.set(idx, null)
             }
@@ -1051,11 +1158,13 @@ function createPluginParts(ctx) {
           },
           onComplete: function () {
             if (checkAbortOrRevoked()) {
-              settledByIdx.clear()
+              clearSettledBuffer()
+              detachHashAbort()
               return
             }
             flushOrderedCommits()
-            settledByIdx.clear()
+            clearSettledBuffer()
+            detachHashAbort()
             responseSent = true
             sendHashes(extraSetCookies)
           }
@@ -1071,6 +1180,15 @@ function createPluginParts(ctx) {
       inflightGzip: pluginComboGzipInflight.size,
       maxEntries: comboCacheMaxEntries,
       maxBytes: comboCacheMaxBytes,
+    }
+  }
+
+  function getHashCommitBufferStats() {
+    return {
+      entries: pendingHashCommitEntries,
+      bytes: pendingHashCommitBytes,
+      maxEntries: hashCommitBufferMaxEntries,
+      maxBytes: hashCommitBufferMaxBytes,
     }
   }
 
@@ -1095,6 +1213,7 @@ function createPluginParts(ctx) {
     pluginHashesHandler,
     clearPluginComboCache,
     getComboCacheStats,
+    getHashCommitBufferStats,
   }
 }
 
@@ -1109,6 +1228,8 @@ module.exports = {
   MAX_PLUGIN_PART_HEADERS_BYTES,
   PLUGIN_COMBO_CACHE_MAX_ENTRIES,
   PLUGIN_COMBO_CACHE_MAX_BYTES,
+  PLUGIN_HASH_COMMIT_BUFFER_MAX_ENTRIES,
+  PLUGIN_HASH_COMMIT_BUFFER_MAX_BYTES,
   PLUGIN_CHUNK_PATH_RE,
   PLUGIN_QUERY_REV_RE,
   isSafePluginId,

@@ -960,6 +960,293 @@ test('pluginHashesHandler (M3): sliding pool commits putPluginPart in determinis
   assert.ok(instance.getPluginPart('p3', '33333333'))
 })
 
+test('pluginHashesHandler (R2-M1): slow head across multiple concurrency windows bounds pending buffers, publishes hashes immediately, and preserves deterministic tail commit', async () => {
+  const total = 48
+  const partSize = 64 * 1024
+  const maxPendingBytes = 8 * partSize
+  const entries = Array.from({ length: total }, (_, i) => ({
+    id: `p${String(i).padStart(2, '0')}`,
+    rev: i.toString(16).padStart(8, '0'),
+  }))
+  const headDeferred = createDeferred()
+  let fastSettled = 0
+  const allFastSettled = createDeferred()
+  let peakPendingBytes = 0
+  let peakPendingEntries = 0
+
+  let instanceRef = null
+  const { instance } = createTestPluginParts({
+    partConcurrency: 16,
+    partCacheMaxEntries: 8,
+    partCacheMaxBytes: 32 * partSize,
+    hashCommitBufferMaxBytes: maxPendingBytes,
+    hashCommitBufferMaxEntries: 12,
+    upstreamRequest: createFakeUpstream((opts, _uReq, cb) => {
+      const m = /^\/plugins\/\?\?([^/]+)\/client\.js/.exec(opts.path)
+      const id = m[1]
+      const uRes = new EventEmitter()
+      uRes.statusCode = 200
+      uRes.headers = { 'content-type': 'application/javascript' }
+      uRes.resume = () => {}
+      uRes.destroy = () => {}
+      cb(uRes)
+      const payload = Buffer.alloc(partSize, id.charCodeAt(1) ^ id.charCodeAt(2))
+      if (id === 'p00') {
+        headDeferred.promise.then(() => {
+          uRes.emit('data', payload)
+          uRes.emit('end')
+        })
+      } else {
+        setImmediate(() => {
+          uRes.emit('data', payload)
+          uRes.emit('end')
+          setImmediate(() => {
+            if (instanceRef) {
+              const st = instanceRef.getHashCommitBufferStats()
+              if (st.bytes > peakPendingBytes) peakPendingBytes = st.bytes
+              if (st.entries > peakPendingEntries) peakPendingEntries = st.entries
+            }
+            fastSettled += 1
+            if (fastSettled === total - 1) allFastSettled.resolve()
+          })
+        })
+      }
+    }),
+  })
+  instanceRef = instance
+  instance.setBootManifest(makeManifest('99999999', entries))
+
+  const req = makeMockReq()
+  req.url = '/lan-gate/plugin-hashes?rev=99999999'
+  const res = makeMockRes()
+  instance.pluginHashesHandler(req, res, { ip: '127.0.0.1', https: false }, null, null)
+
+  // All 47 fast parts across 3 concurrency windows must complete while p00 is still pending
+  await allFastSettled.promise
+  const midStats = instance.getHashCommitBufferStats()
+  assert.ok(peakPendingBytes <= maxPendingBytes, `peak pending bytes (${peakPendingBytes}) must stay <= ${maxPendingBytes}`)
+  assert.ok(midStats.bytes <= maxPendingBytes, `current pending bytes (${midStats.bytes}) must stay <= ${maxPendingBytes}`)
+  assert.ok(peakPendingEntries <= 12, `peak pending entries (${peakPendingEntries}) must stay <= 12`)
+
+  // Completed hashes must already be published in pluginContentHashCache before p00 finishes
+  for (let i = 1; i < total; i++) {
+    assert.ok(
+      instance.getPluginContentHash(entries[i].id, entries[i].rev),
+      `hash for completed ${entries[i].id} must be cached immediately while p00 is pending`,
+    )
+  }
+
+  headDeferred.resolve()
+  await res.done
+  assert.equal(res.statusCode, 200)
+  const body = JSON.parse(res.body.toString('utf8'))
+  assert.equal(body.ok, true)
+  assert.equal(Object.keys(body.hashes).length, total, 'response must include all 48 hashes')
+
+  const afterStats = instance.getHashCommitBufferStats()
+  assert.equal(afterStats.bytes, 0, 'pending commit buffer bytes must drain to 0 after completion')
+  assert.equal(afterStats.entries, 0, 'pending commit buffer entries must drain to 0 after completion')
+
+  // Deterministic tail commit: capacity-8 part cache must retain the last 8 entries (p40..p47)
+  for (let i = 0; i < total - 8; i++) {
+    assert.equal(instance.getPluginPart(entries[i].id, entries[i].rev), null, `${entries[i].id} should be evicted`)
+  }
+  for (let i = total - 8; i < total; i++) {
+    assert.ok(instance.getPluginPart(entries[i].id, entries[i].rev), `${entries[i].id} (tail) must be retained`)
+  }
+})
+
+test('pluginHashesHandler (R2-M1): overlapping requests reuse completed hashes, share pending buffer budget, and clean up on abort', async () => {
+  const total = 32
+  const partSize = 64 * 1024
+  const entries = Array.from({ length: total }, (_, i) => ({
+    id: `ov${String(i).padStart(2, '0')}`,
+    rev: (0x1000 + i).toString(16).padStart(8, '0'),
+  }))
+
+  // Case A: staggered overlapping request arriving while p00 is still pending reuses all 31 completed hashes (33 fetches, not 64)
+  let upstreamFetches = 0
+  let fastCompleted = 0
+  const allFastDone = createDeferred()
+  const headDeferred = createDeferred()
+  const staggered = createTestPluginParts({
+    partConcurrency: 16,
+    upstreamRequest: createFakeUpstream((opts, _uReq, cb) => {
+      upstreamFetches += 1
+      const m = /^\/plugins\/\?\?([^/]+)\/client\.js/.exec(opts.path)
+      const id = m[1]
+      const uRes = new EventEmitter()
+      uRes.statusCode = 200
+      uRes.headers = { 'content-type': 'application/javascript' }
+      uRes.resume = () => {}
+      uRes.destroy = () => {}
+      cb(uRes)
+      const payload = Buffer.alloc(partSize, id.charCodeAt(2) ^ id.charCodeAt(3))
+      if (id === 'ov00') {
+        headDeferred.promise.then(() => {
+          uRes.emit('data', payload)
+          uRes.emit('end')
+        })
+      } else {
+        setImmediate(() => {
+          uRes.emit('data', payload)
+          uRes.emit('end')
+          setImmediate(() => {
+            fastCompleted += 1
+            if (fastCompleted === total - 1) allFastDone.resolve()
+          })
+        })
+      }
+    }),
+  })
+  staggered.instance.setBootManifest(makeManifest('aaaa1111', entries))
+
+  const req1 = makeMockReq()
+  req1.url = '/lan-gate/plugin-hashes?rev=aaaa1111'
+  const res1 = makeMockRes()
+  staggered.instance.pluginHashesHandler(req1, res1, { ip: '127.0.0.1', https: false }, null, null)
+
+  await allFastDone.promise
+  assert.equal(upstreamFetches, total, 'first request fetches all 32 cold entries')
+
+  // Second overlapping request arrives while ov00 is still pending
+  const req2 = makeMockReq()
+  req2.url = '/lan-gate/plugin-hashes?rev=aaaa1111'
+  const res2 = makeMockRes()
+  staggered.instance.pluginHashesHandler(req2, res2, { ip: '127.0.0.1', https: false }, null, null)
+
+  // Give req2 a tick to dispatch its only missing entry (ov00)
+  await new Promise((r) => setImmediate(r))
+  headDeferred.resolve()
+
+  await Promise.all([res1.done, res2.done])
+  assert.equal(res1.statusCode, 200)
+  assert.equal(res2.statusCode, 200)
+  const body1 = JSON.parse(res1.body.toString('utf8'))
+  const body2 = JSON.parse(res2.body.toString('utf8'))
+  assert.deepEqual(body2.hashes, body1.hashes, 'overlapping requests must return identical hashes')
+  assert.equal(Object.keys(body1.hashes).length, total)
+  assert.equal(upstreamFetches, total + 1, 'second overlapping request must reuse 31 completed hashes and fetch only pending ov00 (33 total)')
+
+  // Case B: 3 simultaneous cold requests share the global pending commit buffer budget
+  const sharedCapBytes = 8 * partSize
+  let peakSharedBytes = 0
+  const sharedHeadDeferred = createDeferred()
+  let sharedInstanceRef = null
+  const concurrent = createTestPluginParts({
+    partConcurrency: 16,
+    hashCommitBufferMaxBytes: sharedCapBytes,
+    hashCommitBufferMaxEntries: 16,
+    upstreamRequest: createFakeUpstream((opts, _uReq, cb) => {
+      const m = /^\/plugins\/\?\?([^/]+)\/client\.js/.exec(opts.path)
+      const id = m[1]
+      const uRes = new EventEmitter()
+      uRes.statusCode = 200
+      uRes.headers = { 'content-type': 'application/javascript' }
+      uRes.resume = () => {}
+      uRes.destroy = () => {}
+      cb(uRes)
+      const payload = Buffer.alloc(partSize, id.charCodeAt(2) ^ id.charCodeAt(3))
+      if (id === 'ov00') {
+        sharedHeadDeferred.promise.then(() => {
+          uRes.emit('data', payload)
+          uRes.emit('end')
+        })
+      } else {
+        setImmediate(() => {
+          uRes.emit('data', payload)
+          uRes.emit('end')
+          setImmediate(() => {
+            if (sharedInstanceRef) {
+              const b = sharedInstanceRef.getHashCommitBufferStats().bytes
+              if (b > peakSharedBytes) peakSharedBytes = b
+            }
+          })
+        })
+      }
+    }),
+  })
+  sharedInstanceRef = concurrent.instance
+  concurrent.instance.setBootManifest(makeManifest('bbbb2222', entries))
+
+  const concResponses = []
+  for (let r = 0; r < 3; r++) {
+    const req = makeMockReq()
+    req.url = '/lan-gate/plugin-hashes?rev=bbbb2222'
+    const res = makeMockRes()
+    concurrent.instance.pluginHashesHandler(req, res, { ip: '127.0.0.1', https: false }, null, null)
+    concResponses.push(res)
+  }
+
+  for (let tick = 0; tick < 10; tick++) {
+    await new Promise((r) => setImmediate(r))
+    const b = concurrent.instance.getHashCommitBufferStats().bytes
+    if (b > peakSharedBytes) peakSharedBytes = b
+  }
+  assert.ok(peakSharedBytes <= sharedCapBytes, `3 concurrent requests must share pending buffer cap (${peakSharedBytes} <= ${sharedCapBytes})`)
+
+  sharedHeadDeferred.resolve()
+  await Promise.all(concResponses.map((r) => r.done))
+  for (const r of concResponses) {
+    assert.equal(r.statusCode, 200)
+    assert.deepEqual(JSON.parse(r.body.toString('utf8')).hashes, body1.hashes)
+  }
+  assert.deepEqual(concurrent.instance.getHashCommitBufferStats(), {
+    entries: 0,
+    bytes: 0,
+    maxEntries: 16,
+    maxBytes: sharedCapBytes,
+  })
+
+  // Case C: aborting while pending buffers are held immediately releases pending bytes/entries
+  const abortHead = createDeferred()
+  let abortFastDoneCount = 0
+  const abortFastReady = createDeferred()
+  const abortCase = createTestPluginParts({
+    partConcurrency: 16,
+    hashCommitBufferMaxBytes: 16 * partSize,
+    hashCommitBufferMaxEntries: 16,
+    upstreamRequest: createFakeUpstream((opts, _uReq, cb) => {
+      const m = /^\/plugins\/\?\?([^/]+)\/client\.js/.exec(opts.path)
+      const id = m[1]
+      const uRes = new EventEmitter()
+      uRes.statusCode = 200
+      uRes.headers = { 'content-type': 'application/javascript' }
+      uRes.resume = () => {}
+      uRes.destroy = () => {}
+      cb(uRes)
+      if (id === 'ov00') {
+        abortHead.promise.then(() => {
+          uRes.emit('data', Buffer.alloc(partSize, 1))
+          uRes.emit('end')
+        })
+      } else {
+        setImmediate(() => {
+          uRes.emit('data', Buffer.alloc(partSize, 2))
+          uRes.emit('end')
+          setImmediate(() => {
+            abortFastDoneCount += 1
+            if (abortFastDoneCount === 8) abortFastReady.resolve()
+          })
+        })
+      }
+    }),
+  })
+  abortCase.instance.setBootManifest(makeManifest('cccc3333', entries.slice(0, 12)))
+  const ac = new AbortController()
+  const abortReq = makeMockReq()
+  abortReq.url = '/lan-gate/plugin-hashes?rev=cccc3333'
+  const abortRes = makeMockRes()
+  abortCase.instance.pluginHashesHandler(abortReq, abortRes, { ip: '127.0.0.1', https: false }, null, ac.signal)
+
+  await abortFastReady.promise
+  assert.ok(abortCase.instance.getHashCommitBufferStats().bytes > 0)
+  ac.abort()
+  await abortRes.done
+  assert.equal(abortCase.instance.getHashCommitBufferStats().bytes, 0, 'abort must release all pending buffer bytes')
+  assert.equal(abortCase.instance.getHashCommitBufferStats().entries, 0, 'abort must release all pending buffer entries')
+})
+
 test('fs-atomic-core (M5): loops on short fs.writeSync and aborts safely without replacing target on zero-progress write', (t) => {
   const cleanup = createCleanupStack(t)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-fs-atomic-short-write-'))
