@@ -2035,7 +2035,8 @@ test('GatewayWizard through a paired browser keeps PWA and peer connectivity sep
   await refresh()
   assert.deepEqual(calls, ['/_dsh/zen-remote/admin/status'])
   assert.match(text(), /wizard\.peer\.pairing\.online/)
-  assert.match(text(), /wizard\.overview\.peerConnSummary 1 2/)
+  assert.match(text(), /wizard\.overview\.peerConnDirect 1/)
+  assert.match(text(), /wizard\.overview\.peerConnRelay 2/)
   assert.match(text(), /wizard\.overview\.peerNetworkCount 4/)
   assert.match(text(), /wizard\.overview\.peerMountedCount 1/)
   assert.doesNotMatch(text(), /notJoined|pwaAwaitingGateway/)
@@ -2059,7 +2060,8 @@ test('GatewayWizard through a paired browser keeps PWA and peer connectivity sep
   await h.settle()
   assert.match(text(), /wizard\.pwaConnected/)
   assert.match(text(), /wizard\.remoteOnly/)
-  assert.match(text(), /wizard\.overview\.peerConnSummary 1 0/)
+  assert.match(text(), /wizard\.overview\.peerConnDirect 1/)
+  assert.match(text(), /wizard\.overview\.peerConnRelay 0/)
   assert.match(text(), /wizard\.overview\.peerNetworkCount 2/)
   assert.doesNotMatch(text(), /statusUnavailable|pwaAwaitingGateway/)
   calls.length = 0
@@ -2067,7 +2069,7 @@ test('GatewayWizard through a paired browser keeps PWA and peer connectivity sep
   await refresh()
   assert.deepEqual(calls, ['/_dsh/zen-remote/client/remote-status'])
   assert.match(text(), /settings\.refreshFailed/)
-  assert.doesNotMatch(text(), /pwaConnected|peerConnSummary|peer\.pairing\.online/)
+  assert.doesNotMatch(text(), /pwaConnected|peerConnDirect|peerConnRelay|peer\.pairing\.online/)
   admin.ok = true
   admin.peerOverview = { gatewayState: 'unconfigured', directCount: 0, relayCount: 0, peerCount: 0, mountedCount: 0 }
   await refresh()
@@ -5189,7 +5191,7 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
   const migBanner = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'peer-invite-migration-banner')
   assert.equal(migBanner.length, 1, 'non-disruptive invite migration banner shown in Peer Overview')
   const passDots = h.collectNodes(h.getTree(), (n) => n.props?.className === 'zr-wizard-dot' && n.props?.['data-state'] === 'pass')
-  assert.ok(passDots.length >= 1, 'green connected indicator stays intact')
+  assert.equal(passDots.length, 0, 'healthy overview cells render neutral text without redundant green dots')
   assert.deepEqual(leaveCalls, [], 'never disconnects existing peer connection')
 
   const ctaBtn = h.collectNodes(migBanner[0], (n) => n.type === 'button')[0]
@@ -5230,6 +5232,99 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
     { gateway: 'pass', publicUrl: 'fail', pairing: 'pending' },
     'manual Retest failure turns publicUrl fail independently of active QR state',
   )
+
+  // P1 overview polish: neutral healthy state, networkName headline, no middot concatenation, danger leave button, and single OverviewDegradedBanner with retry.
+  {
+    let peerOk = true
+    let peerAttempts = 0
+    const p1 = createComponentHarness(t, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const u = String(url)
+        if (u.endsWith('/client/peer/status')) {
+          peerAttempts += 1
+          if (!peerOk) return new Response('unavailable', { status: 503 })
+          return new Response(JSON.stringify({
+            configured: true,
+            nodeId: 'a5aeedfd',
+            networkId: '0123456789abcdef',
+            networkName: 'Home Mesh',
+            gatewayState: 'authorized',
+            peers: [{ nodeId: 'bb22cc33', name: 'studio', mounted: true, path: 'p2p', rttMs: 12 }],
+          }), { status: 200 })
+        }
+        if (u.endsWith('/admin/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            gatewayReachable: true,
+            viaGateway: false,
+            gateway: {
+              port: 3088,
+              devices: [
+                { id: 'd1', name: 'iPhone', role: 'web', kind: 'phone', lastSeen: Date.now(), hasPush: true, pushEnabled: true },
+                { id: 'd2', name: 'MacBook', role: 'desktop-client', kind: 'desktop', lastSeen: Date.now(), hasPush: false, pushEnabled: false },
+              ],
+              hosted: { enabled: true, ready: true, networkId: '0123456789abcdef', routeId: 'r1', fqdn: 'dev.example.test' },
+            },
+            config: { values: { role: 'peer', serverName: 'mac-mini' } },
+          }), { status: 200 })
+        }
+        if (u.endsWith('/wizard/status')) {
+          return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k, p) => {
+          let s = zh[k] ?? k
+          if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+          return s
+        },
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+          savedRoleIsClient: () => false,
+          savedRoleIsPeer: () => true,
+          rowRoleKnown: () => true,
+          rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+        },
+        saveRowFields: async () => true,
+      }),
+    })
+    await p1.settle()
+    const healthyText = p1.textOf(p1.getTree())
+    assert.equal(
+      p1.collectNodes(p1.getTree(), (n) => n.props?.className === 'zr-wizard-dot' && n.props?.['data-state'] === 'pass').length,
+      0,
+      'healthy peer overview renders zero green pass dots',
+    )
+    const overviewValues = p1.collectNodes(p1.getTree(), (n) => n.props?.className === 'zr-wizard-overviewValue').map((n) => p1.textOf(n))
+    assert.ok(overviewValues.some((v) => v.includes('Home Mesh')), 'human-readable networkName is primary headline')
+    assert.equal(healthyText.includes(' · '), false, 'overview omits middot metadata concatenation')
+    const leaveBtn = p1.collectNodes(p1.getTree(), (n) => n.type === 'button' && p1.textOf(n) === zh['wizard.peer.leave'])[0]
+    assert.ok(String(leaveBtn?.props?.className ?? '').includes('zr-wizard-btnDanger'), 'leave button carries danger styling')
+
+    // Trigger degraded live status refresh: one banner with inline retry, preserved last-known network/PWA state.
+    peerOk = false
+    const refreshBtn = p1.collectNodes(p1.getTree(), (n) => n.type === 'button' && p1.textOf(n) === zh['settings.client.statusRefresh'])[0]
+    refreshBtn.props.onClick()
+    await p1.settle()
+    const banners = p1.collectNodes(p1.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner')
+    assert.equal(banners.length, 1, 'shows exactly one aggregated OverviewDegradedBanner')
+    const degradedText = p1.textOf(p1.getTree())
+    assert.ok(degradedText.includes('Home Mesh'), 'preserves last-known networkName while degraded')
+    assert.equal(degradedText.includes(zh['wizard.peer.pwaAwaitingGateway']), false, 'does not falsely claim not joined in PWA section')
+
+    // Inline retry recovers cleanly.
+    peerOk = true
+    const beforeRetry = peerAttempts
+    const retryBtn = p1.collectNodes(banners[0], (n) => n.type === 'button')[0]
+    retryBtn.props.onClick()
+    await p1.settle()
+    assert.ok(peerAttempts > beforeRetry, 'inline retry triggers fresh status fetch')
+    assert.equal(p1.collectNodes(p1.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner').length, 0)
+    p1.dispose()
+  }
 })
 
 test('C-P1-3, C-P2-2 & Image 3: normalizeVerifyUrl, deriveWizardLights startProbeFailed precedence, and peerHero flattened pairPanel CSS', async () => {
