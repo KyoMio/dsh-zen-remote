@@ -33,7 +33,7 @@
  * - `getRemoteStatusStore()` is the page-wide singleton.
  */
 
-import { createLatestGate } from './settings-form.ts'
+import { createAsyncGenerationGate } from '../async-gate.ts'
 import {
   derivePluginBridgeStatuses,
   parseLocalPlugins,
@@ -607,7 +607,7 @@ export function createRemoteStatusStore(
   /** per-request timeout, ms; default 10000 (< 15000 poll cadence). */
   requestTimeoutMs: number = REMOTE_STATUS_REQUEST_TIMEOUT_MS,
 ): RemoteStatusStore {
-  const gate = createLatestGate()
+  const gate = createAsyncGenerationGate()
   const listeners = new Set<() => void>()
   let snapshot: RemoteStatusSnapshot = Object.freeze({ ready: false, view: undefined })
   let verifiedSeq = 0
@@ -618,25 +618,23 @@ export function createRemoteStatusStore(
     for (const listener of [...listeners]) listener()
   }
 
-  let activeTicket = 0
-  let activeAbort: AbortController | undefined
+  let inFlightToken: number | null = null
   let activeTimer: ReturnType<typeof setTimeout> | undefined
-  const pendingWaiters: Array<{ ticket: number; resolve: (ok: boolean) => void }> = []
+  const pendingWaiters: Array<{ token: number; resolve: (ok: boolean) => void }> = []
 
-  const clearActiveFlight = (ticket: number): void => {
-    if (activeTicket !== ticket) return
-    activeTicket = 0
+  const clearActiveFlight = (token: number): void => {
+    if (inFlightToken !== token) return
+    inFlightToken = null
     if (activeTimer !== undefined) {
       clearTimeout(activeTimer)
       activeTimer = undefined
     }
-    activeAbort = undefined
   }
 
-  const settleUpTo = (ticket: number, ok: boolean): void => {
+  const settleUpTo = (token: number, ok: boolean): void => {
     for (let i = pendingWaiters.length - 1; i >= 0; i -= 1) {
       const waiter = pendingWaiters[i]!
-      if (waiter.ticket <= ticket) {
+      if (waiter.token <= token) {
         pendingWaiters.splice(i, 1)
         waiter.resolve(ok)
       }
@@ -665,28 +663,22 @@ export function createRemoteStatusStore(
   }
 
   const refresh = (): Promise<boolean> => {
-    const ticket = gate.next()
     if (activeTimer !== undefined) {
       clearTimeout(activeTimer)
       activeTimer = undefined
     }
-    if (activeAbort !== undefined) {
-      activeAbort.abort()
-      activeAbort = undefined
-    }
-    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
-    activeTicket = ticket
-    activeAbort = controller
+    const attempt = gate.begin()
+    inFlightToken = attempt.token
     const promise = new Promise<boolean>((resolve) => {
-      pendingWaiters.push({ ticket, resolve })
+      pendingWaiters.push({ token: attempt.token, resolve })
     })
     if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
       const timerHandle = setTimeout(() => {
-        if (activeTicket !== ticket) return
-        controller?.abort()
-        clearActiveFlight(ticket)
+        if (!attempt.isCurrent()) return
+        gate.invalidate()
+        clearActiveFlight(attempt.token)
         markStale()
-        settleUpTo(ticket, false)
+        settleUpTo(attempt.token, false)
       }, requestTimeoutMs)
       ;(timerHandle as { unref?: () => void }).unref?.()
       activeTimer = timerHandle
@@ -695,33 +687,33 @@ export function createRemoteStatusStore(
       try {
         const res = await fetchImpl(
           REMOTE_STATUS_ROUTE,
-          controller !== undefined ? { cache: 'no-store', signal: controller.signal } : { cache: 'no-store' },
+          { cache: 'no-store', signal: attempt.signal },
         )
-        if (activeTicket !== ticket) return
+        if (!attempt.isCurrent()) return
         // 404 during a plugin reload, a 5xx, a broken body — all fail exactly
         // this round: keep the last view, mark stale, retry next tick.
         if (!res.ok) {
-          clearActiveFlight(ticket)
+          clearActiveFlight(attempt.token)
           markStale()
-          settleUpTo(ticket, false)
+          settleUpTo(attempt.token, false)
           return
         }
         const body = await res.json().catch(() => undefined) as unknown
-        if (activeTicket !== ticket) return
+        if (!attempt.isCurrent()) return
         if (body === undefined || body === null || typeof body !== 'object') {
-          clearActiveFlight(ticket)
+          clearActiveFlight(attempt.token)
           markStale()
-          settleUpTo(ticket, false)
+          settleUpTo(attempt.token, false)
           return
         }
-        clearActiveFlight(ticket)
+        clearActiveFlight(attempt.token)
         applyBody(body)
-        settleUpTo(ticket, true)
+        settleUpTo(attempt.token, true)
       } catch {
-        if (activeTicket !== ticket) return
-        clearActiveFlight(ticket)
+        if (!attempt.isCurrent()) return
+        clearActiveFlight(attempt.token)
         markStale()
-        settleUpTo(ticket, false)
+        settleUpTo(attempt.token, false)
       }
     })()
     return promise
@@ -755,7 +747,7 @@ export function createRemoteStatusStore(
   const startTimer = (): void => {
     if (timer === undefined) {
       timer = setInterval(() => {
-        if (activeTicket === 0) void refresh()
+        if (inFlightToken === null) void refresh()
       }, pollMs)
     }
   }

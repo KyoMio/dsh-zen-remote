@@ -19,6 +19,7 @@ import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { useLatestAsyncAction } from '../use-latest-async-action.ts'
 import { useVisibilityClock, useVisibilityPolling } from '../visibility-polling.ts'
 import { FormField } from '../FormField.tsx'
 import { RadioGroup, TabList, TabPanel, useRovingList } from '../a11y/roving.tsx'
@@ -418,8 +419,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [desktopPairing, setDesktopPairing] = useState<{ code: string; expiresAt: number } | undefined>()
   const [desktopPairBusy, setDesktopPairBusy] = useState(false)
   const [desktopPairFailed, setDesktopPairFailed] = useState(false)
-  const desktopPairSeqRef = useRef(0)
-  const clientUnpairSeqRef = useRef(0)
+  const desktopPairAction = useLatestAsyncAction([modalOpen, step, pairTarget, wizardRole])
+  const clientUnpairAction = useLatestAsyncAction([modalOpen, step, pairTarget, wizardRole])
   const [desktopCopied, setDesktopCopied] = useState(false)
   const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
   const [hostedGuidance, setHostedGuidance] = useState<HostedPwaGuidance | null>(null)
@@ -770,8 +771,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   useEffect(() => {
     if (modalOpen) return
     inlineTicketSeqRef.current += 1
-    desktopPairSeqRef.current += 1
-    clientUnpairSeqRef.current += 1
     activeOAuthNetworkRef.current = null
     setInlineHostedTicket(null)
     setInlineHostedTicketFailed(false)
@@ -790,8 +789,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [modalOpen])
 
   useEffect(() => {
-    desktopPairSeqRef.current += 1
-    clientUnpairSeqRef.current += 1
     setInlineHostedTicketFailed(false)
     setDesktopPairBusy(false)
     setDesktopPairFailed(false)
@@ -1760,7 +1757,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   startVerificationRef.current = startVerification
 
   const runDesktopPair = async (): Promise<void> => {
-    const seq = ++desktopPairSeqRef.current
+    const attempt = desktopPairAction.begin()
     setDesktopPairBusy(true)
     setDesktopCopied(false)
     setDesktopPairFailed(false)
@@ -1769,11 +1766,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ role: 'desktop-client' }),
+        signal: attempt.signal,
       })
-      if (seq !== desktopPairSeqRef.current) return
+      if (!attempt.isCurrent()) return
       if (response.ok) {
         const body = (await response.json()) as { ok?: unknown; code?: unknown; expiresAt?: unknown }
-        if (seq !== desktopPairSeqRef.current) return
+        if (!attempt.isCurrent()) return
         if (body?.ok === true && typeof body.code === 'string' && typeof body.expiresAt === 'number') {
           setDesktopPairing({ code: body.code, expiresAt: body.expiresAt })
         } else {
@@ -1783,10 +1781,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setDesktopPairFailed(true)
       }
     } catch {
-      if (seq !== desktopPairSeqRef.current) return
+      if (!attempt.isCurrent()) return
       setDesktopPairFailed(true)
     } finally {
-      if (seq === desktopPairSeqRef.current) {
+      if (attempt.isCurrent()) {
         setDesktopPairBusy(false)
       }
     }
@@ -1916,24 +1914,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const runClientUnpair = async (): Promise<void> => {
-    const seq = ++clientUnpairSeqRef.current
+    const attempt = clientUnpairAction.begin()
     setClientUnpairBusy(true)
     setClientUnpairFailed(false)
     try {
       const landed = await config.clearDeviceToken()
-      if (seq !== clientUnpairSeqRef.current) return
+      if (!attempt.isCurrent()) return
       if (!landed) {
         setClientUnpairFailed(true)
         return
       }
       await loadClientStatus()
-      if (seq !== clientUnpairSeqRef.current) return
+      if (!attempt.isCurrent()) return
       setStep('configure')
     } catch {
-      if (seq !== clientUnpairSeqRef.current) return
+      if (!attempt.isCurrent()) return
       setClientUnpairFailed(true)
     } finally {
-      if (seq === clientUnpairSeqRef.current) {
+      if (attempt.isCurrent()) {
         setClientUnpairBusy(false)
       }
     }

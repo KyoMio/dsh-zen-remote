@@ -20,6 +20,7 @@
   },
   "include": [
     "src/index.ts",
+    "src/async-gate.ts",
     "src/state-store.ts",
     "src/relay-pool.ts",
     "src/session-history-cache.ts",

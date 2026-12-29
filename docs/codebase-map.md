@@ -71,6 +71,7 @@
 | `src/owner-peer.ts` | DSH 0.2.1-alpha.3 起为插件自身网关调用解析 owner Peer（缓存 `createPeer`，回退 `browserPeer`） |
 | `src/plain-object.ts` | host 侧 `isPlainObject` 唯一实现；`isRecord` 只是调用方别名，其他模块不得重复定义（护栏 ⑭） |
 | `src/timer-primitives.ts` | 零依赖共享定时器槽位与退避/单次计数原语：`createTimerSlot`（单回调绑定防多行为复用同一 `*Timer` 槽位）、`computeBackoffDelay`（严格向上抖动保证不跌破下限）与 `createAttemptMetricGuard`（单次结算尝试遥测计数），供 `src/peer/` 与 `src/hosted-pwa/` 共用（护栏 ㉖） |
+| `src/async-gate.ts` | 零依赖单调代次 + `AbortController` 异步门控原语（`createAsyncGenerationGate` / `AsyncGenerationGate`）：重入 `begin()` 与 `invalidate()` 同步中止前序在途请求并递增代次，丢弃乱序迟到结果，供 `src/client/client-config.ts`、`src/client-data/remote-status.ts` 与 `src/client/use-latest-async-action.ts` 共用 |
 | `src/shared/events-forward-guard.ts` | `$events` 转发帧白名单守卫单源（`isEventId` / `isForwardableWaterfall` / `isForwardableCancel` / `parseForwardableSessionEmit`），供 `src/intercept.ts` 与 `src/relay/stream-route.ts` 共用 |
 | `src/chunked-byte-queue.ts` | 共享分块字节队列：`ChunkedByteQueue` 维护队头游标与阈值压缩，支持零拷贝单块切片、跨块 `peekHeader`/`indexOf` 与按需线性拼接 |
 | `src/rfc6455-frame-parser.ts` | 零依赖共享 RFC 6455 帧编解码器：提供单次分配 + 4096B 池化掩码 + 32 位字长 XOR 的统一帧编码（`encodeRfc6455Frame`），以及基于 `ChunkedByteQueue` 的流式帧解析（仅窥探 2/4/10 字节帧头、超限即拒、32 位字长解掩码，支持调用方上限、`includeRaw` 与 `copyPayload`），供 `src/hosted-pwa/direct-bridge.ts`、`src/peer/ws-client.ts` 与 `src/plugin-tunnel.ts` 共用 |
@@ -86,6 +87,7 @@
 | `src/client/compat-warning-copy.ts` | 版本退场与插件版本偏移前台文案格式化单源，供桌面药丸、远程会话横幅、手机/平板首页与设置页诊断共用 |
 | `src/client/visibility-polling.ts` | 共享可见性感知单飞轮询与时钟原语（`isDocumentVisible` / `useSingleFlight` / `useVisibilityPolling` / `useVisibilityClock`）：隐藏标签页暂停定时器、切回前台单飞补拉并在途去重，供 `DesktopOnboardingPill`、`GatewayWizard` 与 `SettingsSection` 共用 |
 | `src/client/use-copy-feedback.ts` | 客户端剪贴板复制反馈 Hook 单源（`useCopyFeedback`）：封装 `copyTextToClipboard`、`mountedRef` 卸载守卫、单调递增 `attemptRef` 防并发竞态、单句柄 `timerRef` 清理及 `copied`/`failed` 状态；`gateway-server/src/web/use-copy-feedback.ts` 与其保持一致（护栏 ㉓） |
+| `src/client/use-latest-async-action.ts` | 客户端异步操作最新代次 Hook（`useLatestAsyncAction(resetDeps?)`）：包装 `src/async-gate.ts` 的 `createAsyncGenerationGate`，在组件卸载及 `resetDeps`（如 `modalOpen` / `networkId` / `role`）变化时自动中止并失效前序在途请求，供 `GatewayWizard` 等交互组件复用 |
 | `src/client/a11y/useFocusTrap.ts` | 模态对话框栈感知焦点陷阱 Hook 与可聚焦元素查询工具：仅栈顶陷阱接管 Tab/Shift+Tab 与 Escape，支持忙碌锁抑制与关闭后焦点恢复 |
 | `src/client/a11y/ModalDialog.tsx` | 原地渲染的无障碍模态对话框包装器（无 `react-dom` portal）：统一 `role="dialog"`、`aria-modal="true"`、`closeDisabled` 自动映射 `aria-busy="true"`、必需可访问名称与 `useFocusTrap` |
 | `src/client/LiveRegion.tsx` | 共享 ARIA 实时区域原语（`FormError` / `StatusNotice` / `useAnnouncer`）：持久挂载 `role="alert"` 与 `role="status"` 容器、内联 `.sr-only` 样式保桌面 `>=1024px` 零全局样式副作用、重复同文案先清空后下一帧回填；纯文本签名逻辑与 `gateway-server/src/web/components/LiveRegion.tsx` 由 `test/live-region-parity.test.mjs` 对齐 |
