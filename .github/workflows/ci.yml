@@ -16,6 +16,7 @@ on:
       - 'pnpm-lock.yaml'
       - 'tsconfig*.json'
       - 'lan-gate*'
+      - 'lan-gate/**'
       - 'LICENSE'
       - 'CHANGELOG.md'
       - 'llms.txt'
