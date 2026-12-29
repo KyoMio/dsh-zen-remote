@@ -1534,9 +1534,39 @@ test('unified header-height and overlay-top clearance tokens align session-conn-
   const phoneBanner = ruleBody(HOME_CSS.slice(phoneStart, tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS phone session-conn-banner')
   const tabletBanner = ruleBody(HOME_CSS.slice(tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS tablet session-conn-banner')
   for (const [label, rule] of [['phone', phoneBanner], ['tablet', tabletBanner]]) {
-    assert.match(rule, /top:\s*var\(--mnav-overlay-top\);/, `${label} session-conn-banner must use --mnav-overlay-top`)
+    assert.match(
+      rule,
+      /top:\s*calc\(var\(--mnav-overlay-top\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/,
+      `${label} session-conn-banner must use --mnav-overlay-top + --mnav-vvt`,
+    )
+    assert.match(
+      rule,
+      /left:\s*calc\(50%\s*\+\s*\(env\(safe-area-inset-left,\s*0px\)\s*-\s*env\(safe-area-inset-right,\s*0px\)\)\s*\/\s*2\);/,
+      `${label} session-conn-banner must center within asymmetric horizontal safe-area insets`,
+    )
+    assert.match(
+      rule,
+      /max-width:\s*calc\(100vw\s*-\s*32px\s*-\s*env\(safe-area-inset-left,\s*0px\)\s*-\s*env\(safe-area-inset-right,\s*0px\)\);/,
+      `${label} session-conn-banner max-width must subtract left and right safe-area insets`,
+    )
     assert.match(rule, /box-sizing:\s*border-box;/, `${label} session-conn-banner must declare box-sizing: border-box`)
   }
+
+  const tabletCompatCoexist = ruleBody(
+    HOME_CSS.slice(tabletStart),
+    '[data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"]',
+    'HOME_CSS tablet session-conn-banner + tablet-compat-wrap',
+  )
+  assert.match(
+    tabletCompatCoexist,
+    /top:\s*calc\(var\(--mnav-overlay-top\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\s*\+\s*46px\);/,
+    'tablet-compat-wrap must offset below session-conn-banner and follow --mnav-vvt when both coexist',
+  )
+  assert.match(
+    tabletCompatCoexist,
+    /max-height:\s*calc\(100vh\s*-\s*142px\);/,
+    'tablet-compat-wrap must tighten max-height when stacked below session-conn-banner',
+  )
 
   const agentTeamsFloater = ruleBody(
     COMPAT_CSS,

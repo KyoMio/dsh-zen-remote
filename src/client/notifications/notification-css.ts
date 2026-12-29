@@ -120,15 +120,15 @@ ${buildLightNotificationTokens('  ')}
 
 .zr-u-toast {
   position: fixed;
-  top: calc(env(safe-area-inset-top, 0px) + 82px);
-  left: 50%;
+  top: calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 82px);
+  left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);
   transform: translateX(-50%);
   z-index: 2147483000;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   box-sizing: border-box;
-  max-width: min(460px, calc(100vw - 32px));
+  max-width: min(460px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
   padding: 8px 14px;
   border-radius: var(--dsw-radius-md, 12px);
   border: 1px solid var(--zr-n-toast-border, rgba(255, 255, 255, 0.12));

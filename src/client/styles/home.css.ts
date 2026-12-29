@@ -1264,15 +1264,15 @@ export const HOME_CSS = `/* ---------- compat notices (<= 1023px) ---------- */
   }
   [data-mobile-nav="session-conn-banner"] {
     position: fixed;
-    top: var(--mnav-overlay-top);
-    left: 50%;
+    top: calc(var(--mnav-overlay-top) + var(--mnav-vvt, 0px));
+    left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);
     transform: translateX(-50%);
     z-index: 25;
     display: inline-flex;
     align-items: center;
     gap: 8px;
     box-sizing: border-box;
-    max-width: calc(100vw - 32px);
+    max-width: calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
     padding: 6px 12px;
     border-radius: 999px;
     border: 1px solid var(--zr-n-info-border);
@@ -1388,15 +1388,15 @@ export const HOME_CSS = `/* ---------- compat notices (<= 1023px) ---------- */
 @media (min-width: 768px) and (max-width: 1023px) {
   [data-mobile-nav="session-conn-banner"] {
     position: fixed;
-    top: var(--mnav-overlay-top);
-    left: 50%;
+    top: calc(var(--mnav-overlay-top) + var(--mnav-vvt, 0px));
+    left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);
     transform: translateX(-50%);
     z-index: 25;
     display: inline-flex;
     align-items: center;
     gap: 8px;
     box-sizing: border-box;
-    max-width: calc(100vw - 32px);
+    max-width: calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
     padding: 6px 12px;
     border-radius: 999px;
     border: 1px solid var(--zr-n-info-border);
@@ -1461,6 +1461,10 @@ export const HOME_CSS = `/* ---------- compat notices (<= 1023px) ---------- */
     flex-direction: column;
     align-items: flex-end;
     pointer-events: none;
+  }
+  [data-mobile-nav="session-conn-banner"] + [data-mobile-nav="tablet-compat-wrap"] {
+    top: calc(var(--mnav-overlay-top) + var(--mnav-vvt, 0px) + 46px);
+    max-height: calc(100vh - 142px);
   }
   [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-soft-wrap"],
   [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-hard-wrap"] {

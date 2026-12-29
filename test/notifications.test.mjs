@@ -188,6 +188,24 @@ test('NOTIFICATION_CSS declares body-scoped light/dark tokens, real DSH warn tok
   }
   assert.match(NOTIFICATION_CSS, /@media \(prefers-reduced-motion: reduce\)/)
   assert.match(NOTIFICATION_CSS, /@media \(forced-colors: active\)/)
+
+  const toastRule = /\.zr-u-toast\s*\{([^}]*)\}/.exec(NOTIFICATION_CSS)
+  assert.ok(toastRule, 'NOTIFICATION_CSS must define .zr-u-toast')
+  assert.match(
+    toastRule[1],
+    /top:\s*calc\(var\(--mnav-sat,\s*env\(safe-area-inset-top,\s*0px\)\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\s*\+\s*82px\);/,
+    '.zr-u-toast must reuse --mnav-sat and add --mnav-vvt visual viewport offset',
+  )
+  assert.match(
+    toastRule[1],
+    /left:\s*calc\(50%\s*\+\s*\(env\(safe-area-inset-left,\s*0px\)\s*-\s*env\(safe-area-inset-right,\s*0px\)\)\s*\/\s*2\);/,
+    '.zr-u-toast must center within asymmetric horizontal safe-area insets',
+  )
+  assert.match(
+    toastRule[1],
+    /max-width:\s*min\(460px,\s*calc\(100vw\s*-\s*32px\s*-\s*env\(safe-area-inset-left,\s*0px\)\s*-\s*env\(safe-area-inset-right,\s*0px\)\)\);/,
+    '.zr-u-toast max-width must subtract left and right safe-area insets',
+  )
 })
 
 test('REMOTE_STATUS_CSS aligns composer-card geometry and uses real DSH warn tokens without display-none suppression hacks', () => {
