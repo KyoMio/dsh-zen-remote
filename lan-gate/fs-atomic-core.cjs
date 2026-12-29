@@ -40,22 +40,38 @@ function renameWithRetrySync(srcPath, destPath, options) {
   }
 }
 
+function toBuffer(content) {
+  if (typeof content === 'string') return Buffer.from(content, 'utf8')
+  if (Buffer.isBuffer(content)) return content
+  return Buffer.from(content.buffer, content.byteOffset, content.byteLength)
+}
+
+function writeAllSync(fd, buf) {
+  let offset = 0
+  while (offset < buf.length) {
+    const written = fs.writeSync(fd, buf, offset, buf.length - offset)
+    if (typeof written !== 'number' || written <= 0) {
+      const err = new Error(`Short write to temporary file: wrote ${offset} of ${buf.length} bytes`)
+      err.code = 'EIO'
+      throw err
+    }
+    offset += written
+  }
+}
+
 function atomicWriteFileSync(filePath, content, options) {
   const opts = options || {}
   const mode = opts.mode !== undefined ? opts.mode : 0o600
   const platform = opts.platform !== undefined ? opts.platform : process.platform
   const strictChmod = opts.strictChmod === true
   const fallbackDirectWrite = opts.fallbackDirectWrite === true
+  const buf = toBuffer(content)
   fs.mkdirSync(dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`
   const fd = fs.openSync(tmpPath, 'w', mode)
   try {
     try {
-      if (typeof content === 'string') {
-        fs.writeSync(fd, content, undefined, 'utf8')
-      } else {
-        fs.writeSync(fd, content, 0, content.byteLength)
-      }
+      writeAllSync(fd, buf)
       if (opts.fsync === true) fs.fsyncSync(fd)
     } finally {
       fs.closeSync(fd)

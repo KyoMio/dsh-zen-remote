@@ -178,7 +178,7 @@ function runSlidingPool(items, concurrency, runItem, opts) {
   function finish() {
     if (done) return
     done = true
-    onComplete()
+    try { onComplete() } catch (e) {}
   }
 
   function pump() {
@@ -196,7 +196,9 @@ function runSlidingPool(items, concurrency, runItem, opts) {
       }.bind(null, item, itemIndex)).then(
         function (capturedItem, capturedIdx, value) {
           active -= 1
-          if (!done && onItemSettled) onItemSettled(capturedItem, capturedIdx, value, null)
+          try {
+            if (!done && onItemSettled) onItemSettled(capturedItem, capturedIdx, value, null)
+          } catch (e) {}
           if (done) return
           if (shouldStop()) {
             finish()
@@ -207,7 +209,9 @@ function runSlidingPool(items, concurrency, runItem, opts) {
         }.bind(null, item, itemIndex),
         function (capturedItem, capturedIdx, err) {
           active -= 1
-          if (!done && onItemSettled) onItemSettled(capturedItem, capturedIdx, null, err || new Error('worker-failed'))
+          try {
+            if (!done && onItemSettled) onItemSettled(capturedItem, capturedIdx, null, err || new Error('worker-failed'))
+          } catch (e) {}
           if (done) return
           if (shouldStop()) {
             finish()
@@ -216,7 +220,7 @@ function runSlidingPool(items, concurrency, runItem, opts) {
           if (cursor < total) pump()
           else if (active === 0) finish()
         }.bind(null, item, itemIndex)
-      )
+      ).catch(function () {})
     }
     if (active === 0 && (cursor >= total || shouldStop())) {
       finish()
@@ -240,6 +244,7 @@ function createPluginParts(ctx) {
 
   var bootManifest = null
   var bootManifestSig = ''
+  var bootManifestGeneration = 0
   var pluginPartCache = new Map()
   var pluginContentHashCache = new Map()
   var pluginPartCacheBytes = 0
@@ -265,6 +270,7 @@ function createPluginParts(ctx) {
     bootManifest = normalized
     if (nextSig !== bootManifestSig) {
       bootManifestSig = nextSig
+      bootManifestGeneration += 1
       clearPluginComboCache()
     }
   }
@@ -410,6 +416,7 @@ function createPluginParts(ctx) {
   }
 
   function putComboCacheEntry(entry) {
+    if (entry.generation !== bootManifestGeneration) return false
     var key = entry.key
     var existing = pluginComboCache.get(key)
     if (existing) {
@@ -453,11 +460,18 @@ function createPluginParts(ctx) {
     }
   }
 
-  function ensureComboRawEntry(entries, parts) {
-    var manifestRev = bootManifest ? bootManifest.rev : ''
+  function ensureComboRawEntry(entries, parts, cacheContext) {
+    var generation = cacheContext && typeof cacheContext.generation === 'number'
+      ? cacheContext.generation
+      : bootManifestGeneration
+    var manifestRev = cacheContext && typeof cacheContext.manifestRev === 'string'
+      ? cacheContext.manifestRev
+      : (bootManifest ? bootManifest.rev : '')
     var key = buildComboCacheKey(manifestRev, entries)
-    var cached = getComboCacheEntry(key)
-    if (cached) return cached
+    if (generation === bootManifestGeneration) {
+      var cached = getComboCacheEntry(key)
+      if (cached) return cached
+    }
     if (!parts) return null
     var payload = buildPluginPartsPayload(parts, entries)
     var includeHashes = Boolean(
@@ -468,6 +482,7 @@ function createPluginParts(ctx) {
     )
     var entry = {
       key: key,
+      generation: generation,
       manifestRev: manifestRev,
       rawBody: payload.body,
       gzipBody: null,
@@ -477,7 +492,9 @@ function createPluginParts(ctx) {
       includeHashes: includeHashes,
       bytes: payload.body.length
     }
-    putComboCacheEntry(entry)
+    if (generation === bootManifestGeneration) {
+      putComboCacheEntry(entry)
+    }
     return entry
   }
 
@@ -486,18 +503,22 @@ function createPluginParts(ctx) {
       cb(null, entry.gzipBody)
       return
     }
-    var key = entry.key
-    var waiters = pluginComboGzipInflight.get(key)
+    var inflightKey = entry.generation + '\u0002' + entry.key
+    var waiters = pluginComboGzipInflight.get(inflightKey)
     if (waiters) {
       waiters.push(cb)
       return
     }
     waiters = [cb]
-    pluginComboGzipInflight.set(key, waiters)
-    var expectedSig = bootManifestSig
-    gzipFn(entry.rawBody, { level: 4 }, function (err, gz) {
-      var list = pluginComboGzipInflight.get(key) || waiters
-      pluginComboGzipInflight.delete(key)
+    pluginComboGzipInflight.set(inflightKey, waiters)
+    var settled = false
+    function settle(err, gz) {
+      if (settled) return
+      settled = true
+      var list = pluginComboGzipInflight.get(inflightKey) || waiters
+      if (pluginComboGzipInflight.get(inflightKey) === waiters) {
+        pluginComboGzipInflight.delete(inflightKey)
+      }
       if (err || !gz) {
         var failErr = err || new Error('compression-failed')
         for (var i = 0; i < list.length; i++) {
@@ -505,18 +526,24 @@ function createPluginParts(ctx) {
         }
         return
       }
-      entry.gzipBody = gz
-      entry.bytes = entry.rawBody.length + gz.length
-      if (bootManifestSig === expectedSig) {
-        putComboCacheEntry(entry)
-      } else if (pluginComboCache.get(key) === entry) {
-        pluginComboCache.delete(key)
-        pluginComboCacheBytes -= entry.bytes
+      if (entry.generation === bootManifestGeneration) {
+        var nextEntry = Object.assign({}, entry, {
+          gzipBody: gz,
+          bytes: entry.rawBody.length + gz.length
+        })
+        putComboCacheEntry(nextEntry)
       }
       for (var j = 0; j < list.length; j++) {
         try { list[j](null, gz) } catch (e) {}
       }
-    })
+    }
+    try {
+      gzipFn(entry.rawBody, { level: 4 }, function (err, gz) {
+        settle(err, gz)
+      })
+    } catch (syncErr) {
+      settle(syncErr || new Error('compression-failed'), null)
+    }
   }
 
   function writeComboEntryResponse(req, res, entry, extraSetCookies, forceGzip) {
@@ -573,8 +600,8 @@ function createPluginParts(ctx) {
     finish(entry.rawBody)
   }
 
-  function sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, forceGzip) {
-    var entry = ensureComboRawEntry(entries, parts)
+  function sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, forceGzip, cacheContext) {
+    var entry = ensureComboRawEntry(entries, parts, cacheContext)
     writeComboEntryResponse(req, res, entry, extraSetCookies, forceGzip)
   }
 
@@ -822,7 +849,11 @@ function createPluginParts(ctx) {
     if (req.method === 'HEAD') { fallback(); return }
     if (!deviceStillAllowed(device)) { ctx.json(req, res, 401, { ok: false, reason: 'device-revoked' }); return }
 
-    var cachedEntry = getComboCacheEntry(buildComboCacheKey(bootManifest ? bootManifest.rev : '', entries))
+    var capturedContext = {
+      generation: bootManifestGeneration,
+      manifestRev: bootManifest ? bootManifest.rev : ''
+    }
+    var cachedEntry = getComboCacheEntry(buildComboCacheKey(capturedContext.manifestRev, entries))
     if (cachedEntry) {
       writeComboEntryResponse(req, res, cachedEntry, null, false)
       return
@@ -841,7 +872,7 @@ function createPluginParts(ctx) {
         fallback()
         return
       }
-      sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, false)
+      sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, false, capturedContext)
     })
   }
 
@@ -881,7 +912,11 @@ function createPluginParts(ctx) {
       }
       if (!deviceStillAllowed(device)) { ctx.json(req, res, 401, { ok: false, reason: 'device-revoked' }); return }
 
-      var cachedEntry = getComboCacheEntry(buildComboCacheKey(bootManifest.rev, entries))
+      var capturedContext = {
+        generation: bootManifestGeneration,
+        manifestRev: bootManifest.rev
+      }
+      var cachedEntry = getComboCacheEntry(buildComboCacheKey(capturedContext.manifestRev, entries))
       if (cachedEntry) {
         writeComboEntryResponse(req, res, cachedEntry, null, true)
         return
@@ -896,7 +931,7 @@ function createPluginParts(ctx) {
         if (errCode === 'too-large') { ctx.json(req, res, 413, { ok: false, reason: 'payload-too-large' }); return }
         if (errCode === 'aborted') { ctx.json(req, res, 401, { ok: false, reason: 'aborted' }); return }
         if (!parts) { ctx.json(req, res, 502, { ok: false, reason: 'upstream-unavailable' }); return }
-        sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, true)
+        sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, true, capturedContext)
       })
     })
   }
@@ -978,6 +1013,20 @@ function createPluginParts(ctx) {
         }
         return false
       }
+      var nextCommitIdx = 0
+      var settledByIdx = new Map()
+      function flushOrderedCommits() {
+        while (settledByIdx.has(nextCommitIdx)) {
+          var rec = settledByIdx.get(nextCommitIdx)
+          settledByIdx.delete(nextCommitIdx)
+          nextCommitIdx += 1
+          if (rec && rec.buf) {
+            putPluginPart(rec.entry.id, rec.entry.rev, rec.buf)
+            var h = getPluginContentHash(rec.entry.id, rec.entry.rev)
+            if (h) hashes[rec.entry.id] = h
+          }
+        }
+      }
       runSlidingPool(
         missing,
         partConcurrency,
@@ -988,14 +1037,25 @@ function createPluginParts(ctx) {
           shouldStop: function () {
             return checkAbortOrRevoked()
           },
-          onItemSettled: function (entry, _idx, val, err) {
-            if (err || !Buffer.isBuffer(val) || !val.length) return
-            putPluginPart(entry.id, entry.rev, val)
-            var h = getPluginContentHash(entry.id, entry.rev)
-            if (h) hashes[entry.id] = h
+          onItemSettled: function (entry, idx, val, err) {
+            if (checkAbortOrRevoked()) {
+              settledByIdx.clear()
+              return
+            }
+            if (!err && Buffer.isBuffer(val) && val.length) {
+              settledByIdx.set(idx, { entry: entry, buf: val })
+            } else {
+              settledByIdx.set(idx, null)
+            }
+            flushOrderedCommits()
           },
           onComplete: function () {
-            if (checkAbortOrRevoked()) return
+            if (checkAbortOrRevoked()) {
+              settledByIdx.clear()
+              return
+            }
+            flushOrderedCommits()
+            settledByIdx.clear()
             responseSent = true
             sendHashes(extraSetCookies)
           }

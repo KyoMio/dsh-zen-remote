@@ -145,6 +145,10 @@ function createTestPluginParts(overrides = {}) {
       res.writeHead(statusCode, outHeaders)
       res.end(bodyBuf)
     },
+    maybeGzip: (_req, bodyBuf, headers, cb) => {
+      headers['content-length'] = String(bodyBuf.length)
+      cb(bodyBuf)
+    },
     json: (_req, res, code, obj) => {
       const buf = Buffer.from(JSON.stringify(obj))
       res.writeHead(code, { 'content-type': 'application/json', 'content-length': buf.length })
@@ -398,6 +402,69 @@ test('plugin-parts combo cache: enforces entry-cap and byte-cap LRU eviction', a
   const tightStats = tight.instance.getComboCacheStats()
   assert.equal(tightStats.entries, 1, 'byte cap must evict prior entries')
   assert.ok(tightStats.bytes <= 6000)
+
+  // M1: exact raw + gzip byte accounting with incompressible payloads under tight 6,000B cap
+  function makeIncompressible(seed, len) {
+    const buf = Buffer.alloc(len)
+    let x = seed >>> 0
+    for (let i = 0; i < len; i++) {
+      x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+      buf[i] = (x >>> 24) & 0xff
+    }
+    return buf
+  }
+
+  const incomp = createTestPluginParts({
+    comboCacheMaxEntries: 16,
+    comboCacheMaxBytes: 6000,
+  })
+  incomp.instance.setBootManifest(makeManifest('55555555', entries))
+  let lastRawLen = 0
+  let lastGzLen = 0
+  for (let i = 0; i < entries.length; i++) {
+    const rawBuf = makeIncompressible(100 + i, 1600)
+    const res = makeMockRes()
+    incomp.instance.sendPluginPartsResponse(
+      makeMockReq({ 'accept-encoding': 'gzip' }),
+      res,
+      [entries[i]],
+      [rawBuf],
+      [],
+      true,
+    )
+    await res.done
+    lastRawLen = rawBuf.length
+    lastGzLen = res.body.length
+    const curStats = incomp.instance.getComboCacheStats()
+    assert.ok(curStats.bytes <= 6000, `bytes (${curStats.bytes}) must never exceed 6000B cap`)
+    assert.ok(curStats.bytes >= 0, 'bytes must never go negative')
+  }
+  const incompStats = incomp.instance.getComboCacheStats()
+  assert.equal(incompStats.entries, 1, '3 incompressible entries (~3223B each raw+gz) must evict to 1 under 6000B cap')
+  assert.equal(incompStats.bytes, lastRawLen + lastGzLen, 'cached bytes must equal exact raw.length + gzip.length')
+
+  // M1: single entry whose raw fits within cap, but raw + gzip exceeds cap must be evicted cleanly without negative byte count
+  const singleOverflow = createTestPluginParts({
+    comboCacheMaxEntries: 16,
+    comboCacheMaxBytes: 5000,
+  })
+  singleOverflow.instance.setBootManifest(makeManifest('66666666', [entries[0]]))
+  const bigIncomp = makeIncompressible(999, 4000)
+  const overRes = makeMockRes()
+  singleOverflow.instance.sendPluginPartsResponse(
+    makeMockReq({ 'accept-encoding': 'gzip' }),
+    overRes,
+    [entries[0]],
+    [bigIncomp],
+    [],
+    true,
+  )
+  await overRes.done
+  assert.equal(overRes.statusCode, 200)
+  assert.ok(bigIncomp.length + overRes.body.length > 5000)
+  const overStats = singleOverflow.instance.getComboCacheStats()
+  assert.equal(overStats.entries, 0, 'single entry exceeding cap after gzip must not remain in cache')
+  assert.equal(overStats.bytes, 0, 'byte counter must return to 0 and never go negative')
 })
 
 test('plugin-parts combo cache: bootManifest change invalidates cache and ignores stale in-flight gzip', async () => {
@@ -434,6 +501,211 @@ test('plugin-parts combo cache: bootManifest change invalidates cache and ignore
   assert.equal(resV1.statusCode, 200)
   assert.equal(instance.getComboCacheStats().entries, 0, 'stale in-flight gzip must not repopulate cache')
   assert.equal(instance.getComboCacheStats().inflightGzip, 0, 'in-flight gzip map must drain after settle')
+})
+
+test('plugin-parts combo cache (M2): monotonic generation blocks A->B during upstream fetch and A->B->A stale gzip pollution', async () => {
+  // Case 1: manifest A -> B while upstream fetch is in flight (combo & delta)
+  const fetchDeferred = createDeferred()
+  const fetchStarted = createDeferred()
+  const entriesA = [{ id: 'alpha', rev: 'aaaaaaaa' }]
+  const entriesB = [{ id: 'alpha', rev: 'bbbbbbbb' }]
+  const manifestA = makeManifest('11111111', entriesA)
+  const manifestB = makeManifest('22222222', entriesB)
+
+  const { instance } = createTestPluginParts({
+    upstreamRequest: createFakeUpstream((_opts, _uReq, cb) => {
+      const uRes = new EventEmitter()
+      uRes.statusCode = 200
+      uRes.headers = { 'content-type': 'application/javascript; charset=utf-8' }
+      uRes.resume = () => {}
+      uRes.destroy = () => {}
+      cb(uRes)
+      fetchStarted.resolve()
+      fetchDeferred.promise.then(() => {
+        uRes.emit('data', Buffer.from('window.__alphaA = 1;\n'.repeat(100)))
+        uRes.emit('end')
+      })
+    }),
+  })
+  instance.setBootManifest(manifestA)
+
+  const reqA = makeMockReq({ 'accept-encoding': 'gzip' })
+  reqA.url = '/plugins/??alpha/client.js&rev=aaaaaaaa'
+  const resA = makeMockRes()
+  let fallbackCalled = false
+  instance.handlePluginComboRequest(reqA, resA, { ip: '127.0.0.1', https: false }, null, () => { fallbackCalled = true }, null)
+
+  await fetchStarted.promise
+  // Switch manifest from A to B while A is still fetching from upstream
+  instance.setBootManifest(manifestB)
+  assert.equal(instance.getComboCacheStats().entries, 0)
+
+  fetchDeferred.resolve()
+  await resA.done
+  assert.equal(fallbackCalled, false)
+  assert.equal(resA.statusCode, 200)
+  assert.equal(instance.getComboCacheStats().entries, 0, 'in-flight fetch from manifest A must not populate cache after switching to B')
+  assert.equal(instance.getComboCacheStats().bytes, 0)
+
+  // Case 2: manifest A -> B -> A while gen-1 gzip is in flight
+  const gzGen1 = createDeferred()
+  const gzGen3 = createDeferred()
+  let gzCall = 0
+  const aba = createTestPluginParts({
+    gzipFn: (buf, opts, cb) => {
+      gzCall += 1
+      const gate = gzCall === 1 ? gzGen1 : gzGen3
+      gate.promise.then(() => zlib.gzip(buf, opts, cb))
+    },
+  })
+  aba.instance.setBootManifest(manifestA) // gen 1
+  const resGen1 = makeMockRes()
+  aba.instance.sendPluginPartsResponse(
+    makeMockReq({ 'accept-encoding': 'gzip' }),
+    resGen1,
+    entriesA,
+    [Buffer.from('window.__gen1 = 1;\n'.repeat(100))],
+    [],
+    true,
+  )
+  assert.equal(aba.instance.getComboCacheStats().inflightGzip, 1)
+
+  // Transition A -> B -> A (gen 2 -> gen 3)
+  aba.instance.setBootManifest(manifestB)
+  aba.instance.setBootManifest(manifestA)
+  assert.equal(aba.instance.getComboCacheStats().entries, 0)
+
+  // Start a fresh gen-3 request for the same key A while gen-1 gzip is still pending
+  const resGen3 = makeMockRes()
+  aba.instance.sendPluginPartsResponse(
+    makeMockReq({ 'accept-encoding': 'gzip' }),
+    resGen3,
+    entriesA,
+    [Buffer.from('window.__gen3 = 3;\n'.repeat(100))],
+    [],
+    true,
+  )
+  assert.equal(gzCall, 2, 'gen-3 must NOT coalesce with stale gen-1 in-flight gzip')
+  assert.equal(aba.instance.getComboCacheStats().inflightGzip, 2)
+
+  // Now gen-1 finishes: must complete resGen1 cleanly, must NOT pollute cache, and must NOT delete gen-3 in-flight slot
+  gzGen1.resolve()
+  await resGen1.done
+  assert.equal(resGen1.statusCode, 200)
+  assert.ok(zlib.gunzipSync(resGen1.body).toString('utf8').includes('__gen1'))
+  assert.equal(aba.instance.getComboCacheStats().inflightGzip, 1, 'gen-1 cleanup must not delete gen-3 in-flight slot')
+
+  // Now gen-3 finishes: populates cache with gen-3 entry and drains inflightGzip
+  gzGen3.resolve()
+  await resGen3.done
+  assert.equal(resGen3.statusCode, 200)
+  assert.ok(zlib.gunzipSync(resGen3.body).toString('utf8').includes('__gen3'))
+  assert.equal(aba.instance.getComboCacheStats().entries, 1)
+  assert.equal(aba.instance.getComboCacheStats().inflightGzip, 0)
+
+  // Subsequent hit must return gen-3 payload (never gen-1)
+  const resHit = makeMockRes()
+  aba.instance.sendPluginPartsResponse(
+    makeMockReq({ 'accept-encoding': 'gzip' }),
+    resHit,
+    entriesA,
+    [Buffer.from('window.__gen3 = 3;\n'.repeat(100))],
+    [],
+    true,
+  )
+  await resHit.done
+  assert.equal(gzCall, 2, 'subsequent hit must reuse cached gen-3 gzip')
+  assert.ok(zlib.gunzipSync(resHit.body).toString('utf8').includes('__gen3'))
+})
+
+test('plugin-parts combo cache (M4): synchronous gzip throw cleans up inflight slot, emits no unhandledRejection, and allows retry', async (t) => {
+  const unhandled = []
+  const onUnhandled = (err) => { unhandled.push(err) }
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.removeListener('unhandledRejection', onUnhandled))
+
+  let gzipAttempts = 0
+  const entries = [{ id: 'alpha', rev: 'aaaaaaaa' }]
+  const manifest = makeManifest('77777777', entries)
+  const partBody = 'window.__alpha = "' + 'Z'.repeat(1500) + '";\n'
+
+  const { instance } = createTestPluginParts({
+    upstreamRequest: createFakeUpstream((_opts, _uReq, cb) => {
+      const uRes = new EventEmitter()
+      uRes.statusCode = 200
+      uRes.headers = { 'content-type': 'application/javascript; charset=utf-8' }
+      uRes.resume = () => {}
+      uRes.destroy = () => {}
+      cb(uRes)
+      setImmediate(() => {
+        uRes.emit('data', Buffer.from(partBody))
+        uRes.emit('end')
+      })
+    }),
+    gzipFn: (buf, opts, cb) => {
+      gzipAttempts += 1
+      if (gzipAttempts === 1) {
+        throw new Error('sync-gzip-init-failure')
+      }
+      zlib.gzip(buf, opts, cb)
+    },
+  })
+  instance.setBootManifest(manifest)
+
+  // 1st request via handlePluginComboRequest (goes through sliding pool -> sendPluginPartsResponse -> ensureComboGzip)
+  const req1 = makeMockReq({ 'accept-encoding': 'gzip' })
+  req1.url = '/plugins/??alpha/client.js&rev=aaaaaaaa'
+  const res1 = makeMockRes()
+  instance.handlePluginComboRequest(req1, res1, { ip: '127.0.0.1', https: false }, null, () => {
+    throw new Error('unexpected fallback')
+  }, null)
+  await res1.done
+  assert.equal(res1.statusCode, 200, 'non-forced gzip falls back to raw response cleanly on sync throw')
+  assert.equal(res1.headers['content-encoding'], undefined)
+  assert.equal(res1.body.toString('utf8'), partBody)
+  assert.equal(instance.getComboCacheStats().inflightGzip, 0, 'inflightGzip must be cleaned up after sync throw')
+
+  // 2nd request retries gzip and succeeds with cached compressed payload
+  const req2 = makeMockReq({ 'accept-encoding': 'gzip' })
+  req2.url = '/plugins/??alpha/client.js&rev=aaaaaaaa'
+  const res2 = makeMockRes()
+  instance.handlePluginComboRequest(req2, res2, { ip: '127.0.0.1', https: false }, null, () => {
+    throw new Error('unexpected fallback')
+  }, null)
+  await res2.done
+  assert.equal(res2.statusCode, 200)
+  assert.equal(res2.headers['content-encoding'], 'gzip')
+  assert.equal(zlib.gunzipSync(res2.body).toString('utf8'), partBody)
+  assert.equal(gzipAttempts, 2)
+  assert.equal(instance.getComboCacheStats().inflightGzip, 0)
+
+  // Also verify forceGzip=true returns 500 compression-failed on sync throw and cleans up inflightGzip
+  let forceAttempts = 0
+  const forced = createTestPluginParts({
+    gzipFn: (buf, opts, cb) => {
+      forceAttempts += 1
+      if (forceAttempts === 1) throw new Error('sync-force-gzip-failure')
+      zlib.gzip(buf, opts, cb)
+    },
+  })
+  forced.instance.setBootManifest(manifest)
+  const fRes1 = makeMockRes()
+  forced.instance.sendPluginPartsResponse(makeMockReq({ 'accept-encoding': 'gzip' }), fRes1, entries, [Buffer.from(partBody)], [], true)
+  await fRes1.done
+  assert.equal(fRes1.statusCode, 500)
+  assert.deepEqual(JSON.parse(fRes1.body.toString('utf8')), { ok: false, reason: 'compression-failed' })
+  assert.equal(forced.instance.getComboCacheStats().inflightGzip, 0)
+
+  const fRes2 = makeMockRes()
+  forced.instance.sendPluginPartsResponse(makeMockReq({ 'accept-encoding': 'gzip' }), fRes2, entries, [Buffer.from(partBody)], [], true)
+  await fRes2.done
+  assert.equal(fRes2.statusCode, 200)
+  assert.equal(fRes2.headers['Content-Encoding'], 'gzip')
+  assert.equal(forceAttempts, 2)
+
+  // Flush microtasks/timers and confirm zero unhandledRejections
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(unhandled, [], 'no unhandledRejection should be emitted on synchronous gzip throw')
 })
 
 // ---------------------------------------------------------------------------
@@ -496,7 +768,7 @@ test('runSlidingPool: caps concurrency at 16 and never blocks subsequent items b
 })
 
 test('loadPluginParts: sliding pool preserves deterministic putPluginPart order and aborts on 24 MiB budget overflow (413)', async () => {
-  // Part A: deterministic order even when upstream completes in reverse order
+  // Part A: deterministic order even when upstream genuinely completes in reverse order (p3 -> p2 -> p1 -> p0)
   const deferreds = new Map()
   const entries = [
     { id: 'p0', rev: '00000000' },
@@ -505,8 +777,12 @@ test('loadPluginParts: sliding pool preserves deterministic putPluginPart order 
     { id: 'p3', rev: '33333333' },
   ]
   for (const e of entries) deferreds.set(e.id, createDeferred())
+  let startedCount = 0
+  const allStarted = createDeferred()
+  const completionOrder = []
 
   const { instance } = createTestPluginParts({
+    partCacheMaxEntries: 1,
     upstreamRequest: createFakeUpstream((opts, _uReq, cb) => {
       const m = /^\/plugins\/\?\?([^/]+)\/client\.js/.exec(opts.path)
       const id = m[1]
@@ -516,7 +792,10 @@ test('loadPluginParts: sliding pool preserves deterministic putPluginPart order 
       uRes.resume = () => {}
       uRes.destroy = () => {}
       cb(uRes)
+      startedCount += 1
+      if (startedCount === entries.length) allStarted.resolve()
       deferreds.get(id).promise.then((body) => {
+        completionOrder.push(id)
         uRes.emit('data', Buffer.from(body))
         uRes.emit('end')
       })
@@ -529,21 +808,26 @@ test('loadPluginParts: sliding pool preserves deterministic putPluginPart order 
     })
   })
 
-  // Resolve in reverse order: p3, p2, p1, p0
+  // Wait until all 4 workers have actually started before releasing in reverse order
+  await allStarted.promise
   for (let i = entries.length - 1; i >= 0; i--) {
     deferreds.get(entries[i].id).resolve(`/* ${entries[i].id} */`)
+    await new Promise((r) => setImmediate(r))
   }
   const { parts, errCode } = await loadPromise
   assert.equal(errCode, undefined)
+  assert.deepEqual(completionOrder, ['p3', 'p2', 'p1', 'p0'], 'upstream fetches must actually complete in reverse order')
   assert.equal(parts.length, 4)
   assert.deepEqual(
     parts.map((buf) => buf.toString('utf8')),
     ['/* p0 */', '/* p1 */', '/* p2 */', '/* p3 */'],
     'output parts must preserve request order',
   )
-  for (const e of entries) {
-    assert.ok(instance.getPluginPart(e.id, e.rev), `part ${e.id} must be cached`)
-  }
+  // With capacity=1, deterministic input-order putPluginPart (p0->p1->p2->p3) must retain ONLY p3
+  assert.equal(instance.getPluginPart('p0', '00000000'), null, 'p0 must have been evicted')
+  assert.equal(instance.getPluginPart('p1', '11111111'), null, 'p1 must have been evicted')
+  assert.equal(instance.getPluginPart('p2', '22222222'), null, 'p2 must have been evicted')
+  assert.ok(instance.getPluginPart('p3', '33333333'), 'p3 (last in input order) must be retained in capacity-1 cache')
 
   // Part B: exceeding 24 MiB aggregate budget immediately aborts in-flight siblings and returns too-large
   let abortedSiblings = 0
@@ -616,6 +900,116 @@ test('loadPluginParts: outer AbortSignal cancels in-flight fetches and returns a
   assert.equal(parts, null)
   assert.equal(errCode, 'aborted')
   assert.equal(abortedCount, 2)
+})
+
+test('pluginHashesHandler (M3): sliding pool commits putPluginPart in deterministic input order even when upstream completes in reverse', async () => {
+  const entries = [
+    { id: 'p0', rev: '00000000' },
+    { id: 'p1', rev: '11111111' },
+    { id: 'p2', rev: '22222222' },
+    { id: 'p3', rev: '33333333' },
+  ]
+  const deferreds = new Map()
+  for (const e of entries) deferreds.set(e.id, createDeferred())
+  let startedCount = 0
+  const allStarted = createDeferred()
+  const completionOrder = []
+
+  const { instance } = createTestPluginParts({
+    partCacheMaxEntries: 1,
+    upstreamRequest: createFakeUpstream((opts, _uReq, cb) => {
+      const m = /^\/plugins\/\?\?([^/]+)\/client\.js/.exec(opts.path)
+      const id = m[1]
+      const uRes = new EventEmitter()
+      uRes.statusCode = 200
+      uRes.headers = { 'content-type': 'application/javascript' }
+      uRes.resume = () => {}
+      uRes.destroy = () => {}
+      cb(uRes)
+      startedCount += 1
+      if (startedCount === entries.length) allStarted.resolve()
+      deferreds.get(id).promise.then((body) => {
+        completionOrder.push(id)
+        uRes.emit('data', Buffer.from(body))
+        uRes.emit('end')
+      })
+    }),
+  })
+  instance.setBootManifest(makeManifest('88888888', entries))
+
+  const req = makeMockReq()
+  req.url = '/lan-gate/plugin-hashes?rev=88888888'
+  const res = makeMockRes()
+  instance.pluginHashesHandler(req, res, { ip: '127.0.0.1', https: false }, null, null)
+
+  await allStarted.promise
+  for (let i = entries.length - 1; i >= 0; i--) {
+    deferreds.get(entries[i].id).resolve(`/* hash-${entries[i].id} */`)
+    await new Promise((r) => setImmediate(r))
+  }
+  await res.done
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(completionOrder, ['p3', 'p2', 'p1', 'p0'])
+  const body = JSON.parse(res.body.toString('utf8'))
+  assert.equal(body.ok, true)
+  assert.deepEqual(Object.keys(body.hashes).sort(), ['p0', 'p1', 'p2', 'p3'])
+  // Capacity=1 cache must retain ONLY p3 (last input index), proving deterministic input-order commits
+  assert.equal(instance.getPluginPart('p0', '00000000'), null)
+  assert.equal(instance.getPluginPart('p1', '11111111'), null)
+  assert.equal(instance.getPluginPart('p2', '22222222'), null)
+  assert.ok(instance.getPluginPart('p3', '33333333'))
+})
+
+test('fs-atomic-core (M5): loops on short fs.writeSync and aborts safely without replacing target on zero-progress write', (t) => {
+  const cleanup = createCleanupStack(t)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-fs-atomic-short-write-'))
+  cleanup.rmTempDir(tmpDir)
+
+  const origWriteSync = fs.writeSync
+  cleanup.add(() => { fs.writeSync = origWriteSync })
+
+  // 1. Short writes (3 bytes per call) for an 11-byte JSON string must loop until fully written
+  const jsonFile = path.join(tmpDir, 'state.json')
+  let jsonWriteCalls = 0
+  fs.writeSync = (fd, buffer, offset = 0, length = buffer.length, position = null) => {
+    jsonWriteCalls += 1
+    const chunkLen = Math.min(3, length)
+    return origWriteSync(fd, buffer, offset, chunkLen, position)
+  }
+  fsAtomicCore.atomicWriteFileSync(jsonFile, '{"a":12345}', { mode: 0o600 })
+  assert.equal(jsonWriteCalls, 4, '11-byte payload at 3 bytes/call requires 4 writeSync calls')
+  assert.equal(fs.readFileSync(jsonFile, 'utf8'), '{"a":12345}')
+
+  // 2. Short writes (2 bytes per call) for a 6-byte Buffer must loop until fully written
+  const binFile = path.join(tmpDir, 'key.bin')
+  let binWriteCalls = 0
+  fs.writeSync = (fd, buffer, offset = 0, length = buffer.length, position = null) => {
+    binWriteCalls += 1
+    const chunkLen = Math.min(2, length)
+    return origWriteSync(fd, buffer, offset, chunkLen, position)
+  }
+  const binPayload = Buffer.from([10, 20, 30, 40, 50, 60])
+  fsAtomicCore.atomicWriteFileSync(binFile, binPayload, { mode: 0o600 })
+  assert.equal(binWriteCalls, 3)
+  assert.deepEqual(fs.readFileSync(binFile), binPayload)
+
+  // 3. Zero-progress write after partial progress must throw, remove temp file, and preserve original target
+  fs.writeSync = origWriteSync
+  fs.writeFileSync(jsonFile, '{"original":true}', 'utf8')
+  let zeroCalls = 0
+  fs.writeSync = (fd, buffer, offset = 0, length = buffer.length, position = null) => {
+    zeroCalls += 1
+    if (zeroCalls === 1) return origWriteSync(fd, buffer, offset, Math.min(3, length), position)
+    return 0
+  }
+  assert.throws(
+    () => fsAtomicCore.atomicWriteFileSync(jsonFile, '{"corrupted":false}', { mode: 0o600 }),
+    { code: 'EIO' },
+  )
+  fs.writeSync = origWriteSync
+  assert.equal(fs.readFileSync(jsonFile, 'utf8'), '{"original":true}', 'original file must remain untouched')
+  const leftovers = fs.readdirSync(tmpDir).filter((name) => name.includes('.tmp.'))
+  assert.deepEqual(leftovers, [], 'failed atomic write must clean up temporary file')
 })
 
 // ---------------------------------------------------------------------------
@@ -692,7 +1086,30 @@ test('e2e lan-gate-server.cjs: /plugins/?? combo cache serves repeat requests wi
   const upstreamPort = upstream.address().port
   cleanup.add(() => closeServerGracefully(upstream))
 
-  const child = spawn(process.execPath, [path.join(ROOT, 'lan-gate-server.cjs')], {
+  const gzipLogPath = path.join(tmpDir, 'combo-gzip-log.jsonl')
+  const preloadPath = path.join(tmpDir, 'gzip-spy-preload.cjs')
+  fs.writeFileSync(preloadPath, [
+    "'use strict'",
+    "const fs = require('node:fs')",
+    "const zlib = require('node:zlib')",
+    "const logPath = process.env.ZR_TEST_GZIP_LOG",
+    "const origGzip = zlib.gzip",
+    "zlib.gzip = function wrappedGzip(buf, opts, cb) {",
+    "  const text = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || '')",
+    "  if (logPath && text.includes('window.__alpha') && text.includes('window.__beta')) {",
+    "    const level = opts && typeof opts === 'object' ? opts.level : null",
+    "    fs.appendFileSync(logPath, JSON.stringify({ len: Buffer.byteLength(text, 'utf8'), level }) + '\\n')",
+    "  }",
+    "  return origGzip.apply(this, arguments)",
+    "}",
+  ].join('\n'), 'utf8')
+
+  const readTargetGzipEvents = () => {
+    if (!fs.existsSync(gzipLogPath)) return []
+    return fs.readFileSync(gzipLogPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  }
+
+  const child = spawn(process.execPath, ['-r', preloadPath, path.join(ROOT, 'lan-gate-server.cjs')], {
     cwd: ROOT,
     env: Object.assign({}, process.env, {
       DSH_HOME: tmpDir,
@@ -700,6 +1117,7 @@ test('e2e lan-gate-server.cjs: /plugins/?? combo cache serves repeat requests wi
       LAN_GATE_TARGET_PORT: String(upstreamPort),
       LAN_GATE_TARGET_HOST: '127.0.0.1',
       LAN_GATE_BIND: '127.0.0.1',
+      ZR_TEST_GZIP_LOG: gzipLogPath,
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -739,15 +1157,18 @@ test('e2e lan-gate-server.cjs: /plugins/?? combo cache serves repeat requests wi
   const rawCombo1 = zlib.gunzipSync(combo1.body).toString('utf8')
   assert.ok(rawCombo1.includes('window.__alpha'))
   assert.ok(rawCombo1.includes('window.__beta'))
+  assert.equal(readTargetGzipEvents().length, 1, 'cold combo request must gzip the target bundle exactly once')
+  assert.equal(readTargetGzipEvents()[0].level, 4)
 
-  // 3. Second combo request: hits pre-compressed combo cache with 0 upstream fetches
+  // 3. Second combo request: hits pre-compressed combo cache with 0 upstream fetches and 0 extra gzip calls
   const combo2 = await httpRequest(gwPort, comboUrl, { headers: { 'accept-encoding': 'gzip' } })
   assert.equal(combo2.status, 200)
   assert.equal(combo2.headers['content-encoding'], 'gzip')
   assert.equal(upstreamPluginFetches, 2, 'second combo request must hit cache without upstream fetches')
   assert.deepEqual(combo2.body, combo1.body)
+  assert.equal(readTargetGzipEvents().length, 1, 'second GET combo request must reuse pre-compressed cache without calling zlib.gzip again')
 
-  // 4. Delta request for ['alpha', 'beta'] reuses cached parts and returns gzipped bundle
+  // 4. Delta request for ['alpha', 'beta'] reuses the same pre-compressed combo cache entry across routes
   const deltaRes = await httpRequest(gwPort, '/lan-gate/plugin-delta', {
     method: 'POST',
     headers: {
@@ -767,5 +1188,7 @@ test('e2e lan-gate-server.cjs: /plugins/?? combo cache serves repeat requests wi
   assert.ok(deltaRes.headers['x-dsh-part-lengths'])
   assert.ok(deltaRes.headers['x-dsh-part-hashes'])
   assert.equal(upstreamPluginFetches, 2)
+  assert.deepEqual(deltaRes.body, combo1.body, 'delta route must return the exact pre-compressed cached buffer')
   assert.deepEqual(zlib.gunzipSync(deltaRes.body).toString('utf8'), rawCombo1)
+  assert.equal(readTargetGzipEvents().length, 1, 'delta request must hit pre-compressed combo cache across routes with 0 extra gzip calls')
 })
