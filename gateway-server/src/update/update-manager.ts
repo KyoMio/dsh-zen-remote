@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { atomicWriteFileSync, renameWithRetrySync } from '../shared/fs-atomic.js';
 import { extractTarGzSafely } from './archive.js';
 import { compareSemver, maxSemver, parseSemver, readPackageVersion, resolveAppRootPackagePath } from './version.js';
 
@@ -186,17 +187,7 @@ export function readReleaseState(dataDir: string): ReleaseState {
 }
 
 export function writeReleaseState(dataDir: string, state: ReleaseState): void {
-  const dir = releasesRootDir(dataDir);
-  fs.mkdirSync(dir, { recursive: true });
-  const target = releaseStateFilePath(dataDir);
-  const tmp = path.join(dir, `.state.json.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, target);
-  try {
-    fs.chmodSync(target, 0o600);
-  } catch {
-    /* ignore chmod failure on platforms that disallow it */
-  }
+  atomicWriteFileSync(releaseStateFilePath(dataDir), JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
 }
 
 export function ensureReleasesNodeModulesLink(dataDir: string, baseAppRoot: string): string {
@@ -586,7 +577,7 @@ export class UpdateManager {
       if (fs.existsSync(finalVersionDir)) {
         fs.rmSync(finalVersionDir, { recursive: true, force: true });
       }
-      fs.renameSync(stagingDir, finalVersionDir);
+      renameWithRetrySync(stagingDir, finalVersionDir);
 
       const prevState = readReleaseState(this.dataDir);
       const nextPreviousVersion = prevState.activeVersion ?? this.currentVersion ?? this.baseVersion;

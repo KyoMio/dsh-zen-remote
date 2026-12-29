@@ -5,6 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import * as pluginFsAtomic from '../lib/fs-atomic.js'
 import * as plugin from '../lib/hosted-pwa/protocol.js'
 import * as peerCrypto from '../lib/peer/crypto.js'
 import * as edgeRelay from '../lib/peer/edge-relay.js'
@@ -312,4 +313,57 @@ test('shared events-forward-guard validates waterfall, cancel, and session emit 
     event: 'api-session/status',
     args: ['v:sess-1', true],
   })
+})
+
+test('plugin and gateway fs-atomic helpers agree on win32 transient rename retry and atomic write semantics', async (t) => {
+  const gwFsAtomic = await gatewayModule('shared/fs-atomic.ts')
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'zr-parity-fs-atomic-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  for (const [label, mod] of [['plugin', pluginFsAtomic], ['gateway', gwFsAtomic]]) {
+    const delays = []
+    let calls = 0
+    mod.renameWithRetrySync('src', 'dst', {
+      platform: 'win32',
+      baseDelayMs: 5,
+      sleepFn: (ms) => delays.push(ms),
+      renameFn: () => {
+        calls += 1
+        if (calls === 1) throw Object.assign(new Error('perm'), { code: 'EPERM' })
+        if (calls === 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+        if (calls === 3) throw Object.assign(new Error('access'), { code: 'EACCES' })
+      },
+    })
+    assert.equal(calls, 4, `${label}: retries EPERM/EBUSY/EACCES before succeeding`)
+    assert.deepEqual(delays, [5, 10, 20], `${label}: exponential backoff matches`)
+
+    const linuxDelays = []
+    assert.throws(() => {
+      mod.renameWithRetrySync('src', 'dst', {
+        platform: 'linux',
+        sleepFn: (ms) => linuxDelays.push(ms),
+        renameFn: () => { throw Object.assign(new Error('perm'), { code: 'EPERM' }) },
+      })
+    }, { code: 'EPERM' })
+    assert.deepEqual(linuxDelays, [], `${label}: does not retry on non-win32`)
+
+    const nonTransientDelays = []
+    assert.throws(() => {
+      mod.renameWithRetrySync('src', 'dst', {
+        platform: 'win32',
+        sleepFn: (ms) => nonTransientDelays.push(ms),
+        renameFn: () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }) },
+      })
+    }, { code: 'ENOENT' })
+    assert.deepEqual(nonTransientDelays, [], `${label}: does not retry ENOENT on win32`)
+
+    const textFile = path.join(dir, `${label}-text.json`)
+    mod.atomicWriteFileSync(textFile, '{"ok":true}\n', { mode: 0o600 })
+    assert.equal(readFileSync(textFile, 'utf8'), '{"ok":true}\n', `${label}: atomicWriteFileSync utf8`)
+
+    const binFile = path.join(dir, `${label}-bin.key`)
+    const payload = Buffer.from([1, 2, 3, 4, 255])
+    mod.atomicWriteFileSync(binFile, payload, { mode: 0o600 })
+    assert.deepEqual(readFileSync(binFile), payload, `${label}: atomicWriteFileSync binary`)
+  }
 })

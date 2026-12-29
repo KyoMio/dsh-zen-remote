@@ -325,7 +325,7 @@ function loadState() {
       raw = JSON.parse(content)
     } catch (e) {
       var backup = sf + '.corrupt.' + Date.now()
-      try { fs.renameSync(sf, backup); console.error('[lan-gate] corrupt state backed up to ' + backup) } catch (e2) {}
+      try { renameWithRetrySync(sf, backup); console.error('[lan-gate] corrupt state backed up to ' + backup) } catch (e2) {}
       raw = null
     }
   }
@@ -376,7 +376,7 @@ function loadState() {
   }
   if (raw && typeof raw === 'object' && raw.decisions) {
     // v1 (per-IP approvals) is meaningless under the token model: archive it.
-    try { fs.renameSync(sf, sf + '.v1.bak'); console.log('[lan-gate] archived v1 state to lan-gate-state.json.v1.bak') } catch (e) {}
+    try { renameWithRetrySync(sf, sf + '.v1.bak'); console.log('[lan-gate] archived v1 state to lan-gate-state.json.v1.bak') } catch (e) {}
   }
   return { version: 2, devices: {}, vapid: null, pushSubscriptions: {}, installHandoffs: {} }
 }

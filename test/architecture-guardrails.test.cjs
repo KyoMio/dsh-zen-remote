@@ -32,6 +32,23 @@ const srcFiles = walk(path.join(root, 'src'))
   .filter((f) => /\.tsx?$/.test(f) && !f.endsWith('.d.ts') && !/\.test\.tsx?$/.test(f))
   .map((f) => `src/${f}`)
 
+const gatewaySrcFiles = walk(path.join(root, 'gateway-server', 'src'))
+  .filter((f) => /\.tsx?$/.test(f) && !f.endsWith('.d.ts') && !/\.test\.tsx?$/.test(f))
+  .map((f) => `gateway-server/src/${f}`)
+
+const binScriptFiles = walk(path.join(root, 'bin'))
+  .filter((f) => /\.(?:mjs|cjs|js)$/.test(f))
+  .map((f) => `bin/${f}`)
+
+const ROOT_ENTRY_SCRIPTS = ['lan-gate.mjs', 'lan-gate-server.cjs', 'dsh-push.mjs']
+
+const crossPlatformGuardFiles = [
+  ...srcFiles,
+  ...gatewaySrcFiles,
+  ...binScriptFiles,
+  ...ROOT_ENTRY_SCRIPTS,
+]
+
 function scriptKindFor(filePath) {
   if (filePath.endsWith('.tsx')) return ts.ScriptKind.TSX
   if (filePath.endsWith('.ts') || filePath.endsWith('.mts') || filePath.endsWith('.cts')) return ts.ScriptKind.TS
@@ -4004,13 +4021,31 @@ function collectFsRenameBindings(sf) {
   return { fsBindings, renameAliases }
 }
 
+const FS_ATOMIC_EXEMPT_FILES = new Set([
+  'src/fs-atomic.ts',
+  'gateway-server/src/shared/fs-atomic.ts',
+])
+
+function isLanGateRenameHelper(file, node) {
+  return file === 'lan-gate-server.cjs'
+    && ts.isFunctionDeclaration(node)
+    && node.name !== undefined
+    && node.name.text === 'renameWithRetrySync'
+}
+
 function scanBareRenameSyncViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
-    if (file === 'src/fs-atomic.ts') continue
+    if (FS_ATOMIC_EXEMPT_FILES.has(file)) continue
     const sf = getCachedSourceFile(file, text)
     const { renameAliases } = collectFsRenameBindings(sf)
+    const targetHelper = file.startsWith('gateway-server/')
+      ? 'gateway-server/src/shared/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync'
+      : file === 'lan-gate-server.cjs'
+        ? 'lan-gate-server.cjs 内的 renameWithRetrySync'
+        : 'src/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync'
     const visit = (node) => {
+      if (isLanGateRenameHelper(file, node)) return
       if (ts.isCallExpression(node)) {
         const callee = node.expression
         const directRenameSync = (ts.isIdentifier(callee) && callee.text === 'renameSync')
@@ -4022,7 +4057,7 @@ function scanBareRenameSyncViolations(files) {
             : '直接调用'
           offenders.push(
             `${file}:${lineOf(sf, node)} ${label} renameSync：Windows 上覆盖已有目标会因占用抛出 EPERM/EACCES/EBUSY。`
-            + `请改用 src/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync 统一收口。`,
+            + `请改用 ${targetHelper} 统一收口。`,
           )
         }
       }
@@ -4033,7 +4068,7 @@ function scanBareRenameSyncViolations(files) {
   return offenders
 }
 
-test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare renameSync in src)', () => {
+test('⑱ cross-platform atomic writes go through fs-atomic helpers (no bare renameSync across src, gateway-server/src, bin, and root entry scripts)', () => {
   const pastMistakes = [
     {
       file: EXAMPLE_STORE_FILE,
@@ -4093,11 +4128,64 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
     'alias error must name the alias: ' + JSON.stringify(detected),
   )
 
+  const expandedPastMistakes = [
+    {
+      file: 'gateway-server/src/master-key.ts',
+      text: "import fs from 'node:fs'\nexport function save(tmp: string, dest: string) { fs.renameSync(tmp, dest) }\n",
+    },
+    {
+      file: 'gateway-server/src/update/update-manager.ts',
+      text: "import fs from 'node:fs'\nexport function promote(a: string, b: string) { fs.renameSync(a, b) }\n",
+    },
+    {
+      file: 'lan-gate-server.cjs',
+      text: "const fs = require('node:fs')\nfunction renameWithRetrySync(a, b) { fs.renameSync(a, b) }\nfunction loadState(sf, backup) { fs.renameSync(sf, backup) }\n",
+    },
+    {
+      file: 'bin/zen-remote.mjs',
+      text: "import { renameSync } from 'node:fs'\nrenameSync('a', 'b')\n",
+    },
+    {
+      file: 'lan-gate.mjs',
+      text: "import fs from 'node:fs'\nfs.renameSync('a', 'b')\n",
+    },
+    {
+      file: 'dsh-push.mjs',
+      text: "import fs from 'node:fs'\nfs.renameSync('a', 'b')\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import fs from 'node:fs'\nfunction renameWithRetrySync(a: string, b: string) { fs.renameSync(a, b) }\nexport { renameWithRetrySync }\n",
+    },
+  ]
+  const expandedDetected = scanBareRenameSyncViolations(expandedPastMistakes)
+  assert.equal(
+    expandedDetected.length,
+    expandedPastMistakes.length,
+    `expected scanner to catch bare renameSync in gateway-server/src, lan-gate-server.cjs outside helper, bin, and root scripts, got: ${JSON.stringify(expandedDetected)}`,
+  )
+  assert.ok(
+    expandedDetected[0].includes('gateway-server/src/shared/fs-atomic.ts'),
+    'gateway-server renameSync error must point at gateway-server/src/shared/fs-atomic.ts: ' + expandedDetected[0],
+  )
+  assert.ok(
+    expandedDetected[2].includes('lan-gate-server.cjs:3 '),
+    'lan-gate-server.cjs fixture must exempt renameWithRetrySync body and flag line 3 only: ' + expandedDetected[2],
+  )
+
   assert.deepEqual(
     scanBareRenameSyncViolations([
       {
         file: 'src/fs-atomic.ts',
         text: "import { renameSync } from 'node:fs'\nexport function renameWithRetrySync(a, b) { renameSync(a, b) }\n",
+      },
+      {
+        file: 'gateway-server/src/shared/fs-atomic.ts',
+        text: "import { renameSync } from 'node:fs'\nexport function renameWithRetrySync(a, b) { renameSync(a, b) }\n",
+      },
+      {
+        file: 'lan-gate-server.cjs',
+        text: "const fs = require('node:fs')\nfunction renameWithRetrySync(a, b) { fs.renameSync(a, b) }\nfunction loadState(sf, backup) { renameWithRetrySync(sf, backup) }\n",
       },
       {
         file: EXAMPLE_STORE_FILE,
@@ -4129,15 +4217,15 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
       },
     ]),
     [],
-    'fs-atomic implementation/callers, non-fs modules, local helpers, and string/comment mentions must pass',
+    'fs-atomic implementation/callers, lan-gate-server renameWithRetrySync body, non-fs modules, local helpers, and string/comment mentions must pass',
   )
 
-  const inputs = srcFiles.map((file) => ({ file, text: read(file) }))
+  const inputs = crossPlatformGuardFiles.map((file) => ({ file, text: read(file) }))
   const offenders = scanBareRenameSyncViolations(inputs)
   assert.deepEqual(
     offenders,
     [],
-    '发现绕过 src/fs-atomic.ts 的裸 renameSync：\n  ' + offenders.join('\n  '),
+    '发现绕过 fs-atomic 封装的裸 renameSync：\n  ' + offenders.join('\n  '),
   )
 })
 
@@ -5018,7 +5106,7 @@ function scanBareNetworkInterfacesViolations(files) {
   return offenders
 }
 
-test('⑳ network interface enumeration goes through src/network-interfaces.ts (no bare os.networkInterfaces in src)', () => {
+test('⑳ network interface enumeration goes through safeNetworkInterfaces (no bare os.networkInterfaces across src, gateway-server/src, bin, and root entry scripts)', () => {
   const pastMistakes = [
     {
       file: EXAMPLE_NETWORK_FILE,
@@ -5429,7 +5517,28 @@ test('⑳ network interface enumeration goes through src/network-interfaces.ts (
     'network-interfaces implementation/callers, non-os modules, local helpers, and string/comment mentions must pass',
   )
 
-  const inputs = srcFiles.map((file) => ({ file, text: read(file) }))
+  const expandedNetworkMistakes = [
+    {
+      file: ['gateway-server', 'src', 'example.ts'].join('/'),
+      text: "import os from 'node:os'\nexport function read() { return os.networkInterfaces() }\n",
+    },
+    {
+      file: 'lan-gate-server.cjs',
+      text: "const os = require('node:os')\nfunction read() { return os.networkInterfaces() }\n",
+    },
+    {
+      file: 'bin/zen-remote.mjs',
+      text: "import { networkInterfaces } from 'node:os'\nnetworkInterfaces()\n",
+    },
+  ]
+  const expandedNetworkDetected = scanBareNetworkInterfacesViolations(expandedNetworkMistakes)
+  assert.equal(
+    expandedNetworkDetected.length,
+    expandedNetworkMistakes.length,
+    `expected scanner to catch bare networkInterfaces in gateway-server/src, lan-gate-server.cjs, and bin: ${JSON.stringify(expandedNetworkDetected)}`,
+  )
+
+  const inputs = crossPlatformGuardFiles.map((file) => ({ file, text: read(file) }))
   const offenders = scanBareNetworkInterfacesViolations(inputs)
   assert.deepEqual(
     offenders,
