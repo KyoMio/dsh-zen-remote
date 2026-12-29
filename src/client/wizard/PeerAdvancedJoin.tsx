@@ -4,7 +4,6 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { assembleInviteUri, isOfficialGatewayHost, parseInviteUri, type AssembleInviteErrorCode } from '../../peer/invite.ts'
 import { TabList, TabPanel } from '../a11y/roving.tsx'
 import type { NS } from '../locales.ts'
-import { WizardCard } from './WizardCard.tsx'
 
 declare const __zrOfficialPairingOrigin: unknown
 
@@ -128,8 +127,41 @@ export function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onO
   </div>
 }
 
-/** Popup WizardCard for manual self-hosted fields and gateway account sign-in. */
-export function PeerAdvancedModal({
+export function isPeerAdvancedSubmitDisabled({
+  config,
+  gatewayUrl,
+  gatewayEmail,
+  gatewayPassword,
+  selectionToken,
+  selectedNetId,
+  busy,
+  officialOrigin,
+}: {
+  config: PeerJoinConfig
+  gatewayUrl: string
+  gatewayEmail: string
+  gatewayPassword: string
+  selectionToken: string
+  selectedNetId: string
+  busy: boolean
+  officialOrigin?: string | undefined
+}): boolean {
+  const tab: 'advanced' | 'gateway' = config.mode === 'gateway' ? 'gateway' : 'advanced'
+  const address = config.mode === 'advanced' ? config.gatewayAddress : ''
+  const resolvedOfficialOrigin = resolveOfficialOrigin(officialOrigin)
+  const officialHostBlocked = resolvedOfficialOrigin !== '' && isOfficialGatewayHost(
+    tab === 'gateway' ? gatewayUrl : address,
+    resolvedOfficialOrigin,
+  )
+  return busy || officialHostBlocked || (tab === 'gateway' && (
+    selectionToken !== ''
+      ? selectedNetId.trim() === ''
+      : (gatewayUrl.trim() === '' || gatewayEmail.trim() === '' || gatewayPassword === '')
+  ))
+}
+
+/** Inline view inside the single wizard modal for manual self-hosted fields and gateway sign-in. */
+export function PeerAdvancedPanel({
   t,
   config,
   hostName,
@@ -147,8 +179,6 @@ export function PeerAdvancedModal({
   onGatewayEmailChange,
   onGatewayPasswordChange,
   onSelectedNetIdChange,
-  onSubmit,
-  onClose,
   onSwitchToOfficialOAuth,
   officialOrigin,
   errorCopy,
@@ -169,8 +199,6 @@ export function PeerAdvancedModal({
   onGatewayEmailChange: (value: string) => void
   onGatewayPasswordChange: (value: string) => void
   onSelectedNetIdChange: (value: string) => void
-  onSubmit: () => void
-  onClose: () => void
   onSwitchToOfficialOAuth?: (() => void) | undefined
   officialOrigin?: string | undefined
   errorCopy: (error: string) => string
@@ -179,8 +207,6 @@ export function PeerAdvancedModal({
   const address = config.mode === 'advanced' ? config.gatewayAddress : ''
   const networkId = config.mode === 'advanced' ? config.networkId : ''
   const joinKey = config.mode === 'advanced' ? config.joinKey : ''
-  // Manual tab inputs live in the parent config, which drops them when the
-  // mode flips to gateway; keep the last draft so a tab round-trip restores it.
   const manualDraftRef = useRef({ gatewayAddress: address, networkId, joinKey })
   if (tab === 'advanced') {
     manualDraftRef.current = { gatewayAddress: address, networkId, joinKey }
@@ -191,30 +217,10 @@ export function PeerAdvancedModal({
     resolvedOfficialOrigin,
   )
 
-  const submitDisabled = busy || officialHostBlocked || (tab === 'gateway' && (
-    selectionToken !== ''
-      ? selectedNetId.trim() === ''
-      : (gatewayUrl.trim() === '' || gatewayEmail.trim() === '' || gatewayPassword === '')
-  ))
-
-  return <WizardCard
-    title={t('wizard.peer.advancedModalTitle')}
-    copyText={null}
-    copyLabel={t('wizard.card.copy')}
-    copiedLabel={t('wizard.card.copied')}
-    closeLabel={t('wizard.peer.pairing.close')}
-    onClose={() => { if (!busy) onClose() }}
-    primaryAction={(
-      <button
-        type="button"
-        className="zr-wizard-btn zr-wizard-btnPrimary"
-        disabled={submitDisabled}
-        onClick={onSubmit}
-      >
-        {busy ? t('wizard.peer.joining') : tab === 'gateway' ? t('wizard.peer.requestJoin') : t('wizard.peer.join')}
-      </button>
-    )}
-  >
+  return <div className="zr-wizard-formStack" data-zen-remote="peer-advanced-panel">
+    <div className="zr-wizard-inlineHeader">
+      <h2 className="zr-wizard-inlineTitle">{t('wizard.peer.advancedModalTitle')}</h2>
+    </div>
     <TabList
       idPrefix="zr-wizard-peer-advanced"
       ariaLabel={t('wizard.peer.advancedModalTitle')}
@@ -371,5 +377,5 @@ export function PeerAdvancedModal({
       {officialHostBlocked && renderOfficialGatewayBlock({ t, onSwitchToOfficialOAuth })}
       {error !== null && <p role="alert" className="zr-wizard-notice" data-tone="error">{errorCopy(error)}</p>}
     </TabPanel>
-  </WizardCard>
+  </div>
 }

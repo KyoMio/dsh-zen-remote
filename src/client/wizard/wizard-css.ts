@@ -1134,11 +1134,13 @@ export const WIZARD_CSS = `
 [data-zen-remote="wizard-card"] .zr-wizard-cardWhy {
   color: var(--dsw-alias-label-tertiary);
 }
-[data-zen-remote="wizard-card"] .zr-wizard-cardTabs {
+[data-zen-remote="wizard-card"] .zr-wizard-cardTabs,
+[data-zen-remote="wizard-modal"] .zr-wizard-cardTabs {
   display: flex;
   gap: 6px;
 }
-[data-zen-remote="wizard-card"] .zr-wizard-cardTab {
+[data-zen-remote="wizard-card"] .zr-wizard-cardTab,
+[data-zen-remote="wizard-modal"] .zr-wizard-cardTab {
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -1149,10 +1151,23 @@ export const WIZARD_CSS = `
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
 }
-[data-zen-remote="wizard-card"] .zr-wizard-cardTab[data-selected="true"] {
+[data-zen-remote="wizard-card"] .zr-wizard-cardTab[data-selected="true"],
+[data-zen-remote="wizard-modal"] .zr-wizard-cardTab[data-selected="true"] {
   color: var(--dsw-alias-bg-layer-2, #fff);
   background: var(--dsw-alias-label-primary);
   border-color: var(--dsw-alias-label-primary);
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-inlineHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-inlineTitle {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+  margin: 0;
 }
 [data-zen-remote="wizard-card"] .zr-wizard-cardStep {
   font-size: 12.5px;
@@ -1324,7 +1339,7 @@ export const WIZARD_CSS = `
   border-color: var(--dsw-alias-label-secondary);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerCard.zr-wizard-peerSplitCard[data-selected="true"] {
-  border: 2px solid var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l2);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerPane {
   --zr-peer-layer-shift: -8px;

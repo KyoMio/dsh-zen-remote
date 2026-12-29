@@ -329,17 +329,19 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
   assert.equal(lastUiState?.stage, 'online')
 })
 
-test('active split pane uses fixed desktop height and inline self-hosted join uses compact input with WizardCard popup', () => {
+test('active split pane uses fixed desktop height and inline self-hosted join uses compact input with inline advanced panel', () => {
   const panel = readFileSync(new URL('../src/client/wizard/PeerAdvancedJoin.tsx', import.meta.url), 'utf8')
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
   assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\]\s*\{[^}]*block-size:\s*232px;/)
   assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\]:has\(\[data-zen-remote="official-gateway-block"\]\)\s*\{[^}]*block-size:\s*auto;\s*min-block-size:\s*232px;/)
   assert.match(WIZARD_CSS, /\.zr-wizard-peerFull\[data-active="true"\]\s*\{[^}]*position:\s*relative;/)
-  assert.doesNotMatch(panel, /showModal\(|<dialog/)
+  assert.doesNotMatch(panel, /showModal\(|<dialog|<WizardCard/)
   assert.match(panel, /<input[\s\S]*id="zr-wizard-peer-invite"/)
-  assert.match(panel, /<WizardCard/)
+  assert.match(panel, /export function PeerAdvancedPanel/)
   assert.match(panel, /<p role="alert"/)
   assert.doesNotMatch(wizard, /peerOAuthUi\.selectedName/)
+  assert.doesNotMatch(wizard, /zr-wizard-stepTag/)
+  assert.doesNotMatch(wizard, /<PeerAdvancedModal/)
 })
 
 test('the self-hosted result uses the shared success view only after authorization, while OAuth can return to selection', () => {
@@ -3668,7 +3670,8 @@ test('MF-11: hydration aborted while networks is loading reloads cleanly when th
   await h.settle()
   assert.equal(networksCalls, 1, 'first hydration reached the networks request')
   assert.equal(lastState?.stage, 'input')
-  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.starting']), 'hydration shows its loading state')
+  assert.equal(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.starting']), false, 'idle hydration must not show fake redirecting spinner')
+  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.intro']), 'ready description is visible without fake loading spinner')
   active = false
   await h.settle()
   active = true
@@ -5017,7 +5020,7 @@ test('B-P1-2: PeerSuccess rejects stale hostedStatus and tickets from another ne
   assert.equal(h.collectNodes(h.getTree(), (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 0, 'refuses Net-A ticket for Net-B route even when net-B ready')
 })
 
-test('PeerAdvancedJoin and PeerAdvancedModal block official gateway URLs and offer one-click switch to OAuth', async (t) => {
+test('PeerAdvancedJoin and PeerAdvancedPanel block official gateway URLs and offer one-click switch to OAuth', async (t) => {
   let switchedCount = 0
   const hInline = createComponentHarness(t, {
     entry: './client/wizard/PeerAdvancedJoin.js',
@@ -5045,48 +5048,57 @@ test('PeerAdvancedJoin and PeerAdvancedModal block official gateway URLs and off
   assert.equal(switchedCount, 1)
 
   let modalSwitched = 0
-  const hModal = createComponentHarness(t, {
+  let panelMod
+  const hPanel = createComponentHarness(t, {
     entry: './client/wizard/PeerAdvancedJoin.js',
     fetch: async () => new Response('{}', { status: 200 }),
-    render: (mod) => mod.PeerAdvancedModal({
-      t: (k) => en[k] ?? k,
-      config: { mode: 'gateway' },
-      hostName: 'box',
-      gatewayUrl: 'https://example.com',
-      gatewayEmail: 'u@example.com',
-      gatewayPassword: 'pw',
-      selectionToken: '',
-      candidateNetworks: [],
-      selectedNetId: '',
-      busy: false,
-      error: null,
-      officialOrigin: 'https://console.example.com',
-      onChange: () => {},
-      onHostNameChange: () => {},
-      onGatewayUrlChange: () => {},
-      onGatewayEmailChange: () => {},
-      onGatewayPasswordChange: () => {},
-      onSelectedNetIdChange: () => {},
-      onSubmit: () => { throw new Error('must not submit') },
-      onClose: () => {},
-      onSwitchToOfficialOAuth: () => { modalSwitched += 1 },
-      errorCopy: (c) => c,
-    }),
+    render: (mod) => {
+      panelMod = mod
+      return mod.PeerAdvancedPanel({
+        t: (k) => en[k] ?? k,
+        config: { mode: 'gateway' },
+        hostName: 'box',
+        gatewayUrl: 'https://example.com',
+        gatewayEmail: 'u@example.com',
+        gatewayPassword: 'pw',
+        selectionToken: '',
+        candidateNetworks: [],
+        selectedNetId: '',
+        busy: false,
+        error: null,
+        officialOrigin: 'https://console.example.com',
+        onChange: () => {},
+        onHostNameChange: () => {},
+        onGatewayUrlChange: () => {},
+        onGatewayEmailChange: () => {},
+        onGatewayPasswordChange: () => {},
+        onSelectedNetIdChange: () => {},
+        onSwitchToOfficialOAuth: () => { modalSwitched += 1 },
+        errorCopy: (c) => c,
+      })
+    },
   })
-  await hModal.settle()
-  const blockModal = hModal.collectNodes(hModal.getTree(), (n) => n.props?.['data-zen-remote'] === 'official-gateway-block')
+  await hPanel.settle()
+  const blockModal = hPanel.collectNodes(hPanel.getTree(), (n) => n.props?.['data-zen-remote'] === 'official-gateway-block')
   assert.equal(blockModal.length, 1)
-  const wizardCard = hModal.collectNodes(hModal.getTree(), (n) => n.props?.primaryAction !== undefined)[0]
-  assert.ok(wizardCard?.props?.primaryAction, 'expected WizardCard primaryAction button')
-  assert.equal(wizardCard.props.primaryAction.props.disabled, true)
-  const switchBtnModal = hModal.collectNodes(blockModal[0], (n) => n.type === 'button')[0]
+  assert.equal(panelMod.isPeerAdvancedSubmitDisabled({
+    config: { mode: 'gateway' },
+    gatewayUrl: 'https://example.com',
+    gatewayEmail: 'u@example.com',
+    gatewayPassword: 'pw',
+    selectionToken: '',
+    selectedNetId: '',
+    busy: false,
+    officialOrigin: 'https://console.example.com',
+  }), true)
+  const switchBtnModal = hPanel.collectNodes(blockModal[0], (n) => n.type === 'button')[0]
   switchBtnModal.props.onClick()
   assert.equal(modalSwitched, 1)
 
-  const hModalManual = createComponentHarness(t, {
+  const hPanelManual = createComponentHarness(t, {
     entry: './client/wizard/PeerAdvancedJoin.js',
     fetch: async () => new Response('{}', { status: 200 }),
-    render: (mod) => mod.PeerAdvancedModal({
+    render: (mod) => mod.PeerAdvancedPanel({
       t: (k) => en[k] ?? k,
       config: { mode: 'advanced', gatewayAddress: 'relay.example.com:19393', networkId: '0123456789abcdef', joinKey: '' },
       hostName: 'box',
@@ -5105,17 +5117,23 @@ test('PeerAdvancedJoin and PeerAdvancedModal block official gateway URLs and off
       onGatewayEmailChange: () => {},
       onGatewayPasswordChange: () => {},
       onSelectedNetIdChange: () => {},
-      onSubmit: () => { throw new Error('must not submit') },
-      onClose: () => {},
       onSwitchToOfficialOAuth: () => { modalSwitched += 1 },
       errorCopy: (c) => c,
     }),
   })
-  await hModalManual.settle()
-  const blockManual = hModalManual.collectNodes(hModalManual.getTree(), (n) => n.props?.['data-zen-remote'] === 'official-gateway-block')
+  await hPanelManual.settle()
+  const blockManual = hPanelManual.collectNodes(hPanelManual.getTree(), (n) => n.props?.['data-zen-remote'] === 'official-gateway-block')
   assert.equal(blockManual.length, 1)
-  const manualCard = hModalManual.collectNodes(hModalManual.getTree(), (n) => n.props?.primaryAction !== undefined)[0]
-  assert.equal(manualCard.props.primaryAction.props.disabled, true)
+  assert.equal(panelMod.isPeerAdvancedSubmitDisabled({
+    config: { mode: 'advanced', gatewayAddress: 'relay.example.com:19393', networkId: '0123456789abcdef', joinKey: '' },
+    gatewayUrl: '',
+    gatewayEmail: '',
+    gatewayPassword: '',
+    selectionToken: '',
+    selectedNetId: '',
+    busy: false,
+    officialOrigin: 'https://console.example.com',
+  }), true)
 })
 
 test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, and non-disruptive invite migration banner', async (t) => {
@@ -5204,6 +5222,18 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
   const advDetails = h.collectNodes(h.getTree(), (n) => n.type === 'details' && n.props?.className === 'zr-wizard-advancedDetails')
   assert.equal(advDetails.length, 1)
   assert.equal(advDetails[0].props.open, false, 'advanced/self-hosted options start collapsed')
+  assert.equal(
+    h.collectNodes(h.getTree(), (n) => n.props?.className === 'zr-wizard-stepTag').length,
+    0,
+    'single-layer stepper omits duplicate step eyebrow tag',
+  )
+  const selectedRadios = h.collectNodes(h.getTree(), (n) => n.props?.role === 'radio' && n.props?.['aria-checked'] === true)
+  assert.equal(selectedRadios.length, 1, 'only one radio option is selected at a time')
+  const footerAuthorizeBtn = h.collectNodes(
+    h.getTree(),
+    (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-wizard-btnPrimary') && h.textOf(n) === en['wizard.peer.pairing.authorizeCta'],
+  )
+  assert.equal(footerAuthorizeBtn.length, 1, 'wizard modal footer renders explicit right-aligned OAuth authorize CTA')
 
   // B-P2-2: resolveActiveVerifyPairing + deriveWizardLights let failed manual Retest turn light fail while keeping unexpired matching QR.
   const fixedNow = Date.now()
@@ -6532,7 +6562,7 @@ test('MF-02A: same-commit Advanced options and live ticket keep DOM-top and focu
   h.dispose()
 })
 
-test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-hosted advanced card', async (t) => {
+test('MF-02B: inline self-hosted advanced view switches in-place without modal stacking and blocks late ticket hijack', async (t) => {
   const NOW = 1_700_000_000_000
   t.mock.timers.enable({ apis: ['Date'], now: NOW })
   const ticketGates = []
@@ -6547,31 +6577,20 @@ test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-h
   }
   const h = createComponentHarness(t, {
     entry: './client/wizard/GatewayWizard.js',
-    extraEntries: ['./client/wizard/PeerAdvancedJoin.js', './client/wizard/WizardCard.js', './client/a11y/ModalDialog.js'],
+    extraEntries: ['./client/wizard/PeerAdvancedJoin.js'],
     child: {
       select: (tree, { collectNodes }) => {
         const node = collectNodes(
           tree,
           (n) => typeof n.type === 'function'
             && typeof n.props?.onHostNameChange === 'function'
-            && typeof n.props?.onGatewayUrlChange === 'function'
-            && typeof n.props?.onClose === 'function',
+            && typeof n.props?.onGatewayUrlChange === 'function',
         )[0]
         return node?.props ?? null
       },
       render: (props, { extraModules }) => {
-        const [peerMod, wizardCardMod, modalDialogMod] = extraModules
-        const expand = (node) => {
-          if (Array.isArray(node)) return node.map(expand)
-          if (node === null || node === undefined || typeof node !== 'object') return node
-          if (node.type === wizardCardMod.WizardCard) return expand(wizardCardMod.WizardCard(node.props))
-          if (node.type === modalDialogMod.ModalDialog) return expand(modalDialogMod.ModalDialog(node.props))
-          if (node.props?.children !== undefined) {
-            return { ...node, props: { ...node.props, children: expand(node.props.children) } }
-          }
-          return node
-        }
-        return expand(peerMod.PeerAdvancedModal(props))
+        const [peerMod] = extraModules
+        return peerMod.PeerAdvancedPanel(props)
       },
     },
     fetch: async (url) => {
@@ -6643,12 +6662,11 @@ test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-h
     h.getTree(),
     (n) => typeof n.type === 'function' && typeof n.props?.onOpenAdvanced === 'function',
   )[0]
-  const findPeerAdvancedModal = () => h.collectNodes(
+  const findPeerAdvancedPanel = () => h.collectNodes(
     h.getTree(),
     (n) => typeof n.type === 'function'
       && typeof n.props?.onHostNameChange === 'function'
-      && typeof n.props?.onGatewayUrlChange === 'function'
-      && typeof n.props?.onClose === 'function',
+      && typeof n.props?.onGatewayUrlChange === 'function',
   )[0]
   const isTicketOpen = () => h.collectNodes(
     h.getTree(),
@@ -6665,8 +6683,6 @@ test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-h
   directQrBtn.props.onClick()
   assert.equal(ticketGates.length, 1, 'Direct QR request is pending')
 
-  // While it hangs, open the peer configure modal and then the self-hosted
-  // advanced WizardCard (z-index 1000).
   const rejoinBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.peer.rejoin')[0]
   assert.ok(rejoinBtn, 'expected peer rejoin button')
   rejoinBtn.props.onClick()
@@ -6675,36 +6691,31 @@ test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-h
   assert.ok(peerJoin, 'expected PeerAdvancedJoin in the peer configure modal')
   peerJoin.props.onOpenAdvanced()
   await h.settle()
-  assert.ok(findPeerAdvancedModal(), 'self-hosted advanced card element is present')
-  const cardTree = h.getChildTree()
-  assert.ok(cardTree, 'PeerAdvancedModal -> WizardCard -> ModalDialog actually rendered')
-  const cardDialogs = h.collectNodes(cardTree, (n) => n.props?.role === 'dialog' && n.props?.['aria-modal'] === 'true')
-  assert.equal(cardDialogs.length, 1, 'the real ModalDialog produced one modal dialog')
-  assert.equal(h.getActiveFocusTrapCount(), 2, 'parent wizard modal and child card each own a trap')
+  assert.ok(findPeerAdvancedPanel(), 'inline self-hosted advanced panel is rendered inside the single modal')
+  const panelTree = h.getChildTree()
+  assert.ok(panelTree, 'PeerAdvancedPanel rendered inline')
+  assert.equal(h.collectNodes(panelTree, (n) => n.props?.role === 'dialog').length, 0, 'no second stacked dialog modal')
+  assert.equal(h.getActiveFocusTrapCount(), 1, 'single wizard modal owns the single focus trap')
 
-  // The delayed ticket response must be dropped: no dialog, no third trap, no Escape hijack.
   await releaseTicket()
   await h.settle()
-  assert.ok(findPeerAdvancedModal(), 'advanced card stays open after the late ticket resolves')
-  assert.ok(h.getChildTree(), 'real child card stays mounted')
-  assert.equal(isTicketOpen(), false, 'late ticket renders no dialog over the advanced card')
+  assert.ok(findPeerAdvancedPanel(), 'inline advanced panel stays open after late ticket resolves')
+  assert.equal(isTicketOpen(), false, 'late ticket renders no dialog over the open advanced view')
   assert.equal(h.textOf(h.getTree()).includes('ticket=tk-late'), false, 'late ticket URL is not rendered')
-  assert.equal(h.getActiveFocusTrapCount(), 2, 'late ticket does not push a third focus trap above the card')
+  assert.equal(h.getActiveFocusTrapCount(), 1, 'late ticket does not push a second focus trap')
 
-  // First Escape is handled by the child card's trap only: the child closes,
-  // the parent wizard modal remains open with its own trap.
+  // First Escape returns inline view to self-hosted invite form inside the same modal.
   for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
   await h.settle()
-  assert.equal(h.getChildTree(), null, 'first Escape unmounts the real child card')
-  assert.equal(findPeerAdvancedModal(), undefined, 'advanced card element is gone')
-  assert.equal(isWizardModalOpen(), true, 'parent wizard modal survives the child card Escape')
-  assert.equal(isTicketOpen(), false)
-  assert.equal(h.getActiveFocusTrapCount(), 1, 'parent wizard trap remains after the child closes')
+  assert.equal(findPeerAdvancedPanel(), undefined, 'first Escape leaves inline advanced view')
+  assert.ok(findPeerAdvancedJoin(), 'first Escape returns to inline self-hosted invite form')
+  assert.equal(isWizardModalOpen(), true, 'wizard modal stays open after first Escape')
+  assert.equal(h.getActiveFocusTrapCount(), 1)
 
-  // Second Escape now reaches the parent wizard.
+  // Second Escape closes the wizard modal.
   for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
   await h.settle()
-  assert.equal(isWizardModalOpen(), false, 'second Escape closes the parent wizard modal')
+  assert.equal(isWizardModalOpen(), false, 'second Escape closes the wizard modal')
   assert.equal(h.getActiveFocusTrapCount(), 0)
   h.dispose()
 })
@@ -6951,7 +6962,7 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     }
   }
 
-  // 3. PeerAdvancedModal: TabList + TabPanel ARIA, disabled skips navigation, zero dangling aria-controls
+  // 3. PeerAdvancedPanel: TabList + TabPanel ARIA, disabled skips navigation, zero dangling aria-controls
   {
     const r = createTreeRenderer()
     const advMod = loadClientModule('./client/wizard/PeerAdvancedJoin.js', r.reactStub)
@@ -6974,31 +6985,29 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
       onGatewayEmailChange: () => {},
       onGatewayPasswordChange: () => {},
       onSelectedNetIdChange: () => {},
-      onSubmit: () => {},
-      onClose: () => {},
       errorCopy: (e) => e,
     })
-    let tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    let tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     const tablist = r.collect(tree, (n) => n.props?.role === 'tablist')[0]
     assert.equal(tablist.props['aria-label'], 'wizard.peer.advancedModalTitle')
     let tabs = r.collect(tree, (n) => n.props?.role === 'tab')
     assert.deepEqual(tabs.map((x) => x.props.tabIndex), [0, -1])
     assert.deepEqual(tabs.map((x) => x.props['data-selected']), [true, false])
-    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedModal initial')
+    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedPanel initial')
 
     const focused = r.attachMockRefs(tree)
     tabs[0].props.onKeyDown(r.makeKeyEvent('ArrowRight'))
     assert.equal(focused[0], tabs[1])
     assert.equal(cfg.mode, 'gateway')
 
-    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     tabs = r.collect(tree, (n) => n.props?.role === 'tab')
     assert.deepEqual(tabs.map((x) => x.props['aria-selected']), [false, true])
     assert.deepEqual(tabs.map((x) => x.props.tabIndex), [-1, 0])
-    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedModal gateway')
+    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedPanel gateway')
 
     // When busy=true, all tabs are disabled and ArrowLeft does not switch mode
-    const busyTree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(true) })
+    const busyTree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(true) })
     const busyTabs = r.collect(busyTree, (n) => n.props?.role === 'tab')
     assert.deepEqual(busyTabs.map((x) => x.props.disabled), [true, true])
     busyTabs[1].props.onKeyDown(r.makeKeyEvent('ArrowLeft'))
@@ -7007,12 +7016,12 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     // Tab switches preserve the manual form draft: type the three manual
     // fields, switch to the gateway tab and back, and find them untouched.
     cfg = { mode: 'advanced', gatewayAddress: '', networkId: '', joinKey: '' }
-    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     const typeInto = (id, value) => {
       const input = r.collect(tree, (n) => n.type === 'input' && n.props?.id === id)[0]
       assert.ok(input, `expected input #${id}`)
       input.props.onChange({ currentTarget: { value }, target: { value } })
-      tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+      tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     }
     typeInto('zr-wizard-peer-adv-gateway', 'relay.example.com:19393')
     typeInto('zr-wizard-peer-adv-net', '0123456789abcdef')
@@ -7026,7 +7035,7 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     tabs = r.collect(tree, (n) => n.props?.role === 'tab')
     tabs[0].props.onKeyDown(r.makeKeyEvent('ArrowRight'))
     assert.equal(cfg.mode, 'gateway', 'ArrowRight switches to the gateway tab')
-    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     tabs = r.collect(tree, (n) => n.props?.role === 'tab')
     assert.deepEqual(tabs.map((x) => x.props['aria-selected']), [false, true])
     tabs[1].props.onKeyDown(r.makeKeyEvent('ArrowLeft'))
@@ -7034,9 +7043,9 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     assert.equal(cfg.gatewayAddress, 'relay.example.com:19393', 'manual gateway address survives the tab round-trip')
     assert.equal(cfg.networkId, '0123456789abcdef', 'manual network id survives the tab round-trip')
     assert.equal(cfg.joinKey, 'join-secret', 'manual join key survives the tab round-trip')
-    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     const advPanel = r.collect(tree, (n) => n.props?.role === 'tabpanel')[0]
-    assert.equal(advPanel.props.tabIndex, 0, 'PeerAdvancedModal tabpanel is a tab stop for its static content')
+    assert.equal(advPanel.props.tabIndex, 0, 'PeerAdvancedPanel tabpanel is a tab stop for its static content')
     assert.deepEqual(
       r.collect(tree, (n) => n.type === 'input')
         .filter((n) => typeof n.props.id === 'string' && n.props.id.startsWith('zr-wizard-peer-adv-'))

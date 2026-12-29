@@ -35,6 +35,7 @@ export type PeerOAuthFooterState = {
   busy: boolean
   canJoin: boolean
   selectedName: string
+  transientError?: boolean | undefined
 }
 
 export type PeerOAuthActions = {
@@ -42,6 +43,8 @@ export type PeerOAuthActions = {
   join: () => void
   backToSelect: () => void
   backToStart: () => void
+  startBrowser?: (() => void) | undefined
+  retryHydration?: (() => void) | undefined
 }
 
 async function pairing<T>(action: string, input: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
@@ -255,7 +258,6 @@ export function PeerOAuthPairing({
   disabled?: boolean | undefined
 }) {
   const [stage, setStage] = useState<PeerOAuthStage>('input')
-  const [resuming, setResuming] = useState(() => active && selectedRole)
   const [hydrateAttempt, setHydrateAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -328,12 +330,12 @@ export function PeerOAuthPairing({
               ? (t('wizard.peer.pairing.transient'))
             : (t('wizard.peer.pairing.failed'))
 
-  const retryHydration = (): void => {
+  const retryHydration = useCallback((): void => {
     if (busy) return
     hydratedRef.current = false
     setError('')
     setHydrateAttempt((value) => value + 1)
-  }
+  }, [busy])
 
   useEffect(() => {
     mountedRef.current = true
@@ -361,8 +363,7 @@ export function PeerOAuthPairing({
       const hadStage = stageRef.current
       stageRef.current = 'input'
       if (hadStage !== 'input') setStage('input')
-      setResuming(false)
-      onStateChangeRef.current?.({ stage: 'input', busy: false, canJoin: false, selectedName: '' })
+      onStateChangeRef.current?.({ stage: 'input', busy: false, canJoin: false, selectedName: '', transientError: false })
     }
   }, [active, selectedRole])
 
@@ -371,7 +372,6 @@ export function PeerOAuthPairing({
     if (hydratedRef.current || signedOutRef.current) return
     if (stageRef.current !== 'input') return
     const abort = new AbortController()
-    setResuming(true)
     void (async () => {
       try {
         const { state } = await pairing<{ state: string }>('status', {}, abort.signal)
@@ -422,13 +422,10 @@ export function PeerOAuthPairing({
         }
         setError(isTransientPairingError(error) ? 'transient' : (pairingErrorCode(error) || 'failed'))
         setStage('input')
-      } finally {
-        if (!abort.signal.aborted && !signedOutRef.current) setResuming(false)
       }
     })()
     return () => {
       abort.abort()
-      setResuming(false)
     }
   }, [active, selectedRole, resumeToSelect, hydrateAttempt])
 
@@ -624,7 +621,6 @@ export function PeerOAuthPairing({
             setError(pairingErrorCode(probeError) || 'failed')
           }
           setStage('input')
-          setResuming(false)
           hydratedRef.current = false
           return
         }
@@ -686,6 +682,9 @@ export function PeerOAuthPairing({
     })
   }, [onNetworkContextChange, preferredRelayId, run, selected, stage])
 
+  const startRef = useRef(start)
+  startRef.current = start
+
   useEffect(() => {
     if (actionsRef !== undefined) {
       actionsRef.current = {
@@ -702,6 +701,8 @@ export function PeerOAuthPairing({
           setError('')
           setStage('input')
         },
+        startBrowser: () => { startRef.current('browser') },
+        retryHydration,
       }
     }
     onStateChange?.({
@@ -709,8 +710,9 @@ export function PeerOAuthPairing({
       busy,
       canJoin: stage === 'select' && selected !== '' && networks.find((network) => network.id === selected)?.frozen !== true,
       selectedName: networks.find((network) => network.id === selected)?.name ?? '',
+      transientError,
     })
-  }, [actionsRef, busy, cancel, joinSelected, networks, onNetworkContextChange, onStateChange, selected, stage])
+  }, [actionsRef, busy, cancel, joinSelected, networks, onNetworkContextChange, onStateChange, retryHydration, selected, stage, transientError])
 
   const best = preview?.reduce<RelayProbe | undefined>((current, probe) =>
     probe.rttMs !== null && (current?.rttMs == null || probe.rttMs < current.rttMs) ? probe : current, undefined)
@@ -760,7 +762,6 @@ export function PeerOAuthPairing({
     <div className="zr-wizard-formStack">
       <div className="zr-wizard-peerCardHead">
         <div className="zr-wizard-peerTitleGroup">
-          <span className="zr-wizard-pathRadio" data-selected={selectedRole} aria-hidden="true" />
           <h2>{t('wizard.role.peer')}</h2>
           {officialHost !== '' && (
             <span className="zr-wizard-peerBadge">{t('wizard.peer.pairing.officialBadge', { host: officialHost })}</span>
@@ -780,42 +781,41 @@ export function PeerOAuthPairing({
       </div>
       {error !== '' && <p className="zr-wizard-notice" data-tone="error" role="alert">{errorText}</p>}
       {stage === 'input' && (
-        resuming ? (
-          <div className="zr-wizard-row" role="status">
-            <span className="zr-wizard-spinner" aria-hidden="true" />
-            <span>{t('wizard.peer.pairing.starting')}</span>
-          </div>
-        ) : transientError ? (
-          <div className="zr-wizard-formStack">
+        transientError ? (
+          actionsRef === undefined ? (
+            <div className="zr-wizard-formStack">
+              <button
+                type="button"
+                className="zr-wizard-btn zr-wizard-btnPrimary"
+                disabled={busy}
+                onClick={retryHydration}
+              >
+                {t('wizard.peer.pairing.retry')}
+              </button>
+            </div>
+          ) : (
+            <p className="zr-wizard-stepIntro">{t('wizard.peer.pairing.intro')}</p>
+          )
+        ) : (
+        <>
+          <p className="zr-wizard-stepIntro">{t('wizard.peer.pairing.intro')}</p>
+          {actionsRef === undefined && (
             <button
               type="button"
               className="zr-wizard-btn zr-wizard-btnPrimary"
               disabled={busy}
-              onClick={retryHydration}
+              onClick={() => start('browser')}
             >
-              {t('wizard.peer.pairing.retry')}
+              {busy ? (
+                <>
+                  <span className="zr-wizard-spinner" aria-hidden="true" />
+                  <span>{t('wizard.peer.pairing.starting')}</span>
+                </>
+              ) : (
+                t('wizard.peer.pairing.authorizeCta')
+              )}
             </button>
-          </div>
-        ) : (
-        <>
-          <p className="zr-wizard-stepIntro">{t('wizard.peer.pairing.intro')}</p>
-          <button
-            type="button"
-            className="zr-wizard-btn zr-wizard-btnPrimary"
-            disabled={busy}
-            onClick={() => start('browser')}
-          >
-            {busy ? (
-              <>
-                <span className="zr-wizard-spinner" aria-hidden="true" />
-                <span>{t('wizard.peer.pairing.starting')}</span>
-              </>
-            ) : (
-              officialHost !== ''
-                ? t('wizard.peer.pairing.authorizeHost', { host: officialHost })
-                : t('wizard.peer.pairing.authorize')
-            )}
-          </button>
+          )}
           <div className="zr-wizard-inlineLinks" onClick={(event) => event.stopPropagation()}>
             {OFFICIAL_GATEWAY !== '' && (
               <>
