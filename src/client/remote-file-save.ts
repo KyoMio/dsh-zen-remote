@@ -79,7 +79,16 @@ const MAX_DOWNLOAD_CHUNKS = 2048
 type RemoteByteChunk = Uint8Array | Blob
 
 export type RemoteByteWindow =
-  | { ok: true; value: { data: RemoteByteChunk; eof: boolean } }
+  | {
+      ok: true
+      value: {
+        data: RemoteByteChunk
+        eof: boolean
+        version?: string
+        bytes?: number
+        offset?: number
+      }
+    }
   | { ok: false; error: { code?: string; details?: { limit?: number } } }
 
 export type RemoteByteRead = (range: { offset: number; length: number }) => Promise<RemoteByteWindow>
@@ -274,6 +283,8 @@ async function collectRemoteFileParts(
   let offset = 0
   let size = Math.max(1, Math.floor(chunkBytes))
   let hasChunk = false
+  let expectedVersion: string | undefined
+  let expectedBytes: number | undefined
   for (;;) {
     if (parts.length >= MAX_DOWNLOAD_CHUNKS) throw new Error('workspace-file/too-many-chunks')
     let length = size
@@ -304,12 +315,54 @@ async function collectRemoteFileParts(
       }
       throw new Error(result.error.code === undefined ? 'workspace-file/read-failed' : result.error.code)
     }
-    const { part, byteLength } = measureByteChunk(result.value.data)
+    const {
+      data,
+      eof,
+      version: windowVersion,
+      bytes: windowBytes,
+      offset: windowOffset,
+    } = result.value
+    if (windowOffset !== undefined && (typeof windowOffset !== 'number' || !Number.isSafeInteger(windowOffset) || windowOffset !== offset)) {
+      throw new Error('workspace-file/changed')
+    }
+    if (windowVersion !== undefined && (typeof windowVersion !== 'string' || windowVersion === '')) {
+      throw new Error('workspace-file/changed')
+    }
+    if (windowBytes !== undefined && (typeof windowBytes !== 'number' || !Number.isSafeInteger(windowBytes) || windowBytes < 0)) {
+      throw new Error('workspace-file/changed')
+    }
+    if (!hasChunk) {
+      expectedVersion = windowVersion
+      expectedBytes = windowBytes
+    } else {
+      if ((expectedVersion !== undefined || windowVersion !== undefined) && windowVersion !== expectedVersion) {
+        throw new Error('workspace-file/changed')
+      }
+      if ((expectedBytes !== undefined || windowBytes !== undefined) && windowBytes !== expectedBytes) {
+        throw new Error('workspace-file/changed')
+      }
+    }
+    if (limit !== undefined && expectedBytes !== undefined && expectedBytes > limit) {
+      throw new RemoteFileTooLargeError(limit)
+    }
+    const { part, byteLength } = measureByteChunk(data)
     if (limit !== undefined && offset + byteLength > limit) throw new RemoteFileTooLargeError(limit)
+    if (expectedBytes !== undefined && offset + byteLength > expectedBytes) {
+      throw new Error('workspace-file/changed')
+    }
     if (byteLength > 0) parts.push(part)
     offset += byteLength
     hasChunk = true
-    if (result.value.eof || byteLength === 0) break
+    if (eof) {
+      if (expectedBytes !== undefined && offset !== expectedBytes) {
+        throw new Error('workspace-file/changed')
+      }
+      break
+    }
+    if (byteLength === 0) {
+      if (expectedBytes !== undefined && offset === expectedBytes) break
+      throw new Error('workspace-file/changed')
+    }
     if (limit !== undefined && offset >= limit) throw new RemoteFileTooLargeError(limit)
   }
   return { parts, totalBytes: offset }

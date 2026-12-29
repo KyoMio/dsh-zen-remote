@@ -28,6 +28,21 @@ function mediaBlockBody(css, query) {
   assert.fail(`unclosed media block: ${query}`)
 }
 
+function layoutTabletBlock() {
+  // LAYOUT_CSS leaves the outer @media (max-width: 1023px) open for styles/index.ts to close.
+  const clean = LAYOUT_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
+  const outer = '@media (max-width: 1023px)'
+  const outerStart = clean.indexOf(outer)
+  assert.ok(outerStart >= 0, `LAYOUT_CSS must open ${outer}`)
+  const outerOpen = clean.indexOf('{', outerStart)
+  const closedOuter = `${clean.slice(outerStart, outerOpen + 1)}${clean.slice(outerOpen + 1)}\n}`
+  const mobileBody = mediaBlockBody(closedOuter, outer)
+  return {
+    mobileBody,
+    tabletBlock: mediaBlockBody(mobileBody, '@media (min-width: 768px)'),
+  }
+}
+
 function ruleBody(css, selector, label) {
   const clean = css.replace(/\/\*[\s\S]*?\*\//g, '')
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -48,8 +63,8 @@ function declarations(body) {
     })
 }
 
-test('AgentPresetLabel rules in LAYOUT_CSS stay scoped to tablet widths (min-width: 768px)', () => {
-  const tabletBlock = mediaBlockBody(LAYOUT_CSS, '@media (min-width: 768px)')
+test('AgentPresetLabel rules in LAYOUT_CSS stay scoped to 768-1023px tablet widths', () => {
+  const { mobileBody, tabletBlock } = layoutTabletBlock()
   const body = ruleBody(tabletBlock, SHARED_SELECTOR, 'LAYOUT_CSS tablet shared')
   const props = Object.fromEntries(declarations(body))
 
@@ -62,13 +77,12 @@ test('AgentPresetLabel rules in LAYOUT_CSS stay scoped to tablet widths (min-wid
   assert.doesNotMatch(body, /\bdisplay\s*:\s*block\b/)
   assert.doesNotMatch(body, /\bpadding-left\s*:\s*18px\b/)
 
-  const clean = LAYOUT_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
-  const outsideTablet = clean.replace(`@media (min-width: 768px) {${tabletBlock}}`, '')
+  const outsideTablet = mobileBody.replace(`@media (min-width: 768px) {${tabletBlock}}`, '')
   assert.ok(!outsideTablet.includes('[class$="_label"]:has(> svg)'), 'AgentPresetLabel rules must not leak into phone widths')
 })
 
 test('AgentPresetLabel pre-0.4.1 block ellipsis rule stays inside tablet media query and single > budget', () => {
-  const tabletBlock = mediaBlockBody(LAYOUT_CSS, '@media (min-width: 768px)')
+  const { tabletBlock } = layoutTabletBlock()
   const body = ruleBody(tabletBlock, LEGACY_BLOCK_SELECTOR, 'LAYOUT_CSS legacy block')
   const props = Object.fromEntries(declarations(body))
 
@@ -86,7 +100,7 @@ test('AgentPresetLabel pre-0.4.1 block ellipsis rule stays inside tablet media q
 })
 
 test('AgentPresetLabel pre-0.4.1 icon rule matches css-depth-allowlist.json entry verbatim', () => {
-  const tabletBlock = mediaBlockBody(LAYOUT_CSS, '@media (min-width: 768px)')
+  const { tabletBlock } = layoutTabletBlock()
   const body = ruleBody(tabletBlock, LEGACY_ICON_SELECTOR, 'LAYOUT_CSS legacy icon')
   const props = Object.fromEntries(declarations(body))
 
@@ -108,11 +122,8 @@ test('AgentPresetLabel pre-0.4.1 icon rule matches css-depth-allowlist.json entr
   )
 })
 
-test('HEADER_CSS still hides AgentPresetLabel on phones (<=767px)', () => {
-  const phoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')
-  assert.ok(phoneStart > 0, 'HEADER_CSS must contain @media (max-width: 767px)')
-  const phoneBlock = HEADER_CSS.slice(phoneStart)
-
+test('HEADER_CSS still hides AgentPresetLabel strictly inside phones (<=767px)', () => {
+  const phoneBlock = mediaBlockBody(HEADER_CSS, '@media (max-width: 767px)')
   const body = ruleBody(phoneBlock, SHARED_SELECTOR, 'HEADER_CSS phone')
   const props = Object.fromEntries(declarations(body))
   assert.equal(props.display, 'none !important')

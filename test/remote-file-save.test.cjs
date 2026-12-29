@@ -1776,14 +1776,22 @@ test('collectRemoteFile: empty Blob returns 0-byte Uint8Array', async () => {
   assert.ok(eofOut instanceof Uint8Array)
   assert.equal(eofOut.byteLength, 0)
 
-  let nonEofReads = 0
+  let zeroLimitReads = 0
   const zeroLimitOut = await collectRemoteFile(async () => {
-    nonEofReads += 1
-    return { ok: true, value: { data: new Blob([]), eof: false } }
+    zeroLimitReads += 1
+    return { ok: true, value: { data: new Blob([]), eof: true, bytes: 0, offset: 0, version: 'v0' } }
   }, 4, 0)
   assert.ok(zeroLimitOut instanceof Uint8Array)
   assert.equal(zeroLimitOut.byteLength, 0)
-  assert.equal(nonEofReads, 1)
+  assert.equal(zeroLimitReads, 1)
+
+  await assert.rejects(
+    () => collectRemoteFile(async () => ({
+      ok: true,
+      value: { data: new Blob([]), eof: false },
+    }), 4),
+    /workspace-file\/changed/,
+  )
 })
 
 test('collectRemoteFile: mixed Uint8Array and Blob chunks concatenate exact bytes', async () => {
@@ -1986,4 +1994,157 @@ test('createRemoteFileActions: download and share handle Blob chunks and downgra
   )
   assert.equal(invalidObjectUrlCalls, 0)
   invalidActions.dispose()
+})
+
+test('MF-01: download and share abort with workspace-file/changed when a multi-chunk file mutates, truncates, shifts offset, or stalls mid-read', async () => {
+  const { collectRemoteFile, createRemoteFileActions, RemoteFileTooLargeError } = await import('../src/client/remote-file-save.ts')
+
+  const makeMutatingFiles = (readBytes) => ({
+    stat: async () => ({ ok: true, value: { absolutePath: '/ws/report.pdf', bytes: 20 } }),
+    readBytes,
+  })
+
+  for (const mode of ['download', 'share']) {
+    let created = 0
+    let shared = 0
+    const files = makeMutatingFiles(async (_sid, _target, opts) => {
+      if (opts.range.offset === 0) {
+        return {
+          ok: true,
+          value: {
+            data: new Blob([new Uint8Array(10).fill(0x41)]),
+            eof: false,
+            version: 'v1',
+            bytes: 12,
+            offset: 0,
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          data: new Blob([new Uint8Array([0x42, 0x42])]),
+          eof: true,
+          version: 'v2',
+          bytes: 12,
+          offset: opts.range.offset,
+        },
+      }
+    })
+    const actions = createRemoteFileActions(makeClientCtx(files), {
+      window: { location: { origin: 'http://127.0.0.1:3080', pathname: '/' } },
+      document: fakeDocument(),
+      navigator: {
+        userAgent: IOS_UA,
+        share: async () => { shared += 1 },
+        canShare: () => true,
+      },
+      createObjectURL: () => { created += 1; return 'blob:never' },
+      revokeObjectURL: () => {},
+    })
+    await assert.rejects(
+      () => actions[mode]('s1', '/ws/report.pdf'),
+      /workspace-file\/changed/,
+      `${mode} must refuse mixed-version file`,
+    )
+    assert.equal(created, 0, `${mode} must not create object URL on changed file`)
+    assert.equal(shared, 0, `${mode} must not share mixed-version file`)
+    actions.dispose()
+  }
+
+  for (const mode of ['download', 'share']) {
+    let created = 0
+    let shared = 0
+    const files = makeMutatingFiles(async (_sid, _target, opts) => {
+      if (opts.range.offset === 0) {
+        return {
+          ok: true,
+          value: {
+            data: new Blob([new Uint8Array(10).fill(0x41)]),
+            eof: false,
+            version: 'v1',
+            bytes: 16,
+            offset: 0,
+          },
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          data: new Blob([]),
+          eof: true,
+          version: 'v2',
+          bytes: 4,
+          offset: opts.range.offset,
+        },
+      }
+    })
+    const actions = createRemoteFileActions(makeClientCtx(files), {
+      window: { location: { origin: 'http://127.0.0.1:3080', pathname: '/' } },
+      document: fakeDocument(),
+      navigator: {
+        userAgent: IOS_UA,
+        share: async () => { shared += 1 },
+        canShare: () => true,
+      },
+      createObjectURL: () => { created += 1; return 'blob:never' },
+      revokeObjectURL: () => {},
+    })
+    await assert.rejects(
+      () => actions[mode]('s1', '/ws/report.pdf'),
+      /workspace-file\/changed/,
+      `${mode} must refuse truncated file`,
+    )
+    assert.equal(created, 0)
+    assert.equal(shared, 0)
+    actions.dispose()
+  }
+
+  await assert.rejects(
+    () => collectRemoteFile(async ({ offset }) => {
+      if (offset === 0) {
+        return { ok: true, value: { data: new Blob([new Uint8Array([1, 2, 3])]), eof: false, bytes: 6, offset: 0 } }
+      }
+      return { ok: true, value: { data: new Blob([new Uint8Array([4])]), eof: true, bytes: 6, offset: 3 } }
+    }, 3),
+    /workspace-file\/changed/,
+  )
+
+  await assert.rejects(
+    () => collectRemoteFile(async ({ offset }) => {
+      if (offset === 0) {
+        return { ok: true, value: { data: new Blob([new Uint8Array([1, 2, 3])]), eof: false, version: 'v1', bytes: 6, offset: 0 } }
+      }
+      return { ok: true, value: { data: new Blob([]), eof: false, version: 'v1', bytes: 6, offset: 3 } }
+    }, 3),
+    /workspace-file\/changed/,
+  )
+
+  await assert.rejects(
+    () => collectRemoteFile(async ({ offset }) => {
+      if (offset === 0) {
+        return { ok: true, value: { data: new Blob([new Uint8Array([1, 2])]), eof: false, version: 'v1', bytes: 4, offset: 0 } }
+      }
+      return { ok: true, value: { data: new Blob([new Uint8Array([3, 4])]), eof: true, version: 'v1', bytes: 4, offset: 0 } }
+    }, 2),
+    /workspace-file\/changed/,
+  )
+
+  let fastFailReads = 0
+  await assert.rejects(
+    () => collectRemoteFile(async () => {
+      fastFailReads += 1
+      return { ok: true, value: { data: new Blob([new Uint8Array([1, 2])]), eof: false, version: 'v1', bytes: 100, offset: 0 } }
+    }, 2, 10),
+    (error) => error instanceof RemoteFileTooLargeError && error.limit === 10,
+  )
+  assert.equal(fastFailReads, 1)
+
+  const okBytes = await collectRemoteFile(async ({ offset }) => {
+    if (offset === 0) {
+      return { ok: true, value: { data: new Blob([new Uint8Array([1, 2])]), eof: false, version: 'v9', bytes: 4, offset: 0 } }
+    }
+    return { ok: true, value: { data: new Blob([new Uint8Array([3, 4])]), eof: true, version: 'v9', bytes: 4, offset: 2 } }
+  }, 2)
+  assert.deepEqual([...okBytes], [1, 2, 3, 4])
 })
