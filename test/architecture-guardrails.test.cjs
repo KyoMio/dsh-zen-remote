@@ -665,6 +665,102 @@ test('③ message fade has one phone-only owner in the active conversation, neve
   assert.deepEqual(checkMessageEdges(icon, 'icon').errors, [])
 })
 
+const FIXED_OVERLAY_WRAPPER_RE = /(?:wrap|overlay|toast|stack|dock)/i
+const FIXED_OVERLAY_EXCLUDED_RE = /(?:backdrop|modal|dialog|sheet|menu|banner|popover)/i
+const INTERACTIVE_TARGET_RE = /^(?:button|a|input|select|textarea)\b|\[role=["'](?:button|menuitem|link)["']\]/i
+
+function scanFixedOverlayPointerEvents(sheets) {
+  const offenders = []
+  for (const [where, css] of sheets) {
+    for (const rule of cssRules(css)) {
+      if (!/(?:^|;)\s*position\s*:\s*fixed(?:\s*!important)?\s*(?:;|$)/i.test(rule.body)) continue
+      const peMatches = [...rule.body.matchAll(/(?:^|;)\s*pointer-events\s*:\s*([^;!}]+)/gi)]
+      const peValues = peMatches.map((m) => m[1].trim().toLowerCase())
+      const hasAuto = peValues.includes('auto')
+      const endsWithNone = peValues.length > 0 && peValues[peValues.length - 1] === 'none'
+      if (!hasAuto && endsWithNone) continue
+
+      for (const rawSel of splitSelectorList(rule.head)) {
+        const sel = rawSel.trim().replace(/\s+/g, ' ')
+        if (!sel) continue
+        const target = sel.split(/[\s>+~]/).at(-1) ?? ''
+        if (!target) continue
+        if (INTERACTIVE_TARGET_RE.test(target)) continue
+        if (FIXED_OVERLAY_EXCLUDED_RE.test(target)) continue
+        if (!FIXED_OVERLAY_WRAPPER_RE.test(target)) continue
+        offenders.push(
+          `${where}: ${sel} 固定定位浮层容器（position: fixed）必须声明 pointer-events: none 且禁止 pointer-events: auto，`
+          + `仅在内部可交互子节点上重新启用 pointer-events: auto，避免透明热区拦截底层点击。`,
+        )
+      }
+    }
+  }
+  return offenders
+}
+
+test('③ fixed overlay wrappers declare pointer-events: none and never pointer-events: auto', () => {
+  // Negative proofs: pre-e4191007 tablet-compat-wrap regression + missing pointer-events on toast/overlay wrappers.
+  const preE4191007 = `
+    @media (min-width: 768px) and (max-width: 1023px) {
+      [data-mobile-nav="tablet-compat-wrap"] {
+        position: fixed;
+        top: 56px;
+        right: 16px;
+        z-index: 25;
+        pointer-events: auto;
+      }
+    }
+  `
+  const missingPointerEvents = `
+    .zr-toast-stack { position: fixed; bottom: 16px; right: 16px; }
+    [data-zen-remote="floating-overlay"] { position: fixed; inset: 0; }
+    .zr-action-dock { position: fixed; bottom: 12px; left: 12px; pointer-events: auto; }
+  `
+  const preHits = scanFixedOverlayPointerEvents(new Map([['src/client/styles/home.css.ts#HOME_CSS', preE4191007]]))
+  assert.equal(preHits.length, 1, `pre-e4191007 tablet-compat-wrap regression must fail: ${JSON.stringify(preHits)}`)
+  assert.ok(preHits[0].includes('tablet-compat-wrap'), preHits[0])
+  assert.ok(preHits[0].includes('pointer-events: none'), preHits[0])
+  assert.ok(preHits[0].includes('pointer-events: auto'), preHits[0])
+
+  const missingHits = scanFixedOverlayPointerEvents(new Map([['fixture.css', missingPointerEvents]]))
+  assert.equal(missingHits.length, 3, `expected all 3 fixed overlay wrappers without pointer-events: none to fail: ${JSON.stringify(missingHits)}`)
+
+  const allowedCss = `
+    [data-mobile-nav="tablet-compat-wrap"] { position: fixed; pointer-events: none; }
+    [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-pill"] { pointer-events: auto; }
+    .modal-overlay { position: fixed; inset: 0; }
+    [data-zen-remote="ws-manage-backdrop"] { position: fixed; inset: 0; }
+    [data-mobile-nav="session-conn-banner"] { position: fixed; pointer-events: auto; }
+    .toast { position: fixed; pointer-events: none; }
+    .toast-wrap button { position: fixed; pointer-events: auto; }
+  `
+  assert.deepEqual(
+    scanFixedOverlayPointerEvents(new Map([['allowed.css', allowedCss]])),
+    [],
+    'valid pointer-events: none wrappers, modal/backdrop/banner overlays, and interactive descendants must pass',
+  )
+
+  const sheets = new Map()
+  for (const [key, css] of evaluateClientBundle()) {
+    if (/styles\/[^/]+\.css\.js#/.test(key)) sheets.set(key, css)
+  }
+  const { NOTIFICATION_CSS } = require('../src/client/notifications/notification-css.ts')
+  sheets.set('src/client/notifications/notification-css.ts#NOTIFICATION_CSS', NOTIFICATION_CSS)
+  const webStylesDir = path.join(root, 'gateway-server', 'src', 'web', 'styles')
+  for (const rel of walk(webStylesDir).filter((f) => f.endsWith('.css'))) {
+    const file = `gateway-server/src/web/styles/${rel}`
+    sheets.set(file, read(file))
+  }
+  assert.ok(sheets.size >= 6, `expected client and gateway-server CSS sheets to be scanned (got ${sheets.size})`)
+
+  const offenders = scanFixedOverlayPointerEvents(sheets)
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现未设置 pointer-events: none 或误用 pointer-events: auto 的固定定位浮层容器：\n  ' + offenders.join('\n  '),
+  )
+})
+
 // ---------------------------------------------------------------------------
 // ④ via 拒止墙完整性 — BEHAVIORAL: the real handlers run over real sockets
 // with recording stubs so every managed route must reject via-gateway BEFORE

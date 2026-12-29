@@ -13,7 +13,7 @@
 | 生产代码评审过程噪音零容忍，存量工单/轮次标注只降不升 | `scripts/check-excuse-comments.mjs` + `scripts/comment-noise-baseline.json`（`pnpm verify`） |
 | 非测试 `src/` 文件进入 `tsconfig` 编译闭包 | `test/architecture-guardrails.test.cjs` ①（`pnpm test`） |
 | 网关保持子进程边界，仅 `lan-gate.mjs` 引用 | `test/architecture-guardrails.test.cjs` ②（`pnpm test`） |
-| 禁止无豁免深层直系链与嵌套 `:has()` 猜层 | `test/architecture-guardrails.test.cjs` ③ + `test/css-depth-allowlist.json`（`pnpm test`） |
+| 禁止无豁免深层直系链与嵌套 `:has()` 猜层；固定定位浮层容器（`wrap`/`overlay`/`toast`/`stack`/`dock`，非模态/遮罩）须声明 `pointer-events: none` 且禁 `pointer-events: auto` | `test/architecture-guardrails.test.cjs` ③ + `test/css-depth-allowlist.json`（`pnpm test`） |
 | `via` 网关拒止墙与共享路由/工作区代理双开关例外完整性 | `test/architecture-guardrails.test.cjs` ④、`test/client-workspace-routes.test.cjs`（`pnpm test`） |
 | `apply()` 禁止解构 volatile `Config` | `test/architecture-guardrails.test.cjs` ⑤（`pnpm test`） |
 | iOS 独立 PWA 禁用 `black-translucent` 与 `viewport-fit=cover` | `test/architecture-guardrails.test.cjs` ⑦ + `test/gateway.test.cjs`（`pnpm test`） |
