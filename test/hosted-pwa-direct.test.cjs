@@ -1466,6 +1466,8 @@ test('direct-client.js: chunked/native base64 boundaries, UTF-8 non-leakage, and
         this.iceConnectionState = 'connected'
         latestDc.readyState = 'open'
         latestDc.onopen?.()
+        latestDc.onmessage?.({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+        latestDc.sent.length = 0
         return Promise.resolve()
       }
       addIceCandidate() { return Promise.resolve() }
@@ -6238,6 +6240,8 @@ test('direct-client.js: large HTTP fetch pauses at 256 KiB bufferedAmount and re
   const h = createDirectClientHarness()
   await h.boot()
   const dc = h.state.dcs[0]
+  dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+  dc.sent.length = 0
   assert.equal(dc.bufferedAmountLowThreshold, 64 * 1024, 'bufferedAmountLowThreshold configured to 64 KiB')
 
   // Simulate SCTP send buffer filling up past 256 KiB after reqStart + 2 chunks.
@@ -6307,6 +6311,8 @@ test('direct-client.js: non-idempotent fetch rejects without Road B replay after
     h.fakeWindow.__DSH_PWA__.diag = (ev, detail) => diags.push({ ev, detail })
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     dc.send = (raw) => {
       const msg = JSON.parse(raw)
       if (msg.t === 'reqChunk') throw new Error('sctp-send-failed')
@@ -6338,6 +6344,8 @@ test('direct-client.js: non-idempotent fetch rejects without Road B replay after
     })
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     dc.bufferedAmount = 0
     dc.send = (raw) => {
       dc.sent.push(raw)
@@ -6363,6 +6371,8 @@ test('direct-client.js: non-idempotent fetch rejects without Road B replay after
     })
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     dc.send = () => { throw new Error('send-failed-before-first-frame') }
     const res = await h.fakeWindow.fetch('/api/mutate', { method: 'POST', body: 'Z'.repeat(40000) })
     assert.deepEqual(await res.json(), { via: 'road-b' })
@@ -6381,6 +6391,8 @@ test('direct-client.js: non-idempotent fetch rejects without Road B replay after
     })
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     dc.bufferedAmount = 300 * 1024
     const reqP = h.fakeWindow.fetch('/api/mutate', { method: 'POST', body: 'W'.repeat(40000) })
     await h.flush()
@@ -6402,6 +6414,8 @@ test('direct-client.js: non-idempotent fetch rejects without Road B replay after
     })
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     dc.send = (raw) => {
       const msg = JSON.parse(raw)
       if (msg.t === 'reqChunk') throw new Error('get-mid-fail')
@@ -6751,6 +6765,8 @@ test('direct-client.js: binary HTTP upload copies mutable Uint8Array/ArrayBuffer
     const h = createDirectClientHarness()
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     const sentFrames = []
     let chunksSent = 0
     dc.send = (raw) => {
@@ -6796,6 +6812,8 @@ test('direct-client.js: binary HTTP upload copies mutable Uint8Array/ArrayBuffer
     const h = createDirectClientHarness()
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     const sentFrames = []
     let chunksSent = 0
     dc.send = (raw) => {
@@ -7012,6 +7030,8 @@ test('direct-client.js: AbortSignal aborting HTTP fetch before first frame cance
     })
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     dc.bufferedAmount = 300 * 1024
 
     const ac = new AbortController()
@@ -7066,6 +7086,8 @@ test('direct-client.js: AbortSignal aborting HTTP fetch before first frame cance
     })
     await h.boot()
     const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
     dc.send = (raw) => {
       dc.sent.push(raw)
       const msg = JSON.parse(raw)
@@ -10242,34 +10264,38 @@ test('direct-client.js (M1): early 413 response with reader.cancel(), normal res
   }
 })
 
-test('HostedDirectBridge (M2): reqCancel purges queued outbound HTTP frames (JSON & binary, including completed responses) under backpressure while preserving sibling FIFO and pause/resume', async () => {
+test('HostedDirectBridge (M2/M8): reqCancel purges queued outbound HTTP frames of an already-completed small response (JSON & binary, including resEnd) while preserving sibling FIFO', async () => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const completedSockets = new Set()
 
   const upstream = http.createServer((req, res) => {
-    if (req.url === '/fast-cancel') {
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
-      // Emit > 64 chunks so outQueue exceeds pause threshold (64).
-      const payload = Buffer.alloc(70 * 16 * 1024, 0x41)
-      res.end(payload)
+    const tag = req.url || ''
+    req.socket.on('close', () => completedSockets.add(tag))
+    if (req.url === '/small-cancel') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', Connection: 'close' })
+      // Small 24 KiB payload (2 resChunk frames + res + resEnd = 4 frames << 64 pause threshold)
+      // so proxyRes finishes and leaves activeHttp before reqCancel arrives.
+      res.end(Buffer.alloc(24 * 1024, 0x41))
       return
     }
     if (req.url === '/keep-1') {
-      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.writeHead(200, { 'Content-Type': 'text/plain', Connection: 'close' })
       res.end('keep-one')
       return
     }
     if (req.url === '/keep-2') {
-      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.writeHead(200, { 'Content-Type': 'text/plain', Connection: 'close' })
       res.end('keep-two')
       return
     }
-    res.writeHead(404)
+    res.writeHead(404, { Connection: 'close' })
     res.end()
   })
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
   const upstreamPort = upstream.address().port
 
   for (const useBinary of [false, true]) {
+    completedSockets.clear()
     class BackpressureDc {
       constructor() {
         this.sentText = []
@@ -10313,7 +10339,7 @@ test('HostedDirectBridge (M2): reqCancel purges queued outbound HTTP frames (JSO
 
     const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort, ndcModule: mockNdc })
     try {
-      const sig = await bridge.handleSignal({ deviceId: `dev-m2-${useBinary ? 'bin' : 'json'}`, offerSdp: 'v=0', candidates: [] })
+      const sig = await bridge.handleSignal({ deviceId: `dev-m2a-${useBinary ? 'bin' : 'json'}`, offerSdp: 'v=0', candidates: [] })
       assert.equal(sig.ok, true)
       const dc = new BackpressureDc()
       pcRef.emitDataChannel(dc)
@@ -10326,16 +10352,21 @@ test('HostedDirectBridge (M2): reqCancel purges queued outbound HTTP frames (JSO
 
       // Engage outbound backpressure BEFORE requests respond so all res/resChunk/resEnd frames queue in outQueue.
       dc._buf = 300 * 1024
-      dc.emitMessage({ t: 'req', id: 'h-cancel', method: 'GET', path: '/fast-cancel', headers: {} })
+      dc.emitMessage({ t: 'req', id: 'h-cancel', method: 'GET', path: '/small-cancel', headers: {} })
       dc.emitMessage({ t: 'req', id: 'h-k1', method: 'GET', path: '/keep-1', headers: {} })
       dc.emitMessage({ t: 'req', id: 'h-k2', method: 'GET', path: '/keep-2', headers: {} })
 
-      // Wait for all three upstream responses to finish and queue into outQueue (h-cancel is already removed from activeHttp).
-      await new Promise((r) => setTimeout(r, 80))
+      // Deterministically wait for all three small responses to complete and close their upstream sockets
+      // so h-cancel has already left activeHttp and its resEnd is queued in outQueue.
+      await waitFor(
+        () => completedSockets.has('/small-cancel') && completedSockets.has('/keep-1') && completedSockets.has('/keep-2'),
+        { timeoutMs: 2000, intervalMs: 5, label: 'all three small upstream responses finished' },
+      )
+      await new Promise((r) => setTimeout(r, 20))
       assert.equal(dc.sentText.length, 0, 'nothing sent while backpressured')
       assert.equal(dc.sentBin.length, 0, 'no binary sent while backpressured')
 
-      // Cancel h-cancel while its frames (including resEnd) are queued in outQueue.
+      // Cancel h-cancel AFTER it has already completed and been removed from activeHttp.
       dc.emitMessage({ t: 'reqCancel', id: 'h-cancel' })
 
       // Release backpressure -> pumpOutQueue drains remaining frames.
@@ -10349,12 +10380,12 @@ test('HostedDirectBridge (M2): reqCancel purges queued outbound HTTP frames (JSO
       assert.equal(
         textMsgs.some((m) => m.id === 'h-cancel'),
         false,
-        `binary=${useBinary}: zero queued JSON frames for cancelled h-cancel may be emitted`,
+        `binary=${useBinary}: zero queued JSON frames (including resEnd) for completed h-cancel may be emitted`,
       )
       for (const bin of dc.sentBin) {
         const idLen = bin[4]
         const frameId = bin.subarray(5, 5 + idLen).toString('utf8')
-        assert.notEqual(frameId, 'h-cancel', 'zero queued binary frames for cancelled h-cancel may be emitted')
+        assert.notEqual(frameId, 'h-cancel', 'zero queued binary frames for completed h-cancel may be emitted')
       }
 
       const endIds = textMsgs.filter((m) => m.t === 'resEnd').map((m) => m.id)
@@ -10364,6 +10395,215 @@ test('HostedDirectBridge (M2): reqCancel purges queued outbound HTTP frames (JSO
     }
   }
   upstream.close()
+})
+
+test('HostedDirectBridge (M2/M8): reqCancel purge resumes a paused healthy stream at the exact 17 -> 16 low-water-mark while DataChannel remains backpressured', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+
+  for (const useBinary of [false, true]) {
+    let healthyRes = null
+    let tipBRes = null
+    let tipCRes = null
+    const seenPaths = new Set()
+
+    const upstream = http.createServer((req, res) => {
+      seenPaths.add(req.url)
+      if (req.url === '/healthy-stream') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.flushHeaders()
+        healthyRes = res
+        return
+      }
+      if (req.url && req.url.startsWith('/pad-')) {
+        res.writeHead(200, { 'Content-Length': '0' })
+        res.end()
+        return
+      }
+      if (req.url === '/tip-a') {
+        res.writeHead(200, { 'Content-Length': '0' })
+        res.end()
+        return
+      }
+      if (req.url === '/tip-b') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.flushHeaders()
+        tipBRes = res
+        return
+      }
+      if (req.url === '/tip-c') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.flushHeaders()
+        tipCRes = res
+        return
+      }
+      if (req.url === '/bulk-cancel') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+        res.end(Buffer.alloc(70 * 16 * 1024, 0x42))
+        return
+      }
+      if (req.url === '/probe-17' || req.url === '/after-resume') {
+        res.writeHead(200, { 'Content-Length': '0' })
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+    const upstreamPort = upstream.address().port
+
+    class BackpressureDc {
+      constructor() {
+        this.sentText = []
+        this.sentBin = []
+        this._open = true
+        this._buf = 0
+        this.bufChecks = 0
+      }
+      getLabel() { return 'dsh-direct' }
+      isOpen() { return this._open }
+      bufferedAmount() { this.bufChecks += 1; return this._buf }
+      onOpen(cb) { this._onOpen = cb }
+      onClosed(cb) { this._onClosed = cb }
+      onError(cb) { this._onError = cb }
+      onMessage(cb) { this._onMessage = cb }
+      sendMessage(msg) { this.sentText.push(msg); return true }
+      sendMessageBinary(buf) { this.sentBin.push(Buffer.from(buf)); return true }
+      close() { this._open = false }
+      emitMessage(msg) { this._onMessage?.(typeof msg === 'string' ? msg : JSON.stringify(msg)) }
+    }
+
+    let pcRef = null
+    const mockNdc = {
+      PeerConnection: class {
+        constructor() { pcRef = this }
+        onLocalDescription(cb) { this._onDesc = cb }
+        onLocalCandidate() {}
+        onGatheringStateChange(cb) { this._onGather = cb }
+        onStateChange() {}
+        onDataChannel(cb) { this._onDc = cb }
+        emitDataChannel(dc) { this._onDc?.(dc) }
+        setRemoteDescription() {
+          queueMicrotask(() => {
+            this._onDesc?.('v=0', 'answer')
+            this._onGather?.('complete')
+          })
+        }
+        addRemoteCandidate() {}
+        close() {}
+      },
+    }
+
+    const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort, ndcModule: mockNdc })
+    try {
+      const sig = await bridge.handleSignal({ deviceId: `dev-m2b-${useBinary ? 'bin' : 'json'}`, offerSdp: 'v=0', candidates: [] })
+      assert.equal(sig.ok, true)
+      const dc = new BackpressureDc()
+      pcRef.emitDataChannel(dc)
+      if (useBinary) {
+        await waitFor(() => dc.sentText.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'hello sent' })
+        dc.emitMessage({ t: 'helloAck', v: 2, binary: true })
+      }
+      dc.sentText.length = 0
+      dc.sentBin.length = 0
+
+      // Keep DataChannel backpressured throughout steps 1-7 so pumpOutQueue cannot drain or resume pauseTargets.
+      dc._buf = 300 * 1024
+
+      // Exact 17 frames in outQueue:
+      // h-healthy (1 res) + 6*pad (12: res+resEnd) + h-tip-a (2: res+resEnd) + h-tip-b (1 res) + h-tip-c (1 res) = 17.
+      dc.emitMessage({ t: 'req', id: 'h-healthy', method: 'GET', path: '/healthy-stream', headers: {} })
+      for (let i = 1; i <= 6; i += 1) {
+        dc.emitMessage({ t: 'req', id: `h-pad-${i}`, method: 'GET', path: `/pad-${i}`, headers: {} })
+      }
+      dc.emitMessage({ t: 'req', id: 'h-tip-a', method: 'GET', path: '/tip-a', headers: {} })
+      dc.emitMessage({ t: 'req', id: 'h-tip-b', method: 'GET', path: '/tip-b', headers: {} })
+      dc.emitMessage({ t: 'req', id: 'h-tip-c', method: 'GET', path: '/tip-c', headers: {} })
+
+      await waitFor(
+        () => healthyRes !== null && tipBRes !== null && tipCRes !== null && seenPaths.has('/tip-a') && seenPaths.has('/pad-6'),
+        { timeoutMs: 2000, intervalMs: 5, label: 'initial 17 frames queued' },
+      )
+      await new Promise((r) => setTimeout(r, 25))
+
+      // Push outQueueCount >= 64 with h-bulk so h-healthy's proxyRes is paused.
+      dc.emitMessage({ t: 'req', id: 'h-bulk', method: 'GET', path: '/bulk-cancel', headers: {} })
+      await waitFor(() => seenPaths.has('/bulk-cancel'), { timeoutMs: 2000, intervalMs: 5, label: 'h-bulk started' })
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(dc.sentText.length, 0)
+      assert.equal(dc.sentBin.length, 0)
+
+      // Purge h-bulk -> outQueueCount drops to 17 (> 16), so h-healthy MUST remain paused.
+      dc.emitMessage({ t: 'reqCancel', id: 'h-bulk' })
+      healthyRes.end('after-resume')
+      await new Promise((r) => setTimeout(r, 25))
+
+      // Queue h-probe-17 (+2 frames -> 19) while h-healthy is still paused at 17 frames.
+      dc.emitMessage({ t: 'req', id: 'h-probe-17', method: 'GET', path: '/probe-17', headers: {} })
+      await waitFor(() => seenPaths.has('/probe-17'), { timeoutMs: 2000, intervalMs: 5, label: 'h-probe-17 responded' })
+      await new Promise((r) => setTimeout(r, 20))
+
+      // Purge h-tip-a (-2 frames: 19 -> 17, still > 16) then wait for a fresh 15ms drainTimer tick
+      // so the next 15ms window is clear; then purge h-tip-b (-1 frame: 17 -> 16 <= 16).
+      // At 17 -> 16, #purgeOutboundHttp must immediately resume h-healthy while dc._buf is STILL 300 KiB.
+      dc.emitMessage({ t: 'reqCancel', id: 'h-tip-a' })
+      const checksBeforeTick = dc.bufChecks
+      await waitFor(() => dc.bufChecks > checksBeforeTick, { timeoutMs: 2000, intervalMs: 2, label: 'fresh drainTimer window' })
+      dc.emitMessage({ t: 'reqCancel', id: 'h-tip-b' })
+      await new Promise((r) => setImmediate(r))
+      await new Promise((r) => setImmediate(r))
+
+      // Queue h-after (+2 frames) inside the same fresh 15ms window AFTER h-healthy has resumed.
+      dc.emitMessage({ t: 'req', id: 'h-after', method: 'GET', path: '/after-resume', headers: {} })
+      await waitFor(() => seenPaths.has('/after-resume'), { timeoutMs: 2000, intervalMs: 2, label: 'h-after responded' })
+      await new Promise((r) => setTimeout(r, 20))
+      dc.emitMessage({ t: 'reqCancel', id: 'h-tip-c' })
+
+      // Now release backpressure and verify exact FIFO ordering proves resume happened at 17 -> 16 BEFORE drain.
+      dc._buf = 0
+      await waitFor(
+        () => dc.sentText.some((s) => JSON.parse(s).t === 'resEnd' && JSON.parse(s).id === 'h-after') &&
+              dc.sentText.some((s) => JSON.parse(s).t === 'resEnd' && JSON.parse(s).id === 'h-healthy'),
+        { timeoutMs: 2000, intervalMs: 5, label: 'h-healthy and h-after drained' },
+      )
+
+      const textMsgs = dc.sentText.map((s) => JSON.parse(s))
+      const cancelledIds = new Set(['h-bulk', 'h-tip-a', 'h-tip-b', 'h-tip-c'])
+      assert.equal(
+        textMsgs.some((m) => cancelledIds.has(m.id)),
+        false,
+        `binary=${useBinary}: zero queued JSON frames for cancelled streams may be emitted`,
+      )
+      for (const bin of dc.sentBin) {
+        const idLen = bin[4]
+        const frameId = bin.subarray(5, 5 + idLen).toString('utf8')
+        assert.equal(cancelledIds.has(frameId), false, 'zero queued binary frames for cancelled streams may be emitted')
+      }
+
+      const orderedEnds = textMsgs
+        .filter((m) => m.t === 'resEnd' && (m.id === 'h-probe-17' || m.id === 'h-healthy' || m.id === 'h-after'))
+        .map((m) => m.id)
+      assert.deepEqual(
+        orderedEnds,
+        ['h-probe-17', 'h-healthy', 'h-after'],
+        `binary=${useBinary}: h-healthy must stay paused at 17 frames (after h-probe-17) and resume at 17 -> 16 (before h-after) while still backpressured`,
+      )
+
+      const healthyChunks = useBinary
+        ? dc.sentBin
+            .filter((b) => b.subarray(5, 5 + b[4]).toString('utf8') === 'h-healthy')
+            .map((b) => b.subarray(5 + b[4]))
+        : textMsgs
+            .filter((m) => m.t === 'resChunk' && m.id === 'h-healthy')
+            .map((m) => Buffer.from(m.dataB64, 'base64'))
+      assert.equal(Buffer.concat(healthyChunks).toString('utf8'), 'after-resume')
+    } finally {
+      try { tipBRes?.destroy() } catch { /* ignore */ }
+      try { tipCRes?.destroy() } catch { /* ignore */ }
+      bridge.close()
+      upstream.close()
+    }
+  }
 })
 
 test('direct-client.js (M3): shared AbortSignal with 401 protected response preserves AbortError for sibling stream/POST/GET without replaying aborted GET', async () => {
@@ -10439,51 +10679,245 @@ test('direct-client.js (M3): shared AbortSignal with 401 protected response pres
   assert.equal(st.lastFailureReason, 'direct-auth-rejected')
 })
 
-test('direct-client.js (M5): aborting chunked upload against older bridge without reqCancel capability closes DataChannel instead of leaving half-open upload or sending reqEnd', async () => {
-  let roadBCalls = 0
-  const h = createDirectClientHarness({
-    roadBResponder: async () => {
-      roadBCalls += 1
-      return { ok: true, status: 200 }
-    },
-  })
-  await h.boot()
-  const dc = h.state.dcs[0]
-  // Simulate old bridge hello WITHOUT reqCancel: true.
-  dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: true }) })
-  dc.sent.length = 0
-  dc.send = (raw) => {
-    dc.sent.push(raw)
-    if (typeof raw === 'string') {
-      const msg = JSON.parse(raw)
-      if (msg.t === 'reqStart') dc.bufferedAmount = 300 * 1024
+test('direct-client.js (M5/R2-M1): chunked upload capability gating preserves concurrent POST/reader/WS/DataChannel across old bridge, delayed hello, and negotiated new bridge', async () => {
+  async function setupConcurrentTraffic(h, dc) {
+    // 1. Open an unrelated WebSocket on Direct.
+    const ws = new h.fakeWindow.WebSocket('wss://pwa.test/ws/concurrent')
+    let wsClosed = false
+    ws.addEventListener('close', () => { wsClosed = true })
+    const wsOpenMsg = dc.sent
+      .filter((x) => typeof x === 'string')
+      .map((s) => JSON.parse(s))
+      .find((m) => m.t === 'wsOpen')
+    assert.ok(wsOpenMsg, 'concurrent WS sent wsOpen')
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: wsOpenMsg.id }) })
+    assert.equal(ws.readyState, 1, 'concurrent WS is open')
+
+    // 2. Start an unrelated in-flight non-idempotent POST (single-frame) on Direct.
+    const postP = h.fakeWindow.fetch('/api/unrelated-post', { method: 'POST', body: '{"keep":true}' })
+    await h.flush()
+    const postMsg = dc.sent
+      .filter((x) => typeof x === 'string')
+      .map((s) => JSON.parse(s))
+      .find((m) => m.t === 'req' && m.path === '/api/unrelated-post')
+    assert.ok(postMsg, 'unrelated POST sent over Direct')
+
+    // 3. Start an unrelated active streaming GET reader on Direct.
+    const streamP = h.fakeWindow.fetch('/api/unrelated-stream')
+    await h.flush()
+    const streamMsg = dc.sent
+      .filter((x) => typeof x === 'string')
+      .map((s) => JSON.parse(s))
+      .find((m) => m.t === 'req' && m.path === '/api/unrelated-stream')
+    assert.ok(streamMsg, 'unrelated stream GET sent over Direct')
+    dc.onmessage({ data: JSON.stringify({ t: 'res', id: streamMsg.id, status: 200, headers: { 'content-type': 'text/plain' } }) })
+    const streamRes = await streamP
+    const reader = streamRes.body.getReader()
+    dc.onmessage({ data: JSON.stringify({ t: 'resChunk', id: streamMsg.id, dataB64: Buffer.from('part-1:').toString('base64') }) })
+    const firstChunk = await reader.read()
+    assert.equal(Buffer.from(firstChunk.value).toString('utf8'), 'part-1:')
+
+    return {
+      ws,
+      isWsClosed: () => wsClosed,
+      completeAndVerifyAlive: async () => {
+        assert.equal(wsClosed, false, 'concurrent WS must NOT close')
+        assert.equal(ws.readyState, 1, 'concurrent WS must stay OPEN')
+        assert.equal(dc.readyState, 'open', 'DataChannel must stay open')
+        assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+        assert.equal(h.fakeWindow.__DSH_PWA__.directStats().fallbacks, 0)
+
+        // Complete unrelated POST over Direct.
+        dc.onmessage({ data: JSON.stringify({ t: 'res', id: postMsg.id, status: 200, headers: { 'content-type': 'text/plain' } }) })
+        dc.onmessage({ data: JSON.stringify({ t: 'resChunk', id: postMsg.id, dataB64: Buffer.from('post-ok').toString('base64') }) })
+        dc.onmessage({ data: JSON.stringify({ t: 'resEnd', id: postMsg.id }) })
+        const postRes = await postP
+        assert.equal(await postRes.text(), 'post-ok')
+
+        // Complete unrelated active reader over Direct.
+        dc.onmessage({ data: JSON.stringify({ t: 'resChunk', id: streamMsg.id, dataB64: Buffer.from('part-2').toString('base64') }) })
+        dc.onmessage({ data: JSON.stringify({ t: 'resEnd', id: streamMsg.id }) })
+        const secondChunk = await reader.read()
+        assert.equal(Buffer.from(secondChunk.value).toString('utf8'), 'part-2')
+        const endChunk = await reader.read()
+        assert.equal(endChunk.done, true)
+      },
     }
   }
 
-  const ac = new AbortController()
-  const reqP = h.fakeWindow.fetch('/api/upload-old-bridge', {
-    method: 'POST',
-    body: new Uint8Array(40 * 1024),
-    signal: ac.signal,
-  })
-  await h.flush()
-  assert.equal(JSON.parse(dc.sent[0]).t, 'reqStart')
+  // Case 1: Old bridge (hello without reqCancel: true) -> chunked upload routes directly to Road B
+  // preserving original AbortSignal, never sends reqStart, and never disrupts concurrent Direct traffic.
+  {
+    const roadBRequests = []
+    const h = createDirectClientHarness({
+      roadBResponder: (url, init) => {
+        roadBRequests.push({ url: String(url), signal: init?.signal || null })
+        return new Promise((_resolve, reject) => {
+          const fail = () => reject(Object.assign(new Error('road-b-aborted'), { name: 'AbortError' }))
+          if (init?.signal?.aborted) { fail(); return }
+          init?.signal?.addEventListener('abort', fail, { once: true })
+        })
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: true }) })
+    dc.sent.length = 0
 
-  ac.abort()
-  await assert.rejects(
-    () => reqP,
-    (err) => err && err.name === 'AbortError',
-    'aborted chunked upload rejects with AbortError',
-  )
-  await h.flush()
+    const concurrent = await setupConcurrentTraffic(h, dc)
+    dc.sent.length = 0
 
-  const sentTypes = dc.sent.filter((x) => typeof x === 'string').map((raw) => JSON.parse(raw).t)
-  assert.equal(sentTypes.includes('reqEnd'), false, 'must NOT send reqEnd to commit truncated upload')
-  assert.equal(dc.readyState, 'closed', 'closes DataChannel so old bridge destroys half-open proxyReq')
-  assert.equal(roadBCalls, 0, 'aborted non-idempotent upload must not replay via Road B')
-  const st = h.fakeWindow.__DSH_PWA__.directStats()
-  assert.equal(st.mode, 'road-b')
-  assert.equal(st.lastFailureReason, 'req-cancel-unsupported')
+    const ac = new AbortController()
+    const uploadP = h.fakeWindow.fetch('/api/upload-old-bridge', {
+      method: 'POST',
+      body: new Uint8Array(40 * 1024),
+      signal: ac.signal,
+    })
+    await h.flush()
+    assert.equal(roadBRequests.length, 1, 'old bridge chunked upload must go directly to Road B')
+    assert.equal(roadBRequests[0].signal, ac.signal, 'Road B fallback must preserve original AbortSignal')
+    assert.equal(
+      dc.sent.filter((x) => typeof x === 'string').some((s) => JSON.parse(s).t === 'reqStart'),
+      false,
+      'must NOT send reqStart to old bridge',
+    )
+
+    ac.abort()
+    await assert.rejects(() => uploadP, (err) => err && err.name === 'AbortError')
+    await concurrent.completeAndVerifyAlive()
+  }
+
+  // Case 2: Delayed hello (hello not yet received) -> first chunked upload goes to Road B with original
+  // AbortSignal and proactively sends client hello (dcHelloSent=true); after bridge replies helloAck with
+  // reqCancel: true, subsequent chunked upload uses Direct reqStart and aborts cleanly via reqCancel.
+  {
+    const roadBRequests = []
+    const h = createDirectClientHarness({
+      roadBResponder: (url, init) => {
+        roadBRequests.push({ url: String(url), signal: init?.signal || null })
+        return new Promise((_resolve, reject) => {
+          const fail = () => reject(Object.assign(new Error('road-b-aborted'), { name: 'AbortError' }))
+          if (init?.signal?.aborted) { fail(); return }
+          init?.signal?.addEventListener('abort', fail, { once: true })
+        })
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    // Intentionally do NOT deliver bridge hello yet.
+    const concurrent = await setupConcurrentTraffic(h, dc)
+    dc.sent.length = 0
+
+    const ac1 = new AbortController()
+    const uploadBeforeHelloP = h.fakeWindow.fetch('/api/upload-before-hello', {
+      method: 'POST',
+      body: new Uint8Array(40 * 1024),
+      signal: ac1.signal,
+    })
+    await h.flush()
+    assert.equal(roadBRequests.length, 1, 'chunked upload before hello must go directly to Road B')
+    assert.equal(roadBRequests[0].signal, ac1.signal, 'pre-hello Road B upload preserves original AbortSignal')
+    const sentBeforeHello = dc.sent.filter((x) => typeof x === 'string').map((s) => JSON.parse(s))
+    assert.equal(sentBeforeHello.some((m) => m.t === 'reqStart'), false, 'must NOT send reqStart before hello')
+    assert.equal(sentBeforeHello.some((m) => m.t === 'hello' && m.reqCancel === true), true, 'client proactively sends hello to complete negotiation')
+
+    ac1.abort()
+    await assert.rejects(() => uploadBeforeHelloP, (err) => err && err.name === 'AbortError')
+
+    // Bridge replies helloAck (e.g. text-only bridge without sendMessageBinary) -> completes negotiation via dcHelloSent!
+    dc.onmessage({ data: JSON.stringify({ t: 'helloAck', v: 2, binary: false, reqCancel: true }) })
+    dc.sent.length = 0
+    const origSend = dc.send.bind(dc)
+    dc.send = (raw) => {
+      origSend(raw)
+      if (typeof raw === 'string' && JSON.parse(raw).t === 'reqStart') {
+        dc.bufferedAmount = 300 * 1024
+      }
+    }
+
+    const ac2 = new AbortController()
+    const uploadAfterAckP = h.fakeWindow.fetch('/api/upload-after-helloack', {
+      method: 'POST',
+      body: new Uint8Array(40 * 1024),
+      signal: ac2.signal,
+    })
+    await h.flush()
+    const startMsg = dc.sent.filter((x) => typeof x === 'string').map((s) => JSON.parse(s)).find((m) => m.t === 'reqStart')
+    assert.ok(startMsg, 'after helloAck with reqCancel: true, chunked upload uses Direct reqStart')
+    assert.equal(roadBRequests.length, 1, 'no additional Road B call after negotiation')
+
+    ac2.abort()
+    await assert.rejects(() => uploadAfterAckP, (err) => err && err.name === 'AbortError')
+    const cancelMsg = dc.sent.filter((x) => typeof x === 'string').map((s) => JSON.parse(s)).find((m) => m.t === 'reqCancel' && m.id === startMsg.id)
+    assert.ok(cancelMsg, 'aborted negotiated chunked upload sends reqCancel')
+    dc.bufferedAmount = 0
+    await concurrent.completeAndVerifyAlive()
+  }
+
+  // Case 3: Negotiated new bridge (hello with reqCancel: true received) -> aborting chunked upload and
+  // cancelling early response reader send reqCancel without affecting concurrent POST/reader/WS/DataChannel.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200 }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.onmessage({ data: JSON.stringify({ t: 'hello', v: 2, binary: true, reqCancel: true }) })
+    dc.sent.length = 0
+
+    const concurrent = await setupConcurrentTraffic(h, dc)
+    dc.sent.length = 0
+    const origSend = dc.send.bind(dc)
+    dc.send = (raw) => {
+      origSend(raw)
+      if (typeof raw === 'string' && JSON.parse(raw).t === 'reqStart') {
+        dc.bufferedAmount = 300 * 1024
+      }
+    }
+
+    // Subcase 3a: Abort during chunked upload drain wait.
+    const ac = new AbortController()
+    const uploadP = h.fakeWindow.fetch('/api/upload-new-bridge', {
+      method: 'POST',
+      body: new Uint8Array(40 * 1024),
+      signal: ac.signal,
+    })
+    await h.flush()
+    const start1 = dc.sent.filter((x) => typeof x === 'string').map((s) => JSON.parse(s)).find((m) => m.t === 'reqStart')
+    assert.ok(start1, 'negotiated new bridge sends reqStart')
+    ac.abort()
+    await assert.rejects(() => uploadP, (err) => err && err.name === 'AbortError')
+    assert.ok(
+      dc.sent.filter((x) => typeof x === 'string').map((s) => JSON.parse(s)).some((m) => m.t === 'reqCancel' && m.id === start1.id),
+      'sends reqCancel for aborted chunked upload',
+    )
+
+    // Subcase 3b: Early 413 response during chunked upload + reader.cancel().
+    dc.bufferedAmount = 0
+    dc.sent.length = 0
+    const upload2P = h.fakeWindow.fetch('/api/upload-new-bridge-413', {
+      method: 'POST',
+      body: new Uint8Array(40 * 1024),
+    })
+    await h.flush()
+    const start2 = dc.sent.filter((x) => typeof x === 'string').map((s) => JSON.parse(s)).find((m) => m.t === 'reqStart')
+    assert.ok(start2)
+    dc.onmessage({ data: JSON.stringify({ t: 'res', id: start2.id, status: 413, headers: { 'content-type': 'text/plain' } }) })
+    const res413 = await upload2P
+    await res413.body.getReader().cancel()
+    assert.ok(
+      dc.sent.filter((x) => typeof x === 'string').map((s) => JSON.parse(s)).some((m) => m.t === 'reqCancel' && m.id === start2.id),
+      'reader.cancel() sends reqCancel for open chunked upload',
+    )
+
+    assert.equal(roadBCalls, 0)
+    dc.bufferedAmount = 0
+    await concurrent.completeAndVerifyAlive()
+  }
 })
 
 test('HostedDirectBridge (M6): early 413 response cleans up unfinished reqInStreams, destroys proxyReq, ignores late reqChunk, and allows clean ID reuse', async () => {

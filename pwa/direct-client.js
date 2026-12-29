@@ -46,6 +46,7 @@
   var dc = null
   var dcBinaryEnabled = false
   var dcHelloSent = false
+  var dcHelloReceived = false
   var dcReqCancelSupported = false
   var sessionId = null
   var pendingHttp = new Map() // id -> { resolve, reject, controller, writer }
@@ -158,7 +159,6 @@
     'heartbeat-timeout': true,
     'ping-send-failed': true,
     'req-send-err': true,
-    'req-cancel-unsupported': true,
     'ws-send-err': true,
     'dc-send-overflow': true,
     'direct-auth-rejected': true,
@@ -659,6 +659,7 @@
     pc = null
     dcBinaryEnabled = false
     dcHelloSent = false
+    dcHelloReceived = false
     dcReqCancelSupported = false
     var httpList = []
     pendingHttp.forEach(function (entry) { httpList.push(entry) })
@@ -921,12 +922,14 @@
         }
       } catch (e) {}
       dcBinaryEnabled = canBin && ackSent
+      dcHelloReceived = true
       dcReqCancelSupported = msg.reqCancel === true
       return
     }
     if (t === 'helloAck') {
       if (!dcHelloSent) return
       dcBinaryEnabled = msg.v === BINARY_PROTOCOL_VERSION && msg.binary === true
+      dcHelloReceived = true
       dcReqCancelSupported = msg.reqCancel === true
       return
     }
@@ -951,8 +954,6 @@
         start: function (controller) { h.controller = controller },
         cancel: function () {
           if (h.streamClosed) return
-          var wasChunkedUploadOpen = h.chunkedUploadOpen
-          h.chunkedUploadOpen = false
           h.streamClosed = true
           h.controller = null
           pendingHttp.delete(id)
@@ -962,8 +963,6 @@
           sendReqCancel(h.channel, id)
           if (h.authRejected && mode === 'direct') {
             fallbackToRoadB('direct-auth-rejected', true)
-          } else if (wasChunkedUploadOpen && !dcReqCancelSupported && mode === 'direct' && dc === h.channel) {
-            fallbackToRoadB('req-cancel-unsupported', true)
           }
         }
       })
@@ -1193,6 +1192,7 @@
     dc = channel
     dcBinaryEnabled = false
     dcHelloSent = false
+    dcHelloReceived = false
     dcReqCancelSupported = false
     clearDcOutbound('channel-replaced')
     try { channel.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD } catch (e) {}
@@ -1522,6 +1522,17 @@
           NativeFetch(input, fallbackInit).then(resolve, reject)
           return
         }
+        if (bodyBytes && bodyBytes.length > MAX_CHUNK_BYTES && !dcReqCancelSupported) {
+          if (!dcHelloReceived && !dcHelloSent) {
+            try {
+              dc.send(JSON.stringify({ t: 'hello', v: BINARY_PROTOCOL_VERSION, binary: true, reqCancel: true }))
+              dcHelloSent = true
+            } catch (e) {}
+          }
+          stats.roadBRequests += 1
+          NativeFetch(input, fallbackInit).then(resolve, reject)
+          return
+        }
         var channel = dc
         var firstFrameSent = false
         var onHttpAbort = null
@@ -1545,7 +1556,6 @@
           started: false,
           nonIdempotent: !isIdempotent,
           firstFrameSent: false,
-          chunkedUploadOpen: false,
           authRejected: false,
           streamClosed: false,
           signal: signal || null,
@@ -1565,8 +1575,6 @@
 
         function abortPendingHttp() {
           if (!pendingHttp.has(id)) return
-          var wasChunkedUploadOpen = httpEntry.chunkedUploadOpen
-          httpEntry.chunkedUploadOpen = false
           pendingHttp.delete(id)
           cleanupSignal()
           httpEntry.streamClosed = true
@@ -1583,8 +1591,6 @@
           }
           if (httpEntry.authRejected && mode === 'direct') {
             fallbackToRoadB('direct-auth-rejected', true)
-          } else if (wasChunkedUploadOpen && !dcReqCancelSupported && mode === 'direct' && dc === channel) {
-            fallbackToRoadB('req-cancel-unsupported', true)
           }
         }
 
@@ -1597,7 +1603,6 @@
 
         function handleHttpSendError() {
           if (!pendingHttp.has(id)) return
-          httpEntry.chunkedUploadOpen = false
           pendingHttp.delete(id)
           cleanupSignal()
           if (dc === channel) {
@@ -1672,7 +1677,6 @@
                 return
               }
               startSent = true
-              httpEntry.chunkedUploadOpen = true
             }
             while (off < bodyBytes.length) {
               if (!pendingHttp.has(id)) return
@@ -1704,9 +1708,7 @@
               waitHttpDrain(sendNextHttpStep)
               return
             }
-            if (sendHttpPayload(JSON.stringify({ t: 'reqEnd', id: id }), false)) {
-              httpEntry.chunkedUploadOpen = false
-            }
+            sendHttpPayload(JSON.stringify({ t: 'reqEnd', id: id }), false)
           }
           sendNextHttpStep()
         } else {
