@@ -482,17 +482,17 @@ async function openSse(base, path, cookie) {
       buf += decoder.decode(step.value, { stream: true });
     }
   }
-  async function waitFor(pred, timeoutMs = 2000) {
-    const deadline = Date.now() + timeoutMs;
+  async function waitForEvent(pred, timeoutMs = 2000) {
+    const deadline = performance.now() + timeoutMs;
     for (;;) {
-      const ev = await pullEvent(Math.max(50, deadline - Date.now()));
+      const ev = await pullEvent(Math.max(50, deadline - performance.now()));
       if (pred(ev)) return ev;
     }
   }
   return {
     res,
     pullEvent,
-    waitFor,
+    waitFor: waitForEvent,
     get closed() { return closed; },
     close: () => reader.cancel().catch(() => {}),
   };

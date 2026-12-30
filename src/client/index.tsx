@@ -78,6 +78,7 @@ import { createRemoteFileActions } from './remote-file-save.ts'
 import { DESKTOP_ONBOARDING_CSS, DesktopOnboardingPill } from './DesktopOnboardingPill.tsx'
 import { A11Y_TOKENS_CSS } from './styles/a11y-tokens.css.ts'
 import { NOTIFICATION_CSS } from './notifications/notification-css.ts'
+import { CONFIRM_DIALOG_CSS, ConfirmDialogHost } from './ConfirmDialog.tsx'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -229,10 +230,15 @@ const REMOTE_SESSION_OPEN_TIMEOUT_MS = 8_000
  */
 function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): void; dispose(): void } {
   let cancelPending: (() => void) | undefined
+  let deferredOpenTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
   let seq = 0
   const cancel = (): void => {
     seq += 1
+    if (deferredOpenTimer !== undefined) {
+      clearTimeout(deferredOpenTimer)
+      deferredOpenTimer = undefined
+    }
     const stop = cancelPending
     cancelPending = undefined
     stop?.()
@@ -306,6 +312,7 @@ function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): v
     const scheduleOpen = (ui: UiWorkspaceLike): void => {
       finish()
       const invoke = (): void => {
+        deferredOpenTimer = undefined
         if (disposed || mySeq !== seq) return
         try {
           ui.openSession(id)
@@ -314,7 +321,7 @@ function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): v
         }
       }
       if (typeof queueMicrotask === 'function') queueMicrotask(invoke)
-      else setTimeout(invoke, 0)
+      else deferredOpenTimer = setTimeout(invoke, 0)
     }
     const onUpdate = (): void => {
       if (done || disposed || mySeq !== seq) return
@@ -412,6 +419,27 @@ export function apply(ctx: ClientContext): void {
       tag.remove()
     }
   }, 'dsh-zen-remote: notification tokens and primitives')
+
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = 'dsh-zen-remote-confirm-dialog'
+    tag.textContent = CONFIRM_DIALOG_CSS
+    document.head.appendChild(tag)
+    return () => {
+      tag.remove()
+    }
+  }, 'dsh-zen-remote: confirm dialog styles')
+
+  ctx.slots.inject('shell.overlay', () =>
+    ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'zr-confirm-dialog',
+        order: 95,
+      },
+      ConfirmDialogHost,
+    ),
+  )
 
   // 2.0.0 设置页：必须在桌面门之前注册——桌面端 App 里手机外壳整体不生效，
   // 但设置页必须生效（主服务端就是桌面端）。字典、设置页样式与设置表单服务

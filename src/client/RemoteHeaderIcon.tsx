@@ -34,6 +34,7 @@ import type { SharesStore } from '../client-data/shares.ts'
 import { isVirtual } from '../virtual-id.ts'
 import { isDesktopShell } from './compat/desktop.ts'
 import { NS } from './locales.ts'
+import { alertDialog, confirmDialog } from './ConfirmDialog.tsx'
 import { RemoteBadgeIcon } from './RemoteBadgeIcon.tsx'
 import type { RemoteBadgeShape } from './RemoteBadgeIcon.tsx'
 
@@ -88,14 +89,42 @@ export function RemoteHeaderIcon({ sessionId, shares, useSessions, t }: RemoteHe
     : description.remainingText
   const toggle = (): void => {
     if (entry === undefined) {
-      if (!window.confirm(t('shareRemoteConfirmOn'))) return
-      void shares.share(sessionId).then((outcome) => {
-        if (!outcome.ok) window.alert(shareFailText(outcome, 'share', t))
+      void confirmDialog({
+        title: t('shareRemoteOn'),
+        body: t('shareRemoteConfirmOn'),
+        confirmLabel: t('shareRemoteOn'),
+        cancelLabel: t('confirmDialog.cancel'),
+        tone: 'default',
+      }).then((confirmed) => {
+        if (!confirmed) return
+        void shares.share(sessionId).then((outcome) => {
+          if (!outcome.ok) {
+            void alertDialog({
+              title: t('confirmDialog.noticeTitle'),
+              body: shareFailText(outcome, 'share', t),
+              confirmLabel: t('confirmDialog.ok'),
+            })
+          }
+        })
       })
     } else {
-      if (!window.confirm(t('shareRemoteConfirmOff'))) return
-      void shares.unshare(sessionId).then((outcome) => {
-        if (!outcome.ok) window.alert(shareFailText(outcome, 'unshare', t))
+      void confirmDialog({
+        title: t('shareRemoteOff'),
+        body: t('shareRemoteConfirmOff'),
+        confirmLabel: t('shareRemoteOff'),
+        cancelLabel: t('confirmDialog.cancel'),
+        tone: 'danger',
+      }).then((confirmed) => {
+        if (!confirmed) return
+        void shares.unshare(sessionId).then((outcome) => {
+          if (!outcome.ok) {
+            void alertDialog({
+              title: t('confirmDialog.noticeTitle'),
+              body: shareFailText(outcome, 'unshare', t),
+              confirmLabel: t('confirmDialog.ok'),
+            })
+          }
+        })
       })
     }
   }

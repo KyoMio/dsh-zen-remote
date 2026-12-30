@@ -715,7 +715,7 @@ test('peer mode UI hides local Host phone-channel config and avoids box-in-box n
 
   const phoneStart = wizardSrc.indexOf('data-zen-remote="wizard-phone"')
   assert.ok(phoneStart > 0)
-  const phoneEnd = wizardSrc.indexOf('<div className="zr-wizard-overviewGrid">', phoneStart)
+  const phoneEnd = wizardSrc.indexOf('<div className="zr-wizard-overviewGrid"', phoneStart)
   assert.ok(phoneEnd > phoneStart)
   const phoneSlice = wizardSrc.slice(phoneStart, phoneEnd)
   assert.ok(!phoneSlice.includes('wizard.peer.configurePhoneAccess'), 'peer wizard phone section must not offer Host ingress config')

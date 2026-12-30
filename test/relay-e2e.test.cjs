@@ -2126,7 +2126,7 @@ test('API-6 e2e: workspace/insertSessionBefore, session/search, and agentPresets
     assert.equal(presets.value.presets.length, 3)
     assert.equal(presets.value.presets[1].id, V('ptc'))
     assert.equal(presets.value.presets[1].isDefault, false)
-    assert.match(presets.value.presets[1].name, /PTC 模式/)
+    assert.match(presets.value.presets[1].name, /智能体模式/)
 
     const read = await localGateway.rpcBridge('agentPresets/read', { args: { agentPreset: V('custom') } })
     assert.equal(read.ok, true)

@@ -127,13 +127,108 @@ test('gateway pairing page: styled shell with Zen Remote logo and the original f
   }
 })
 
-test('gateway pairing page: shows the settings hint once in each language', async () => {
-  for (const [lang, settings] of [['en', 'DSH Plugins page'], ['zh-CN', 'DSH「插件」页']]) {
+test('gateway pairing page: shows the settings hint once in each language with explicit labels and Connect CTA', async () => {
+  for (const [lang, settings, cta] of [
+    ['en', 'DeepSeek Harness Plugins page', 'Connect'],
+    ['zh-CN', 'DeepSeek Harness「插件」页', '确认连接'],
+  ]) {
     const page = await request(SHARED_PORT, { path: '/', headers: { ...REMOTE_HEADERS, 'accept-language': lang } })
     assert.strictEqual(page.status, 401)
     const visibleHtml = page.body.split('<script>')[0]
     assert.ok(visibleHtml.match(/<p class="sub">[^<]+<\/p>/)?.[0].includes(settings), lang)
     assert.strictEqual(visibleHtml.split(settings).length - 1, 1, lang)
+    assert.ok(visibleHtml.includes('<label for="code">'), lang + ' has explicit code label')
+    assert.ok(visibleHtml.includes('<label for="name">'), lang + ' has explicit name label')
+    assert.ok(visibleHtml.includes('id="go">' + cta + '</button>'), lang + ' uses updated submit CTA')
+    assert.ok(!visibleHtml.includes('data-pwa-load-hint'), lang + ' omits repeated bottom first-load disclaimer')
+  }
+})
+
+test('gateway pairing page: client-side validates 8-char code before fetch in ZH and EN', async () => {
+  for (const [lang, expectedErr] of [
+    ['zh-CN', '请输入完整的 8 位配对码'],
+    ['en', 'Please enter the full 8-character pairing code'],
+  ]) {
+    const page = await request(SHARED_PORT, { path: '/', headers: { ...REMOTE_HEADERS, 'accept-language': lang } })
+    assert.strictEqual(page.status, 401)
+    const scriptMatch = page.body.match(/<script>([\s\S]*?)<\/script>/)
+    assert.ok(scriptMatch, `${lang} pairing page must include inline script`)
+
+    let focusedCount = 0
+    const makeEl = () => {
+      const listeners = new Map()
+      return {
+        value: '',
+        textContent: '',
+        disabled: false,
+        addEventListener(type, fn) {
+          listeners.set(type, fn)
+        },
+        dispatch(type) {
+          const fn = listeners.get(type)
+          if (fn) fn.call(this)
+        },
+        focus() {
+          focusedCount += 1
+        },
+      }
+    }
+    const elements = {
+      code: makeEl(),
+      name: makeEl(),
+      go: makeEl(),
+      err: makeEl(),
+    }
+    const fetchCalls = []
+    const replaced = []
+    const sandbox = {
+      document: {
+        getElementById(id) {
+          return elements[id] ?? null
+        },
+      },
+      fetch(url, init) {
+        fetchCalls.push({ url, init })
+        return Promise.resolve({
+          status: 200,
+          json: () => Promise.resolve({ ok: true }),
+        })
+      },
+      location: {
+        replace(target) {
+          replaced.push(target)
+        },
+      },
+    }
+    vm.runInNewContext(scriptMatch[1], sandbox)
+
+    for (const [raw, normalized] of [
+      ['', ''],
+      ['ABC', 'ABC'],
+      ['ab23-cd4o01il', 'AB23CD4'],
+    ]) {
+      focusedCount = 0
+      elements.code.value = raw
+      elements.err.textContent = ''
+      elements.go.disabled = false
+      elements.go.dispatch('click')
+      assert.strictEqual(elements.code.value, normalized, `${lang} normalizes "${raw}"`)
+      assert.strictEqual(fetchCalls.length, 0, `${lang} blocks fetch for invalid "${raw}"`)
+      assert.strictEqual(elements.err.textContent, expectedErr, `${lang} shows length error for "${raw}"`)
+      assert.strictEqual(focusedCount, 1, `${lang} focuses code input on invalid "${raw}"`)
+      assert.strictEqual(elements.go.disabled, false, `${lang} keeps submit enabled on invalid "${raw}"`)
+    }
+
+    elements.code.value = 'ab23-cd45'
+    elements.name.value = 'My Phone'
+    elements.go.dispatch('click')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.strictEqual(elements.code.value, 'AB23CD45')
+    assert.strictEqual(elements.err.textContent, '')
+    assert.strictEqual(fetchCalls.length, 1, `${lang} calls fetch for valid 8-char code`)
+    assert.strictEqual(fetchCalls[0].url, '/lan-gate/pair/claim')
+    assert.deepStrictEqual(JSON.parse(fetchCalls[0].init.body), { code: 'AB23CD45', name: 'My Phone' })
+    assert.deepStrictEqual(replaced, ['/'])
   }
 })
 
@@ -8231,6 +8326,8 @@ test('gateway: Windows can rename the plugin directory while the child is listen
   for (const file of ['lan-gate-server.cjs', 'pwa/ice-url-utils.cjs']) {
     fs.copyFileSync(path.join(__dirname, '..', file), path.join(pkg, file))
   }
+  // The gateway loads its lan-gate/ modules from its own directory.
+  fs.cpSync(path.join(__dirname, '..', 'lan-gate'), path.join(pkg, 'lan-gate'), { recursive: true })
   gw = startGatewayAt('../home', 0, 1, { LAN_GATE_HOST: '127.0.0.1' }, { script, cwd: pkg })
   const port = await gw.ready
   fs.renameSync(pkg, path.join(root, 'previous'))

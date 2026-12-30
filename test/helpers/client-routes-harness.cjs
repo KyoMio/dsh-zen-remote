@@ -3,6 +3,7 @@ const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { startResetServer } = require('../util.cjs')
+const { closeServerGracefully } = require('./cleanup.cjs')
 
 const ROUTES_URL = pathToFileURL(path.join(__dirname, '..', '..', 'lib', 'client-routes.js')).href
 
@@ -38,7 +39,7 @@ function startMockGateway() {
 }
 
 function closeServer(server) {
-  return new Promise((resolve) => server.close(() => resolve()))
+  return closeServerGracefully(server)
 }
 
 function sameOrigin(port) {
@@ -106,7 +107,7 @@ function createClientRoutesHarness() {
   }
 
   function stop() {
-    return new Promise((resolve) => gateway.close(resolve))
+    return closeServerGracefully(gateway)
   }
 
   function makeRow(overrides = {}) {

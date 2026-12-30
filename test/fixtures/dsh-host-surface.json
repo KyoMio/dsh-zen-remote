@@ -1,9 +1,9 @@
 {
-  "source": "app.asar",
-  "dshVersion": "0.3.0-rc.5",
+  "source": "npm",
+  "dshVersion": "0.4.0-rc.2",
   "packages": {
     "dsh-client-ui-chat": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.approval.detail",
         "conversation.chat.flow",
@@ -37,11 +37,14 @@
         "shell.quota-notice"
       ],
       "dataAttrs": [
+        "data-action-card",
         "data-action-ongoing",
         "data-actions-reveal",
         "data-active",
+        "data-after-changes",
         "data-chat-anchor-key",
         "data-chat-aside",
+        "data-chat-empty",
         "data-chat-flow",
         "data-chat-flow-key",
         "data-chat-flow-kind",
@@ -57,6 +60,7 @@
         "data-chat-turn",
         "data-chat-turn-spacer",
         "data-clock",
+        "data-command-input",
         "data-compaction-icon",
         "data-compaction-seq",
         "data-composer-seat",
@@ -96,10 +100,13 @@
         "data-min",
         "data-open",
         "data-pending-steering",
+        "data-plan-artifacts",
         "data-platform",
         "data-preview",
         "data-process-activity",
+        "data-question-reply",
         "data-retry-row",
+        "data-running",
         "data-scroll-down",
         "data-scroll-up",
         "data-session-panel-moving",
@@ -107,6 +114,7 @@
         "data-session-stats-usage",
         "data-shimmer-decoration",
         "data-slot",
+        "data-slot-item",
         "data-state",
         "data-step-process",
         "data-step-process-body",
@@ -124,6 +132,7 @@
         "data-text-interaction-exclude",
         "data-text-interaction-source",
         "data-text-interaction-surface",
+        "data-turn-card",
         "data-turn-process",
         "data-turn-process-hidden",
         "data-turn-process-inline",
@@ -225,7 +234,6 @@
         "_maxTokensTitle",
         "_md-table-wide",
         "_modalAction",
-        "_node",
         "_older",
         "_openChevron",
         "_openError",
@@ -315,7 +323,18 @@
           ""
         ],
         "data-chat-flow-kind": [
-          "turn-process"
+          "command",
+          "command-input",
+          "context",
+          "model-retry",
+          "question-reply",
+          "steering",
+          "system-prompt",
+          "tool-call",
+          "turn-error",
+          "turn-process",
+          "unknown",
+          "user"
         ],
         "data-chat-motion": [
           "collapse"
@@ -324,15 +343,15 @@
           "context",
           "open"
         ],
-        "data-conversation-overscroll": [
-          "none"
-        ],
         "data-message-bubble": [
           ""
         ],
         "data-slot": [
-          "conversation.chat.flow",
-          "conversation.chat.node"
+          "conversation.chat.flow"
+        ],
+        "data-state": [
+          "preparing",
+          "running"
         ],
         "data-text-interaction-source": [
           ""
@@ -347,7 +366,7 @@
       }
     },
     "dsh-client-ui-context-menu": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "shell.overlay"
       ],
@@ -374,7 +393,7 @@
       }
     },
     "dsh-client-ui-conversation": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.input.dock",
         "settings.general.group.interaction.item"
@@ -388,8 +407,10 @@
         "conversation.header.leading",
         "conversation.hero.brand.mark",
         "conversation.hero.frame",
+        "conversation.hero.headline",
         "conversation.hero.options",
         "conversation.hero.workspace",
+        "conversation.hero.workspace.mark",
         "conversation.input.activity",
         "conversation.input.attachments",
         "conversation.input.dock",
@@ -398,6 +419,7 @@
         "conversation.input.overlay",
         "conversation.input.permission",
         "conversation.input.plan",
+        "conversation.input.reference.icon",
         "conversation.input.right",
         "conversation.session",
         "conversation.session.header",
@@ -424,9 +446,9 @@
         "data-composer-placeholder",
         "data-composer-quote",
         "data-composer-seat",
+        "data-composer-session",
         "data-composer-text-ref",
         "data-content-phase",
-        "data-conversation-composer-overlay",
         "data-conversation-content",
         "data-conversation-header-corner",
         "data-conversation-header-leading",
@@ -456,8 +478,7 @@
         "data-sending",
         "data-session-panel-moving",
         "data-side",
-        "data-slot",
-        "data-slot-factory-children",
+        "data-slot-item",
         "data-status",
         "data-submission-echo",
         "data-testid",
@@ -545,6 +566,7 @@
         "_modalAction",
         "_modalError",
         "_modalInput",
+        "_model",
         "_modes",
         "_notice",
         "_openable",
@@ -571,7 +593,6 @@
         "_select",
         "_selector",
         "_sendingSpinner",
-        "_session",
         "_stack",
         "_standardControls",
         "_status",
@@ -601,6 +622,7 @@
         "_widthHandle",
         "_workspace",
         "_workspaceLabel",
+        "_workspaceMarks",
         "_workspaceRow"
       ],
       "usesDocumentPortal": true,
@@ -634,9 +656,6 @@
         "data-queue-dock": [
           ""
         ],
-        "data-slot-factory-children": [
-          "conversation.content:views"
-        ],
         "data-submission-echo": [
           ""
         ],
@@ -646,7 +665,7 @@
       }
     },
     "dsh-client-ui-deliverables": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "sidebar.right.pane.tab",
         "tool.call.toolview"
@@ -680,7 +699,8 @@
         "data-review-wrap",
         "data-single",
         "data-state",
-        "data-tool"
+        "data-tool",
+        "data-turn-card"
       ],
       "ariaAttrs": [
         "aria-describedby",
@@ -768,47 +788,56 @@
       }
     },
     "dsh-client-ui-exec-host": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
-        "conversation.hero.options",
-        "conversation.session.panel.environment.row"
+        "conversation.hero.workspace.mark",
+        "conversation.session.panel.environment.row",
+        "sidebar.workspaces.header.action"
       ],
       "slotsRendered": [
         "directory.browser.dialog"
       ],
       "dataAttrs": [
-        "data-exec-host",
-        "data-open",
+        "data-exec-host-mark",
+        "data-modal-autofocus",
         "data-row-part",
-        "data-selected",
         "data-session-panel-exec-host",
         "data-session-panel-row"
       ],
       "ariaAttrs": [
         "aria-expanded",
-        "aria-haspopup",
         "aria-hidden",
-        "aria-label"
+        "aria-label",
+        "aria-labelledby"
       ],
       "classSuffixes": [
-        "_anchor",
-        "_chevron",
+        "_bar",
+        "_content",
+        "_dialog",
         "_directory",
-        "_menu",
+        "_glyph",
+        "_handle",
+        "_host",
+        "_lead",
+        "_log",
+        "_logCard",
+        "_mark",
+        "_missing",
         "_name",
-        "_option",
+        "_notice",
         "_place",
-        "_refusal",
-        "_root",
-        "_status",
-        "_use",
-        "_useLabel",
-        "_usePath"
+        "_places",
+        "_separator",
+        "_spoken",
+        "_stage"
       ],
       "usesDocumentPortal": false,
       "usesDirectBodyPortal": false,
       "dataAttrValues": {
-        "data-exec-host": [
+        "data-exec-host-mark": [
+          ""
+        ],
+        "data-modal-autofocus": [
           ""
         ],
         "data-row-part": [
@@ -825,7 +854,7 @@
       }
     },
     "dsh-client-ui-goal": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.chat.node",
         "conversation.input.dock",
@@ -864,7 +893,7 @@
       }
     },
     "dsh-client-ui-jobs": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.session.panel.activity.icon",
         "conversation.session.panel.activity.item.content",
@@ -892,7 +921,7 @@
       }
     },
     "dsh-client-ui-layout": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "root"
       ],
@@ -924,6 +953,7 @@
         "data-sidebar-drawer",
         "data-sidebar-instant",
         "data-sidebar-mask",
+        "data-windows-sidebar-collapsed",
         "data-windows-titlebar"
       ],
       "ariaAttrs": [
@@ -946,7 +976,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-model-selection": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.input.model"
       ],
@@ -1002,8 +1032,10 @@
         "_selected",
         "_settingsMenu",
         "_status",
+        "_teamIcon",
+        "_teamMode",
         "_trigger",
-        "_triggerEffort",
+        "_triggerCaption",
         "_triggerIcon",
         "_triggerLabel",
         "_warning"
@@ -1017,7 +1049,7 @@
       }
     },
     "dsh-client-ui-open-in-app": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "deliverables.file.actions",
         "deliverables.review.file.actions",
@@ -1057,7 +1089,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-permission-presets": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.input.permission",
         "settings.general.group.display.item"
@@ -1093,10 +1125,13 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-plugin-manager": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.user.text.node",
         "main",
+        "plugins.detail.preview",
+        "plugins.detail.shell",
+        "plugins.detail.toggle",
         "shell.overlay",
         "sidebar.panellist"
       ],
@@ -1104,72 +1139,106 @@
         "plugins.add.actions",
         "plugins.bundle.activation",
         "plugins.bundle.config",
+        "plugins.bundle.settings",
         "plugins.detail.actions",
         "plugins.detail.badge",
         "plugins.detail.section",
         "plugins.item",
         "plugins.item.control",
+        "plugins.item.preview",
         "plugins.row.config",
+        "plugins.section.detail",
         "plugins.tab"
       ],
       "dataAttrs": [
+        "data-active",
         "data-blocked",
         "data-checked",
         "data-client-sync-failure",
+        "data-color-scheme",
         "data-compact",
+        "data-detail-document",
+        "data-empty",
+        "data-enabled",
+        "data-has-error",
+        "data-has-preview",
+        "data-icon-loading",
         "data-install-approval",
         "data-install-guide",
         "data-install-phase",
         "data-install-registry",
         "data-install-subject",
-        "data-measuring",
+        "data-mine-group",
+        "data-mobile",
         "data-modal-autofocus",
+        "data-muted",
         "data-natural",
+        "data-no-description",
         "data-old",
+        "data-package-error",
+        "data-package-info",
         "data-package-meta-error",
         "data-platform",
         "data-plugin-bar",
         "data-plugin-body",
         "data-plugin-config",
         "data-plugin-detail",
-        "data-plugin-group",
+        "data-plugin-empty-artwork",
         "data-plugin-header-part",
         "data-plugin-highlight",
+        "data-plugin-icon-skeleton",
         "data-plugin-item",
         "data-plugin-item-detail",
         "data-plugin-loading",
         "data-plugin-name",
         "data-plugin-package",
         "data-plugin-panel",
+        "data-plugin-preview",
+        "data-plugin-preview-skeleton",
         "data-plugin-row",
         "data-plugin-row-detail",
         "data-plugin-rows",
         "data-plugin-runtime-error",
-        "data-plugin-scope",
+        "data-plugin-scroll-list",
+        "data-plugin-section-detail",
         "data-plugin-source",
         "data-plugin-status",
         "data-plugin-toolbar",
         "data-plugin-update",
         "data-plugin-version",
         "data-plugin-versions",
-        "data-scrolled",
+        "data-preview-loading",
+        "data-quiet-bars",
+        "data-selected",
         "data-sidebar-collapsed",
         "data-state",
+        "data-tabs",
+        "data-text",
         "data-tone",
         "data-window-drag"
       ],
       "ariaAttrs": [
         "aria-busy",
+        "aria-checked",
         "aria-controls",
+        "aria-current",
         "aria-describedby",
         "aria-expanded",
         "aria-haspopup",
         "aria-hidden",
         "aria-invalid",
         "aria-label",
-        "aria-labelledby"
+        "aria-labelledby",
+        "aria-orientation",
+        "aria-selected",
+        "aria-valuemax",
+        "aria-valuemin",
+        "aria-valuenow"
       ],
       "classSuffixes": [
+        "_action",
+        "_actionControl",
+        "_actionDiagnostic",
         "_actions",
         "_addButton",
         "_addGroup",
@@ -1184,6 +1253,8 @@
         "_approvalText",
         "_approvalTitle",
         "_attemptBadge",
+        "_back",
+        "_badges",
         "_bundleToggle",
         "_card",
         "_cardArrow",
@@ -1196,7 +1267,10 @@
         "_cardOpen",
         "_cardTitle",
         "_cards",
+        "_category",
         "_chip",
+        "_columns",
+        "_components",
         "_content",
         "_crumb",
         "_crumbIcon",
@@ -1204,12 +1278,15 @@
         "_dangerButton",
         "_deleteButton",
         "_dependents",
+        "_description",
         "_detail",
         "_detailActions",
+        "_detailBackBar",
         "_detailDesc",
         "_detailHead",
         "_detailMain",
         "_detailName",
+        "_detailPane",
         "_detailSection",
         "_detailSections",
         "_detailTitle",
@@ -1217,22 +1294,29 @@
         "_detailsBody",
         "_detailsChevron",
         "_detailsToggle",
+        "_document",
         "_dsh-plugin-highlight",
         "_dsh-plugin-skeleton",
         "_empty",
+        "_emptyArtwork",
+        "_entries",
+        "_entry",
+        "_entryRow",
+        "_entryTitle",
+        "_expand",
+        "_fact",
+        "_factLabel",
+        "_factValue",
         "_facts",
         "_failure",
-        "_failureBody",
-        "_failureHead",
         "_failureIcon",
         "_failureList",
-        "_failureMessage",
-        "_failureName",
-        "_failureRetry",
+        "_failureTarget",
         "_failureText",
         "_footAction",
         "_group",
         "_groupHead",
+        "_groupHeader",
         "_groupMore",
         "_groupTitle",
         "_guide",
@@ -1245,9 +1329,17 @@
         "_guideMain",
         "_guideTitle",
         "_guideToggle",
+        "_headerAction",
+        "_heading",
+        "_headingRow",
+        "_hero",
+        "_icon",
+        "_iconAction",
         "_iconButton",
+        "_iconSkeleton",
         "_iconWrap",
-        "_infoButton",
+        "_identity",
+        "_informationTab",
         "_inputError",
         "_installBody",
         "_installContent",
@@ -1258,24 +1350,53 @@
         "_installSafety",
         "_installSafetyText",
         "_installedPanel",
-        "_moreBack",
-        "_moreHead",
+        "_label",
+        "_line",
+        "_main",
+        "_metadata",
+        "_metadataTitle",
+        "_mobileBar",
+        "_moreAction",
+        "_myWorkspace",
+        "_navigation",
+        "_navigationShell",
+        "_noSettings",
         "_optionsRow",
+        "_packageError",
+        "_packageErrorBody",
+        "_packageErrorDetails",
+        "_packageErrorDiagnostic",
+        "_packageErrorHide",
+        "_packageErrorShow",
+        "_packageErrorSummary",
         "_packageImage",
         "_page",
         "_pageBar",
         "_pageBarWithTabs",
+        "_pageBarWorkspace",
         "_pageBody",
         "_pageHead",
         "_pageHeading",
-        "_pageIntro",
         "_pageTabList",
         "_pageTabs",
         "_pageTitle",
+        "_panel",
+        "_paragraph",
         "_partsFilter",
         "_partsHead",
+        "_plugin-detail",
+        "_plugin-page",
         "_plugin-page-bar",
+        "_plugin-version-panel",
+        "_preview",
+        "_previewMissing",
+        "_previewSkeleton",
+        "_previewStage",
+        "_primaryAction",
         "_progressAnnouncement",
+        "_rail",
+        "_railSection",
+        "_readError",
         "_reason",
         "_refreshCount",
         "_registry",
@@ -1286,6 +1407,7 @@
         "_registryOption",
         "_registryTitle",
         "_registryToggle",
+        "_resizeHandle",
         "_result",
         "_resultWarn",
         "_row",
@@ -1300,17 +1422,36 @@
         "_rowState",
         "_rows",
         "_run",
+        "_scrollList",
+        "_searchClear",
+        "_searchEmpty",
+        "_searchField",
+        "_searchHeader",
+        "_searchInput",
+        "_searchLeading",
+        "_secondaryActions",
+        "_section",
         "_sectionCount",
         "_sectionHead",
+        "_sectionNavigation",
         "_sectionTitle",
+        "_shellFacts",
+        "_shellFactsArea",
+        "_shellFactsList",
+        "_shellNotice",
+        "_short",
+        "_skeleton",
+        "_skeleton-detail",
         "_skeletonActions",
         "_skeletonBar",
         "_skeletonDescription",
         "_skeletonFill",
         "_skeletonHeading",
         "_skeletonIcon",
+        "_skeletonLabel",
         "_skeletonText",
         "_skeletonTitle",
+        "_slotActions",
         "_status",
         "_statusTag",
         "_statusWithDot",
@@ -1320,10 +1461,15 @@
         "_subjectMeta",
         "_subjectName",
         "_subjectSpec",
+        "_svg",
+        "_tab",
+        "_tabLabel",
         "_tabPage",
         "_tabPanel",
+        "_tabs",
         "_templateHint",
         "_terminal",
+        "_title",
         "_titleRow",
         "_toggleProgress",
         "_toolbar",
@@ -1331,6 +1477,7 @@
         "_updateBody",
         "_updateContent",
         "_updateDialog",
+        "_updateDot",
         "_updateOutcome",
         "_updateOutput",
         "_updateStep",
@@ -1338,18 +1485,19 @@
         "_updateSteps",
         "_updateText",
         "_updateVersions",
-        "_updatesNote",
         "_versionAction",
         "_versionBody",
         "_versionDate",
         "_versionFact",
         "_versionGlyph",
         "_versionHint",
+        "_versionInformation",
         "_versionLog",
         "_versionMain",
         "_versionMeta",
         "_versionNote",
         "_versionNumber",
+        "_versionOverview",
         "_versionPanel",
         "_versionRow",
         "_versionRows",
@@ -1372,7 +1520,8 @@
         "_wizardIcon",
         "_wizardScroll",
         "_wizardSub",
-        "_wizardTitle"
+        "_wizardTitle",
+        "_workspace"
       ],
       "usesDocumentPortal": true,
       "usesDirectBodyPortal": false,
@@ -1380,27 +1529,19 @@
         "data-blocked": [
           ""
         ],
+        "data-compact": [
+          "true"
+        ],
         "data-old": [
           ""
         ],
-        "data-plugin-group": [
-          "more"
-        ],
         "data-plugin-header-part": [
-          "${name}",
-          "intro",
           "tabs",
           "title",
           "toolbar"
         ],
-        "data-plugin-highlight": [
-          ""
-        ],
         "data-plugin-package": [
           "${highlight}"
-        ],
-        "data-plugin-scope": [
-          "global"
         ],
         "data-state": [
           "failed",
@@ -1409,7 +1550,7 @@
       }
     },
     "dsh-client-ui-primitives": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [],
       "slotsRendered": [],
       "dataAttrs": [
@@ -1435,9 +1576,11 @@
         "data-document-zoom-visible",
         "data-drop-zone",
         "data-dsh-automatic-focus",
+        "data-dsh-pointer-focus",
         "data-expandable",
         "data-expanded",
         "data-file-type-mark",
+        "data-flush-start",
         "data-footnotes",
         "data-fullscreen",
         "data-has-accessory",
@@ -1463,6 +1606,7 @@
         "data-menu-material",
         "data-menu-phase",
         "data-menu-popup",
+        "data-message-bubble",
         "data-modal-autofocus",
         "data-name",
         "data-open",
@@ -1493,6 +1637,7 @@
         "data-side",
         "data-size",
         "data-slot",
+        "data-slot-children",
         "data-slot-item",
         "data-state",
         "data-state-dot-restart",
@@ -1584,6 +1729,7 @@
         "_del",
         "_denseList",
         "_description",
+        "_details",
         "_dialog",
         "_diffAdd",
         "_diffContext",
@@ -1611,7 +1757,6 @@
         "_dsh-toast-in",
         "_editor",
         "_empty",
-        "_error",
         "_excel",
         "_exits",
         "_expand",
@@ -1619,7 +1764,6 @@
         "_expandedTopLevelContainer",
         "_expander",
         "_failed",
-        "_failure",
         "_feedback",
         "_fenceSeat",
         "_fetch",
@@ -1690,9 +1834,11 @@
         "_md-code-block",
         "_md-table-wide",
         "_media",
+        "_message",
         "_modalAction",
         "_modalEnter",
         "_name",
+        "_notice",
         "_numberValue",
         "_numbered",
         "_other",
@@ -1726,6 +1872,7 @@
         "_refIcon",
         "_remove",
         "_reset",
+        "_retry",
         "_reveal-second-dot",
         "_reveal-third-dot",
         "_root",
@@ -1892,7 +2039,7 @@
       }
     },
     "dsh-client-ui-renderer": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [],
       "slotsRendered": [
         "root"
@@ -1934,7 +2081,7 @@
       }
     },
     "dsh-client-ui-schedule": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.session.header.utilities",
         "main",
@@ -1957,7 +2104,8 @@
         "data-session-schedule-task",
         "data-session-schedule-tasks",
         "data-testid",
-        "data-tool"
+        "data-tool",
+        "data-turn-card"
       ],
       "ariaAttrs": [
         "aria-busy",
@@ -1992,11 +2140,11 @@
         "_confirmDialog",
         "_confirmPrompt",
         "_conflictNotice",
+        "_createBar",
         "_createGroup",
         "_createMenu",
         "_createMore",
         "_createPrimary",
-        "_createTitle",
         "_creationActions",
         "_danger",
         "_deleteButton",
@@ -2177,7 +2325,7 @@
       }
     },
     "dsh-client-ui-session-panel": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.chat.aside",
         "conversation.session.header.utilities",
@@ -2213,13 +2361,16 @@
         "data-activity-stopping",
         "data-activity-text",
         "data-activity-time",
+        "data-attention",
         "data-collapsed",
         "data-conversation-content",
+        "data-conversation-scroll",
         "data-conversation-variant",
         "data-dragging",
         "data-drop-target",
         "data-expanded",
         "data-fact",
+        "data-folder-badge",
         "data-panel-details-status",
         "data-row-part",
         "data-running",
@@ -2229,6 +2380,8 @@
         "data-session-panel",
         "data-session-panel-activities",
         "data-session-panel-details",
+        "data-session-panel-environment",
+        "data-session-panel-folder",
         "data-session-panel-grip",
         "data-session-panel-motion",
         "data-session-panel-moving",
@@ -2243,10 +2396,12 @@
         "data-slot-item",
         "data-stop-active",
         "data-stop-capable",
-        "data-stop-state"
+        "data-stop-state",
+        "data-unavailable"
       ],
       "ariaAttrs": [
         "aria-controls",
+        "aria-describedby",
         "aria-disabled",
         "aria-expanded",
         "aria-hidden",
@@ -2254,8 +2409,10 @@
         "aria-labelledby"
       ],
       "classSuffixes": [
+        "_action",
         "_actions",
         "_badge",
+        "_badgeAttention",
         "_badgeTotal",
         "_badges",
         "_beadHead",
@@ -2263,9 +2420,11 @@
         "_body",
         "_chevron",
         "_chevronOpen",
+        "_child",
         "_collapse",
         "_content",
         "_count",
+        "_counted",
         "_details",
         "_dockProbe",
         "_dragPreview",
@@ -2282,6 +2441,7 @@
         "_folder",
         "_glow",
         "_glyph",
+        "_gone",
         "_gotoIcon",
         "_grip",
         "_head",
@@ -2290,6 +2450,7 @@
         "_icon",
         "_item",
         "_itemIcon",
+        "_last",
         "_line",
         "_list",
         "_name",
@@ -2351,6 +2512,10 @@
         "data-activity-time": [
           ""
         ],
+        "data-folder-badge": [
+          "count",
+          "unavailable"
+        ],
         "data-panel-details-status": [
           ""
         ],
@@ -2367,6 +2532,12 @@
           ""
         ],
         "data-session-panel-details": [
+          ""
+        ],
+        "data-session-panel-environment": [
+          ""
+        ],
+        "data-session-panel-folder": [
           ""
         ],
         "data-session-panel-grip": [
@@ -2388,7 +2559,7 @@
       }
     },
     "dsh-client-ui-session-status": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [],
       "slotsRendered": [],
       "dataAttrs": [],
@@ -2399,7 +2570,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-settings": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [],
       "slotsRendered": [],
       "dataAttrs": [
@@ -2412,8 +2583,9 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-settings-account": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
+        "conversation.hero.headline",
         "settings.launcher",
         "settings.models.sign-in",
         "settings.notice",
@@ -2436,6 +2608,7 @@
         "data-process",
         "data-shortcut-modal",
         "data-signed-out",
+        "data-window-controls",
         "data-window-drag",
         "data-window-drag-controls",
         "data-windows-titlebar"
@@ -2488,6 +2661,7 @@
         "_dragBand",
         "_failure",
         "_fileIcons",
+        "_greeting",
         "_header",
         "_heroDescription",
         "_iconEnter",
@@ -2561,7 +2735,7 @@
       }
     },
     "dsh-client-ui-settings-general": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "settings.action",
         "settings.close",
@@ -2681,8 +2855,10 @@
       }
     },
     "dsh-client-ui-settings-models": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
+        "plugins.bundle.settings",
+        "plugins.item",
         "settings.onboarding",
         "settings.section"
       ],
@@ -2692,19 +2868,23 @@
         "settings.models.sign-in"
       ],
       "dataAttrs": [
+        "data-auxiliary-slot",
         "data-dragging",
         "data-drop-target",
         "data-expanded",
         "data-footer-note",
         "data-invalid",
         "data-modal-autofocus",
+        "data-plugin-models",
         "data-row-key",
         "data-unnamed"
       ],
       "ariaAttrs": [
+        "aria-busy",
         "aria-controls",
         "aria-describedby",
         "aria-expanded",
+        "aria-haspopup",
         "aria-hidden",
         "aria-invalid",
         "aria-label",
@@ -2723,6 +2903,8 @@
         "_addModes",
         "_addPanel",
         "_advancedHint",
+        "_auxiliary",
+        "_auxiliaryRow",
         "_body",
         "_candidate",
         "_candidateEmpty",
@@ -2777,6 +2959,7 @@
         "_keyInput",
         "_keyInputFilled",
         "_keyToggle",
+        "_menuHint",
         "_model-row",
         "_modelAdvanced",
         "_modelDragPreview",
@@ -2801,6 +2984,7 @@
         "_modelSummaryName",
         "_notice",
         "_org",
+        "_preferenceTrigger",
         "_primary",
         "_primaryButton",
         "_retryBackoff",
@@ -2833,7 +3017,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-sidebar": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "shell.leading",
         "sidebar",
@@ -2861,8 +3045,8 @@
         "data-platform",
         "data-shortcut-modal",
         "data-sidebar-animating",
-        "data-sidebar-collapsed",
         "data-sidebar-opener",
+        "data-sidebar-scrollbar-quiet",
         "data-sidebar-scrollport",
         "data-sidebar-toggle",
         "data-slot",
@@ -2917,7 +3101,6 @@
         "_panelTitle",
         "_panelTrailing",
         "_panelUnpin",
-        "_quietBars",
         "_rail-fade-in",
         "_rail-in",
         "_railIn",
@@ -2932,7 +3115,8 @@
         "_toggle",
         "_topStrip",
         "_wide",
-        "_wide-in"
+        "_wide-in",
+        "_windowsTitlebar"
       ],
       "usesDocumentPortal": false,
       "usesDirectBodyPortal": false,
@@ -2946,17 +3130,18 @@
       }
     },
     "dsh-client-ui-sidebar-documentpreview": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
-        "settings.general.group.display.item",
         "sidebar.right.pane.tab",
         "sidebar.right.pane.tab.title",
         "sidebar.right.tab.document",
         "sidebar.right.tab.document.action",
         "sidebar.right.tab.document.office.pdf",
+        "sidebar.right.tab.document.office.pdf.action",
         "sidebar.right.tab.document.office.spreadsheet"
       ],
       "slotsRendered": [
+        "code.viewer",
         "sidebar.files.navigator",
         "sidebar.files.navigator.toggle",
         "sidebar.right.tab.document",
@@ -2965,12 +3150,12 @@
         "sidebar.right.tab.document.office.native",
         "sidebar.right.tab.document.office.native.action",
         "sidebar.right.tab.document.office.pdf",
+        "sidebar.right.tab.document.office.pdf.action",
         "sidebar.right.tab.document.office.spreadsheet",
         "sidebar.right.tab.document.unpreviewable"
       ],
       "dataAttrs": [
-        "data-code-block-content",
-        "data-code-preview",
+        "data-code-viewer",
         "data-compaction-preview",
         "data-document-frontmatter",
         "data-document-loading",
@@ -2987,6 +3172,7 @@
         "data-image-preview",
         "data-office-font-warning",
         "data-pan",
+        "data-pdf-page-warning",
         "data-pdf-preview",
         "data-slot",
         "data-slot-factory",
@@ -3010,8 +3196,7 @@
         "data-textpreview-unsupported",
         "data-textpreview-url",
         "data-textpreview-wrap",
-        "data-tt-policy-suffix",
-        "data-wrap"
+        "data-tt-policy-suffix"
       ],
       "ariaAttrs": [
         "aria-controls",
@@ -3026,44 +3211,25 @@
       ],
       "classSuffixes": [
         "_action",
-        "_actions",
         "_anchor",
+        "_annotationLayer",
         "_block",
         "_body",
-        "_canvas",
+        "_canvasWrapper",
         "_changed",
-        "_cm-content",
-        "_cm-cursor",
-        "_cm-editor",
-        "_cm-focused",
-        "_cm-gutterElement",
-        "_cm-gutters",
-        "_cm-line",
-        "_cm-lineNumbers",
-        "_cm-panel",
-        "_cm-panels-top",
-        "_cm-scroller",
-        "_cm-search",
-        "_cm-searchMatch",
-        "_cm-searchMatch-selected",
-        "_cm-selectionBackground",
-        "_cm-selectionLayer",
-        "_code",
         "_content",
         "_count",
         "_description",
+        "_detailView",
         "_document",
-        "_editor",
         "_empty",
         "_emptyIcon",
         "_emptyLine",
         "_endOfContent",
-        "_error",
         "_externalActions",
         "_field",
         "_fields",
         "_files",
-        "_fonts",
         "_formulaWarning",
         "_fortune-cols-freeze-handle",
         "_fortune-fx-input",
@@ -3080,8 +3246,8 @@
         "_header",
         "_image",
         "_inline",
+        "_items",
         "_key",
-        "_language",
         "_line",
         "_line-mark-fade",
         "_lineMark",
@@ -3093,43 +3259,26 @@
         "_more",
         "_navigator",
         "_notice",
+        "_org",
         "_page",
         "_panel",
         "_panelHeader",
         "_path",
-        "_placeholder",
         "_preview",
-        "_renderer",
         "_retry",
         "_revealZone",
-        "_row",
         "_scrollport",
         "_selecting",
         "_status",
         "_statusLine",
         "_surface",
-        "_text",
         "_textDocument",
         "_textLayer",
-        "_title",
         "_titleIcon",
-        "_tok-atom",
-        "_tok-bool",
-        "_tok-className",
-        "_tok-comment",
-        "_tok-function",
-        "_tok-keyword",
-        "_tok-link",
-        "_tok-number",
-        "_tok-operator",
-        "_tok-punctuation",
-        "_tok-string",
-        "_tok-string2",
-        "_tok-typeName",
         "_tool",
-        "_toolbar",
         "_value",
         "_viewerTool",
+        "_w3",
         "_warning",
         "_withFormulaWarning",
         "_workbook",
@@ -3158,7 +3307,7 @@
       }
     },
     "dsh-client-ui-sidebar-files": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "sidebar.files.navigator",
         "sidebar.files.navigator.toggle",
@@ -3311,7 +3460,7 @@
       }
     },
     "dsh-client-ui-sidebar-right": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.session.header.corner",
         "rightbar",
@@ -3330,6 +3479,7 @@
       ],
       "dataAttrs": [
         "data-dockkit-column",
+        "data-dockkit-content",
         "data-dockkit-divider",
         "data-dockkit-empty",
         "data-dockkit-float",
@@ -3353,6 +3503,7 @@
         "data-sidebar-right-opening",
         "data-sidebar-right-panel",
         "data-sidebar-right-session",
+        "data-sidebar-right-split",
         "data-sidebar-right-tab",
         "data-sidebar-right-toggle",
         "data-sidebar-right-unavailable",
@@ -3409,7 +3560,7 @@
       }
     },
     "dsh-client-ui-subagent": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.composer",
         "conversation.session.header.lineage",
@@ -3489,7 +3640,7 @@
       }
     },
     "dsh-client-ui-theme": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "settings.general.item"
       ],
@@ -3498,7 +3649,7 @@
         "data-ds-dark-theme",
         "data-dsh-automatic-focus",
         "data-dsh-icon-sprite",
-        "data-input-modality",
+        "data-dsh-pointer-focus",
         "data-menu-material",
         "data-min",
         "data-platform",
@@ -3536,7 +3687,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-user-questions": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.chat.node",
         "conversation.composer"
@@ -3634,7 +3785,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-workspace": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "conversation.hero.workspace",
         "shell.overlay",
@@ -3648,6 +3799,7 @@
         "sidebar.session.row.hover",
         "sidebar.session.row.leading",
         "sidebar.session.row.trailing",
+        "sidebar.workspaces.header.action",
         "sidebar.workspaces.session.menu.item",
         "sidebar.workspaces.session.row.action",
         "workspace.toast",
@@ -3656,11 +3808,14 @@
       "dataAttrs": [
         "data-input-modality",
         "data-modal-autofocus",
+        "data-project-folder",
         "data-row-key",
         "data-sidebar-list-area",
+        "data-sidebar-scrollbar-quiet",
         "data-sidebar-workspace-header",
         "data-slot",
-        "data-slot-item"
+        "data-slot-item",
+        "data-unavailable"
       ],
       "ariaAttrs": [
         "aria-description",
@@ -3668,17 +3823,21 @@
         "aria-hidden",
         "aria-keyshortcuts",
         "aria-label",
+        "aria-labelledby",
         "aria-selected"
       ],
       "classSuffixes": [
+        "_addFolder",
         "_archiveActivity",
         "_archived",
         "_arrow",
         "_arrowOpen",
         "_chevron",
         "_clearButton",
+        "_collapsing",
         "_deleteAction",
         "_deleteStatus",
+        "_dialog",
         "_disambiguated",
         "_dot",
         "_dragPreview",
@@ -3687,12 +3846,22 @@
         "_empty",
         "_emptyAction",
         "_emptyState",
+        "_error",
+        "_fieldLabel",
         "_flatList",
         "_folder",
         "_folderActive",
+        "_folderIcon",
+        "_folderList",
+        "_folderName",
+        "_folderParent",
+        "_folderRow",
+        "_folders",
         "_groupSection",
+        "_headerActionList",
         "_headerActions",
         "_headerActionsHidden",
+        "_hint",
         "_hoverArchived",
         "_hoverContent",
         "_hoverPath",
@@ -3704,17 +3873,20 @@
         "_listArea",
         "_listTopDropActive",
         "_listTopDropIndicator",
+        "_mainTag",
         "_menuOpen",
         "_menuStatus",
         "_meta",
         "_modalAction",
         "_modalError",
+        "_nameInput",
         "_pathSuffix",
         "_pinIndicator",
         "_pinnedAction",
         "_projectRow",
         "_projectText",
         "_rail",
+        "_removeFolder",
         "_renameError",
         "_renameInput",
         "_root",
@@ -3725,7 +3897,9 @@
         "_search-skeleton",
         "_searchButton",
         "_searchExpanded",
+        "_searchHighlight",
         "_searchInput",
+        "_searchMore",
         "_searchResultHeading",
         "_searchResultMeta",
         "_searchResultRow",
@@ -3735,7 +3909,7 @@
         "_searchSlot",
         "_searchSlotExpanded",
         "_searchSpacingMotion",
-        "_searchStatus",
+        "_searchTail",
         "_searchTree",
         "_sectionHeader",
         "_sectionLabel",
@@ -3747,12 +3921,14 @@
         "_skeletonBarWide",
         "_skeletonBars",
         "_skeletonDot",
+        "_skeletonPulse",
         "_skeletonRow",
         "_slot",
         "_time",
         "_timestamp",
         "_title",
         "_treeBody",
+        "_unavailable",
         "_viewOptionsMenu",
         "_visuallyHidden",
         "_wide",
@@ -3763,6 +3939,9 @@
       "usesDocumentPortal": false,
       "usesDirectBodyPortal": false,
       "dataAttrValues": {
+        "data-project-folder": [
+          ""
+        ],
         "data-row-key": [
           "empty",
           "overflow:${group.key}",
@@ -3778,7 +3957,7 @@
       }
     },
     "dsh-session-auto-resume": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "shell.overlay"
       ],
@@ -3817,7 +3996,7 @@
       "dataAttrValues": {}
     },
     "dsh-session-log-export": {
-      "version": "0.3.0-rc.5",
+      "version": "0.4.0-rc.2",
       "slotsRegistered": [
         "shell.overlay"
       ],
@@ -3857,8 +4036,8 @@
         "data-activity-text",
         "data-activity-time"
       ],
-      "callsCheckResources": false,
-      "callsUiWorkspaceEditProject": false
+      "callsCheckResources": true,
+      "callsUiWorkspaceEditProject": true
     },
     "subagentHeader": {
       "slotsRegistered": [
@@ -3905,21 +4084,21 @@
       "usesPortal": true,
       "rendersDataContextMenu": true,
       "rendersRoleSeparator": true,
-      "hasActiveTargetStore": false,
+      "hasActiveTargetStore": true,
       "hasSubmenuLayoutAttr": true
     },
     "openInApp": {
-      "hasFloatIcon": false,
-      "hasRevealIcon": false,
-      "hasCopyIcon": false,
-      "hasApplicationIcon": false,
-      "fileFloatBeforeReveal": false
+      "hasFloatIcon": true,
+      "hasRevealIcon": true,
+      "hasCopyIcon": true,
+      "hasApplicationIcon": true,
+      "fileFloatBeforeReveal": true
     },
     "workspace": {
-      "hasUiWorkspaceEditProject": false,
-      "hasWorkspaceMenuIcons": false,
-      "hasProjectFolderAttr": false,
-      "callsCheckResources": false
+      "hasUiWorkspaceEditProject": true,
+      "hasWorkspaceMenuIcons": true,
+      "hasProjectFolderAttr": true,
+      "callsCheckResources": true
     },
     "sessionLogExport": {
       "hasCopyAction": true,

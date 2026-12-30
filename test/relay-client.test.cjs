@@ -18,7 +18,8 @@ const http = require('node:http')
 const zlib = require('node:zlib')
 const { startResetServer } = require('./util.cjs')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
-const { waitFor: waitForCondition } = require('./helpers/wait.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
+const waitForCondition = waitFor
 const { createRelayClient, relayCredentialsDigest, volatileUpdateTouchesServerName, uploadBudgetMs, PEER_UPLOAD_RECOVERY_MARGIN_MS, RelayError } = require('../lib/relay-client.js')
 const { encodeBinaryEnvelope, BINARY_ENVELOPE_REQUEST_HEADER, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 
@@ -142,14 +143,6 @@ function makeClient(port, overrides = {}) {
     ...(overrides.fetchImpl !== undefined ? { fetchImpl: overrides.fetchImpl } : {}),
   })
   return { client, setUrl: (v) => { url = v }, setToken: (v) => { token = v } }
-}
-
-async function waitFor(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 /** Collect a whole stream, capturing the thrown error if any. */

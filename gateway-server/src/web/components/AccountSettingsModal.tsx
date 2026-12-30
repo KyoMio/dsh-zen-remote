@@ -136,7 +136,7 @@ function ChangePasswordSection(props: {
           {saved && errorKey === null ? t('toast.saved') : ''}
         </p>
         <button type="submit" className="btn primary" disabled={busy}>
-          {t('common.save')}
+          {t('accountSettings.changePasswordTitle')}
         </button>
       </div>
     </form>
@@ -337,7 +337,7 @@ function ChangeEmailSection(props: {
           {saved && errorKey === null ? t('toast.saved') : ''}
         </p>
         <button type="submit" className="btn primary" disabled={busy}>
-          {smtpConfigured && !otpStep ? t('auth.sendCode') : t('common.save')}
+          {smtpConfigured && !otpStep ? t('auth.sendCode') : t('accountSettings.changeEmailTitle')}
         </button>
       </div>
     </form>

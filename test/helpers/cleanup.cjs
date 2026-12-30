@@ -2,12 +2,43 @@
 
 const fs = require('node:fs')
 
+const nativeSetTimeout = globalThis.setTimeout
+const nativeClearTimeout = globalThis.clearTimeout
+
 const DEFAULT_RM_RETRY_OPTIONS = Object.freeze({
   recursive: true,
   force: true,
   maxRetries: 5,
   retryDelay: 50,
 })
+
+function closeServerGracefully(server, timeoutMs = 1000) {
+  if (!server || typeof server.close !== 'function') return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let settleTimer = null
+    const finish = (err) => {
+      if (settled) return
+      settled = true
+      nativeClearTimeout(timer)
+      if (settleTimer !== null) nativeClearTimeout(settleTimer)
+      if (err && err.code !== 'ERR_SERVER_NOT_RUNNING') reject(err)
+      else resolve()
+    }
+    const timer = nativeSetTimeout(() => {
+      server.closeAllConnections?.()
+      settleTimer = nativeSetTimeout(() => finish(), 100)
+      settleTimer?.unref?.()
+    }, timeoutMs)
+    timer?.unref?.()
+    try {
+      server.close(finish)
+      server.closeIdleConnections?.()
+    } catch (err) {
+      finish(err)
+    }
+  })
+}
 
 function rmTempDirSync(targetPath, options) {
   if (!targetPath) return
@@ -107,6 +138,7 @@ function withGlobalProps(overrides, fn, target = globalThis) {
 module.exports = {
   DEFAULT_RM_RETRY_OPTIONS,
   rmTempDirSync,
+  closeServerGracefully,
   createCleanupStack,
   patchGlobals,
   withGlobalProps,

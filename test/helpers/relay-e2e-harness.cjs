@@ -7,6 +7,7 @@ const { createRelayHandler, loadServerId } = require('../../lib/relay-server.js'
 const { createShareStore } = require('../../lib/share-store.js')
 const { createRelayClient } = require('../../lib/relay-client.js')
 const { startGatewayAt, pairDesktop, stopAll } = require('../util.cjs')
+const { waitFor } = require('./wait.cjs')
 
 const SECRET = '7e6a5b4c3d2e1f00'.repeat(4)
 const SERVER_NAME = '端到端服务器'
@@ -445,14 +446,6 @@ function createE2eHarness(prefix = 'dsh-zen-remote-e2e-') {
   }
 
   return { ROOT, start, stop, boot, bootIsolated, getProxyPort: () => sharedProxyPort }
-}
-
-async function waitFor(predicate, ms = 3000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 async function collect(iterable) {

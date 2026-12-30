@@ -2307,8 +2307,11 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
         }
         if (id.startsWith('.')) {
           const resolved = path.resolve(path.dirname(absPath), id);
-          for (const ext of ['.tsx', '.ts', '.js']) {
-            if (fs.existsSync(resolved + ext)) return loadTsx(resolved + ext);
+          const bases = resolved.endsWith('.js') ? [resolved.slice(0, -3), resolved] : [resolved];
+          for (const base of bases) {
+            for (const ext of ['.tsx', '.ts', '.js']) {
+              if (fs.existsSync(base + ext)) return loadTsx(base + ext);
+            }
           }
         }
         return localReq(id);
@@ -2574,8 +2577,11 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
         }
         if (id.startsWith('.')) {
           const resolved = path.resolve(path.dirname(absPath), id);
-          for (const ext of ['.tsx', '.ts', '.js']) {
-            if (fs.existsSync(resolved + ext)) return loadTsx(resolved + ext);
+          const bases = resolved.endsWith('.js') ? [resolved.slice(0, -3), resolved] : [resolved];
+          for (const base of bases) {
+            for (const ext of ['.tsx', '.ts', '.js']) {
+              if (fs.existsSync(base + ext)) return loadTsx(base + ext);
+            }
           }
         }
         return localReq(id);

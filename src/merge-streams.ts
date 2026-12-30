@@ -974,6 +974,7 @@ export interface ControlMergerOptions {
   serverId: string
   serverName?: string
   onDiagnostic?: (message: string) => void
+  getRemoteDefault?: (serverId: string) => unknown
 }
 
 export interface ControlMerger {
@@ -1082,7 +1083,11 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
           continue
         }
         recordNativeKeys(sessionId, Object.keys(values))
-        const virtualValues = virtualizeProjectionValues(values, identity.serverId)
+        const virtualValues = virtualizeProjectionValues(
+          values,
+          identity.serverId,
+          options.getRemoteDefault?.(identity.serverId),
+        )
         for (const key of Object.keys(virtualValues)) {
           out.push(
             controlProjectionFrame(
@@ -1117,8 +1122,11 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
       const seq = frame.seq
       const nativeKeys = recordNativeKeys(rawSessionId, changes.map((change) => change.key))
       const out: unknown[] = []
+      const remoteDefault = options.getRemoteDefault?.(identity.serverId)
       for (const { key, value } of changes) {
-        const virtualized = virtualizeProjectionValue(key, value, identity.serverId)
+        const resolved = rewriteRemoteProjectionValue(key, value, identity.serverId, remoteDefault)
+        if (resolved.kind === 'omit') continue
+        const virtualized = resolved.value
         out.push(controlProjectionFrame(sessionId, key, virtualized, seq))
         const mirrorKey =
           key === 'sessionWorktree'
@@ -1239,15 +1247,22 @@ export function mergeSessionList(
     const out: Record<string, unknown> = { ...item, sessionId: virtualize(item.sessionId) }
     if (typeof item.parentSessionId === 'string') out.parentSessionId = virtualize(item.parentSessionId)
     if (isPlainObject(item.projections) && isPlainObject(item.projections.values)) {
-      const unselectedDefault = item.projections.asOfSeq === -1 ? remoteDefault : undefined
-      const nextValues = virtualizeProjectionValues(item.projections.values, serverId, unselectedDefault)
-      if (nextValues !== item.projections.values) {
-        out.projections = { ...item.projections, values: nextValues }
+      const nextValues = virtualizeProjectionValues(item.projections.values, serverId, remoteDefault)
+      const synthesizedUnselectedDefault =
+        item.projections.kind === 'sequenced' &&
+        isUnselectedModelSelection(item.projections.values.modelSelection) &&
+        isPlainObject(nextValues.modelSelection) &&
+        !isUnselectedModelSelection(nextValues.modelSelection)
+      if (nextValues !== item.projections.values || synthesizedUnselectedDefault) {
+        out.projections = {
+          ...item.projections,
+          ...(synthesizedUnselectedDefault ? { kind: 'cached' } : {}),
+          values: nextValues,
+        }
       }
     }
     if (isPlainObject(item.projectionValues)) {
-      const unselectedDefault = !isPlainObject(item.projections) && item.blank === true ? remoteDefault : undefined
-      const nextValues = virtualizeProjectionValues(item.projectionValues, serverId, unselectedDefault)
+      const nextValues = virtualizeProjectionValues(item.projectionValues, serverId, remoteDefault)
       if (nextValues !== item.projectionValues) {
         out.projectionValues = nextValues
       }
@@ -1288,14 +1303,6 @@ export function mergeSessionList(
  *   not travel (dsh-vision-router's settings read the same result and shows
  *   an error state exactly when groups are empty AND failures exist,
  *   lib/client.js:635-647 — dropping remote failures keeps that honest).
- *   NOTE: a NEW 0-event (`asOfSeq === -1`) server session's projection
- *   carries `{ lastUsed: null, next: null }`; when the remote server's
- *   `modelCatalog.default` is cached on the client, projection virtualization
- *   seeds `modelSelection.next` from it so the UI displays and targets the
- *   remote server's default model rather than falling back to
- *   `catalog.value.default` (the LOCAL default) until the first selection at
- *   `seq: 0` overwrites it. If the remote catalog has not landed yet, it
- *   falls back to `catalog.value.default` until a selection or turn lands.
  * - `routableProviders` mirrors the group ids by construction host-side
  *   (RT dsh-api-session-controller lib/index.js:544 — literally
  *   `groups.map(g => g.id)`); no client UI reads it (the dropdown's
@@ -1332,30 +1339,14 @@ export function mergeModelCatalogs(localValue: unknown, remoteValue: unknown, id
   }
 }
 
-/**
- * Virtualize the provider ids inside one `modelSelection` projection value —
- * `{lastUsed: {provider, model, reasoningEffort?} | null, next: …}` (RT
- * dsh-api-session-controller lib/types/model-selection-projection.js:12-15,
- * wire shapes at lib/typert.remote-client.js:83-94). The UI resolves the
- * current model's display name by matching `(provider, model)` against the
- * catalog groups (dsh-client-ui-model-selection lib/client.js:334, 520); for
- * a remote session the provider is a SERVER group id, so it must become the
- * virtual group id to be found in the merged catalog — and while the relay
- * serves, the merged catalog always carries it, so the composer trigger
- * shows the model NAME instead of the raw `provider/model` fallback string
- * (lib/client.js:700).
- *
- * UNCONDITIONAL by decision (T52-fix3, reverting T52-fix2's catalog gate):
- * the host's projection store is first-write-wins per sequence number
- * (lib/client.js:986-994), so whether a value is rewritten may not depend on
- * WHEN the catalog happened to arrive — an original written pre-catalog
- * occupies the seq and the later virtual value is dropped, leaving the
- * server group unchecked and the next reasoning-effort submit refused.
- * Accepted cost: a provider the server's own catalog does not list renders
- * the `zr~<serverId>~provider/model` fallback string. Nulls and malformed
- * entries pass through untouched; `model` and `reasoningEffort` are
- * group-agnostic ids and stay as they are.
- */
+export type RemoteProjectionRewriteResult =
+  | { kind: 'value'; value: unknown }
+  | { kind: 'omit' }
+
+export function isUnselectedModelSelection(value: unknown): boolean {
+  return isPlainObject(value) && value.lastUsed === null && value.next === null
+}
+
 function virtualizeDefaultSelection(remoteDefault: unknown, serverId: string): Record<string, unknown> | undefined {
   if (
     !isPlainObject(remoteDefault) ||
@@ -1388,7 +1379,7 @@ export function virtualizeModelSelectionValue(
       out[key] = { ...selection, provider: toVirtual(serverId, selection.provider) }
     }
   }
-  if (out.lastUsed === null && out.next === null && unselectedDefault !== undefined) {
+  if (isUnselectedModelSelection(out) && unselectedDefault !== undefined) {
     const fallback = virtualizeDefaultSelection(unselectedDefault, serverId)
     if (fallback !== undefined) out.next = fallback
   }
@@ -1501,44 +1492,67 @@ export function createForgeStatesMerger(): ForgeStatesMerger {
   }
 }
 
+export function rewriteRemoteProjectionValue(
+  key: string,
+  value: unknown,
+  serverId: string,
+  unselectedDefault?: unknown,
+): RemoteProjectionRewriteResult {
+  if (key === 'modelSelection') {
+    if (isUnselectedModelSelection(value)) {
+      const fallback = virtualizeDefaultSelection(unselectedDefault, serverId)
+      if (fallback === undefined) return { kind: 'omit' }
+      return { kind: 'value', value: { ...(value as Record<string, unknown>), next: fallback } }
+    }
+    return { kind: 'value', value: virtualizeModelSelectionValue(value, serverId, unselectedDefault) }
+  }
+  if (key === 'subagentCatalog') {
+    if (!Array.isArray(value)) return { kind: 'value', value }
+    return {
+      kind: 'value',
+      value: value.map((entry) =>
+        isPlainObject(entry) && typeof entry.id === 'string' && entry.id !== ''
+          ? { ...entry, id: toVirtual(serverId, entry.id) }
+          : entry,
+      ),
+    }
+  }
+  if (key === 'agentTeam') {
+    if (!isPlainObject(value) || !Array.isArray(value.tasks)) return { kind: 'value', value }
+    return {
+      kind: 'value',
+      value: {
+        ...value,
+        tasks: value.tasks.map((task) =>
+          isPlainObject(task) && typeof task.ownerId === 'string' && task.ownerId !== ''
+            ? { ...task, ownerId: toVirtual(serverId, task.ownerId) }
+            : task,
+        ),
+      },
+    }
+  }
+  if (key === 'agentPreset') {
+    return { kind: 'value', value: typeof value === 'string' && value !== '' ? toVirtual(serverId, value) : value }
+  }
+  if (key === 'sideConversations') {
+    if (!Array.isArray(value)) return { kind: 'value', value }
+    return { kind: 'value', value: value.map((id) => (typeof id === 'string' && id !== '' ? toVirtual(serverId, id) : id)) }
+  }
+  if (key === 'workingDirectoryEnvironment' || key === 'workingDirectoryHost') {
+    if (!isPlainObject(value) || typeof value.id !== 'string' || value.id === '') return { kind: 'value', value }
+    return { kind: 'value', value: { ...value, id: toVirtual(serverId, value.id) } }
+  }
+  return { kind: 'value', value }
+}
+
 export function virtualizeProjectionValue(
   key: string,
   value: unknown,
   serverId: string,
   unselectedDefault?: unknown,
 ): unknown {
-  if (key === 'modelSelection') return virtualizeModelSelectionValue(value, serverId, unselectedDefault)
-  if (key === 'subagentCatalog') {
-    if (!Array.isArray(value)) return value
-    return value.map((entry) =>
-      isPlainObject(entry) && typeof entry.id === 'string' && entry.id !== ''
-        ? { ...entry, id: toVirtual(serverId, entry.id) }
-        : entry,
-    )
-  }
-  if (key === 'agentTeam') {
-    if (!isPlainObject(value) || !Array.isArray(value.tasks)) return value
-    return {
-      ...value,
-      tasks: value.tasks.map((task) =>
-        isPlainObject(task) && typeof task.ownerId === 'string' && task.ownerId !== ''
-          ? { ...task, ownerId: toVirtual(serverId, task.ownerId) }
-          : task,
-      ),
-    }
-  }
-  if (key === 'agentPreset') {
-    return typeof value === 'string' && value !== '' ? toVirtual(serverId, value) : value
-  }
-  if (key === 'sideConversations') {
-    if (!Array.isArray(value)) return value
-    return value.map((id) => (typeof id === 'string' && id !== '' ? toVirtual(serverId, id) : id))
-  }
-  if (key === 'workingDirectoryEnvironment' || key === 'workingDirectoryHost') {
-    if (!isPlainObject(value) || typeof value.id !== 'string' || value.id === '') return value
-    return { ...value, id: toVirtual(serverId, value.id) }
-  }
-  return value
+  const resolved = rewriteRemoteProjectionValue(key, value, serverId, unselectedDefault)
+  return resolved.kind === 'omit' ? undefined : resolved.value
 }
 
 export function virtualizeProjectionValues(
@@ -1549,9 +1563,12 @@ export function virtualizeProjectionValues(
   const out: Record<string, unknown> = { ...values }
   let changed = false
   for (const key of Object.keys(out)) {
-    const next = virtualizeProjectionValue(key, out[key], serverId, unselectedDefault)
-    if (next !== out[key]) {
-      out[key] = next
+    const resolved = rewriteRemoteProjectionValue(key, out[key], serverId, unselectedDefault)
+    if (resolved.kind === 'omit') {
+      delete out[key]
+      changed = true
+    } else if (resolved.value !== out[key]) {
+      out[key] = resolved.value
       changed = true
     }
   }
@@ -1818,16 +1835,16 @@ export function mergeSearchStreamDone(
 
 const BUILTIN_PRESET_NAMES: Record<MergerLang, Readonly<Record<string, string>>> = {
   zh: {
-    standard: '标准模式',
+    standard: '传统模式',
     chat: '聊天模式',
-    ptc: 'PTC 模式',
+    ptc: '智能体模式',
     minimal: '极简模式',
     cordis: '创造模式',
   },
   en: {
-    standard: 'Standard mode',
+    standard: 'Legacy mode',
     chat: 'Chat mode',
-    ptc: 'PTC mode',
+    ptc: 'Agent Mode',
     minimal: 'Minimal mode',
     cordis: 'Creator mode',
   },
@@ -1865,8 +1882,32 @@ export function mergeAgentPresetRosters(
       isDefault: false,
     })
   }
-  if (remotePresets.length === 0) return localResult
-  return { ...localResult, presets: [...localResult.presets, ...remotePresets] }
+  const remoteUnavailable: Record<string, Record<string, unknown>> = {}
+  let hasRemoteUnavailable = false
+  if (isPlainObject(remoteResult.unavailable)) {
+    for (const [rawId, rawSource] of Object.entries(remoteResult.unavailable)) {
+      if (rawId === '' || !isPlainObject(rawSource)) continue
+      const sourceId = typeof rawSource.id === 'string' && rawSource.id !== '' ? rawSource.id : rawId
+      remoteUnavailable[toVirtual(identity.serverId, rawId)] = {
+        ...rawSource,
+        id: toVirtual(identity.serverId, sourceId),
+        name: resolveRemotePresetName(sourceId, rawSource.name, identity.serverName, lang),
+      }
+      hasRemoteUnavailable = true
+    }
+  }
+  if (remotePresets.length === 0 && !hasRemoteUnavailable) return localResult
+  const merged: Record<string, unknown> = {
+    ...localResult,
+    presets: [...localResult.presets, ...remotePresets],
+  }
+  if (hasRemoteUnavailable) {
+    merged.unavailable = {
+      ...(isPlainObject(localResult.unavailable) ? localResult.unavailable : {}),
+      ...remoteUnavailable,
+    }
+  }
+  return merged
 }
 
 export interface SessionReadRecord extends Record<string, unknown> {

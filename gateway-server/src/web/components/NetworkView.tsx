@@ -407,7 +407,7 @@ export function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClos
                 }
               }}
             >
-              {confirmingDelete ? t('common.confirmDelete') : t('common.delete')}
+              {confirmingDelete ? t('network.confirmDeleteNetwork') : t('network.deleteNetwork')}
             </button>
           </div>
         </div>
@@ -423,7 +423,7 @@ export function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClos
             {t('common.cancel')}
           </button>
           <button type="button" className="btn primary" disabled={busy || saving || patch === null} onClick={save}>
-            {t('common.save')}
+            {t('network.saveSettings')}
           </button>
         </div>
       </div>
@@ -1035,7 +1035,7 @@ export function NetworkView(props: NetworkViewProps) {
             ))}
           </section>
         ) : (
-          <section className="overview-cell cell-requests">
+          <section className="overview-cell cell-requests is-empty">
             <p className="cell-label">{t('network.joinRequests')}</p>
             <p className="empty-line">{t('overview.requestsEmpty')}</p>
             <p className="invite-hint">{t('overview.requestsEmptyHint')}</p>
@@ -1168,7 +1168,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <td role="cell" className="device-cell-status" data-label={t('devices.status')}>
                       <span className="status-inline">
                         <span className="dot-row">
-                          <span className={`dot ${status.dot}`} aria-hidden="true" />
+                          {status.dot !== 'ok' && <span className={`dot ${status.dot}`} aria-hidden="true" />}
                           {status.word}
                         </span>
                         {lastSeenText !== null && (
@@ -1184,7 +1184,6 @@ export function NetworkView(props: NetworkViewProps) {
                           <>
                             {direct > 0 && (
                               <span className="conn-chip">
-                                <span className="dot ok" aria-hidden="true" />
                                 {t('devices.directCount', { n: direct })}
                               </span>
                             )}

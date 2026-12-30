@@ -870,6 +870,7 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     nodeId: status.nodeId,
     gatewayState: status.gatewayState,
     ...(typeof status.deniedReason === 'string' && status.deniedReason !== '' ? { deniedReason: status.deniedReason } : {}),
+    ...(status.clockSkew === true ? { clockSkew: true } : {}),
     ...(status.pauseReason === 'member' || status.pauseReason === 'quota' ? { pauseReason: status.pauseReason } : {}),
     ...(status.relayQuotaExhausted === true ? { relayQuotaExhausted: true } : {}),
     ...(status.revokedNotice !== undefined && status.revokedNotice !== null ? { revokedNotice: status.revokedNotice } : {}),
@@ -2483,6 +2484,20 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             return
           }
           if (route === CLIENT_PEER_LEAVE_ROUTE) {
+            const expectedNetworkId =
+              typeof body.expectedNetworkId === 'string' && body.expectedNetworkId.trim() !== ''
+                ? body.expectedNetworkId.trim()
+                : undefined
+            if (expectedNetworkId !== undefined) {
+              const currentNetworkId = engine.status().networkId ?? null
+              if (currentNetworkId !== expectedNetworkId) {
+                responseJson(res, 409, {
+                  ok: false,
+                  error: { code: 'network-changed', currentNetworkId },
+                })
+                return
+              }
+            }
             const out = await engine.leaveNetwork()
             options.telemetry?.notifyStateChanged()
             const gatewaySynced =

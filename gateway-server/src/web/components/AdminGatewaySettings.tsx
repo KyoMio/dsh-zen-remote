@@ -9,10 +9,11 @@
 //   4. 只读运行态说明区：监听端口 / UDP / 存储引擎 / 密钥来源（脱敏，绝无密码或路径）。
 // 表单草稿全部本地 state；settings 引用变化（父级补拍）时重新播种，
 // PATCH 成功后经 onSettingsChanged 用返回的脱敏视图整体替换。
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
-import { copyTextToClipboard } from '../clipboard';
+import { useCopyFeedback } from '../use-copy-feedback';
+import { formatDate, formatDateTime } from '../format';
 import { FormError } from './LiveRegion';
 import { ConsoleApiError } from '../store/console-store';
 import type {
@@ -671,7 +672,7 @@ export function ApiKeySection(props: {
         </div>
         <div>
           <dt>{t('admin.apiKeyCreatedAt')}</dt>
-          <dd className="mono">{apiKey.configured && apiKey.createdAt !== null ? apiKey.createdAt.slice(0, 10) : '—'}</dd>
+          <dd className="mono">{apiKey.configured && apiKey.createdAt !== null ? formatDate(apiKey.createdAt) : '—'}</dd>
         </div>
       </dl>
 
@@ -723,19 +724,8 @@ export function ApiKeySection(props: {
 }
 
 function formatTlsDate(iso: string): string {
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return iso;
-  try {
-    return new Intl.DateTimeFormat(readLocale() === 'zh' ? 'zh-CN' : 'en-US', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).format(new Date(ts));
-  } catch {
-    return iso;
-  }
+  const formatted = formatDateTime(iso);
+  return formatted === '—' ? iso : formatted;
 }
 
 function tlsCertDaysLeft(validToIso: string): number {
@@ -1228,11 +1218,33 @@ export function UpdateSettingsSection(props: {
   } = props;
   const [checking, setChecking] = useState(false);
   const [toggleBusy, setToggleBusy] = useState(false);
-  const [copiedCommand, setCopiedCommand] = useState(false);
+  const upgradeCmdCodeRef = useRef<HTMLElement | null>(null);
+  const upgradeCmdCopy = useCopyFeedback({
+    resetMs: 1800,
+    onCopyFailed: () => {
+      const codeEl = upgradeCmdCodeRef.current;
+      if (codeEl === null || codeEl.isConnected === false) return;
+      try {
+        const selection = window.getSelection?.();
+        if (selection) {
+          selection.removeAllRanges();
+          const range = document.createRange();
+          range.selectNodeContents(codeEl);
+          selection.addRange(range);
+        }
+      } catch {
+        // 忽略受限环境下的选区操作异常
+      }
+    },
+  });
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const summary = updateView ?? runtime?.update ?? null;
   const upgradeCommand = updateView?.upgradeCommand ?? 'docker compose pull && docker compose up -d';
+
+  useEffect(() => {
+    upgradeCmdCopy.reset();
+  }, [upgradeCommand, upgradeCmdCopy.reset]);
 
   const handleToggleAutoUpdate = async (): Promise<void> => {
     if (toggleBusy) return;
@@ -1267,10 +1279,7 @@ export function UpdateSettingsSection(props: {
   };
 
   const handleCopyCommand = async (): Promise<void> => {
-    if (await copyTextToClipboard(upgradeCommand)) {
-      setCopiedCommand(true);
-      setTimeout(() => setCopiedCommand(false), 1800);
-    }
+    await upgradeCmdCopy.copy(upgradeCommand);
   };
 
   const currentVersionLabel = summary?.currentVersion ? `v${summary.currentVersion}` : '—';
@@ -1358,10 +1367,7 @@ export function UpdateSettingsSection(props: {
           <span className="field-hint">
             {t('admin.updateLastChecked')}:{' '}
             {updateView?.lastCheckedAt
-              ? new Intl.DateTimeFormat(
-                  document.documentElement.lang || (readLocale() === 'zh' ? 'zh-CN' : 'en-US'),
-                  { dateStyle: 'medium', timeStyle: 'short' },
-                ).format(new Date(updateView.lastCheckedAt))
+              ? formatDateTime(updateView.lastCheckedAt)
               : t('admin.updateNeverChecked')}
           </span>
         </div>
@@ -1398,7 +1404,7 @@ export function UpdateSettingsSection(props: {
               {t('admin.updateBannerPullRequired', { version: `v${summary.latestVersion ?? ''}` })}
             </p>
             <div className="invite-box">
-              <code className="invite-key mono">{upgradeCommand}</code>
+              <code ref={upgradeCmdCodeRef} className="invite-key mono">{upgradeCommand}</code>
               <button
                 type="button"
                 className="btn"
@@ -1406,9 +1412,14 @@ export function UpdateSettingsSection(props: {
                   void handleCopyCommand();
                 }}
               >
-                {copiedCommand ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
+                {upgradeCmdCopy.copied ? t('admin.updateCommandCopied') : t('admin.updateCopyCommand')}
               </button>
             </div>
+            {upgradeCmdCopy.failed && (
+              <p className="form-error" role="alert">
+                {t('admin.updateCommandCopyFailed')}
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -1589,10 +1600,7 @@ export function PwaTunnelSection(props: {
                 {diag?.externalVerified && diag.externalVerifiedAt && (
                   <span className="field-hint" style={{ marginLeft: 8 }}>
                     {t('admin.pwaExternalVerifiedAt', {
-                      time: new Intl.DateTimeFormat(
-                        document.documentElement.lang || (readLocale() === 'zh' ? 'zh-CN' : 'en-US'),
-                        { dateStyle: 'medium', timeStyle: 'short' },
-                      ).format(new Date(diag.externalVerifiedAt)),
+                      time: formatDateTime(diag.externalVerifiedAt),
                     })}
                   </span>
                 )}

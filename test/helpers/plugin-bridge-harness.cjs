@@ -1,16 +1,7 @@
 'use strict'
 const http = require('node:http')
-const { performance } = require('node:perf_hooks')
 const { startResetServer } = require('../util.cjs')
-
-async function waitFor(predicate, timeoutMs = 2000, stepMs = 15) {
-  const deadline = performance.now() + timeoutMs
-  while (true) {
-    if (await predicate()) return
-    if (performance.now() >= deadline) throw new Error(`waitFor timed out after ${timeoutMs} ms`)
-    await new Promise((resolve) => setTimeout(resolve, stepMs))
-  }
-}
+const { waitFor } = require('./wait.cjs')
 
 /**
  * Fake host webServer matching the host's shape (exact/prefixes/upgrades

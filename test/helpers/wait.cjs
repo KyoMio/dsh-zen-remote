@@ -17,15 +17,41 @@ function validateMaxIterations(value) {
   }
 }
 
-async function waitFor(predicate, options) {
+function normalizeWaitForOptions(optionsOrTimeout, arg3, arg4) {
+  if (optionsOrTimeout === undefined || optionsOrTimeout === null) {
+    return {}
+  }
+  if (typeof optionsOrTimeout === 'object') {
+    return optionsOrTimeout
+  }
+  if (typeof optionsOrTimeout === 'number') {
+    const out = { timeoutMs: optionsOrTimeout }
+    if (typeof arg3 === 'string' || typeof arg3 === 'function') {
+      out.label = arg3
+      if (typeof arg4 === 'number') out.intervalMs = arg4
+    } else if (typeof arg3 === 'number') {
+      out.intervalMs = arg3
+    }
+    return out
+  }
+  if (typeof optionsOrTimeout === 'string' || typeof optionsOrTimeout === 'function') {
+    const out = { label: optionsOrTimeout }
+    if (typeof arg3 === 'number') out.timeoutMs = arg3
+    if (typeof arg4 === 'number') out.intervalMs = arg4
+    return out
+  }
+  throw new TypeError(`waitFor options must be an object, timeout number, or label string/function, got ${typeof optionsOrTimeout}`)
+}
+
+async function waitFor(predicate, options, arg3, arg4) {
   if (typeof predicate !== 'function') {
     throw new TypeError('waitFor predicate must be a function')
   }
 
-  const opts = options ?? {}
+  const opts = normalizeWaitForOptions(options, arg3, arg4)
   const timeoutMs = opts.timeoutMs ?? 2000
   const intervalMs = opts.intervalMs ?? 5
-  const label = opts.label ?? 'condition'
+  const labelOpt = opts.label ?? 'condition'
   const maxIterations = opts.maxIterations ?? (intervalMs === 0 ? DEFAULT_MICROTASK_MAX_ITERATIONS : Infinity)
 
   validateNonNegativeFinite(timeoutMs, 'timeoutMs')
@@ -44,10 +70,11 @@ async function waitFor(predicate, options) {
     const now = performance.now()
     if (now >= deadline || iterations >= maxIterations) {
       const elapsedMs = Math.max(0, Math.round(now - start))
+      const resolvedLabel = typeof labelOpt === 'function' ? String(labelOpt()) : String(labelOpt)
       const limitNote = iterations >= maxIterations && now < deadline
         ? `maxIterations: ${maxIterations}`
         : `timeout: ${timeoutMs}ms`
-      throw new Error(`Timed out waiting for ${label} after ${elapsedMs}ms (${limitNote})`)
+      throw new Error(`Timed out waiting for ${resolvedLabel} after ${elapsedMs}ms (${limitNote})`)
     }
 
     if (intervalMs === 0) {

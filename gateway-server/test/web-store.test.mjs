@@ -8,6 +8,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire, Module } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -28,6 +29,8 @@ import {
   effectiveNetworkMaxPeers,
   filterJoinedMembers,
   formatBytesQuota,
+  formatDate,
+  formatDateTime,
   formatInviteExpiry,
   formatLatencyRange,
   formatQuotaExpiry,
@@ -36,6 +39,7 @@ import {
   inviteExpiryDelay,
   isInviteLinkExpired,
   isMemberPluginOutdated,
+  isPermanentExpiry,
   isQuotaExceeded,
   maskInviteUri,
   memberStatusView,
@@ -2058,24 +2062,35 @@ describe('invite expiry localization', () => {
     assert.equal(resolveInviteLinkState({ admissionMode: 'key', joinKey: null, joinUri: null, inviteExpired: true, inviteExpiresAt: past }, now), 'inactive');
   });
 
-  test('uses the active UI locale and handles missing or invalid dates', () => {
+  test('formats dates and timestamps uniformly as YYYY-MM-DD / YYYY-MM-DD HH:mm across locales', () => {
     const date = new Date(2026, 10, 29, 6, 0, 58);
-    assert.equal(formatInviteExpiry(date.toISOString(), 'zh'), '2026/11/29 06:00');
-    assert.equal(formatInviteExpiry(date.toISOString(), 'en'), date.toLocaleString('en-US'));
+    assert.equal(formatDateTime(date.toISOString()), '2026-11-29 06:00');
+    assert.equal(formatInviteExpiry(date.toISOString(), 'zh'), '2026-11-29 06:00');
+    assert.equal(formatInviteExpiry(date.toISOString(), 'en'), '2026-11-29 06:00');
     assert.equal(formatInviteExpiry(null, 'zh'), '—');
     assert.equal(formatInviteExpiry('', 'en'), '—');
     assert.equal(formatInviteExpiry('invalid', 'zh'), '—');
+    assert.equal(formatDate('2026-06-01T15:30:00.000Z'), '2026-06-01');
+    assert.equal(formatDate(null), '—');
+    assert.equal(formatDate('invalid'), '—');
   });
 });
 
 describe('GC-7b：formatQuotaExpiry 配额到期展示', () => {
   const future = '2026-06-01T00:00:00.000Z';
+  const sentinel = '9999-12-31T00:00:00.000Z';
   const before = Date.parse('2026-01-15T00:00:00.000Z');
   const after = Date.parse('2026-07-01T00:00:00.000Z');
 
-  test('null → 长期有效 / No expiry（按 locale 取词）', () => {
-    assert.equal(formatQuotaExpiry(null, 'zh', before), '长期有效');
+  test('null 或 >= 9999 哨兵年 → 永久有效 / No expiry（按 locale 取词）', () => {
+    assert.equal(isPermanentExpiry(null), true);
+    assert.equal(isPermanentExpiry(sentinel), true);
+    assert.equal(isPermanentExpiry(future), false);
+    assert.equal(isPermanentExpiry('not-a-date'), false);
+    assert.equal(formatQuotaExpiry(null, 'zh', before), '永久有效');
     assert.equal(formatQuotaExpiry(null, 'en', before), 'No expiry');
+    assert.equal(formatQuotaExpiry(sentinel, 'zh', before), '永久有效');
+    assert.equal(formatQuotaExpiry(sentinel, 'en', before), 'No expiry');
   });
 
   test('未到期 → UTC 年月日；到期（含同刻）→ 尾缀到期标记', () => {
@@ -2088,6 +2103,17 @@ describe('GC-7b：formatQuotaExpiry 配额到期展示', () => {
 
   test('无法解析的 ISO → —，绝不抛错或显示 Invalid Date', () => {
     assert.equal(formatQuotaExpiry('not-a-date', 'zh', before), '—');
+  });
+
+  test('账号设置入口无省略号，网络保存与删除操作使用明确动词', () => {
+    assert.doesNotMatch(LOCALES.zh['account.settings'], /[…\.]/);
+    assert.doesNotMatch(LOCALES.en['account.settings'], /[…\.]/);
+    assert.equal(LOCALES.zh['network.saveSettings'], '保存网络设置');
+    assert.equal(LOCALES.en['network.saveSettings'], 'Save network settings');
+    assert.equal(LOCALES.zh['network.deleteNetwork'], '删除网络');
+    assert.equal(LOCALES.en['network.deleteNetwork'], 'Delete network');
+    assert.equal(LOCALES.zh['accountSettings.changePasswordTitle'], '修改密码');
+    assert.equal(LOCALES.en['accountSettings.changePasswordTitle'], 'Change password');
   });
 });
 
@@ -3809,6 +3835,381 @@ describe('OTP row wrapping and login toolbar document flow', () => {
 
     assert.match(accountModalSrc, /className="otp-row"/);
     assert.doesNotMatch(accountModalSrc, /flex:\s*'none'/);
+  });
+});
+
+describe('AdminView and AdminGatewaySettings upgrade command copy failure feedback', () => {
+  const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  test('admin.updateCommandCopyFailed is symmetric in zh/en and neutral (does not claim selection succeeded)', () => {
+    assert.ok(LOCALES.zh['admin.updateCommandCopyFailed'].length > 0);
+    assert.ok(LOCALES.en['admin.updateCommandCopyFailed'].length > 0);
+    assert.doesNotMatch(LOCALES.zh['admin.updateCommandCopyFailed'], /已为你选中/);
+    assert.doesNotMatch(LOCALES.en['admin.updateCommandCopyFailed'], /\btext selected\b/i);
+  });
+
+  test('AdminView and AdminGatewaySettings render neutral error alert, select command code via addRange on real failure, suppress stale attempts, and clear on retry', async (t) => {
+    const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const savedIsSecureContext = Object.getOwnPropertyDescriptor(globalThis, 'isSecureContext');
+    t.after(() => {
+      const restore = (key, desc) => {
+        if (desc) Object.defineProperty(globalThis, key, desc);
+        else delete globalThis[key];
+      };
+      restore('window', savedWindow);
+      restore('document', savedDocument);
+      restore('navigator', savedNavigator);
+      restore('isSecureContext', savedIsSecureContext);
+    });
+
+    const pendingWrites = [];
+    let execCommandCalls = 0;
+    let removeAllRangesCalls = 0;
+    let addRangeCalls = 0;
+    const selectedNodes = [];
+    const docStub = {
+      body: { appendChild(n) { return n; }, removeChild(n) { return n; } },
+      activeElement: null,
+      querySelectorAll: () => [],
+      createElement(tag) {
+        if (tag === 'textarea') {
+          return {
+            value: '',
+            readOnly: false,
+            style: { position: '', top: '', left: '', opacity: '', pointerEvents: '' },
+            setAttribute() {},
+            focus() {},
+            select() {},
+            setSelectionRange() {},
+          };
+        }
+        return { style: {}, setAttribute() {} };
+      },
+      createRange() {
+        return {
+          node: null,
+          selectNodeContents(node) { this.node = node; },
+        };
+      },
+      execCommand(cmd) {
+        if (cmd === 'copy') execCommandCalls += 1;
+        return false;
+      },
+    };
+    const windowStub = {
+      getSelection: () => ({
+        removeAllRanges() { removeAllRangesCalls += 1; },
+        addRange(range) { addRangeCalls += 1; selectedNodes.push(range.node); },
+      }),
+      setTimeout: (...args) => globalThis.setTimeout(...args),
+      clearTimeout: (id) => globalThis.clearTimeout(id),
+      setInterval: (...args) => globalThis.setInterval(...args),
+      clearInterval: (id) => globalThis.clearInterval(id),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    Object.defineProperty(globalThis, 'window', { value: windowStub, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'document', { value: docStub, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        clipboard: {
+          writeText: (text) => new Promise((resolve, reject) => {
+            pendingWrites.push({ text, resolve, reject });
+          }),
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    const createHarness = () => {
+      let states = [];
+      let hookIdx = 0;
+      let effects = [];
+      let pendingEffects = [];
+      let cleanups = [];
+      let currentComp = null;
+      let currentProps = null;
+      let lastTree = null;
+
+      const fakeReact = {
+        Fragment: Symbol.for('react.fragment'),
+        useState(init) {
+          const i = hookIdx++;
+          if (!(i in states)) states[i] = typeof init === 'function' ? init() : init;
+          const set = (next) => {
+            states[i] = typeof next === 'function' ? next(states[i]) : next;
+          };
+          return [states[i], set];
+        },
+        useRef(init) {
+          const i = hookIdx++;
+          if (!(i in states)) states[i] = { current: init };
+          return states[i];
+        },
+        useMemo(fn, deps) {
+          const i = hookIdx++;
+          const prev = states[i];
+          if (!prev || !deps || !prev.deps || !deps.every((d, k) => Object.is(d, prev.deps[k]))) {
+            states[i] = { value: fn(), deps };
+          }
+          return states[i].value;
+        },
+        useCallback(fn, deps) {
+          const i = hookIdx++;
+          const prev = states[i];
+          if (!prev || !deps || !prev.deps || !deps.every((d, k) => Object.is(d, prev.deps[k]))) {
+            states[i] = { value: fn, deps };
+          }
+          return states[i].value;
+        },
+        useId() {
+          const i = hookIdx++;
+          if (!(i in states)) states[i] = `id-${i}`;
+          return states[i];
+        },
+        useEffect(fn, deps) {
+          const i = hookIdx++;
+          const prev = effects[i];
+          const changed = prev === undefined || deps === undefined || !deps.every((d, k) => Object.is(d, prev.deps[k]));
+          if (changed) pendingEffects.push({ i, fn, deps });
+        },
+      };
+
+      const localReq = createRequire(import.meta.url);
+      const cache = new Map();
+      const loadTsx = (absPath) => {
+        if (cache.has(absPath)) return cache.get(absPath).exports;
+        const mod = new Module(absPath);
+        cache.set(absPath, mod);
+        mod.require = (id) => {
+          if (id === 'react') return fakeReact;
+          if (id === 'react/jsx-runtime') {
+            const jsx = (type, props, key) => ({ type, props: props ?? {}, key: key ?? null });
+            return { Fragment: fakeReact.Fragment, jsx, jsxs: jsx };
+          }
+          if (id.startsWith('.')) {
+            const resolved = path.resolve(path.dirname(absPath), id);
+            const bases = resolved.endsWith('.js') ? [resolved.slice(0, -3), resolved] : [resolved];
+            for (const base of bases) {
+              for (const ext of ['.tsx', '.ts', '.js']) {
+                if (fs.existsSync(base + ext)) return loadTsx(base + ext);
+              }
+            }
+          }
+          return localReq(id);
+        };
+        const source = fs.readFileSync(absPath, 'utf8');
+        const transpiled = ts.transpileModule(source, {
+          compilerOptions: {
+            module: ts.ModuleKind.CommonJS,
+            target: ts.ScriptTarget.ES2022,
+            jsx: ts.JsxEmit.ReactJSX,
+            esModuleInterop: true,
+          },
+          fileName: absPath,
+        }).outputText;
+        mod._compile(transpiled, absPath);
+        return mod.exports;
+      };
+
+      const render = (comp = currentComp, props = currentProps) => {
+        currentComp = comp;
+        currentProps = props;
+        hookIdx = 0;
+        pendingEffects = [];
+        lastTree = comp(props);
+        for (const eff of pendingEffects) {
+          if (typeof cleanups[eff.i] === 'function') cleanups[eff.i]();
+          effects[eff.i] = { deps: eff.deps };
+          cleanups[eff.i] = eff.fn();
+        }
+        return lastTree;
+      };
+      const unmount = () => {
+        for (const fn of cleanups) {
+          if (typeof fn === 'function') fn();
+        }
+        cleanups = [];
+      };
+      const findNodes = (node, pred, out = []) => {
+        if (!node || typeof node !== 'object') return out;
+        if (Array.isArray(node)) {
+          for (const item of node) findNodes(item, pred, out);
+          return out;
+        }
+        if (pred(node)) out.push(node);
+        if (node.props?.children !== undefined) findNodes(node.props.children, pred, out);
+        return out;
+      };
+      const textOf = (node) => {
+        if (node === null || node === undefined || typeof node === 'boolean') return '';
+        if (typeof node === 'string' || typeof node === 'number') return String(node);
+        if (Array.isArray(node)) return node.map(textOf).join('');
+        if (typeof node === 'object' && node.props) return textOf(node.props.children);
+        return '';
+      };
+      return { loadTsx, render, unmount, findNodes, textOf };
+    };
+
+    const pullRequiredUpdate = {
+      currentVersion: '0.2.11',
+      baseVersion: '0.2.11',
+      latestVersion: '0.2.12',
+      updateAvailable: true,
+      compatibility: 'pull-required',
+      supervisorManaged: false,
+      activeSource: 'base',
+      upgradeCommand: 'docker compose pull && docker compose up -d',
+      rolledBackFrom: null,
+      lastCheckAt: Date.now(),
+    };
+
+    // 1) AdminView runtime test
+    const hAdmin = createHarness();
+    t.after(() => hAdmin.unmount());
+    const { AdminView } = hAdmin.loadTsx(path.join(gatewayRoot, 'src/web/components/AdminView.tsx'));
+    const adminProps = {
+      t: (k) => LOCALES.zh[k] ?? k,
+      client: { getAdminUpdate: () => Promise.resolve(pullRequiredUpdate), getAdminRuntime: () => Promise.resolve(null) },
+      runtime: { update: pullRequiredUpdate, securityWarnings: [], smtpConfigured: false },
+      settings: null,
+      groups: [],
+      users: [],
+      tls: null,
+      adminLoad: { runtime: 'idle', settings: 'idle', groups: 'idle', users: 'idle', tls: 'idle' },
+      adminError: { runtime: null, settings: null, groups: null, users: null, tls: null },
+      currentUserId: 'admin-1',
+      ui: { dialog: null, confirmTarget: null },
+      onUi: () => {},
+      onPatchSettings: () => {},
+      onSetUserActive: () => {},
+      onRefreshUsers: async () => {},
+      onRefreshGroups: async () => {},
+      onRefreshRuntime: async () => {},
+      onSettingsChanged: () => {},
+      onTlsChanged: () => {},
+    };
+    const adminCodeNode = { tagName: 'CODE', isConnected: true };
+    const flushAdmin = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+        const tree = hAdmin.render(AdminView, adminProps);
+        const codeEl = hAdmin.findNodes(tree, (n) => n.type === 'code' && n.props?.className === 'mono')[0];
+        if (codeEl?.props?.ref) codeEl.props.ref.current = adminCodeNode;
+      }
+      return hAdmin.render(AdminView, adminProps);
+    };
+    let adminTree = await flushAdmin();
+    const adminCopyBtn = () => hAdmin.findNodes(
+      adminTree,
+      (n) => n.type === 'button' && (hAdmin.textOf(n) === LOCALES.zh['admin.updateCopyCommand'] || hAdmin.textOf(n) === LOCALES.zh['admin.updateCommandCopied']),
+    )[0];
+    const adminErrors = () => hAdmin.findNodes(
+      adminTree,
+      (n) => n.type === 'p' && n.props?.className === 'form-error' && n.props?.role === 'alert' && hAdmin.textOf(n) === LOCALES.zh['admin.updateCommandCopyFailed'],
+    );
+    assert.ok(adminCopyBtn(), 'AdminView renders upgrade command copy button');
+
+    // Real failure: renders neutral error alert and selects code node via selection.addRange.
+    adminCopyBtn().props.onClick();
+    assert.equal(pendingWrites.length, 1);
+    pendingWrites[0].reject(new Error('denied'));
+    adminTree = await flushAdmin();
+    assert.equal(execCommandCalls, 1);
+    assert.equal(adminErrors().length, 1, 'AdminView renders neutral error alert on copy failure');
+    assert.equal(removeAllRangesCalls, 1);
+    assert.equal(addRangeCalls, 1, 'AdminView selects command code via selection.addRange');
+    assert.equal(selectedNodes[0], adminCodeNode);
+
+    // Out-of-order stale attempt: click #2 succeeds first, then click #1 settles -> must NOT re-select or flip error (M1).
+    adminCopyBtn().props.onClick();
+    adminCopyBtn().props.onClick();
+    assert.equal(pendingWrites.length, 3);
+    pendingWrites[2].resolve();
+    adminTree = await flushAdmin();
+    assert.equal(adminErrors().length, 0, 'successful retry clears AdminView error alert');
+    assert.equal(hAdmin.textOf(adminCopyBtn()), LOCALES.zh['admin.updateCommandCopied']);
+    const rangesBeforeStale = addRangeCalls;
+    pendingWrites[1].resolve();
+    adminTree = await flushAdmin();
+    assert.equal(addRangeCalls, rangesBeforeStale, 'stale AdminView attempt must not touch selection');
+    assert.equal(adminErrors().length, 0);
+
+    // 2) AdminGatewaySettings (UpdateSettingsSection) runtime test
+    const hGwSettings = createHarness();
+    t.after(() => hGwSettings.unmount());
+    const { UpdateSettingsSection } = hGwSettings.loadTsx(path.join(gatewayRoot, 'src/web/components/AdminGatewaySettings.tsx'));
+    const gwSettingsProps = {
+      t: (k) => LOCALES.zh[k] ?? k,
+      client: { checkAdminUpdate: () => Promise.resolve(pullRequiredUpdate), getAdminUpdate: () => Promise.resolve(pullRequiredUpdate) },
+      runtime: { update: pullRequiredUpdate, securityWarnings: [], smtpConfigured: false, pwaTunnel: null },
+      settings: {
+        allowSignup: false,
+        autoUpdateEnabled: false,
+        defaultMaxPeers: 5,
+        defaultMaxNetworks: 2,
+        defaultMonthlyRelayBytes: 0,
+        pwaTunnelEnabled: false,
+        pwaDomain: '',
+        pwaPublicPort: 443,
+        smtp: { configured: false, host: '', port: 587, secure: false, user: '', from: '' },
+      },
+      updateView: pullRequiredUpdate,
+      applyingUpdate: false,
+      restartingVersion: null,
+      restartTimedOut: false,
+      onUpdateViewChanged: () => {},
+      onSettingsChanged: () => {},
+      onApplyUpdate: async () => {},
+    };
+    const gwCodeNode = { tagName: 'CODE', isConnected: true };
+    const flushGwSettings = async () => {
+      let tree = null;
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+        tree = hGwSettings.render(UpdateSettingsSection, gwSettingsProps);
+        const codeEl = hGwSettings.findNodes(tree, (n) => n.type === 'code' && n.props?.className === 'invite-key mono')[0];
+        if (codeEl?.props?.ref) codeEl.props.ref.current = gwCodeNode;
+      }
+      return tree;
+    };
+    let gwTree = await flushGwSettings();
+    const gwCopyBtn = () => hGwSettings.findNodes(
+      gwTree,
+      (n) => n.type === 'button' && (hGwSettings.textOf(n) === LOCALES.zh['admin.updateCopyCommand'] || hGwSettings.textOf(n) === LOCALES.zh['admin.updateCommandCopied']),
+    )[0];
+    const gwErrors = () => hGwSettings.findNodes(
+      gwTree,
+      (n) => n.type === 'p' && n.props?.className === 'form-error' && n.props?.role === 'alert' && hGwSettings.textOf(n) === LOCALES.zh['admin.updateCommandCopyFailed'],
+    );
+    assert.ok(gwCopyBtn(), 'AdminGatewaySettings renders upgrade command copy button');
+
+    const addRangeBeforeGw = addRangeCalls;
+    gwCopyBtn().props.onClick();
+    pendingWrites.at(-1).reject(new Error('denied'));
+    gwTree = await flushGwSettings();
+    assert.equal(gwErrors().length, 1, 'AdminGatewaySettings renders neutral error alert on copy failure');
+    assert.equal(addRangeCalls, addRangeBeforeGw + 1, 'AdminGatewaySettings selects command code via selection.addRange');
+    assert.equal(selectedNodes.at(-1), gwCodeNode);
+
+    // Out-of-order stale attempt in AdminGatewaySettings must NOT touch selection (M1).
+    gwCopyBtn().props.onClick();
+    const staleWrite = pendingWrites.at(-1);
+    gwCopyBtn().props.onClick();
+    const freshWrite = pendingWrites.at(-1);
+    freshWrite.resolve();
+    gwTree = await flushGwSettings();
+    assert.equal(gwErrors().length, 0, 'successful retry clears AdminGatewaySettings error alert');
+    assert.equal(hGwSettings.textOf(gwCopyBtn()), LOCALES.zh['admin.updateCommandCopied']);
+    const addRangeBeforeGwStale = addRangeCalls;
+    staleWrite.resolve();
+    gwTree = await flushGwSettings();
+    assert.equal(addRangeCalls, addRangeBeforeGwStale, 'stale AdminGatewaySettings attempt must not touch selection');
+    assert.equal(gwErrors().length, 0);
   });
 });
 

@@ -14,7 +14,7 @@
   <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/v/dsh-zen-remote?style=flat-square&color=5B4CF0&logo=npm&label=npm" alt="npm version"></a>
   <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/dm/dsh-zen-remote?style=flat-square&color=0B7285&label=downloads" alt="npm downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.4.0--rc.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 to 0.4.0-rc.1">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.4.1--alpha.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 to 0.4.1-alpha.1">
   <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 </p>
 
@@ -168,7 +168,7 @@ dsh-zen-remote plugin on the target computer (per-method allowlist + share-table
   <-> Local DSH workspaces, terminals, and plugin panels
 ```
 
-- **Direct-first transport with 1-second fallback.** Peers try LAN direct first, then dual-stack UDP hole punching, then encrypted relay forwarding. If a direct path fails to connect within 1 second or exceeds latency limits, traffic switches to the relay without dropping the session while background probes retry at 3s, 8s, and 25s to upgrade back to direct.
+- **Direct-first transport with 1-second fallback.** Peers try LAN direct first, then dual-stack UDP hole punching, then encrypted relay forwarding. If a direct path fails to connect within 1 second or exceeds latency limits, traffic switches to the relay without dropping the session while background probes retry at 3s, 8s, 25s, 60s, 120s, and 300s (capped at 300s) to upgrade back to direct.
 - **Blind ciphertext relay.** Session traffic is sealed with per-session ephemeral `X25519 + AES-256-GCM` keys bound to each device's long-term `Ed25519` identity. Relayed DATA frames carry only a 28-byte cleartext routing header and encrypted payload; neither the gateway nor relay edges hold decryption keys.
 - **Local TOFU identity pinning and trusted device scope.** Each machine pins peer public-key fingerprints locally so even a gateway-side identity reset stays blocked until explicitly trusted on each peer. Paired desktop clients run remote terminals and file previews as the serving machine's OS user, and remote workspace management (`allowRemoteWorkspaceManage`, enabled by default) can be disabled or restricted to specific directories via `remoteWorkspaceRoots` on each host—pair only trusted devices.
 

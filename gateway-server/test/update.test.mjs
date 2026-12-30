@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { createCleanupStack } from '../../test/helpers/cleanup.cjs';
+import { createCleanupStack, closeServerGracefully } from './helpers/cleanup.mjs';
 
 import { extractTarGzSafely, packTarGz } from '../dist/update/archive.js';
 import {
@@ -191,7 +191,7 @@ async function startFakeReleaseServer(handler) {
   const base = `http://127.0.0.1:${server.address().port}`;
   return {
     base,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () => closeServerGracefully(server),
   };
 }
 

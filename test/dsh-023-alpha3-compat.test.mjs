@@ -20,12 +20,15 @@ test('D23-a3 manifest: peerDependencies.react admits React 18 and 19 and engines
   assert.match(pkg.peerDependencies.react, /\^18\.2\.0/)
   assert.match(pkg.peerDependencies.react, /\^19\.0\.0/)
   assert.equal(pkg.engines.dsh, '>=0.2.1-alpha.2 <0.5.0-0')
-  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.3\.0-alpha\.1/)
-  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.4\.0-alpha\.1/)
+  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.3\.0-alpha\.1(?:\s|$|\|)/)
+  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.4\.0-alpha\.1(?:\s|$|\|)/)
+  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.4\.1-alpha\.1(?:\s|$|\|)/)
   for (const [dep, range] of Object.entries(pkg.peerDependencies)) {
     if (!dep.startsWith('@deepseek-ai/dsh-')) continue
-    assert.match(range, /\^0\.3\.0-alpha\.1/, `${dep} must keep 0.3.x peer range`)
-    assert.match(range, /\^0\.4\.0-alpha\.1/, `${dep} must include 0.4.x peer range`)
+    const clauses = range.split('||').map((part) => part.trim())
+    assert.ok(clauses.includes('^0.3.0-alpha.1'), `${dep} must keep 0.3.x peer range`)
+    assert.ok(clauses.includes('^0.4.0-alpha.1'), `${dep} must include 0.4.x peer range`)
+    assert.ok(clauses.includes('^0.4.1-alpha.1'), `${dep} must include 0.4.1-alpha.1 peer range`)
   }
 })
 
@@ -89,10 +92,13 @@ test('D23-a3 list-item roots: header, info, composer, and compat CSS cover [data
   assert.doesNotMatch(COMPAT_CSS, /\[data-composer-stats\]/)
 })
 
-test('D23-a3 WizardCard: uses React 19 compatible useRef initializer', () => {
+test('D23-a3 WizardCard: uses React 19 compatible useRef initializer via useCopyFeedback', () => {
   const src = readFileSync(join(ROOT, 'src', 'client', 'wizard', 'WizardCard.tsx'), 'utf8')
+  const hookSrc = readFileSync(join(ROOT, 'src', 'client', 'use-copy-feedback.ts'), 'utf8')
   assert.doesNotMatch(src, /useRef<[^>]+>\(\s*\)/)
-  assert.match(src, /useRef<ReturnType<typeof setTimeout> \| undefined>\(undefined\)/)
+  assert.doesNotMatch(hookSrc, /useRef<[^>]+>\(\s*\)/)
+  assert.match(src, /useCopyFeedback\(/)
+  assert.match(hookSrc, /useRef<ReturnType<typeof setTimeout> \| null>\(null\)/)
 })
 
 test('D23-a3 MobileHomeChips: scanHarvestFrom unwraps [data-slot-item] roots and skips dialog/self entries', async (t) => {

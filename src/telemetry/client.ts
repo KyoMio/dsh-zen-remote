@@ -6,6 +6,8 @@ import {
   MAX_TELEMETRY_BATCH_EVENTS,
   clampCounter,
   computeInstallHash,
+  normalizeDshMinor,
+  normalizePluginVersion,
   parseTelemetryBatch,
   utcDayKey,
   type TelemetryBatch,
@@ -19,6 +21,9 @@ import {
   type TelemetryHeartbeatEvent,
   type TelemetryHeartbeatFlags,
   type TelemetryIngressMode,
+  type TelemetryMetricDimension,
+  type TelemetryMetricEvent,
+  type TelemetryMetricKey,
   type TelemetryPlatform,
   type TelemetryRole,
   type TelemetrySetupOutcome,
@@ -89,6 +94,7 @@ export type TelemetryHardDisableReason =
   | 'ZR_TELEMETRY'
   | 'DO_NOT_TRACK'
   | 'ZR_OFFICIAL_PAIRING_ORIGIN'
+  | 'NODE_TEST_CONTEXT'
   | 'no_official_origin'
 
 export interface TelemetryPreviewResult {
@@ -151,6 +157,11 @@ export interface TelemetryClient {
   ack: (input: { enabled: boolean; persist?: boolean; disclosed?: boolean }) => Promise<TelemetryAckResult>
   recordSetupStep: (input: TelemetrySetupStepInput) => void
   recordError: (input: TelemetryErrorInput) => void
+  recordMetric: <K extends TelemetryMetricKey>(input: {
+    metricKey: K
+    dimension: TelemetryMetricDimension<K>
+    count?: number
+  }) => void
   incrementCounter: (key: keyof TelemetryDailyCounters, delta?: number) => void
   observeGatewayDevices: (devices: readonly TelemetryGatewayDevice[]) => void
 }
@@ -188,6 +199,9 @@ function detectHardDisableReason(
   const envOrigin = env.ZR_OFFICIAL_PAIRING_ORIGIN?.trim().toLowerCase()
   if (envOrigin === 'none' || envOrigin === 'off') {
     return 'ZR_OFFICIAL_PAIRING_ORIGIN'
+  }
+  if (typeof env.NODE_TEST_CONTEXT === 'string' && env.NODE_TEST_CONTEXT.trim() !== '') {
+    return 'NODE_TEST_CONTEXT'
   }
   if (officialOrigin.trim() === '') {
     return 'no_official_origin'
@@ -941,6 +955,47 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     }
   }
 
+  function recordMetric<K extends TelemetryMetricKey>(input: {
+    metricKey: K
+    dimension: TelemetryMetricDimension<K>
+    count?: number
+  }): void {
+    try {
+      const state = resolveEffectiveState()
+      if (!state.canTransmit) return
+      if (clock.now() < nextAllowedSendAt) return
+      const delta = input.count === undefined
+        ? 1
+        : (Number.isFinite(input.count) ? Math.trunc(input.count) : 0)
+      if (delta < 1) return
+
+      const queuedExisting = queue.find((item): item is TelemetryMetricEvent => (
+        item.type === 'metric'
+        && item.metricKey === input.metricKey
+        && item.dimension === input.dimension
+      ))
+      if (queuedExisting !== undefined) {
+        queuedExisting.count = Math.min(1000, queuedExisting.count + delta)
+        scheduleFlush()
+        return
+      }
+
+      const snap = options.getSnapshot()
+      const event: TelemetryMetricEvent = {
+        type: 'metric',
+        metricKey: input.metricKey,
+        dimension: input.dimension,
+        count: Math.min(1000, delta),
+        pluginVersion: normalizePluginVersion(snap.pluginVersion),
+        dshMinor: normalizeDshMinor(snap.dshMinor),
+      }
+      enqueueEvent(event)
+      scheduleFlush()
+    } catch {
+      // Never propagate telemetry errors to caller
+    }
+  }
+
   function incrementCounter(key: keyof TelemetryDailyCounters, delta = 1): void {
     try {
       if (!resolveEffectiveState().canTransmit) return
@@ -1141,6 +1196,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     ack,
     recordSetupStep,
     recordError,
+    recordMetric,
     incrementCounter,
     observeGatewayDevices,
   }

@@ -24,6 +24,7 @@ const { test } = require('node:test')
 const assert = require('node:assert')
 const net = require('node:net')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -31,15 +32,6 @@ const { EventEmitter } = require('node:events')
 const { startGateway, startGatewayAt, request, stopAll, parseListeningPort, createStdioCapture } = require('./util.cjs')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function waitFor(fn, timeoutMs, message) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (fn()) return
-    await sleep(50)
-  }
-  assert.ok(fn(), message)
-}
 
 test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port', async (t) => {
   // System-assigned so parallel test-run copies cannot collide. The blocker

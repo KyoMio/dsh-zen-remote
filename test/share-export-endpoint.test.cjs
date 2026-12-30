@@ -26,6 +26,7 @@ const assert = require('node:assert')
 const { createServer } = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 // The handler is driven from the .ts source (upload-endpoint test style:
 // Node >= 23.6 type stripping, no build needed). apply() is a different
@@ -343,7 +344,7 @@ before(async () => {
 })
 
 after(async () => {
-  if (server !== undefined) await new Promise((resolve) => server.close(resolve))
+  if (server !== undefined) await closeServerGracefully(server)
 })
 
 async function get(query) {
@@ -540,7 +541,7 @@ test('every export reads the log through readSession exactly once', async () => 
     assert.equal((await fetch(`${srvBase}/_dsh/mobile-nav/share-export?session=sess-live&range=bad`)).status, 400)
     assert.deepEqual(state.read, ['sess-live', 'sess-empty', 'sess-steer', 'sess-gone'])
   } finally {
-    await new Promise((resolve) => srv.close(resolve))
+    await closeServerGracefully(srv)
   }
 })
 
@@ -560,7 +561,7 @@ test('rejections are logged once each, the method guard is not', async () => {
     assert.equal((await fetch(`${srvBase}/_dsh/mobile-nav/share-export?session=sess-live&range=bad`)).status, 400)
     assert.equal(localWarned, 2, 'only 404 and 400 reach the logged block; 200 and 405 stay quiet')
   } finally {
-    await new Promise((resolve) => srv.close(resolve))
+    await closeServerGracefully(srv)
   }
 })
 
@@ -588,7 +589,7 @@ test('admit rejections 401, 403, and 503 relay with mapped error codes', async (
   let currentAdmission = { rejection: 401 }
   const srv = createServer((req, res) => { void share.handleShareExport(ctx, req, res, () => currentAdmission) })
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => srv.close(resolve)))
+  t.after(() => closeServerGracefully(srv))
   const srvBase = `http://127.0.0.1:${srv.address().port}`
 
   for (const [status, code] of [[401, 'unauthorized'], [403, 'forbidden'], [503, 'service-unavailable']]) {

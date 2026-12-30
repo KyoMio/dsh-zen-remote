@@ -24,6 +24,7 @@
  * is driven directly by test/remote-file-save.test.cjs.
  */
 import type { ClientContext, SessionId } from './compat/types.ts'
+import { getCompatService } from '../cordis-service.ts'
 import { isVirtual } from '../virtual-id.ts'
 import {
   isPwaGatewayContext,
@@ -75,11 +76,29 @@ const BLINK_SHARE_EXTENSIONS: ReadonlySet<string> = new Set([
  * answering the same bytes forever) hanging the button in `busy`. */
 const MAX_DOWNLOAD_CHUNKS = 2048
 
+type RemoteByteChunk = Uint8Array | Blob
+
 export type RemoteByteWindow =
-  | { ok: true; value: { data: Uint8Array; eof: boolean } }
+  | {
+      ok: true
+      value: {
+        data: RemoteByteChunk
+        eof: boolean
+        version?: string
+        bytes?: number
+        offset?: number
+      }
+    }
   | { ok: false; error: { code?: string; details?: { limit?: number } } }
 
 export type RemoteByteRead = (range: { offset: number; length: number }) => Promise<RemoteByteWindow>
+
+interface CollectedRemoteFileParts {
+  readonly parts: readonly RemoteByteChunk[]
+  readonly totalBytes: number
+  readonly version: string | undefined
+  readonly expectedBytes: number | undefined
+}
 
 export interface ShareNavigatorLike {
   readonly userAgent?: string
@@ -244,6 +263,113 @@ export function downloadPathFromCard(button: DownloadCardNode | null): string | 
   return title === undefined || title === '' ? undefined : title
 }
 
+function measureByteChunk(chunk: unknown): { readonly part: RemoteByteChunk; readonly byteLength: number } {
+  if (chunk instanceof Uint8Array && Number.isSafeInteger(chunk.byteLength) && chunk.byteLength >= 0) {
+    return { part: chunk, byteLength: chunk.byteLength }
+  }
+  if (typeof Blob === 'function' && chunk instanceof Blob && Number.isSafeInteger(chunk.size) && chunk.size >= 0) {
+    return { part: chunk, byteLength: chunk.size }
+  }
+  throw new Error('workspace-file/invalid-chunk')
+}
+
+async function collectRemoteFileParts(
+  read: RemoteByteRead,
+  chunkBytes = DOWNLOAD_CHUNK_BYTES,
+  maxBytes?: number,
+): Promise<CollectedRemoteFileParts> {
+  const limit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0
+    ? Math.floor(maxBytes)
+    : undefined
+  const parts: RemoteByteChunk[] = []
+  let offset = 0
+  let size = Math.max(1, Math.floor(chunkBytes))
+  let hasChunk = false
+  let expectedVersion: string | undefined
+  let expectedBytes: number | undefined
+  for (;;) {
+    if (parts.length >= MAX_DOWNLOAD_CHUNKS) throw new Error('workspace-file/too-many-chunks')
+    let length = size
+    if (limit !== undefined) {
+      const remaining = limit - offset
+      if (remaining <= 0) {
+        if (!hasChunk && limit === 0) {
+          length = 1
+        } else {
+          throw new RemoteFileTooLargeError(limit)
+        }
+      } else {
+        length = Math.min(size, remaining)
+      }
+    }
+    const result = await read({ offset, length })
+    if (!result.ok) {
+      const hostLimit = result.error.details?.limit
+      if (
+        result.error.code === 'workspace-file/too-large' &&
+        typeof hostLimit === 'number' &&
+        Number.isSafeInteger(hostLimit) &&
+        hostLimit > 0 &&
+        hostLimit < length
+      ) {
+        size = hostLimit
+        continue
+      }
+      throw new Error(result.error.code === undefined ? 'workspace-file/read-failed' : result.error.code)
+    }
+    const {
+      data,
+      eof,
+      version: windowVersion,
+      bytes: windowBytes,
+      offset: windowOffset,
+    } = result.value
+    if (windowOffset !== undefined && (typeof windowOffset !== 'number' || !Number.isSafeInteger(windowOffset) || windowOffset !== offset)) {
+      throw new Error('workspace-file/changed')
+    }
+    if (windowVersion !== undefined && (typeof windowVersion !== 'string' || windowVersion === '')) {
+      throw new Error('workspace-file/changed')
+    }
+    if (windowBytes !== undefined && (typeof windowBytes !== 'number' || !Number.isSafeInteger(windowBytes) || windowBytes < 0)) {
+      throw new Error('workspace-file/changed')
+    }
+    if (!hasChunk) {
+      expectedVersion = windowVersion
+      expectedBytes = windowBytes
+    } else {
+      if ((expectedVersion !== undefined || windowVersion !== undefined) && windowVersion !== expectedVersion) {
+        throw new Error('workspace-file/changed')
+      }
+      if ((expectedBytes !== undefined || windowBytes !== undefined) && windowBytes !== expectedBytes) {
+        throw new Error('workspace-file/changed')
+      }
+    }
+    if (limit !== undefined && expectedBytes !== undefined && expectedBytes > limit) {
+      throw new RemoteFileTooLargeError(limit)
+    }
+    const { part, byteLength } = measureByteChunk(data)
+    if (limit !== undefined && offset + byteLength > limit) throw new RemoteFileTooLargeError(limit)
+    if (expectedBytes !== undefined && offset + byteLength > expectedBytes) {
+      throw new Error('workspace-file/changed')
+    }
+    if (byteLength > 0) parts.push(part)
+    offset += byteLength
+    hasChunk = true
+    if (eof) {
+      if (expectedBytes !== undefined && offset !== expectedBytes) {
+        throw new Error('workspace-file/changed')
+      }
+      break
+    }
+    if (byteLength === 0) {
+      if (expectedBytes !== undefined && offset === expectedBytes) break
+      throw new Error('workspace-file/changed')
+    }
+    if (limit !== undefined && offset >= limit) throw new RemoteFileTooLargeError(limit)
+  }
+  return { parts, totalBytes: offset, version: expectedVersion, expectedBytes }
+}
+
 /**
  * Read one file window by window and return its complete bytes.
  *
@@ -263,58 +389,15 @@ export async function collectRemoteFile(
   chunkBytes = DOWNLOAD_CHUNK_BYTES,
   maxBytes?: number,
 ): Promise<Uint8Array> {
-  const limit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0
-    ? Math.floor(maxBytes)
-    : undefined
-  const chunks: Uint8Array[] = []
-  let offset = 0
-  let size = Math.max(1, Math.floor(chunkBytes))
-  let hasChunk = false
-  for (;;) {
-    if (chunks.length >= MAX_DOWNLOAD_CHUNKS) throw new Error('workspace-file/too-many-chunks')
-    let length = size
-    if (limit !== undefined) {
-      const remaining = limit - offset
-      if (remaining <= 0) {
-        if (!hasChunk && limit === 0) {
-          length = 1
-        } else {
-          throw new RemoteFileTooLargeError(limit)
-        }
-      } else {
-        length = Math.min(size, remaining)
-      }
-    }
-    const result = await read({ offset, length })
-    if (!result.ok) {
-      const limit = result.error.details?.limit
-      if (
-        result.error.code === 'workspace-file/too-large' &&
-        typeof limit === 'number' &&
-        Number.isSafeInteger(limit) &&
-        limit > 0 &&
-        limit < length
-      ) {
-        size = limit
-        continue
-      }
-      throw new Error(result.error.code === undefined ? 'workspace-file/read-failed' : result.error.code)
-    }
-    const data = result.value.data
-    if (limit !== undefined && offset + data.byteLength > limit) throw new RemoteFileTooLargeError(limit)
-    chunks.push(data)
-    offset += data.byteLength
-    hasChunk = true
-    if (result.value.eof || data.byteLength === 0) break
-    if (limit !== undefined && offset >= limit) throw new RemoteFileTooLargeError(limit)
-  }
-  let total = 0
-  for (const chunk of chunks) total += chunk.byteLength
-  const out = new Uint8Array(total)
+  const { parts, totalBytes } = await collectRemoteFileParts(read, chunkBytes, maxBytes)
+  const out = new Uint8Array(totalBytes)
   let at = 0
-  for (const chunk of chunks) {
-    out.set(chunk, at)
-    at += chunk.byteLength
+  for (const part of parts) {
+    const bytes = part instanceof Uint8Array
+      ? part
+      : new Uint8Array(await part.arrayBuffer())
+    out.set(bytes, at)
+    at += bytes.byteLength
   }
   return out
 }
@@ -514,7 +597,7 @@ interface TypertLookupLike {
 }
 
 type RemoteStatWindow =
-  | { ok: true; value: { absolutePath?: string; byteLength?: number; bytes?: number; size?: number } }
+  | { ok: true; value: { absolutePath?: string; version?: string; byteLength?: number; bytes?: number; size?: number } }
   | { ok: false; error: { code?: string } }
 
 export interface RemoteFileActions {
@@ -556,9 +639,9 @@ function anchorInto(doc: Document | undefined, href: string, fileName: string): 
   if (typeof anchor.remove === 'function') anchor.remove()
 }
 
-function saveBytes(data: Uint8Array, path: string, doc: Document | undefined, env: RemoteFileActionEnv): void {
+function saveBlob(parts: readonly RemoteByteChunk[], path: string, doc: Document | undefined, env: RemoteFileActionEnv): void {
   const fileName = downloadFileNameOf(path)
-  const blob = new Blob([data as unknown as BlobPart], { type: mimeTypeForFileName(fileName) })
+  const blob = new Blob(parts as unknown as BlobPart[], { type: mimeTypeForFileName(fileName) })
   const createUrl = env.createObjectURL ?? ((value: Blob) => URL.createObjectURL(value))
   const revokeUrl = env.revokeObjectURL ?? ((value: string) => URL.revokeObjectURL(value))
   const url = createUrl(blob)
@@ -588,10 +671,8 @@ function errorNameOf(error: unknown): string {
 const workspaceFilesWireStyle = new WeakMap<object, WorkspaceFilesWireStyle>()
 
 function resolveFilesFace(ctx: ClientContext): RemoteFilesFace | undefined {
-  const colon = ctx.get('remote:workspaceFiles') as RemoteFilesFace | undefined
-  if (colon !== undefined && colon !== null) return colon
-  const dot = ctx.get('remote.workspaceFiles') as RemoteFilesFace | undefined
-  if (dot !== undefined && dot !== null) return dot
+  const direct = getCompatService<RemoteFilesFace>(ctx, 'remote:workspaceFiles')
+  if (direct !== undefined) return direct
   const remote = ctx.get('remote') as { workspaceFiles?: RemoteFilesFace } | undefined
   return remote?.workspaceFiles
 }
@@ -729,19 +810,62 @@ function statRemoteFile(
   return invokeWorkspaceFile(ctx, files, sessionId, path, hostId, (target) => statMethod.call(files, sessionId, target, undefined))
 }
 
-function readWholeRemoteFile(
+function isStatMethodUnavailableCode(code: unknown): boolean {
+  return code === 'gateway/method-not-found'
+    || code === 'method-not-found'
+    || code === 'gateway/invocation-unavailable'
+}
+
+async function verifyCollectedFileStat(
+  ctx: ClientContext,
+  files: RemoteFilesFace,
+  sessionId: SessionId,
+  path: string,
+  hostId: string | undefined,
+  collected: CollectedRemoteFileParts,
+): Promise<void> {
+  if (collected.version === undefined && collected.expectedBytes === undefined) return
+  const effectiveHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
+  const pendingStat = statRemoteFile(ctx, files, sessionId, path, effectiveHostId)
+  if (pendingStat === undefined) return
+  const stated = await pendingStat
+  if (!stated.ok) {
+    if (isStatMethodUnavailableCode(stated.error.code)) return
+    throw new Error('workspace-file/changed')
+  }
+  if (!isRecord(stated.value)) throw new Error('workspace-file/changed')
+  if (collected.version !== undefined) {
+    if (typeof stated.value.version !== 'string' || stated.value.version !== collected.version) {
+      throw new Error('workspace-file/changed')
+    }
+  }
+  const postSize = stated.value.bytes ?? stated.value.byteLength ?? stated.value.size
+  if (postSize !== undefined) {
+    if (typeof postSize !== 'number' || !Number.isSafeInteger(postSize) || postSize < 0) {
+      throw new Error('workspace-file/changed')
+    }
+    if (postSize !== collected.totalBytes) throw new Error('workspace-file/changed')
+    if (collected.expectedBytes !== undefined && postSize !== collected.expectedBytes) {
+      throw new Error('workspace-file/changed')
+    }
+  }
+}
+
+async function readWholeRemoteFileParts(
   ctx: ClientContext,
   files: RemoteFilesFace,
   sessionId: SessionId,
   path: string,
   hostId: string | undefined,
   maxBytes?: number,
-): Promise<Uint8Array> {
-  return collectRemoteFile(
+): Promise<CollectedRemoteFileParts> {
+  const collected = await collectRemoteFileParts(
     (range) => invokeWorkspaceFile(ctx, files, sessionId, path, hostId, (target) => files.readBytes(sessionId, target, { range }, undefined)),
     DOWNLOAD_CHUNK_BYTES,
     maxBytes,
   )
+  await verifyCollectedFileStat(ctx, files, sessionId, path, hostId, collected)
+  return collected
 }
 
 /**
@@ -868,8 +992,8 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
       }
     }
     if (files === undefined) throw new Error('remote-unavailable')
-    const data = await readWholeRemoteFile(ctx, files, sessionId, path, effectiveHostId)
-    saveBytes(data, path, doc, env)
+    const collected = await readWholeRemoteFileParts(ctx, files, sessionId, path, effectiveHostId)
+    saveBlob(collected.parts, path, doc, env)
     return 'downloaded'
   }
 
@@ -920,10 +1044,10 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
         return download(sessionId, path, hostId)
       }
     }
-    let data: Uint8Array
+    let collected: CollectedRemoteFileParts
     try {
       const currentHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
-      data = await readWholeRemoteFile(ctx, files, sessionId, path, currentHostId, WEB_SHARE_MAX_BYTES)
+      collected = await readWholeRemoteFileParts(ctx, files, sessionId, path, currentHostId, WEB_SHARE_MAX_BYTES)
     } catch (error) {
       if (error instanceof RemoteFileTooLargeError
         || (error instanceof Error && error.message === 'workspace-file/too-large')) {
@@ -931,8 +1055,8 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
       }
       throw error
     }
-    if (data.byteLength > WEB_SHARE_MAX_BYTES) return download(sessionId, path, hostId)
-    const file = new File([data as unknown as BlobPart], fileName, { type: shareMimeTypeForFileName(fileName) })
+    if (collected.totalBytes > WEB_SHARE_MAX_BYTES) return download(sessionId, path, hostId)
+    const file = new File(collected.parts as unknown as BlobPart[], fileName, { type: shareMimeTypeForFileName(fileName) })
     if (nav !== undefined && typeof nav.canShare === 'function') {
       let allowed = false
       try {

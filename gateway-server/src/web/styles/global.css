@@ -1166,6 +1166,13 @@ tr.device-row.is-paused .device-note {
   vertical-align: middle;
 }
 
+.device-table th.mono-col,
+.device-table td.device-cell-latency {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 tr.device-row {
   cursor: pointer;
 }
@@ -2073,17 +2080,106 @@ html[data-theme='dark'] dialog.modal::backdrop {
   min-width: 0;
 }
 
+.data-table th.num-col,
+.data-table td.num-col {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.data-table td.num-col .quota-bar {
+  margin-left: auto;
+}
+
+.data-table .nowrap-col {
+  white-space: nowrap;
+}
+
 .data-table .user-email {
-  overflow-wrap: anywhere;
-  white-space: normal;
+  min-width: 160px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .admin-actions-cell {
-  white-space: normal;
+  white-space: nowrap;
+}
+
+.admin-actions-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
 }
 
 .admin-actions-cell .btn {
-  margin: 2px 6px 2px 0;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  margin: 0;
+}
+
+.skeleton-bar {
+  display: inline-block;
+  height: 14px;
+  border-radius: 4px;
+  background: var(--line);
+  vertical-align: middle;
+}
+
+.skeleton-kpi {
+  width: 68px;
+  height: 24px;
+}
+
+.skeleton-sub {
+  width: 112px;
+  height: 12px;
+  margin-top: 2px;
+}
+
+.skeleton-count {
+  width: 26px;
+  height: 13px;
+}
+
+.skeleton-w-xs {
+  width: 28px;
+}
+
+.skeleton-w-sm {
+  width: 56px;
+}
+
+.skeleton-w-md {
+  width: 88px;
+}
+
+.skeleton-w-lg {
+  width: 140px;
+}
+
+.skeleton-card {
+  min-height: 136px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton-bar {
+    animation: skeleton-pulse 1.4s ease-in-out infinite;
+  }
+}
+
+@keyframes skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+
+  50% {
+    opacity: 0.9;
+  }
 }
 
 /* 容器查询：表格自身宽度 ≤680px 时折成卡片（不依赖视口断点，侧栏/分栏同样成立） */
@@ -2138,8 +2234,28 @@ html[data-theme='dark'] dialog.modal::backdrop {
     color: var(--ink-3);
   }
 
+  .table-wrapper td.num-col {
+    text-align: left;
+  }
+
+  .table-wrapper td.num-col .quota-bar {
+    margin-left: 0;
+  }
+
+  .table-wrapper .user-email {
+    min-width: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .table-wrapper .admin-actions-row {
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+
   .table-wrapper td.admin-actions-cell .btn {
-    margin: 4px 6px 0 0;
+    margin: 0;
   }
 }
 
@@ -2543,6 +2659,18 @@ html[data-theme='dark'] dialog.modal::backdrop {
     grid-column: auto;
   }
 
+  .cell-requests.is-empty {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    gap: 8px;
+  }
+
+  .cell-requests.is-empty .invite-hint {
+    display: none;
+  }
+
   /* 单列窄屏：分项复制回退到正常文档流，不盖住下方设备表 */
   .invite-parts-list {
     position: static;
@@ -2624,6 +2752,7 @@ html[data-theme='dark'] dialog.modal::backdrop {
   .device-table td.device-cell-conn,
   .device-table td.device-cell-latency {
     grid-column: 1 / -1;
+    text-align: left;
   }
 
   /* 连接表：行 1 设备名 | 延迟；行 2 连接方式跨整行；行 3 原因说明跨整行 */
@@ -2631,6 +2760,7 @@ html[data-theme='dark'] dialog.modal::backdrop {
     grid-column: 2;
     grid-row: 1;
     justify-self: end;
+    text-align: right;
   }
 
   .conn-table td.conn-kind-cell,

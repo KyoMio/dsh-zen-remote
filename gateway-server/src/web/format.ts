@@ -201,24 +201,43 @@ export function isInviteLinkExpired(
   return network.inviteExpired || inviteExpiryDelay(network.inviteExpiresAt, now) === 0;
 }
 
-export function formatInviteExpiry(iso: string | null, locale: Locale): string {
-  if (iso === null || !Number.isFinite(Date.parse(iso))) return '—';
-  const date = new Date(iso);
-  return locale === 'zh'
-    ? date.toLocaleString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
-    : date.toLocaleString('en-US');
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
 }
 
-/**
- * 用户组到期时间 → 展示串（日期取 ISO 的 UTC 年月日，与管理端录入口径一致）：
- * null → 「长期有效 / No expiry」；无法解析 → '—'；已到 nowMs（含当天起算时刻
- * 之后）→ 日期尾缀「（已到期）/(expired)」。nowMs 缺省取当前时间，测试可注入。
- */
-export function formatQuotaExpiry(iso: string | null, locale: Locale, nowMs: number = Date.now()): string {
-  if (iso === null) return locale === 'en' ? 'No expiry' : '长期有效';
+export function formatDate(iso: string | null): string {
+  if (iso === null || iso === '') return '—';
   const at = Date.parse(iso);
   if (!Number.isFinite(at)) return '—';
-  const date = new Date(at).toISOString().slice(0, 10);
+  const d = new Date(at);
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+export function formatDateTime(iso: string | null): string {
+  if (iso === null || iso === '') return '—';
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at)) return '—';
+  const d = new Date(at);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+const PERMANENT_SENTINEL_MS = Date.parse('9999-12-31T00:00:00.000Z');
+
+export function isPermanentExpiry(iso: string | null): boolean {
+  if (iso === null) return true;
+  const at = Date.parse(iso);
+  return Number.isFinite(at) && at >= PERMANENT_SENTINEL_MS;
+}
+
+export function formatInviteExpiry(iso: string | null, _locale: Locale): string {
+  return formatDateTime(iso);
+}
+
+export function formatQuotaExpiry(iso: string | null, locale: Locale, nowMs: number = Date.now()): string {
+  if (iso === null || isPermanentExpiry(iso)) return locale === 'en' ? 'No expiry' : '永久有效';
+  const at = Date.parse(iso);
+  if (!Number.isFinite(at)) return '—';
+  const date = formatDate(iso);
   if (at <= nowMs) return locale === 'en' ? `${date} (expired)` : `${date}（已到期）`;
   return date;
 }

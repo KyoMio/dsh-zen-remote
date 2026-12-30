@@ -3,6 +3,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StoreError } from '../../dist/store/types.js';
+import { deriveHostedRouteId } from '../../dist/pwa-tunnel/domain.js';
 
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
@@ -1125,6 +1126,431 @@ export function registerStoreContractSuite(label, createFixture) {
       assert.equal(afterInvalidNat.cumulativeRelayBytes, 443);
       assert.equal(afterInvalidNat.natType, 'symmetric');
       assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-11'), 250);
+    });
+
+    test('settings, extended settings, and default-group sync behave identically across backends', async (t) => {
+      const { store, cleanup } = await createFixture({
+        allowSignup: false,
+        maxNetworksPerUser: 2,
+        defaultMaxPeers: 6,
+        relayRateKbps: 1024,
+      });
+      t.after(cleanup);
+
+      const base = await store.getSettings();
+      assert.deepEqual(base, {
+        allowSignup: false,
+        maxNetworksPerUser: 2,
+        defaultMaxPeers: 6,
+        relayRateKbps: 1024,
+      });
+      assert.deepEqual(Object.keys(base).sort(), ['allowSignup', 'defaultMaxPeers', 'maxNetworksPerUser', 'relayRateKbps']);
+
+      const initialExt = await store.getExtendedSettings();
+      assert.equal(initialExt.requireEmailVerification, false);
+      assert.equal(initialExt.publicUrl, null);
+      assert.equal(initialExt.sessionTtlDays, 7);
+      assert.equal(initialExt.tlsEnabled, null);
+      assert.equal(initialExt.autoUpdateEnabled, true);
+      assert.equal(initialExt.forceRelay, false);
+      assert.equal(initialExt.pwaTunnelEnabled, false);
+      assert.equal(initialExt.pwaBaseDomain, null);
+      assert.equal(initialExt.pwaAllowUserSubdomain, true);
+
+      const updatedExt = await store.updateExtendedSettings({
+        requireEmailVerification: true,
+        publicUrl: 'https://gw.example.test',
+        sessionTtlDays: 120,
+        tlsEnabled: true,
+        forceRelay: true,
+        pwaTunnelEnabled: true,
+        pwaBaseDomain: 'pwa.example.test',
+        pwaAllowUserSubdomain: false,
+        relayRateKbps: 4096,
+      });
+      assert.equal(updatedExt.requireEmailVerification, true);
+      assert.equal(updatedExt.publicUrl, 'https://gw.example.test');
+      assert.equal(updatedExt.sessionTtlDays, 90, 'sessionTtlDays must clamp to 90');
+      assert.equal(updatedExt.tlsEnabled, true);
+      assert.equal(updatedExt.forceRelay, true);
+      assert.equal(updatedExt.pwaTunnelEnabled, true);
+      assert.equal(updatedExt.pwaBaseDomain, 'pwa.example.test');
+      assert.equal(updatedExt.pwaAllowUserSubdomain, false);
+      assert.equal(updatedExt.relayRateKbps, 4096);
+
+      assert.equal((await store.getSettings()).relayRateKbps, 4096);
+      const defaultGroup = await store.getUserGroupByCode('default');
+      assert.ok(defaultGroup);
+      assert.equal(defaultGroup.isDefault, true);
+      assert.equal(defaultGroup.relayRateKbps, 4096);
+      assert.equal(await store.getUserGroupByCode('nonexistent-group'), null);
+
+      const clearedExt = await store.updateExtendedSettings({ publicUrl: null, tlsEnabled: false });
+      assert.equal(clearedExt.publicUrl, null);
+      assert.equal(clearedExt.tlsEnabled, false);
+    });
+
+    test('user bootstrap, lookup/listing, credential updates, and session pruning stay aligned', async (t) => {
+      const { store, cleanup } = await createFixture();
+      t.after(cleanup);
+
+      const booted = await store.ensureBootstrapAdmin({ email: 'boot@contract.test' });
+      assert.equal(booted.created, true);
+      assert.equal(booted.email, 'boot@contract.test');
+      assert.equal(booted.generatedPassword?.length, 16);
+
+      const bootedAgain = await store.ensureBootstrapAdmin({ email: 'boot2@contract.test', password: 'ignored-password' });
+      assert.deepEqual(bootedAgain, { created: false, email: 'boot2@contract.test' });
+
+      const admin = await store.findUserByEmail('boot@contract.test');
+      assert.ok(admin);
+      assert.equal(admin.role, 'admin');
+      assert.equal((await store.findUserById(admin.id))?.email, 'boot@contract.test');
+      assert.equal(await store.findUserByEmail('missing@contract.test'), null);
+      assert.equal(await store.findUserById('missing-user-id'), null);
+
+      const u1 = await store.createUser({ email: 'u1@contract.test', passwordHash: 'hash-u1', role: 'user' });
+      const u2 = await store.createUser({ email: 'u2@contract.test', passwordHash: 'hash-u2', role: 'user' });
+
+      const allUsers = await store.listUsers();
+      assert.deepEqual(
+        allUsers.map((u) => u.email).sort(),
+        ['boot@contract.test', 'u1@contract.test', 'u2@contract.test'],
+      );
+
+      // Single-session deletion and expiry pruning
+      const sKeep = await store.createSession(u1.id, 600_000);
+      const sDrop = await store.createSession(u1.id, 600_000);
+      const sShort = await store.createSession(u1.id, 1_000);
+
+      await store.deleteSession(sDrop.tokenHash);
+      await store.deleteSession(sDrop.tokenHash);
+      assert.equal(await store.getSessionUser(sDrop.tokenHash, Date.now()), null);
+      assert.equal((await store.getSessionUser(sKeep.tokenHash, Date.now()))?.id, u1.id);
+
+      const prunedCount = await store.pruneExpiredSessions(Date.now() + 60_000);
+      assert.equal(prunedCount, 1);
+      assert.equal(await store.getSessionUser(sShort.tokenHash, Date.now()), null);
+      assert.equal((await store.getSessionUser(sKeep.tokenHash, Date.now()))?.id, u1.id);
+
+      // Password update revokes other sessions while optionally preserving keepTokenHash
+      const sOther = await store.createSession(u1.id, 600_000);
+      await store.updateUserPassword(u1.id, 'hash-u1-next', sKeep.tokenHash);
+      assert.equal((await store.findUserById(u1.id))?.passwordHash, 'hash-u1-next');
+      assert.equal((await store.getSessionUser(sKeep.tokenHash, Date.now()))?.id, u1.id);
+      assert.equal(await store.getSessionUser(sOther.tokenHash, Date.now()), null);
+
+      await store.updateUserPassword(u1.id, 'hash-u1-final');
+      assert.equal((await store.findUserById(u1.id))?.passwordHash, 'hash-u1-final');
+      assert.equal(await store.getSessionUser(sKeep.tokenHash, Date.now()), null);
+      await assertRejectsCode(store.updateUserPassword('missing-user-id', 'hash'), 'user-not-found');
+
+      // Email update sets/clears verification timestamp and rejects collisions
+      const verifiedAt = '2026-11-15T08:00:00.000Z';
+      const renamed = await store.updateUserEmail(u1.id, 'u1-new@contract.test', verifiedAt);
+      assert.equal(renamed.email, 'u1-new@contract.test');
+      assert.equal(renamed.emailVerifiedAt, verifiedAt);
+      assert.equal(await store.findUserByEmail('u1@contract.test'), null);
+      assert.equal((await store.findUserByEmail('u1-new@contract.test'))?.id, u1.id);
+
+      const unverified = await store.updateUserEmail(u1.id, 'u1-new@contract.test', null);
+      assert.equal(unverified.emailVerifiedAt, null);
+
+      await assertRejectsCode(store.updateUserEmail(u1.id, u2.email, verifiedAt), 'duplicate-email');
+      await assertRejectsCode(store.updateUserEmail('missing-user-id', 'x@contract.test', null), 'user-not-found');
+    });
+
+    test('relay ledger lease reservation, idempotent settlement, and totals match across backends', async (t) => {
+      const { store, cleanup } = await createFixture({ maxNetworksPerUser: 5, defaultMaxPeers: 8 });
+      t.after(cleanup);
+
+      const capped = await store.createUserGroup({
+        code: 'ledger-cap',
+        name: 'Ledger Cap',
+        maxNetworks: 5,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 1024,
+        monthlyRelayQuotaBytes: 1000,
+      });
+      const owner = await store.createUser({
+        email: 'ledger-owner@contract.test',
+        passwordHash: 'hash',
+        role: 'user',
+        groupId: capped.id,
+      });
+      const netA = await store.createNetwork({ ownerId: owner.id, name: 'Ledger A', admissionMode: 'key', maxPeers: 4 });
+      const netB = await store.createNetwork({ ownerId: owner.id, name: 'Ledger B', admissionMode: 'key', maxPeers: 4 });
+
+      const janNow = Date.parse('2030-01-31T23:59:59.000Z');
+      const janEnd = Date.parse('2030-02-01T00:00:00.000Z');
+
+      const lease1 = await store.reserveRelayLease(
+        { leaseId: 'contract-lease-1', relayId: 'edge-1', networkId: netA.id, bytes: 600 },
+        janNow,
+      );
+      assert.ok(lease1);
+      assert.equal(lease1.bytes, 600);
+      assert.equal(lease1.ownerId, owner.id);
+      assert.equal(lease1.yearMonth, '2030-01');
+      assert.equal(lease1.expiresAt, janEnd);
+
+      // Idempotent replay returns identical lease
+      assert.deepEqual(
+        await store.reserveRelayLease(
+          { leaseId: 'contract-lease-1', relayId: 'edge-1', networkId: netA.id, bytes: 600 },
+          janNow,
+        ),
+        lease1,
+      );
+
+      // Remaining monthly quota caps second lease at 400 and exhausts budget
+      const lease2 = await store.reserveRelayLease(
+        { leaseId: 'contract-lease-2', relayId: 'edge-2', networkId: netB.id, bytes: 600 },
+        janNow,
+      );
+      assert.equal(lease2?.bytes, 400);
+      assert.equal(
+        await store.reserveRelayLease(
+          { leaseId: 'contract-lease-exhausted', relayId: 'edge-2', networkId: netB.id, bytes: 1 },
+          janNow,
+        ),
+        null,
+      );
+      await assertRejectsCode(
+        store.reserveRelayLease(
+          { leaseId: 'contract-lease-missing', relayId: 'edge-1', networkId: '0000000000000000', bytes: 10 },
+          janNow,
+        ),
+        'network-not-found',
+      );
+      assert.deepEqual(await store.getRelayLedgerTotals(owner.id, '2030-01'), {
+        dataBytes: 0,
+        controlBytes: 0,
+        reservedBytes: 1000,
+      });
+
+      // Partial settlement + idempotent replay + conflict detection
+      const batch1 = {
+        relayId: 'edge-1',
+        bootId: 'contract-boot-1',
+        sequence: 1,
+        leaseId: 'contract-lease-1',
+        dataBytes: 250,
+        controlBytes: 20,
+        final: false,
+      };
+      assert.deepEqual(await store.settleRelayBatch(batch1), batch1);
+      assert.deepEqual(await store.settleRelayBatch(batch1), batch1);
+      await assertRejectsCode(store.settleRelayBatch({ ...batch1, controlBytes: 21 }), 'relay-ledger-conflict');
+      assert.deepEqual(await store.getRelayLedgerTotals(owner.id, '2030-01'), {
+        dataBytes: 250,
+        controlBytes: 20,
+        reservedBytes: 750,
+      });
+
+      // Final settlement releases unused lease capacity and credits monthly_relay_usage
+      const batch2 = {
+        relayId: 'edge-1',
+        bootId: 'contract-boot-1',
+        sequence: 2,
+        leaseId: 'contract-lease-1',
+        dataBytes: 50,
+        controlBytes: 5,
+        final: true,
+        outboundBytes: 30,
+        inboundBytes: 20,
+      };
+      assert.deepEqual(await store.settleRelayBatch(batch2), batch2);
+      assert.equal(await store.getMonthlyRelayUsage(owner.id, '2030-01'), 300);
+      assert.deepEqual(await store.getRelayLedgerTotals(owner.id, '2030-01'), {
+        dataBytes: 300,
+        controlBytes: 25,
+        reservedBytes: 400,
+      });
+
+      // Released 300 bytes can now be leased again
+      const lease3 = await store.reserveRelayLease(
+        { leaseId: 'contract-lease-3', relayId: 'edge-2', networkId: netB.id, bytes: 500 },
+        janNow,
+      );
+      assert.equal(lease3?.bytes, 300);
+
+      // Inactive owners cannot reserve new leases
+      await store.setUserActive(owner.id, false);
+      assert.equal(
+        await store.reserveRelayLease(
+          { leaseId: 'contract-lease-inactive', relayId: 'edge-2', networkId: netB.id, bytes: 10 },
+          janEnd,
+        ),
+        null,
+      );
+    });
+
+    test('network CRUD, public discovery, member stats, PWA lookups, and member/network removal match across backends', async (t) => {
+      const { store, cleanup } = await createFixture({ maxNetworksPerUser: 5, defaultMaxPeers: 8 });
+      t.after(cleanup);
+
+      const admin = await store.createUser({ email: 'net-admin@contract.test', passwordHash: 'hash', role: 'admin' });
+      const ownerA = await store.createUser({ email: 'net-a@contract.test', passwordHash: 'hash', role: 'user' });
+      const ownerB = await store.createUser({ email: 'net-b@contract.test', passwordHash: 'hash', role: 'user' });
+
+      assert.equal((await store.countNetworksByOwner()).size, 0);
+      assert.deepEqual(await store.listPublicNetworks(), []);
+
+      const netA1 = await store.createNetwork({
+        ownerId: ownerA.id,
+        name: 'Alpha 1',
+        admissionMode: 'key',
+        joinKeyEnc: 'enc-a1',
+        maxPeers: 4,
+      });
+      const netA2 = await store.createNetwork({
+        ownerId: ownerA.id,
+        name: 'Alpha 2',
+        admissionMode: 'manual',
+        maxPeers: 4,
+      });
+      const netB1 = await store.createNetwork({
+        ownerId: ownerB.id,
+        name: 'Beta 1',
+        admissionMode: 'both',
+        joinKeyEnc: 'enc-b1',
+        maxPeers: 4,
+      });
+
+      assert.deepEqual(await store.getNetwork(netA1.id), netA1);
+      assert.equal(await store.getNetwork('0000000000000000'), null);
+      assert.deepEqual(
+        (await store.listNetworksByOwner(ownerA.id)).map((n) => n.id).sort(),
+        [netA1.id, netA2.id].sort(),
+      );
+      const ownerCounts = await store.countNetworksByOwner();
+      assert.equal(ownerCounts.get(ownerA.id), 2);
+      assert.equal(ownerCounts.get(ownerB.id), 1);
+      assert.equal(ownerCounts.has(admin.id), false);
+
+      // Public discovery omits joinKeyEnc/ownerId and hides networks of inactive owners
+      const pubAll = await store.listPublicNetworks();
+      assert.equal(pubAll.length, 3);
+      for (const entry of pubAll) {
+        assert.deepEqual(Object.keys(entry).sort(), ['admissionMode', 'id', 'name']);
+      }
+      await store.setUserActive(ownerB.id, false);
+      assert.deepEqual(
+        (await store.listPublicNetworks()).map((n) => n.id).sort(),
+        [netA1.id, netA2.id].sort(),
+      );
+      await store.setUserActive(ownerB.id, true);
+
+      // Network patch & join-key rotation
+      const patched = await store.updateNetwork(netA1.id, {
+        name: 'Alpha One',
+        admissionMode: 'both',
+        maxPeers: 6,
+        peerDirectMaxRttMs: 450,
+      });
+      assert.equal(patched?.name, 'Alpha One');
+      assert.equal(patched?.admissionMode, 'both');
+      assert.equal(patched?.maxPeers, 6);
+      assert.equal(patched?.peerDirectMaxRttMs, 450);
+      assert.equal(await store.updateNetwork('0000000000000000', { name: 'Missing' }), null);
+
+      await store.rotateNetworkJoinKey(netA1.id, 'enc-a1-rotated', { inviteTtlMinutes: 45, inviteMaxUses: 4 });
+      const rotated = await store.getNetwork(netA1.id);
+      assert.equal(rotated?.joinKeyEnc, 'enc-a1-rotated');
+      assert.equal(rotated?.joinKeyMaxUses, 4);
+      assert.equal(rotated?.joinKeyUses, 0);
+      assert.match(rotated?.joinKeyExpiresAt ?? '', ISO_TIMESTAMP_RE);
+
+      // Member stats across all 5 states + PWA label / hosted_route_id lookups
+      await store.upsertMemberJoinAttempt({
+        networkId: netA1.id,
+        nodeId: 'aa000001',
+        publicKeyHex: '11'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: 'enc-a1-rotated',
+      });
+      await store.upsertMemberJoinAttempt({
+        networkId: netA1.id,
+        nodeId: 'aa000002',
+        publicKeyHex: '22'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: 'enc-a1-rotated',
+      });
+      await store.transitionMemberStatus(netA1.id, 'aa000002', 'pause');
+      await store.upsertMemberJoinAttempt({
+        networkId: netA1.id,
+        nodeId: 'aa000003',
+        publicKeyHex: '33'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: 'enc-a1-rotated',
+      });
+      await store.upsertMemberJoinAttempt({
+        networkId: netA1.id,
+        nodeId: 'aa000003',
+        publicKeyHex: '34'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: 'enc-a1-rotated',
+      });
+      await store.upsertMemberJoinAttempt({
+        networkId: netA1.id,
+        nodeId: 'aa000004',
+        publicKeyHex: '44'.repeat(32),
+        joinKeyMatched: false,
+      });
+      await store.upsertMemberJoinAttempt({
+        networkId: netA1.id,
+        nodeId: 'aa000005',
+        publicKeyHex: '55'.repeat(32),
+        joinKeyMatched: false,
+      });
+      await store.transitionMemberStatus(netA1.id, 'aa000005', 'reject');
+
+      assert.equal((await store.countNetworkMemberStats([])).size, 0);
+      const stats = await store.countNetworkMemberStats([netA1.id, netA2.id, '0000000000000000']);
+      assert.equal(stats.size, 1);
+      assert.deepEqual(stats.get(netA1.id), { totalDevices: 3, pendingCount: 1 });
+
+      const route1 = deriveHostedRouteId(netA1.id, 'aa000001');
+      const routeRevoked = deriveHostedRouteId(netA1.id, 'aa000005');
+      assert.equal((await store.findMemberByHostedRouteId(route1.toUpperCase()))?.nodeId, 'aa000001');
+      assert.equal(await store.findMemberByHostedRouteId(routeRevoked), null);
+      assert.equal(await store.findMemberByHostedRouteId('invalid-route'), null);
+
+      assert.equal((await store.findMemberByPwaLabel(`d-${route1}`))?.nodeId, 'aa000001');
+      await store.updateMemberProfile(netA1.id, 'aa000001', { pwaSubdomain: 'box-one' });
+      assert.equal((await store.findMemberByPwaLabel('  BOX-ONE  '))?.nodeId, 'aa000001');
+      assert.equal(await store.findMemberByPwaLabel(`d-${route1}`), null);
+      await assertRejectsCode(
+        store.updateMemberProfile(netA1.id, 'aa000002', { pwaSubdomain: 'box-one' }),
+        'duplicate-pwa-subdomain',
+      );
+
+      // Member removal + reconnect refusal + idempotent repeat remove
+      await store.removeMember(netA1.id, 'aa000002');
+      await store.removeMember(netA1.id, 'aa000002');
+      assert.equal((await store.listMembers(netA1.id)).some((m) => m.nodeId === 'aa000002'), false);
+      assert.deepEqual((await store.countNetworkMemberStats([netA1.id])).get(netA1.id), {
+        totalDevices: 2,
+        pendingCount: 1,
+      });
+      await assertRejectsCode(
+        store.upsertMemberJoinAttempt({
+          networkId: netA1.id,
+          nodeId: 'aa000002',
+          publicKeyHex: '22'.repeat(32),
+          joinKeyMatched: true,
+          verifiedJoinKeyEnc: 'enc-a1-rotated',
+          isReconnect: true,
+        }),
+        'member-removed',
+      );
+
+      // Network deletion cascades members
+      await store.deleteNetwork(netA1.id);
+      assert.equal(await store.getNetwork(netA1.id), null);
+      assert.deepEqual(await store.listMembers(netA1.id), []);
+      assert.equal((await store.countNetworksByOwner()).get(ownerA.id), 1);
     });
   });
 }

@@ -14,7 +14,7 @@
   <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/v/dsh-zen-remote?style=flat-square&color=5B4CF0&logo=npm&label=npm" alt="npm version"></a>
   <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/dm/dsh-zen-remote?style=flat-square&color=0B7285&label=downloads" alt="npm downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.4.0--rc.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 to 0.4.0-rc.1">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.4.1--alpha.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 to 0.4.1-alpha.1">
   <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 </p>
 
@@ -168,7 +168,7 @@ docker run -d --name zr-gateway --restart unless-stopped \
   <-> 本地 DSH 工作区、终端与插件面板
 ```
 
-- **直连优先与 1 秒自动兜底。** 节点间按「局域网直连，UDP 双栈打洞，加密网关中转」顺序建连。直连 1 秒内未通或延迟过高时自动切入中转且不中断会话，后台按 3 秒、8 秒、25 秒静默重探并在条件满足时自动升回直连。
+- **直连优先与 1 秒自动兜底。** 节点间按「局域网直连，UDP 双栈打洞，加密网关中转」顺序建连。直连 1 秒内未通或延迟过高时自动切入中转且不中断会话，后台按 3 秒、8 秒、25 秒、60 秒、120 秒、300 秒（300 秒封顶）静默重探并在条件满足时自动升回直连。
 - **网关盲转密文，无法读取会话正文。** 节点流量使用每会话临时 `X25519 + AES-256-GCM` 端到端加密，并由长期 `Ed25519` 身份签名绑定。中转 DATA 帧仅携带 28 字节明文路由头与密文载荷，网关与边缘节点均不持有解密密钥。
 - **本地 TOFU 身份锚定与受信任设备边界。** 每台机器在本地独立锚定对端公钥指纹，即便网关侧重置设备身份也会被拦截，直到本机人工显式信任。请注意已配对桌面端在共享会话中以服务方系统用户权限运行终端与文件预览，远程工作区管理（`allowRemoteWorkspaceManage`，默认开启）也可在主机侧关闭或通过 `remoteWorkspaceRoots` 限定允许目录，仅向你信任的设备授权。
 

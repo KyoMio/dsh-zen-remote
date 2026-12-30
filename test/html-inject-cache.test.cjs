@@ -12,6 +12,7 @@ const { startGateway, request, stopAll, pairDevice, REMOTE_HEADERS } = require('
 
 const ROOT = path.join(__dirname, '..')
 const SERVER_SOURCE = fs.readFileSync(path.join(ROOT, 'lan-gate-server.cjs'), 'utf8')
+const pluginPartsMod = require(path.join(ROOT, 'lan-gate', 'plugin-parts.cjs'))
 const INJECT_JS = fs.readFileSync(path.join(ROOT, 'pwa', 'inject.js'), 'utf8')
 
 function buildRealisticDshHtml(opts) {
@@ -599,6 +600,13 @@ function loadHtmlPipelineSandbox(opts) {
     Object,
     Number,
     crypto,
+    // The gateway takes its plugin manifest helpers from lan-gate/plugin-parts.cjs.
+    normalizeRouteKey: pluginPartsMod.normalizeRouteKey,
+    parseBootManifestFromGraph: pluginPartsMod.parseBootManifestFromGraph,
+    pluginParts: {
+      parseBootManifestFromHtml: (html) => pluginPartsMod.parseBootManifestFromGraph(sandbox.extractBootGraphFromHtml(html)),
+      setBootManifest: () => {},
+    },
     fs: { readFileSync: () => INJECT_JS },
     path: { join: (...a) => a.join('/') },
     PWA_DIR: '/pwa',

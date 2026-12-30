@@ -32,7 +32,7 @@ import { readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
-import { isFullyQualifiedPath } from './client-data/remote-path.js'
+import { isValidWorkspaceRootSyntax } from './client-data/remote-path.js'
 
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
@@ -342,11 +342,6 @@ function boolLike(value: unknown): boolean | undefined {
  * colons, so Windows drive prefixes such as `C:\work` stay intact). */
 function splitWorkspaceRoots(raw: string): string[] {
   return raw.split(/[,;\r\n]+/).map((item) => item.trim()).filter((item) => item.length > 0)
-}
-
-function isValidWorkspaceRootSyntax(entry: string): boolean {
-  if (entry.startsWith('//')) return isFullyQualifiedPath(entry, 'win32')
-  return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
 }
 
 function parseWorkspaceRoots(cleaned: string[]): string[] | undefined {

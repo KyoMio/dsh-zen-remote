@@ -18,6 +18,7 @@ const zlib = require('node:zlib')
 const { createHash } = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 const { startResetServer } = require('./util.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', 'wizard', rel)).href)
 
@@ -49,10 +50,10 @@ before(async () => {
   port = server.address().port
 })
 
-after(() => new Promise((resolve) => {
+after(async () => {
+  await closeServerGracefully(server)
   fs.rmSync(home, { recursive: true, force: true })
-  server.close(resolve)
-}))
+})
 
 const mockUrl = (name) => `http://127.0.0.1:${port}/${name}`
 

@@ -140,6 +140,14 @@ ${buildLightNotificationTokens('  ')}
   animation: zrToastIn 0.16s ease-out;
 }
 
+@media (max-width: 1023px) {
+  .zr-u-toast {
+    top: calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 82px);
+    left: calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);
+    max-width: min(460px, calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  }
+}
+
 .zr-u-toast-icon {
   display: inline-flex;
   align-items: center;

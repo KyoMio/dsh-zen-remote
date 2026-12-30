@@ -9,6 +9,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
 const { waitFor } = require('./helpers/wait.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 const routes = require('../lib/client-routes.js')
 const { checkGatewayShape } = require('../lib/intercept-shape.js')
 const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite, rewriteFrame, rewriteRemoteEventFrame } = require('../lib/intercept.js')
@@ -1010,8 +1011,9 @@ function serveOnce(registered, requestPath) {
         const chunks = []
         res.on('data', (c) => chunks.push(c))
         res.on('end', () => {
-          server.close()
-          try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch (error) { reject(error) }
+          void closeServerGracefully(server).finally(() => {
+            try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch (error) { reject(error) }
+          })
         })
       }).on('error', reject)
     })
@@ -2134,6 +2136,25 @@ test('API-2: rewriteRemoteEventFrame virtualizes all 5 session-scoped emits and 
   assert.equal(SESSION_STREAM_HOLD_ENDPOINTS?.has('userQuestions/attachWait') ?? false, false)
 })
 
+test('rewriteRemoteEventFrame accepts zero-arg llm/adapters-updated and rejects non-empty args, extra keys, and raw source events', () => {
+  const input = { type: 'emit', event: 'llm/adapters-updated', args: [] }
+  const rewritten = rewriteRemoteEventFrame(input, SERVER_ID)
+  assert.deepEqual(rewritten, { type: 'emit', event: 'llm/adapters-updated', args: [] })
+  assert.notEqual(rewritten, input)
+  for (const bad of [
+    { type: 'emit', event: 'llm/adapters-updated', args: ['payload'] },
+    { type: 'emit', event: 'llm/adapters-updated', args: [{}] },
+    { type: 'emit', event: 'llm/adapters-updated', args: [], extra: 1 },
+    { type: 'emit', event: 'llm/adapters-updated', args: null },
+    { type: 'emit', event: 'settings/document-updated', args: [] },
+    { type: 'emit', event: 'llm/models-updated', args: [] },
+    { type: 'emit', event: 'credentials/record-updated', args: [] },
+    { type: 'emit', event: 'credentials/reference-updated', args: [] },
+  ]) {
+    assert.equal(rewriteRemoteEventFrame(bad, SERVER_ID), null, JSON.stringify(bad))
+  }
+})
+
 test('API-4: 31 forgePanel session-scoped endpoints classify read vs write and forgePanel/follow stays outside SESSION_STREAM_HOLD_ENDPOINTS', async () => {
   assert.equal(SESSION_STREAM_HOLD_ENDPOINTS.has('forgePanel/follow'), false)
   assert.equal(isRemoteWrite('forgePanel/follow'), false)
@@ -2319,19 +2340,32 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
   })
 
   gateway.spec.rpc = {
-    'agentPresets/list': { ok: true, value: { presets: [{ id: 'standard', isDefault: true }] } },
+    'agentPresets/list': {
+      ok: true,
+      value: {
+        presets: [{ id: 'standard', isDefault: true }],
+        unavailable: { minimal: { id: 'minimal', name: '本地极简' } },
+      },
+    },
     'session/search': { ok: true, value: { items: [{ sessionId: 'l-1', title: 'Local' }], hasMore: false } },
   }
-  relay.invokeValue = { presets: [{ id: 'ptc', isDefault: true }, { id: 'custom', name: '代码审查', isDefault: false }] }
+  relay.invokeValue = {
+    presets: [{ id: 'ptc', isDefault: true }, { id: 'custom', name: '代码审查', isDefault: false }],
+    unavailable: { standard: { id: 'standard' } },
+  }
   const listRes = await gateway.rpcBridge('agentPresets/list', { args: {} }, undefined, undefined)
   assert.deepEqual(listRes, {
     ok: true,
     value: {
       presets: [
         { id: 'standard', isDefault: true },
-        { id: toVirtual(SERVER_ID, 'ptc'), name: '[测试服务器] PTC 模式', isDefault: false },
+        { id: toVirtual(SERVER_ID, 'ptc'), name: '[测试服务器] 智能体模式', isDefault: false },
         { id: toVirtual(SERVER_ID, 'custom'), name: '[测试服务器] 代码审查', isDefault: false },
       ],
+      unavailable: {
+        minimal: { id: 'minimal', name: '本地极简' },
+        [toVirtual(SERVER_ID, 'standard')]: { id: toVirtual(SERVER_ID, 'standard'), name: '[测试服务器] 传统模式' },
+      },
     },
   })
 

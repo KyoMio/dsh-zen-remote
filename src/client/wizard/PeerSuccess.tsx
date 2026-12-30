@@ -10,7 +10,7 @@ import {
 } from '../../client-data/settings-form.ts'
 export { ticketMatchesReadyUrl, type HostedSuccessTicket }
 import { pairingSecondsLeft } from '../../client-data/wizard.ts'
-import { copyTextToClipboard } from '../clipboard.ts'
+import { useCopyFeedback } from '../use-copy-feedback.ts'
 import { FormError, useAnnouncer } from '../LiveRegion.tsx'
 import type { NS } from '../locales.ts'
 
@@ -136,9 +136,9 @@ export function PeerSuccess({
     ? t('wizard.peer.pairing.connected')
     : t('wizard.peer.pairing.reconnecting')
   const [now, setNow] = useState(() => Date.now())
-  const [ticketCopied, setTicketCopied] = useState(false)
-  const [urlCopied, setUrlCopied] = useState(false)
   const { announce, announcer } = useAnnouncer()
+  const ticketCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
+  const urlCopy = useCopyFeedback({ resetMs: 1800, onCopied: () => announce(t('wizard.card.copied')) })
   const mintedScopeRef = useRef<string | null>(null)
   const hostedMatchesNetwork = hostedStatusNetworkId === undefined
     || (status.networkId !== undefined && status.networkId !== '' && hostedStatusNetworkId === status.networkId)
@@ -149,6 +149,20 @@ export function PeerSuccess({
   const activeTicket = ticketMatches && hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > now
     ? hostedTicket
     : null
+
+  const showFallbackUrl = readyUrl !== null && activeTicket === null
+
+  useEffect(() => {
+    ticketCopy.reset()
+  }, [activeTicket?.loginUrl, status.networkId, activeRouteId, ticketCopy.reset])
+
+  useEffect(() => {
+    if (hostedTicketBusy === true) ticketCopy.reset()
+  }, [hostedTicketBusy, ticketCopy.reset])
+
+  useEffect(() => {
+    urlCopy.reset()
+  }, [readyUrl, showFallbackUrl, status.networkId, activeRouteId, urlCopy.reset])
 
   useEffect(() => {
     if (!ticketMatches || hostedTicket === null || hostedTicket === undefined || hostedTicket.expiresAt <= Date.now()) return
@@ -235,17 +249,13 @@ export function PeerSuccess({
                 <button
                   type="button"
                   className="zr-wizard-btn zr-wizard-btnPrimary"
+                  disabled={hostedTicketBusy === true}
                   onClick={() => {
-                    void copyTextToClipboard(activeTicket.loginUrl).then((ok) => {
-                      if (ok) {
-                        setTicketCopied(true)
-                        announce(t('wizard.card.copied'))
-                        setTimeout(() => setTicketCopied(false), 1800)
-                      }
-                    })
+                    if (hostedTicketBusy === true) return
+                    void ticketCopy.copy(activeTicket.loginUrl)
                   }}
                 >
-                  {ticketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
+                  {ticketCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
                 </button>
                 {onMintHostedTicket !== undefined && (
                   <button
@@ -258,6 +268,11 @@ export function PeerSuccess({
                   </button>
                 )}
               </div>
+              {ticketCopy.failed && (
+                <p className="zr-wizard-notice" data-tone="error" role="alert">
+                  {t('wizard.card.copyFailed')}
+                </p>
+              )}
             </div>
           </div>
         ) : (
@@ -284,18 +299,17 @@ export function PeerSuccess({
                 type="button"
                 className="zr-wizard-btn"
                 onClick={() => {
-                  void copyTextToClipboard(readyUrl).then((ok) => {
-                    if (ok) {
-                      setUrlCopied(true)
-                      announce(t('wizard.card.copied'))
-                      setTimeout(() => setUrlCopied(false), 1800)
-                    }
-                  })
+                  void urlCopy.copy(readyUrl)
                 }}
               >
-                {urlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
+                {urlCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
               </button>
             </div>
+            {urlCopy.failed && (
+              <p className="zr-wizard-notice" data-tone="error" role="alert">
+                {t('wizard.card.copyFailed')}
+              </p>
+            )}
           </div>
         )}
         <FormError className="zr-wizard-notice" data-tone="error">

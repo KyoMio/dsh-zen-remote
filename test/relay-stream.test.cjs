@@ -21,6 +21,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { createRelayHandler, loadServerId } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-relay-stream-'))
 process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
@@ -261,14 +262,6 @@ function openStream(server, body, headers = AUTH) {
 }
 
 /** Poll until the predicate holds; times out loud, never silently. */
-async function waitFor(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
 test('stream: a shared session/follow flows as NDJSON frames and ends', async () => {
   const parts = makeParts('follow-ok', { shared: ['session-a'] })
   const server = await startServer(parts.handler)
@@ -1292,6 +1285,58 @@ test('T32-fix: $zr/events forwards token-marked waterfalls, leaves dropped ones 
     gate.finish()
     await open.done
     assert.equal(open.lines[open.lines.length - 1].type, 'end')
+  } finally { await server.stop() }
+})
+
+test('stream: $zr/events forwards normalized zero-payload llm/adapters-updated for catalog, settings, and credentials emits while stripping args', async () => {
+  const parts = makeParts('events-catalog-invalidation', { shared: ['S-shared'] })
+  const server = await startServer(parts.handler)
+  try {
+    const open = await openStream(server, EVENTS_BODY)
+    assert.equal(open.status, 200)
+    await waitFor(() => open.lines.length >= 1)
+    assert.deepEqual(open.lines[0], { type: 'frame', frame: { type: 'ready' } })
+
+    const gate = parts.eventsGate()
+    gate.push({ type: 'emit', event: 'llm/adapters-updated', args: [{ adapter: 'secret-adapter' }] })
+    gate.push({ type: 'emit', event: 'llm/models-updated', args: ['secret-model-id'] })
+    gate.push({ type: 'emit', event: 'settings/document-updated', args: [{ apiKey: 'sk-secret', defaultModel: 'gpt-b' }] })
+    gate.push({ type: 'emit', event: 'credentials/record-updated', args: [{ credentialName: 'prod-key' }] })
+    gate.push({ type: 'emit', event: 'credentials/reference-updated', args: [{ refId: 'cred-ref-1' }] })
+    gate.push({ type: 'emit', event: 'api-session/added', args: [{ sessionId: 'S-secret', title: 'private-session' }] })
+    gate.push({ type: 'emit', event: 'api-session/status', args: ['S-secret', true] })
+    gate.push({ type: 'emit', event: 'settings/document-updated', args: [], extra: 1 })
+    gate.push({ type: 'emit', event: 'llm/adapters-updated', args: 'not-an-array' })
+    gate.finish()
+    await open.done
+
+    const emittedFrames = open.lines
+      .filter((line) => line.type === 'frame' && line.frame?.type === 'emit')
+      .map((line) => line.frame)
+    assert.deepEqual(emittedFrames, [
+      { type: 'emit', event: 'llm/adapters-updated', args: [] },
+      { type: 'emit', event: 'llm/adapters-updated', args: [] },
+      { type: 'emit', event: 'llm/adapters-updated', args: [] },
+      { type: 'emit', event: 'llm/adapters-updated', args: [] },
+      { type: 'emit', event: 'llm/adapters-updated', args: [] },
+    ])
+
+    const rawBody = await open.body
+    for (const leaked of [
+      'secret-adapter',
+      'secret-model-id',
+      'sk-secret',
+      'prod-key',
+      'cred-ref-1',
+      'S-secret',
+      'private-session',
+      'settings/document-updated',
+      'llm/models-updated',
+      'credentials/record-updated',
+      'credentials/reference-updated',
+    ]) {
+      assert.equal(rawBody.includes(leaked), false, `wire stream must not leak ${leaked}`)
+    }
   } finally { await server.stop() }
 })
 

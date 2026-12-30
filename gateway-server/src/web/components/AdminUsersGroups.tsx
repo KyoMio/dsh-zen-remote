@@ -14,7 +14,15 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 
 import { copyTextToClipboard } from '../clipboard';
-import { computeUsagePercent, formatBytesQuota, formatQuotaExpiry, formatRate, quotaUsageLevel } from '../format';
+import {
+  computeUsagePercent,
+  formatBytesQuota,
+  formatDate,
+  formatQuotaExpiry,
+  formatRate,
+  isPermanentExpiry,
+  quotaUsageLevel,
+} from '../format';
 import type { LocaleKey, TranslateFn } from '../i18n/locales';
 import type { AdminUserRow, ConsoleClient, UiLocalState, UserGroup, UserRole } from '../store/console-store';
 import { adminErrorToKey, readLocale } from './AdminView';
@@ -33,6 +41,7 @@ export interface AdminUsersGroupsProps {
   users: AdminUserRow[];
   currentUserId: string;
   groups: UserGroup[];
+  loading?: boolean;
   ui: UiLocalState;
   onUi: (patch: Partial<UiLocalState>) => void;
   /** 用户启停：仍走 App 的实现（PATCH 后立即刷新 store 用户切片） */
@@ -371,10 +380,12 @@ export function EditUserModal(props: {
   onSaved: () => void;
 }) {
   const { t, client, groups, user, isSelf, onClose, onSaved } = props;
+  const initialExpiryDate =
+    user.groupExpiresAt !== null && !isPermanentExpiry(user.groupExpiresAt) ? formatDate(user.groupExpiresAt) : '';
   const [role, setRole] = useState<UserRole>(user.role);
   const [active, setActive] = useState(user.active);
   const [groupId, setGroupId] = useState(user.groupId);
-  const [expiryDate, setExpiryDate] = useState(user.groupExpiresAt !== null ? user.groupExpiresAt.slice(0, 10) : '');
+  const [expiryDate, setExpiryDate] = useState(initialExpiryDate);
   const [busy, setBusy] = useState(false);
   const [errorKey, setErrorKey] = useState<LocaleKey | null>(null);
 
@@ -386,8 +397,10 @@ export function EditUserModal(props: {
     if (role !== user.role) patch['role'] = role;
     if (!isSelf && active !== user.active) patch['active'] = active;
     if (groups.some((g) => g.id === groupId) && groupId !== user.groupId) patch['groupId'] = groupId;
-    const nextExpiry = expiryDate !== '' ? dateToIso(expiryDate) : null;
-    if (nextExpiry !== user.groupExpiresAt) patch['groupExpiresAt'] = nextExpiry;
+    if (expiryDate !== initialExpiryDate) {
+      const nextExpiry = expiryDate !== '' ? dateToIso(expiryDate) : null;
+      if (nextExpiry !== user.groupExpiresAt) patch['groupExpiresAt'] = nextExpiry;
+    }
     if (Object.keys(patch).length === 0) {
       onSaved();
       return;
@@ -579,8 +592,9 @@ function ResetPasswordModal(props: {
 }
 
 function UsersPanel(props: AdminUsersGroupsProps) {
-  const { t, client, users, currentUserId, groups, ui, onUi, onSetUserActive, onRefreshUsers, onRefreshGroups } = props;
+  const { t, client, users, currentUserId, groups, loading = false, ui, onUi, onSetUserActive, onRefreshUsers, onRefreshGroups } = props;
   const locale = readLocale();
+  const isSkeleton = loading && users.length === 0;
   const [dialog, setDialog] = useState<
     null | { kind: 'create' } | { kind: 'edit'; user: AdminUserRow } | { kind: 'reset'; user: AdminUserRow }
   >(null);
@@ -611,7 +625,11 @@ function UsersPanel(props: AdminUsersGroupsProps) {
       <div className="panel-toolbar">
         <h3 className="section-title" style={{ margin: 0 }}>
           {t('admin.tabUsers')}{' '}
-          <span className="muted-count mono">{users.length}</span>
+          {isSkeleton ? (
+            <span className="skeleton-bar skeleton-count" aria-hidden="true" />
+          ) : (
+            <span className="muted-count mono">{users.length}</span>
+          )}
         </h3>
         <button type="button" className="btn primary" onClick={() => setDialog({ kind: 'create' })}>
           <PlusIcon /> {t('admin.newUser')}
@@ -624,134 +642,153 @@ function UsersPanel(props: AdminUsersGroupsProps) {
         </p>
       )}
 
-      <div className="table-wrapper">
+      <div className="table-wrapper" aria-busy={isSkeleton ? true : undefined}>
         <table role="table" className="data-table">
           <thead role="rowgroup">
             <tr role="row">
               <th role="columnheader" scope="col">{t('admin.columnUser')}</th>
-              <th role="columnheader" scope="col">{t('admin.columnRole')}</th>
+              <th role="columnheader" scope="col" className="nowrap-col">{t('admin.columnRole')}</th>
               <th role="columnheader" scope="col">{t('admin.columnGroup')}</th>
-              <th role="columnheader" scope="col">{t('admin.columnNetworks')}</th>
-              <th role="columnheader" scope="col">{t('admin.columnMonthlyTraffic')}</th>
-              <th role="columnheader" scope="col">{t('admin.columnOnline')}</th>
-              <th role="columnheader" scope="col">{t('admin.columnRelay')}</th>
-              <th role="columnheader" scope="col">{t('devices.status')}</th>
-              <th role="columnheader" scope="col">{t('admin.columnActions')}</th>
+              <th role="columnheader" scope="col" className="num-col">{t('admin.columnNetworks')}</th>
+              <th role="columnheader" scope="col" className="num-col">{t('admin.columnMonthlyTraffic')}</th>
+              <th role="columnheader" scope="col" className="num-col">{t('admin.columnOnline')}</th>
+              <th role="columnheader" scope="col" className="num-col">{t('admin.columnRelay')}</th>
+              <th role="columnheader" scope="col" className="nowrap-col">{t('devices.status')}</th>
+              <th role="columnheader" scope="col" className="nowrap-col">{t('admin.columnActions')}</th>
             </tr>
           </thead>
           <tbody role="rowgroup">
-            {users.map((user) => {
-              const isSelf = user.id === currentUserId;
-              const disableTarget = `disable-user:${user.id}`;
-              const deleteTarget = `delete-user:${user.id}`;
-              return (
-                <tr role="row" key={user.id} className={user.active ? undefined : 'user-disabled'}>
-                  <td role="cell" data-label={t('admin.columnUser')}>
-                    <div className="user-email mono">{user.email}</div>
-                  </td>
-                  <td role="cell" data-label={t('admin.columnRole')}>{user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}</td>
-                  <td role="cell" data-label={t('admin.columnGroup')}>
-                    {user.effectiveGroupName}
-                    {user.groupExpiresAt !== null && (
-                      <div className="device-note">
-                        {t('account.groupExpiryAt', { date: formatQuotaExpiry(user.groupExpiresAt, locale) })}
-                      </div>
-                    )}
-                    {user.isExpiredFallback && <div className="device-note">{t('account.groupExpired')}</div>}
-                  </td>
-                  <td role="cell" data-label={t('admin.columnNetworks')} className="mono">
-                    {user.networkCount} / {user.maxNetworks === null ? '∞' : user.maxNetworks}
-                  </td>
-                  <td role="cell" data-label={t('admin.columnMonthlyTraffic')} className="mono">
-                    {formatBytesQuota(user.monthlyRelayBytes, locale)}
-                    {user.monthlyRelayQuotaBytes !== null && (
-                      <>
-                        {' '}
-                        / {formatBytesQuota(user.monthlyRelayQuotaBytes, locale)}
-                      </>
-                    )}
-                    <QuotaBar
-                      used={user.monthlyRelayBytes}
-                      limit={user.monthlyRelayQuotaBytes}
-                      label={t('admin.columnMonthlyTraffic')}
-                    />
-                  </td>
-                  <td role="cell" data-label={t('admin.columnOnline')} className="mono">
-                    {user.onlineDevices}
-                  </td>
-                  <td role="cell" data-label={t('admin.columnRelay')} className="mono">
-                    {formatRate(user.relayKbps)}
-                  </td>
-                  <td role="cell" data-label={t('devices.status')}>
-                    {!user.active ? (
-                      <span className="dot-row">
-                        <span className="dot muted" aria-hidden="true" />
-                        {t('admin.disabledTag')}
-                      </span>
-                    ) : user.emailVerifiedAt === null ? (
-                      <span className="dot-row">
-                        <span className="dot warn" aria-hidden="true" />
-                        {t('admin.emailUnverified')}
-                      </span>
-                    ) : (
-                      <span className="dot-row">
-                        <span className="dot ok" aria-hidden="true" />
-                        {t('admin.emailVerified')}
-                      </span>
-                    )}
-                  </td>
-                  <td role="cell" data-label={t('admin.columnActions')} className="admin-actions-cell">
-                    <button type="button" className="btn" onClick={() => setDialog({ kind: 'edit', user })}>
-                      {t('admin.editUser')}
-                    </button>
-                    <button type="button" className="btn" onClick={() => setDialog({ kind: 'reset', user })}>
-                      {t('admin.resetPassword')}
-                    </button>
-                    {!isSelf &&
-                      (user.active ? (
-                        <button
-                          type="button"
-                          data-confirm-trigger
-                          className={ui.confirmTarget === disableTarget ? 'btn danger solid' : 'btn danger'}
-                          onClick={() =>
-                            runConfirm(disableTarget, async () => {
-                              setRowError(null);
-                              onSetUserActive(user.id, false);
-                            })
-                          }
-                        >
-                          {ui.confirmTarget === disableTarget ? t('admin.confirmDisable') : t('admin.disable')}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => {
-                            setRowError(null);
-                            onSetUserActive(user.id, true);
-                          }}
-                        >
-                          {t('admin.enable')}
-                        </button>
-                      ))}
-                    {!isSelf && (
-                      <button
-                        type="button"
-                        data-confirm-trigger
-                        className={ui.confirmTarget === deleteTarget ? 'btn danger solid' : 'btn danger'}
-                        onClick={() =>
-                          runConfirm(deleteTarget, async () => {
-                            await deleteUser(user);
-                          })
-                        }
-                      >
-                        {ui.confirmTarget === deleteTarget ? t('common.confirmDelete') : t('common.delete')}
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
+            {isSkeleton
+              ? [0, 1, 2].map((idx) => (
+                  <tr role="row" key={`skeleton-user-${idx}`} className="skeleton-row">
+                    <td role="cell" data-label={t('admin.columnUser')}><span className="skeleton-bar skeleton-w-lg" aria-hidden="true" /></td>
+                    <td role="cell" data-label={t('admin.columnRole')} className="nowrap-col"><span className="skeleton-bar skeleton-w-sm" aria-hidden="true" /></td>
+                    <td role="cell" data-label={t('admin.columnGroup')}><span className="skeleton-bar skeleton-w-md" aria-hidden="true" /></td>
+                    <td role="cell" data-label={t('admin.columnNetworks')} className="num-col"><span className="skeleton-bar skeleton-w-sm" aria-hidden="true" /></td>
+                    <td role="cell" data-label={t('admin.columnMonthlyTraffic')} className="num-col"><span className="skeleton-bar skeleton-w-md" aria-hidden="true" /></td>
+                    <td role="cell" data-label={t('admin.columnOnline')} className="num-col"><span className="skeleton-bar skeleton-w-xs" aria-hidden="true" /></td>
+                    <td role="cell" data-label={t('admin.columnRelay')} className="num-col"><span className="skeleton-bar skeleton-w-sm" aria-hidden="true" /></td>
+                    <td role="cell" data-label={t('devices.status')} className="nowrap-col"><span className="skeleton-bar skeleton-w-sm" aria-hidden="true" /></td>
+                    <td role="cell" data-label={t('admin.columnActions')} className="admin-actions-cell"><span className="skeleton-bar skeleton-w-lg" aria-hidden="true" /></td>
+                  </tr>
+                ))
+              : users.map((user) => {
+                  const isSelf = user.id === currentUserId;
+                  const disableTarget = `disable-user:${user.id}`;
+                  const deleteTarget = `delete-user:${user.id}`;
+                  return (
+                    <tr role="row" key={user.id} className={user.active ? undefined : 'user-disabled'}>
+                      <td role="cell" data-label={t('admin.columnUser')}>
+                        <div className="user-email mono" title={user.email}>{user.email}</div>
+                      </td>
+                      <td role="cell" data-label={t('admin.columnRole')} className="nowrap-col">
+                        {user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}
+                      </td>
+                      <td role="cell" data-label={t('admin.columnGroup')} className="nowrap-col">
+                        {user.effectiveGroupName}
+                        {user.groupExpiresAt !== null && (
+                          <div className="device-note">
+                            {isPermanentExpiry(user.groupExpiresAt)
+                              ? t('accountSettings.noExpiry')
+                              : t('account.groupExpiryAt', { date: formatQuotaExpiry(user.groupExpiresAt, locale) })}
+                          </div>
+                        )}
+                        {user.isExpiredFallback && <div className="device-note">{t('account.groupExpired')}</div>}
+                      </td>
+                      <td role="cell" data-label={t('admin.columnNetworks')} className="mono num-col">
+                        {user.networkCount} / {user.maxNetworks === null ? '∞' : user.maxNetworks}
+                      </td>
+                      <td role="cell" data-label={t('admin.columnMonthlyTraffic')} className="mono num-col">
+                        {formatBytesQuota(user.monthlyRelayBytes, locale)}
+                        {user.monthlyRelayQuotaBytes !== null && (
+                          <>
+                            {' '}
+                            / {formatBytesQuota(user.monthlyRelayQuotaBytes, locale)}
+                          </>
+                        )}
+                        <QuotaBar
+                          used={user.monthlyRelayBytes}
+                          limit={user.monthlyRelayQuotaBytes}
+                          label={t('admin.columnMonthlyTraffic')}
+                        />
+                      </td>
+                      <td role="cell" data-label={t('admin.columnOnline')} className="mono num-col">
+                        {user.onlineDevices}
+                      </td>
+                      <td role="cell" data-label={t('admin.columnRelay')} className="mono num-col">
+                        {formatRate(user.relayKbps)}
+                      </td>
+                      <td role="cell" data-label={t('devices.status')} className="nowrap-col">
+                        {!user.active ? (
+                          <span className="dot-row">
+                            <span className="dot muted" aria-hidden="true" />
+                            {t('admin.disabledTag')}
+                          </span>
+                        ) : user.emailVerifiedAt === null ? (
+                          <span className="dot-row">
+                            <span className="dot warn" aria-hidden="true" />
+                            {t('admin.emailUnverified')}
+                          </span>
+                        ) : (
+                          <span className="dot-row">
+                            {t('admin.emailVerified')}
+                          </span>
+                        )}
+                      </td>
+                      <td role="cell" data-label={t('admin.columnActions')} className="admin-actions-cell">
+                        <div className="admin-actions-row">
+                          <button type="button" className="btn" onClick={() => setDialog({ kind: 'edit', user })}>
+                            {t('admin.editUser')}
+                          </button>
+                          <button type="button" className="btn" onClick={() => setDialog({ kind: 'reset', user })}>
+                            {t('admin.resetPassword')}
+                          </button>
+                          {!isSelf &&
+                            (user.active ? (
+                              <button
+                                type="button"
+                                data-confirm-trigger
+                                className={ui.confirmTarget === disableTarget ? 'btn danger solid' : 'btn danger'}
+                                onClick={() =>
+                                  runConfirm(disableTarget, async () => {
+                                    setRowError(null);
+                                    onSetUserActive(user.id, false);
+                                  })
+                                }
+                              >
+                                {ui.confirmTarget === disableTarget ? t('admin.confirmDisable') : t('admin.disable')}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => {
+                                  setRowError(null);
+                                  onSetUserActive(user.id, true);
+                                }}
+                              >
+                                {t('admin.enable')}
+                              </button>
+                            ))}
+                          {!isSelf && (
+                            <button
+                              type="button"
+                              data-confirm-trigger
+                              className={ui.confirmTarget === deleteTarget ? 'btn danger solid' : 'btn danger'}
+                              onClick={() =>
+                                runConfirm(deleteTarget, async () => {
+                                  await deleteUser(user);
+                                })
+                              }
+                            >
+                              {ui.confirmTarget === deleteTarget ? t('common.confirmDelete') : t('common.delete')}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
           </tbody>
         </table>
       </div>
@@ -1045,8 +1082,9 @@ function GroupFormModal(props: {
 }
 
 function GroupsPanel(props: AdminUsersGroupsProps) {
-  const { t, client, groups, ui, onUi, onRefreshGroups } = props;
+  const { t, client, groups, loading = false, ui, onUi, onRefreshGroups } = props;
   const locale = readLocale();
+  const isSkeleton = loading && groups.length === 0;
   const [dialog, setDialog] = useState<null | { kind: 'create' } | { kind: 'edit'; group: UserGroup }>(null);
   const [cardErrors, setCardErrors] = useState<Record<string, LocaleKey>>({});
 
@@ -1078,7 +1116,11 @@ function GroupsPanel(props: AdminUsersGroupsProps) {
       <div className="panel-toolbar">
         <h3 className="section-title" style={{ margin: 0 }}>
           {t('admin.tabGroups')}{' '}
-          <span className="muted-count mono">{groups.length}</span>
+          {isSkeleton ? (
+            <span className="skeleton-bar skeleton-count" aria-hidden="true" />
+          ) : (
+            <span className="muted-count mono">{groups.length}</span>
+          )}
         </h3>
         <button type="button" className="btn primary" onClick={() => setDialog({ kind: 'create' })}>
           <PlusIcon /> {t('admin.newGroup')}
@@ -1088,7 +1130,23 @@ function GroupsPanel(props: AdminUsersGroupsProps) {
         {t('admin.groupAdminExemptNote')}
       </p>
 
-      {groups.length === 0 ? (
+      {isSkeleton ? (
+        <div className="group-grid" aria-busy="true">
+          {[0, 1].map((idx) => (
+            <div key={`skeleton-group-${idx}`} className="group-card skeleton-card">
+              <div className="group-card-head">
+                <span className="skeleton-bar skeleton-w-md" aria-hidden="true" />
+                <span className="skeleton-bar skeleton-w-sm" aria-hidden="true" />
+              </div>
+              <div className="group-quota-list">
+                <span className="skeleton-bar skeleton-w-lg" aria-hidden="true" />
+                <span className="skeleton-bar skeleton-w-lg" aria-hidden="true" />
+                <span className="skeleton-bar skeleton-w-md" aria-hidden="true" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : groups.length === 0 ? (
         <p className="empty-hint">—</p>
       ) : (
         <div className="group-grid">

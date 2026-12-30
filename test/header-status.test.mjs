@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { getCompatService, injectCompatService } from '../src/cordis-service.ts'
 import { resolvePendingStatusSource } from '../src/client/effects/header-status.ts'
 
 function makeStore(value) {
@@ -96,4 +97,53 @@ test('resolvePendingStatusSource supports legacy <=0.2.2 own-property uiSession.
 
   const resolved = resolvePendingStatusSource(ctx)
   assert.deepEqual(resolved, { kind: 'status', source: legacyStore })
+})
+
+test('getCompatService and injectCompatService prefer DSH 0.4 colon keys and fall back to legacy keys', () => {
+  const stdTimer = { id: 'std' }
+  const legacyTimer = { id: 'legacy' }
+  const queries = []
+  assert.equal(
+    getCompatService(
+      {
+        get(name) {
+          queries.push(name)
+          if (name === 'std:timer') return stdTimer
+          if (name === 'timer') return legacyTimer
+          return undefined
+        },
+      },
+      'std:timer',
+    ),
+    stdTimer,
+  )
+  assert.deepEqual(queries, ['std:timer'])
+
+  assert.equal(
+    getCompatService(
+      {
+        get(name) {
+          if (name === 'std:timer') return null
+          if (name === 'timer') return legacyTimer
+          return undefined
+        },
+      },
+      'std:timer',
+    ),
+    legacyTimer,
+  )
+
+  const calls = []
+  const fakeCtx = {
+    inject(deps, cb) {
+      calls.push(deps)
+      cb(fakeCtx)
+    },
+  }
+  const seenKinds = []
+  injectCompatService(fakeCtx, 'connection:authentication', (_scoped, kind) => {
+    seenKinds.push(kind)
+  })
+  assert.deepEqual(calls, [['connection:authentication'], ['connection.authentication']])
+  assert.deepEqual(seenKinds, ['colon', 'legacy'])
 })

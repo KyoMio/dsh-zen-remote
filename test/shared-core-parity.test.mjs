@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { Module } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import * as pluginFsAtomic from '../lib/fs-atomic.js'
 import * as plugin from '../lib/hosted-pwa/protocol.js'
 import * as peerCrypto from '../lib/peer/crypto.js'
 import * as edgeRelay from '../lib/peer/edge-relay.js'
@@ -312,4 +314,371 @@ test('shared events-forward-guard validates waterfall, cancel, and session emit 
     event: 'api-session/status',
     args: ['v:sess-1', true],
   })
+})
+
+test('plugin and gateway fs-atomic helpers agree on win32 transient rename retry and atomic write semantics', async (t) => {
+  const gwFsAtomic = await gatewayModule('shared/fs-atomic.ts')
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'zr-parity-fs-atomic-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  for (const [label, mod] of [['plugin', pluginFsAtomic], ['gateway', gwFsAtomic]]) {
+    const delays = []
+    let calls = 0
+    mod.renameWithRetrySync('src', 'dst', {
+      platform: 'win32',
+      baseDelayMs: 5,
+      sleepFn: (ms) => delays.push(ms),
+      renameFn: () => {
+        calls += 1
+        if (calls === 1) throw Object.assign(new Error('perm'), { code: 'EPERM' })
+        if (calls === 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+        if (calls === 3) throw Object.assign(new Error('access'), { code: 'EACCES' })
+      },
+    })
+    assert.equal(calls, 4, `${label}: retries EPERM/EBUSY/EACCES before succeeding`)
+    assert.deepEqual(delays, [5, 10, 20], `${label}: exponential backoff matches`)
+
+    const linuxDelays = []
+    assert.throws(() => {
+      mod.renameWithRetrySync('src', 'dst', {
+        platform: 'linux',
+        sleepFn: (ms) => linuxDelays.push(ms),
+        renameFn: () => { throw Object.assign(new Error('perm'), { code: 'EPERM' }) },
+      })
+    }, { code: 'EPERM' })
+    assert.deepEqual(linuxDelays, [], `${label}: does not retry on non-win32`)
+
+    const nonTransientDelays = []
+    assert.throws(() => {
+      mod.renameWithRetrySync('src', 'dst', {
+        platform: 'win32',
+        sleepFn: (ms) => nonTransientDelays.push(ms),
+        renameFn: () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }) },
+      })
+    }, { code: 'ENOENT' })
+    assert.deepEqual(nonTransientDelays, [], `${label}: does not retry ENOENT on win32`)
+
+    const textFile = path.join(dir, `${label}-text.json`)
+    mod.atomicWriteFileSync(textFile, '{"ok":true}\n', { mode: 0o600 })
+    assert.equal(readFileSync(textFile, 'utf8'), '{"ok":true}\n', `${label}: atomicWriteFileSync utf8`)
+
+    const binFile = path.join(dir, `${label}-bin.key`)
+    const payload = Buffer.from([1, 2, 3, 4, 255])
+    mod.atomicWriteFileSync(binFile, payload, { mode: 0o600 })
+    assert.deepEqual(readFileSync(binFile), payload, `${label}: atomicWriteFileSync binary`)
+  }
+})
+
+async function pluginClientModule(file) {
+  const source = readFileSync(path.join(REPO_ROOT, 'src', 'client', file), 'utf8')
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  })
+  return import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+}
+
+test('plugin and gateway clipboard helpers agree on isSecureContext, dialog[open] fallback, and shouldContinue', async () => {
+  const pluginClipboard = await pluginClientModule('clipboard.ts')
+  const gatewayClipboard = await gatewayModule('web/clipboard.ts')
+
+  for (const [label, mod] of [['plugin', pluginClipboard], ['gateway', gatewayClipboard]]) {
+    assert.equal(await mod.copyTextToClipboard(''), false, `${label}: rejects empty text`)
+
+    let preCheckWrites = 0
+    assert.equal(
+      await mod.copyTextToClipboard('abc', {
+        shouldContinue: () => false,
+        navigator: { clipboard: { writeText: async () => { preCheckWrites += 1 } } },
+      }),
+      false,
+      `${label}: aborts before writeText when shouldContinue is false`,
+    )
+    assert.equal(preCheckWrites, 0, `${label}: must not touch clipboard when shouldContinue is false`)
+
+    let postCheckExecCalls = 0
+    let continueFlag = true
+    assert.equal(
+      await mod.copyTextToClipboard('abc', {
+        shouldContinue: () => continueFlag,
+        navigator: {
+          clipboard: {
+            writeText: async () => {
+              continueFlag = false
+              throw new Error('denied')
+            },
+          },
+        },
+        document: {
+          body: { appendChild() {}, removeChild() {} },
+          createElement() {
+            throw new Error('must not create textarea after shouldContinue turns false')
+          },
+          execCommand() {
+            postCheckExecCalls += 1
+            return true
+          },
+        },
+      }),
+      false,
+      `${label}: aborts fallback when shouldContinue flips false during async writeText`,
+    )
+    assert.equal(postCheckExecCalls, 0, `${label}: no execCommand after cancellation`)
+
+    let secureWriteCalled = false
+    const dialogNodes = []
+    const bodyNodes = []
+    const dialogEl = {
+      appendChild(node) { dialogNodes.push(node); return node },
+      removeChild(node) { dialogNodes.pop(); return node },
+    }
+    const bodyEl = {
+      appendChild(node) { bodyNodes.push(node); return node },
+      removeChild(node) { bodyNodes.pop(); return node },
+    }
+    let copiedInDialog = ''
+    let activeRestored = false
+    const ok = await mod.copyTextToClipboard('secret-code', {
+      isSecureContext: false,
+      navigator: {
+        clipboard: {
+          writeText: async () => { secureWriteCalled = true },
+        },
+      },
+      document: {
+        body: bodyEl,
+        activeElement: {
+          focus() { activeRestored = true },
+          closest(sel) { return sel === 'dialog[open]' ? dialogEl : null },
+        },
+        createElement() {
+          return {
+            value: '',
+            readOnly: false,
+            style: { position: '', top: '', left: '', opacity: '', pointerEvents: '' },
+            setAttribute() {},
+            focus() {},
+            select() {},
+            setSelectionRange() {},
+          }
+        },
+        execCommand(cmd) {
+          assert.equal(cmd, 'copy')
+          copiedInDialog = dialogNodes[0]?.value ?? ''
+          return dialogNodes.length === 1 && bodyNodes.length === 0
+        },
+      },
+    })
+    assert.equal(ok, true, `${label}: mounts fallback textarea in dialog[open] when isSecureContext is false`)
+    assert.equal(secureWriteCalled, false, `${label}: skips navigator.clipboard when isSecureContext is false`)
+    assert.equal(copiedInDialog, 'secret-code', `${label}: copies exact text via dialog[open] textarea`)
+    assert.equal(dialogNodes.length, 0, `${label}: removes fallback textarea from dialog[open]`)
+    assert.equal(activeRestored, true, `${label}: restores focus to previous activeElement`)
+  }
+})
+
+test('plugin and gateway useCopyFeedback hooks guard unmount, monotonic attempts, and timer cleanup', async (t) => {
+  const savedSetTimeout = globalThis.setTimeout
+  const savedClearTimeout = globalThis.clearTimeout
+  const timers = new Map()
+  let nextTimerId = 1
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextTimerId++
+    timers.set(id, { fn, ms })
+    return id
+  }
+  globalThis.clearTimeout = (id) => {
+    timers.delete(id)
+  }
+  t.after(() => {
+    timers.clear()
+    globalThis.setTimeout = savedSetTimeout
+    globalThis.clearTimeout = savedClearTimeout
+  })
+
+  for (const [label, relPath] of [
+    ['plugin', 'src/client/use-copy-feedback.ts'],
+    ['gateway', 'gateway-server/src/web/use-copy-feedback.ts'],
+  ]) {
+    timers.clear()
+    let hookStates = []
+    let hookIndex = 0
+    let cleanups = []
+    let mounted = false
+    const fakeReact = {
+      useState(init) {
+        const idx = hookIndex++
+        if (!(idx in hookStates)) hookStates[idx] = typeof init === 'function' ? init() : init
+        const set = (next) => {
+          hookStates[idx] = typeof next === 'function' ? next(hookStates[idx]) : next
+        }
+        return [hookStates[idx], set]
+      },
+      useRef(init) {
+        const idx = hookIndex++
+        if (!(idx in hookStates)) hookStates[idx] = { current: init }
+        return hookStates[idx]
+      },
+      useCallback(fn) { return fn },
+      useEffect(fn) {
+        if (!mounted) {
+          mounted = true
+          const cleanup = fn()
+          if (typeof cleanup === 'function') cleanups.push(cleanup)
+        }
+      },
+    }
+
+    const pendingCopies = []
+    const mockClipboard = {
+      copyTextToClipboard(text, opts) {
+        return new Promise((resolve) => {
+          pendingCopies.push({ text, opts, resolve })
+        })
+      },
+    }
+
+    const absPath = path.join(REPO_ROOT, relPath)
+    const source = readFileSync(absPath, 'utf8')
+    const { outputText } = ts.transpileModule(source, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
+      fileName: absPath,
+    })
+    const mod = new Module(absPath)
+    mod.require = (id) => {
+      if (id === 'react') return fakeReact
+      if (id.includes('clipboard')) return mockClipboard
+      throw new Error(`unexpected import ${id}`)
+    }
+    mod._compile(outputText, absPath)
+    const { useCopyFeedback } = mod.exports
+
+    let copiedCount = 0
+    let failedCount = 0
+    const render = () => {
+      hookIndex = 0
+      return useCopyFeedback({
+        resetMs: 1800,
+        onCopied: () => { copiedCount += 1 },
+        onCopyFailed: () => { failedCount += 1 },
+      })
+    }
+
+    // Attempt 1 starts, then Attempt 2 supersedes Attempt 1 before Attempt 1 resolves.
+    let handle = render()
+    const p1 = handle.copy('first')
+    const p2 = render().copy('second')
+    assert.equal(pendingCopies.length, 2, `${label}: both copy attempts issued`)
+    assert.equal(pendingCopies[0].opts.shouldContinue(), false, `${label}: superseded attempt shouldContinue is false`)
+    assert.equal(pendingCopies[1].opts.shouldContinue(), true, `${label}: latest attempt shouldContinue is true`)
+
+    pendingCopies[0].resolve(true)
+    assert.equal(await p1, false, `${label}: stale attempt result is discarded`)
+    assert.equal(render().copied, false, `${label}: stale attempt does not flip copied`)
+    assert.equal(failedCount, 0, `${label}: stale attempt does not trigger onCopyFailed`)
+
+    pendingCopies[1].resolve(true)
+    assert.equal(await p2, true, `${label}: latest attempt succeeds`)
+    handle = render()
+    assert.equal(handle.copied, true, `${label}: sets copied=true`)
+    assert.equal(handle.failed, false, `${label}: sets failed=false`)
+    assert.equal(copiedCount, 1, `${label}: invokes onCopied once`)
+    assert.equal(failedCount, 0, `${label}: successful copy does not invoke onCopyFailed`)
+    assert.equal(timers.size, 1, `${label}: schedules exactly one reset timer`)
+
+    // Timer firing resets copied to false.
+    const [[timerId, entry]] = [...timers.entries()]
+    assert.equal(entry.ms, 1800, `${label}: uses configured resetMs`)
+    timers.delete(timerId)
+    entry.fn()
+    assert.equal(render().copied, false, `${label}: timer resets copied to false`)
+
+    // Failed copy sets failed=true, invokes onCopyFailed once, and leaves no timer.
+    const p3 = render().copy('third')
+    pendingCopies[2].resolve(false)
+    assert.equal(await p3, false, `${label}: returns false on copy failure`)
+    handle = render()
+    assert.equal(handle.copied, false)
+    assert.equal(handle.failed, true, `${label}: sets failed=true on failure`)
+    assert.equal(failedCount, 1, `${label}: invokes onCopyFailed once on active failure`)
+    assert.equal(timers.size, 0, `${label}: no timer on failure`)
+
+    // Resetting while an attempt is in-flight suppresses onCopyFailed even if it resolves false.
+    const pReset = render().copy('reset-target')
+    render().reset()
+    assert.equal(pendingCopies[3].opts.shouldContinue(), false, `${label}: reset invalidates in-flight shouldContinue`)
+    pendingCopies[3].resolve(false)
+    assert.equal(await pReset, false, `${label}: reset attempt resolves false`)
+    assert.equal(render().failed, false, `${label}: reset attempt does not flip failed`)
+    assert.equal(failedCount, 1, `${label}: reset attempt does not trigger onCopyFailed`)
+
+    // Unmount cancels active timer and invalidates in-flight shouldContinue.
+    const p4 = render().copy('fourth')
+    pendingCopies[4].resolve(true)
+    await p4
+    assert.equal(timers.size, 1, `${label}: active timer before unmount`)
+    const p5 = render().copy('fifth')
+    assert.equal(pendingCopies[5].opts.shouldContinue(), true)
+    for (const fn of cleanups) fn()
+    assert.equal(timers.size, 0, `${label}: unmount clears pending timer`)
+    assert.equal(pendingCopies[5].opts.shouldContinue(), false, `${label}: unmount invalidates in-flight shouldContinue`)
+    pendingCopies[5].resolve(false)
+    assert.equal(await p5, false, `${label}: post-unmount resolution is ignored`)
+    assert.equal(failedCount, 1, `${label}: post-unmount failure does not trigger onCopyFailed`)
+  }
+})
+
+test('shared events-forward-guard validates host and wire catalog invalidation emits', () => {
+  assert.equal(eventsForwardGuard.CATALOG_INVALIDATION_WIRE_EVENT, 'llm/adapters-updated')
+  assert.deepEqual(
+    [...eventsForwardGuard.CATALOG_INVALIDATION_SOURCE_EVENTS].sort(),
+    [
+      'credentials/record-updated',
+      'credentials/reference-updated',
+      'llm/adapters-updated',
+      'llm/models-updated',
+      'settings/document-updated',
+    ],
+  )
+
+  const frameA = eventsForwardGuard.buildCatalogInvalidationFrame()
+  const frameB = eventsForwardGuard.buildCatalogInvalidationFrame()
+  assert.deepEqual(frameA, { type: 'emit', event: 'llm/adapters-updated', args: [] })
+  assert.notEqual(frameA, frameB)
+
+  for (const event of eventsForwardGuard.CATALOG_INVALIDATION_SOURCE_EVENTS) {
+    assert.equal(eventsForwardGuard.isHostCatalogInvalidationEmit({ type: 'emit', event, args: [] }), true, event)
+    assert.equal(
+      eventsForwardGuard.isHostCatalogInvalidationEmit({ type: 'emit', event, args: [{ secret: 'token' }, 'extra'] }),
+      true,
+      `${event} with payload args`,
+    )
+  }
+
+  for (const badHost of [
+    { type: 'emit', event: 'llm/adapters-updated', args: [], extra: 1 },
+    { type: 'emit', event: 'llm/adapters-updated' },
+    { type: 'waterfall', event: 'llm/adapters-updated', args: [] },
+    { type: 'emit', event: 'settings/document-updated', args: 'bad' },
+    { type: 'emit', event: 'api-session/added', args: [] },
+    { type: 'emit', event: 'api-session/status', args: ['s1', true] },
+  ]) {
+    assert.equal(eventsForwardGuard.isHostCatalogInvalidationEmit(badHost), false, JSON.stringify(badHost))
+  }
+
+  assert.equal(
+    eventsForwardGuard.isWireCatalogInvalidationEmit({ type: 'emit', event: 'llm/adapters-updated', args: [] }),
+    true,
+  )
+  for (const badWire of [
+    { type: 'emit', event: 'llm/adapters-updated', args: ['x'] },
+    { type: 'emit', event: 'llm/adapters-updated', args: [], extra: 1 },
+    { type: 'emit', event: 'llm/adapters-updated', args: null },
+    { type: 'cancel', event: 'llm/adapters-updated', args: [] },
+    { type: 'emit', event: 'llm/models-updated', args: [] },
+    { type: 'emit', event: 'settings/document-updated', args: [] },
+    { type: 'emit', event: 'credentials/record-updated', args: [] },
+    { type: 'emit', event: 'credentials/reference-updated', args: [] },
+  ]) {
+    assert.equal(eventsForwardGuard.isWireCatalogInvalidationEmit(badWire), false, JSON.stringify(badWire))
+  }
 })

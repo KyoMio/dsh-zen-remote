@@ -30,6 +30,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert')
 const http = require('node:http')
+const { waitFor } = require('./helpers/wait.cjs')
 const net = require('node:net')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -47,16 +48,6 @@ let STREAM_TARGET_PORT = 0
 
 // Poll until fn() returns a truthy value; assert-with-message on timeout so a
 // stalled wait surfaces as a named failure, not a silent hang.
-async function waitFor(fn, timeoutMs, message) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const v = fn()
-    if (v) return v
-    await new Promise((r) => setTimeout(r, 15))
-  }
-  assert.ok(fn(), message)
-}
-
 async function bootGateway(t, opts) {
   const target = await startMockAuthTarget(0)
   TARGET_PORT = target.server.address().port

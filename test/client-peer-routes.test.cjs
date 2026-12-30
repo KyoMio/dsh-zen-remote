@@ -1730,3 +1730,97 @@ test('CLIENT_PEER_JOIN_ROUTE gateway credential path notifies telemetry on joinN
     await closeServer(server)
   }
 })
+
+test('CLIENT_PEER_STATUS_ROUTE forwards clockSkew when present', async () => {
+  const { engine } = makePeerEngine({
+    status: {
+      nodeId: 'abcd1234',
+      gatewayState: 'offline',
+      deniedReason: 'timestamp out of range',
+      clockSkew: true,
+      networkId: '0123456789abcdef',
+      maxPeers: 8,
+      natType: null,
+      peers: [],
+    },
+  })
+  const { server, port } = await startClientServer(
+    makeRow(),
+    { getPeerEngine: () => engine, getPeerNetworkOrigin: () => 'https://gw.example.com' },
+  )
+  try {
+    const res = await request(port, { method: 'GET', path: PEER_STATUS_PATH })
+    assert.equal(res.status, 200)
+    const parsed = JSON.parse(res.body)
+    assert.equal(parsed.clockSkew, true)
+    assert.equal(parsed.deniedReason, 'timestamp out of range')
+  } finally {
+    await closeServer(server)
+  }
+})
+
+test('CLIENT_PEER_LEAVE_ROUTE rejects expectedNetworkId mismatch with 409 network-changed without leaving', async () => {
+  let currentNetworkId = 'fedcba9876543210'
+  const { engine, calls } = makePeerEngine({
+    leaveResult: { ok: true, gatewaySynced: true },
+  })
+  engine.status = () => ({
+    nodeId: 'abcd1234',
+    gatewayState: currentNetworkId === null ? 'unconfigured' : 'authorized',
+    networkId: currentNetworkId,
+    maxPeers: 8,
+    natType: 'cone',
+    peers: [],
+  })
+  const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine })
+  try {
+    const mismatch = await request(port, {
+      method: 'POST',
+      path: PEER_LEAVE_PATH,
+      headers: sameOrigin(port),
+      body: { expectedNetworkId: '0123456789abcdef' },
+    })
+    assert.equal(mismatch.status, 409)
+    assert.deepEqual(JSON.parse(mismatch.body), {
+      ok: false,
+      error: { code: 'network-changed', currentNetworkId: 'fedcba9876543210' },
+    })
+    assert.deepEqual(calls, [], 'must not call engine.leaveNetwork when networkId changed')
+
+    currentNetworkId = null
+    const unconfiguredMismatch = await request(port, {
+      method: 'POST',
+      path: PEER_LEAVE_PATH,
+      headers: sameOrigin(port),
+      body: { expectedNetworkId: '0123456789abcdef' },
+    })
+    assert.equal(unconfiguredMismatch.status, 409)
+    assert.deepEqual(JSON.parse(unconfiguredMismatch.body), {
+      ok: false,
+      error: { code: 'network-changed', currentNetworkId: null },
+    })
+    assert.deepEqual(calls, [], 'must not call engine.leaveNetwork when already unconfigured')
+
+    currentNetworkId = '0123456789abcdef'
+    const matched = await request(port, {
+      method: 'POST',
+      path: PEER_LEAVE_PATH,
+      headers: sameOrigin(port),
+      body: { expectedNetworkId: '  0123456789abcdef  ' },
+    })
+    assert.equal(matched.status, 200)
+    assert.deepEqual(JSON.parse(matched.body), { ok: true, gatewaySynced: true })
+    assert.deepEqual(calls, [['leave']])
+
+    const omitted = await request(port, {
+      method: 'POST',
+      path: PEER_LEAVE_PATH,
+      headers: sameOrigin(port),
+      body: {},
+    })
+    assert.equal(omitted.status, 200)
+    assert.deepEqual(calls, [['leave'], ['leave']])
+  } finally {
+    await closeServer(server)
+  }
+})

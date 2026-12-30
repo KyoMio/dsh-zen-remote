@@ -11,6 +11,7 @@ const { createHash } = require('node:crypto')
 const { EventEmitter } = require('node:events')
 const { pathToFileURL } = require('node:url')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const { createPeerEngine, arqProfileForPath, parsePeerTuning, DEFAULT_PEER_TUNING } = require('../lib/peer/engine.js')
 const { PeerPunchManager, DELAYED_COORDINATE_HOLD_GRACE_MS } = require('../lib/peer/punch.js')
@@ -63,15 +64,6 @@ async function withTimeout(promise, ms, label) {
   } finally {
     clearTimeout(timer)
   }
-}
-
-async function waitFor(predicate, label = 'condition', ms = 3000) {
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {
-    if (await predicate()) return
-    await sleep(5)
-  }
-  assert.ok(await predicate(), `${label} within ${ms}ms`)
 }
 
 function manualClock(initialMs = 0) {
@@ -731,20 +723,38 @@ test('PC-08b network-updated: rise, shrink+freed slot, min with local cap, idemp
 
 function makeGate(realSocket) {
   const pending = new Set()
+  let dropAll = false
+  let capturingPong = false
+  let capturedPongBuf = null
+  const clearPending = () => {
+    for (const timer of pending) clearTimeout(timer)
+    pending.clear()
+  }
   const gate = {
     pongDelayMs: PONG_DELAY_MS,
-    dropAll: false,
+    get dropAll() {
+      return dropAll
+    },
+    set dropAll(value) {
+      dropAll = Boolean(value)
+      if (dropAll) clearPending()
+    },
     dropPongs: false,
     dropFirstPing: true,
     onPing: null,
+    onPingDropped: null,
+    onPingPong: null,
     send(buf, offset, length, port, host, cb) {
       if (typeof length === 'string') {
         cb = port; host = length; port = offset; offset = 0; length = buf.length
       }
       const isPong = length >= 4 && buf[offset + 3] === PeerFrameType.PONG
-      if (gate.dropAll || (isPong && gate.dropPongs)) {
+      if (dropAll || (isPong && gate.dropPongs)) {
         if (typeof cb === 'function') cb()
         return
+      }
+      if (isPong && capturingPong && capturedPongBuf === null) {
+        capturedPongBuf = Buffer.from(buf.slice(offset, offset + length))
       }
       if (isPong && gate.pongDelayMs > 0) {
         const packet = Buffer.from(buf.slice(offset, offset + length))
@@ -752,7 +762,7 @@ function makeGate(realSocket) {
         const dstHost = host
         const timer = setTimeout(() => {
           pending.delete(timer)
-          if (!gate.dropAll) realSocket.send(packet, 0, packet.length, dstPort, dstHost)
+          if (!dropAll) realSocket.send(packet, 0, packet.length, dstPort, dstHost)
         }, gate.pongDelayMs)
         pending.add(timer)
         if (typeof cb === 'function') cb()
@@ -763,14 +773,31 @@ function makeGate(realSocket) {
     on(event, listener) {
       if (event !== 'message') return realSocket.on(event, listener)
       return realSocket.on('message', (buf, rinfo) => {
-        if (buf.length >= 4 && buf[3] === PeerFrameType.PING) {
+        if (dropAll) return
+        const isPing = buf.length >= 4 && buf[3] === PeerFrameType.PING
+        if (isPing) {
           if (gate.dropFirstPing) {
             gate.dropFirstPing = false
+            gate.onPingDropped?.(buf)
             return
           }
-          gate.onPing?.()
+          gate.onPing?.(buf)
         }
-        listener(buf, rinfo)
+        const captureThisPing = isPing && typeof gate.onPingPong === 'function'
+        if (captureThisPing) {
+          capturingPong = true
+          capturedPongBuf = null
+        }
+        try {
+          listener(buf, rinfo)
+        } finally {
+          if (captureThisPing) {
+            const pongBuf = capturedPongBuf
+            capturingPong = false
+            capturedPongBuf = null
+            if (pongBuf) gate.onPingPong?.(buf, pongBuf)
+          }
+        }
       })
     },
     once: (...args) => realSocket.once(...args),
@@ -780,25 +807,31 @@ function makeGate(realSocket) {
     ref: () => realSocket.ref(),
     bind: (...args) => realSocket.bind(...args),
     close() {
-      for (const timer of pending) clearTimeout(timer)
-      pending.clear()
+      clearPending()
       realSocket.close()
     },
   }
   return gate
 }
 
-function makePingSniffer(realSocket, clock) {
+function makePingSniffer(realSocket, clock, options = {}) {
   const sniff = {
     lastPingAt: -1,
+    lastPingBuf: null,
     pings: [],
+    shouldDropSend: options.shouldDropSend ?? null,
     send(buf, offset, length, port, host, cb) {
       if (typeof length === 'string') {
         cb = port; host = length; port = offset; offset = 0; length = buf.length
       }
       if (length >= 4 && buf[offset + 3] === PeerFrameType.PING) {
         sniff.lastPingAt = clock.now()
+        sniff.lastPingBuf = Buffer.from(buf.slice(offset, offset + length))
         sniff.pings.push({ port, host, at: sniff.lastPingAt })
+      }
+      if (sniff.shouldDropSend?.(buf, offset, length, port, host)) {
+        if (typeof cb === 'function') cb()
+        return
       }
       realSocket.send(buf, offset, length, port, host, cb)
     },
@@ -877,19 +910,16 @@ async function buildRttPair(tOrCleanup, { cap, rttCap, engineOptions, welcomeExt
   const capRef = { value: cap }
   const stateFileA = path.join(home, 'a-state.json')
   const socketA = await openUdp()
-  const sniffA = makePingSniffer(socketA, clock)
-  let pongCount = 0
-  let pongWaiter = null
-  socketA.on('message', (buf) => {
-    if (buf.length >= 4 && buf[3] === PeerFrameType.PONG) {
-      pongCount += 1
-      const w = pongWaiter
-      if (w) { pongWaiter = null; w() }
-    }
-  })
-  const identityA = ensurePeerIdentity(stateFileA)
   const socketB = await openUdp()
   const gateB = makeGate(socketB)
+  const portB = socketB.address().port
+  const sniffA = makePingSniffer(socketA, clock, {
+    shouldDropSend: (_buf, _offset, _length, port) => gateB.dropAll && port === portB,
+  })
+  let targetPongBuf = null
+  let targetPongArrived = false
+  let pongWaiter = null
+  const identityA = ensurePeerIdentity(stateFileA)
   const identityB = generatePeerIdentity()
   const gateway = await startRttGateway({
     rttCap,
@@ -970,6 +1000,20 @@ async function buildRttPair(tOrCleanup, { cap, rttCap, engineOptions, welcomeExt
     })
   }
   engine.resumeFromState()
+  // Register after engine.resumeFromState() so PeerPunchManager handles each
+  // PONG (updating onRttSample and engine state) before sample() wakes up.
+  socketA.on('message', (buf) => {
+    if (
+      targetPongBuf !== null &&
+      buf.length >= 4 &&
+      buf[3] === PeerFrameType.PONG &&
+      buf.equals(targetPongBuf)
+    ) {
+      targetPongArrived = true
+      const w = pongWaiter
+      if (w) { pongWaiter = null; w() }
+    }
+  })
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
 
   const peerOf = () => engine.status().peers.find((peer) => peer.nodeId === identityB.nodeId)
@@ -980,27 +1024,58 @@ async function buildRttPair(tOrCleanup, { cap, rttCap, engineOptions, welcomeExt
     await waitFor(() => peerOf()?.path === 'relay', 'A onDirectLost applied')
   }
 
-  // Event-gated sample(): advanceUntil stops at the exact PING tick with 0ms overshoot.
+  // Event-gated sample(): advanceUntil stops at the exact PING tick with 0ms overshoot,
+  // then pairs the exact PING bytes sent by A with the synchronous PONG bytes emitted by B.
   const sample = async (rtt) => {
     assert.ok(rtt < KEEPALIVE_MS, 'scripted rtt must stay under one keepalive interval')
+    if (mgrB.peerState(identityA.nodeId)?.state === 'punching') {
+      await waitFor(() => mgrB.peerState(identityA.nodeId)?.state === 'direct', 'B direct ready', 500)
+    }
     for (let attempt = 0; attempt < 4; attempt++) {
-      const pongsBefore = pongCount
       const before = sniffA.lastPingAt
-      let pingSeen = false
-      gateB.onPing = () => { pingSeen = true }
       clock.advanceUntil(() => sniffA.lastPingAt !== before, KEEPALIVE_MS * 2)
       assert.ok(sniffA.lastPingAt !== before, 'keepalive ping sent')
-      await waitFor(() => pingSeen, 'B receives PING', 500)
-      gateB.onPing = null
+      const expectedPingBuf = sniffA.lastPingBuf
+      assert.ok(Buffer.isBuffer(expectedPingBuf), 'keepalive ping bytes captured')
+
+      let pingSeen = false
+      let pingDropped = false
+      targetPongBuf = null
+      targetPongArrived = false
+      pongWaiter = null
+
+      gateB.onPingDropped = (pingBuf) => {
+        if (pingBuf.equals(expectedPingBuf)) pingDropped = true
+      }
+      gateB.onPingPong = (pingBuf, pongBuf) => {
+        if (!pingBuf.equals(expectedPingBuf)) return
+        targetPongBuf = pongBuf
+        pingSeen = true
+      }
+      try {
+        await waitFor(() => pingSeen || pingDropped, 'B receives PING', 500)
+      } finally {
+        gateB.onPingDropped = null
+        gateB.onPingPong = null
+      }
+      if (pingDropped) {
+        targetPongBuf = null
+        targetPongArrived = false
+        continue
+      }
       const delta = sniffA.lastPingAt + rtt - clock.now()
       if (delta > 0) clock.advance(delta)
-      if (pongCount === pongsBefore) {
+      if (!targetPongArrived) {
         await new Promise((resolve, reject) => {
           const tmr = setTimeout(() => { pongWaiter = null; reject(new Error('pong timeout')) }, 500)
           pongWaiter = () => { clearTimeout(tmr); resolve() }
         }).catch(() => {})
       }
-      if (pongCount > pongsBefore) return
+      const matched = targetPongArrived
+      targetPongBuf = null
+      targetPongArrived = false
+      pongWaiter = null
+      if (matched) return
     }
     assert.fail('the delayed PONG after 4 keepalive ticks')
   }
@@ -8606,6 +8681,158 @@ test('addressWatch NIC change consumes selfLanReanchorEpoch so later unrelated r
   assert.equal(env.peerOf().path, 'lan', 'B promotes back to direct LAN after relay hold expires')
 })
 
+test('makePingSniffer + makeGate: send-time dropAll isolates delayed outage PINGs without sleep draining', async (t) => {
+  const clock = manualClock()
+  const deliveryDelayMs = 40
+  const pendingTimers = new Set()
+  const schedule = (fn, delayMs) => {
+    const timer = setTimeout(() => {
+      pendingTimers.delete(timer)
+      fn()
+    }, delayMs)
+    pendingTimers.add(timer)
+  }
+  const makeDelayedSocket = (localPort, getPeerSocket, getDelayMs) => {
+    const sock = new EventEmitter()
+    let closed = false
+    sock.address = () => ({ address: '127.0.0.1', port: localPort, family: 'IPv4' })
+    sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+    sock.unref = () => sock
+    sock.ref = () => sock
+    sock.close = (cb) => {
+      if (closed) return
+      closed = true
+      if (typeof cb === 'function') cb()
+      sock.emit('close')
+    }
+    sock.send = (buf, offset, length, port, host, cb) => {
+      if (typeof length === 'string') {
+        cb = port; host = length; port = offset; offset = 0; length = buf.length
+      }
+      const packet = Buffer.from(buf.slice(offset, offset + length))
+      if (typeof cb === 'function') cb()
+      const peer = getPeerSocket()
+      if (!closed && peer && port === peer.address().port) {
+        schedule(() => {
+          if (!closed) peer.emit('message', packet, { address: '127.0.0.1', port: localPort })
+        }, getDelayMs())
+      }
+    }
+    return sock
+  }
+
+  let rawSockA = null
+  let rawSockB = null
+  let aToBDelayMs = 0
+  rawSockA = makeDelayedSocket(41001, () => rawSockB, () => aToBDelayMs)
+  rawSockB = makeDelayedSocket(41002, () => rawSockA, () => 0)
+
+  const gateB = makeGate(rawSockB)
+  gateB.dropFirstPing = false
+  gateB.pongDelayMs = PONG_DELAY_MS
+  const portB = rawSockB.address().port
+  const sniffA = makePingSniffer(rawSockA, clock, {
+    shouldDropSend: (_buf, _offset, _length, port) => gateB.dropAll && port === portB,
+  })
+
+  const identityA = generatePeerIdentity()
+  const identityB = generatePeerIdentity()
+  const rttSamples = []
+  const mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityA,
+    socket: sniffA,
+    socket6: null,
+    clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 5,
+    punchWindowMs: 1000,
+    fastConfirmDelayMs: 0,
+    enableIpv6: false,
+    onRttSample: (_peerId, rttMs) => { rttSamples.push(rttMs) },
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityB,
+    socket: gateB,
+    socket6: null,
+    clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 5,
+    punchWindowMs: 1000,
+    fastConfirmDelayMs: 0,
+    enableIpv6: false,
+  })
+  await mgrA.ready()
+  await mgrB.ready()
+  t.after(() => {
+    for (const timer of pendingTimers) clearTimeout(timer)
+    pendingTimers.clear()
+    mgrA.close()
+    mgrB.close()
+  })
+
+  mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
+  mgrA.beginPunch({
+    peerNodeId: identityB.nodeId,
+    peerPublicKeyHex: identityB.publicKeyHex,
+    lanEndpoints: [`127.0.0.1:${portB}`],
+  })
+  await waitFor(
+    () => mgrA.peerState(identityB.nodeId)?.state === 'direct' && mgrB.peerState(identityA.nodeId)?.state === 'direct',
+    'direct handshake completed on delayed socket pair',
+  )
+
+  const sampleOnce = async (rtt) => {
+    const beforePingAt = sniffA.lastPingAt
+    const beforeSamples = rttSamples.length
+    gateB.onPing = () => {
+      const delta = sniffA.lastPingAt + rtt - clock.now()
+      if (delta > 0) clock.advance(delta)
+    }
+    try {
+      clock.advanceUntil(() => sniffA.lastPingAt !== beforePingAt, KEEPALIVE_MS * 2)
+      assert.ok(sniffA.lastPingAt !== beforePingAt, 'keepalive ping emitted')
+      await waitFor(() => rttSamples.length === beforeSamples + 1, 'A recorded PONG RTT sample', 500)
+    } finally {
+      gateB.onPing = null
+    }
+  }
+
+  await sampleOnce(40)
+  await sampleOnce(40)
+  assert.deepEqual(rttSamples, [40, 40])
+
+  // Enable 40ms A->B delivery delay (> old sleep(20)), trigger outage, emit outage PINGs,
+  // and immediately restore dropAll=false without any sleep draining.
+  aToBDelayMs = deliveryDelayMs
+  gateB.dropAll = true
+  const pingsBeforeOutage = sniffA.pings.length
+  clock.advance(KEEPALIVE_MS * 2)
+  assert.ok(sniffA.pings.length >= pingsBeforeOutage + 2, 'A emitted outage PINGs while dropAll=true')
+  const rxAgeBeforeRestore = mgrA.peerState(identityB.nodeId)?.recentRxAgeMs
+  assert.ok(rxAgeBeforeRestore >= KEEPALIVE_MS * 2, `expected aged lastSeen during outage, got ${rxAgeBeforeRestore}`)
+
+  gateB.dropAll = false
+  await sleep(deliveryDelayMs + 25)
+
+  assert.deepEqual(
+    rttSamples,
+    [40, 40],
+    'outage PINGs must be isolated at send time so delayed delivery cannot emit bogus 0ms RTT samples after recovery',
+  )
+  assert.equal(
+    mgrA.peerState(identityB.nodeId)?.recentRxAgeMs,
+    rxAgeBeforeRestore,
+    'outage PINGs must not refresh lastSeen after dropAll=false',
+  )
+
+  // Post-recovery PINGs still deliver cleanly across the 40ms delayed transport.
+  await sampleOnce(40)
+  assert.deepEqual(rttSamples, [40, 40, 40])
+  assert.equal(mgrA.peerState(identityB.nodeId)?.recentRxAgeMs, 0)
+})
+
 test('symmetric NAT direct session auto-recovers after primary NIC / public-IP change without manual reprobe', async (t) => {
   const routes = new Map()
   const makeVirtualSocket = (localIp, localPort, onOutbound) => {
@@ -9868,4 +10095,489 @@ test('virtual NIC churn (docker0, veth*, awdl0) keeps selfLanIpSignature stable 
   const updates = gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update')
   assert.equal(updates.length, 1)
   assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${port}`, `100.64.5.9:${port}`])
+})
+
+test('telemetry overhaul: STUN backoff [15s,30s,60s,120s,300s], transition-only stun_probe_failed, reprobe silence, and peer metrics', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
+
+  // Silent STUN socket initially; switches to replying after backoff verification.
+  let stunReplyEnabled = false
+  const stunSock = dgram.createSocket('udp4')
+  await new Promise((r) => stunSock.bind(0, '127.0.0.1', r))
+  cleanup.add(() => { try { stunSock.close() } catch {} })
+  let stunPacketsSeen = 0
+  stunSock.on('message', (msg, rinfo) => {
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    stunPacketsSeen += 1
+    if (!stunReplyEnabled) return
+    stunSock.send(Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '203.0.113.88',
+      reflexivePort: rinfo.port,
+      serverPortRole: 'primary',
+    })), rinfo.port, rinfo.address)
+  })
+
+  const silentPeer = generatePeerIdentity()
+  gateway.welcome = authorizedWelcome({
+    peers: [{
+      nodeId: silentPeer.nodeId,
+      publicKeyHex: silentPeer.publicKeyHex,
+      name: 'silent-peer',
+      lanEndpoints: ['203.0.113.99:55555'],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    }],
+  })
+
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-tele-overhaul-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFile))
+  const identity = ensurePeerIdentity(stateFile)
+  const clock = manualClock(10_000)
+  const errors = []
+  const metrics = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'overhaul-node',
+    networkInterfaces: () => ({}),
+    clock,
+    pathReportMs: 5_000,
+    stunProbeTimeoutMs: 50,
+    udpProbe: { primaryPort: stunSock.address().port },
+    onTelemetryError: (ev) => errors.push(ev),
+    onTelemetryMetric: (ev) => metrics.push(ev),
+  })
+  cleanup.add(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
+
+  // WS connected metric emitted once on welcome
+  assert.deepEqual(
+    metrics.filter((m) => m.metricKey === 'peer_ws'),
+    [{ metricKey: 'peer_ws', dimension: 'connected' }],
+  )
+
+  // Initial STUN failure emits exactly 1 stun_probe_failed + 1 peer_stun:fail
+  await waitFor(() => engine.status().punchCounters.stunFailures === 1, '1st STUN timeout')
+  assert.equal(errors.filter((e) => e.errorCode === 'stun_probe_failed').length, 1)
+  assert.deepEqual(
+    metrics.filter((m) => m.metricKey === 'peer_stun'),
+    [{ metricKey: 'peer_stun', dimension: 'fail' }],
+  )
+
+  // Initial punch expires at +1000ms -> emits 1 punch_hello_timeout + 1 peer_punch:fallback_relay.
+  // Subsequent reprobes at +3s, +8s, +25s increment punchCounters.punchFallbacks but stay silent in telemetry!
+  clock.advance(1_000)
+  assert.equal(errors.filter((e) => e.errorCode === 'punch_hello_timeout').length, 1)
+  assert.deepEqual(
+    metrics.filter((m) => m.metricKey === 'peer_punch'),
+    [{ metricKey: 'peer_punch', dimension: 'fallback_relay' }],
+  )
+
+  // Advance through 15s (2nd STUN fail), +30s (3rd STUN fail), and multiple punch reprobes
+  for (let i = 0; i < 10; i += 1) {
+    clock.advance(5_000)
+    await sleep(70)
+  }
+  const stMid = engine.status()
+  assert.ok(stMid.punchCounters.stunFailures >= 2, `expected backoff STUN probes, got ${stMid.punchCounters.stunFailures}`)
+  assert.ok(stMid.punchCounters.stunFailures <= 3, `STUN backoff must cap retries over 50s (got ${stMid.punchCounters.stunFailures})`)
+  assert.equal(errors.filter((e) => e.errorCode === 'stun_probe_failed').length, 1, 'consecutive STUN failures emit stun_probe_failed only once')
+  assert.equal(metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'fail').length, 1, 'consecutive STUN failures emit peer_stun:fail only once')
+  assert.ok(stMid.punchCounters.punchFallbacks >= 3, 'reprobe fallbacks still move local diagnostic counters')
+  assert.equal(errors.filter((e) => e.errorCode === 'punch_hello_timeout').length, 1, 'reprobe fallbacks do not re-emit punch_hello_timeout')
+  assert.equal(metrics.filter((m) => m.metricKey === 'peer_punch').length, 1, 'reprobe fallbacks do not double-count peer_punch metric')
+
+  // Enable STUN replies and trigger manual reprobePunch -> resets backoff and emits peer_stun:ok
+  stunReplyEnabled = true
+  engine.reprobePunch()
+  await waitFor(
+    () => metrics.some((m) => m.metricKey === 'peer_stun' && m.dimension === 'ok'),
+    'STUN recovery emits peer_stun:ok',
+  )
+  const packetsAfterRecovery = stunPacketsSeen
+  assert.ok(packetsAfterRecovery >= 2)
+
+  // Routine 60s keep-fresh STUN probes stay silent when health stays 'ok' (no 1,440x/day inflation)
+  clock.advance(65_000)
+  await waitFor(() => stunPacketsSeen > packetsAfterRecovery, 'keep-fresh STUN probe ran')
+  await sleep(30)
+  assert.equal(
+    metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'ok').length,
+    1,
+    'steady-state keep-fresh STUN probes do not emit duplicate peer_stun:ok metrics',
+  )
+
+  // Manual reprobePunch while staying healthy ('ok') must NOT re-emit peer_stun:ok
+  engine.reprobePunch()
+  await sleep(60)
+  assert.equal(
+    metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'ok').length,
+    1,
+    'manual reprobePunch while already ok must not duplicate peer_stun:ok',
+  )
+
+  // Manual reprobePunch repeatedly while failing must emit stun_probe_failed & peer_stun:fail only ONCE on transition
+  stunReplyEnabled = false
+  engine.reprobePunch()
+  await waitFor(() => errors.filter((e) => e.errorCode === 'stun_probe_failed').length === 2, 'transition ok -> failing')
+  const failErrsBeforeManual = errors.filter((e) => e.errorCode === 'stun_probe_failed').length
+  const failMetricsBeforeManual = metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'fail').length
+  for (let i = 0; i < 3; i += 1) {
+    engine.reprobePunch()
+    await sleep(70)
+  }
+  assert.equal(
+    errors.filter((e) => e.errorCode === 'stun_probe_failed').length,
+    failErrsBeforeManual,
+    'consecutive manual reprobePunch calls during outage must not duplicate stun_probe_failed',
+  )
+  assert.equal(
+    metrics.filter((m) => m.metricKey === 'peer_stun' && m.dimension === 'fail').length,
+    failMetricsBeforeManual,
+    'consecutive manual reprobePunch calls during outage must not duplicate peer_stun:fail',
+  )
+})
+
+test('telemetry overhaul: STUN keep-fresh path (known NAT, no pending peers) honors 120s/300s failure backoff, WS auth timeout emits handshake_failed, and clock-skew jitter never drops below 60s', async (t) => {
+  const cleanup = createCleanupStack(t)
+
+  // 1. Keep-fresh path with KNOWN NAT ('cone', dual-port STUN) and zero peers must back off to 120s/300s (not probe every 60s).
+  const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
+  gateway.welcome = authorizedWelcome({ peers: [] })
+
+  let stunReplyEnabled = true
+  const stunSockPrimary = dgram.createSocket('udp4')
+  const stunSockAlt = dgram.createSocket('udp4')
+  await new Promise((r) => stunSockPrimary.bind(0, '127.0.0.1', r))
+  await new Promise((r) => stunSockAlt.bind(0, '127.0.0.1', r))
+  cleanup.add(() => { try { stunSockPrimary.close() } catch {} })
+  cleanup.add(() => { try { stunSockAlt.close() } catch {} })
+  const probeTimes = []
+  const clock = manualClock(0)
+  const attachStunResponder = (sock, role) => {
+    sock.on('message', (msg, rinfo) => {
+      let parsed
+      try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+      if (parsed.type !== 'stun-probe') return
+      if (role === 'primary') probeTimes.push(clock.now())
+      if (!stunReplyEnabled) return
+      sock.send(Buffer.from(JSON.stringify({
+        type: 'stun-reply',
+        nonce: parsed.nonce,
+        reflexiveIp: '203.0.113.88',
+        reflexivePort: rinfo.port,
+        serverPortRole: role,
+      })), rinfo.port, rinfo.address)
+    })
+  }
+  attachStunResponder(stunSockPrimary, 'primary')
+  attachStunResponder(stunSockAlt, 'alt')
+
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stun-kf-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFile))
+  const engine = createPeerEngine({
+    stateFile,
+    identity: ensurePeerIdentity(stateFile),
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'kf-node',
+    networkInterfaces: () => ({}),
+    clock,
+    pathReportMs: 15_000,
+    stunProbeTimeoutMs: 50,
+    udpProbe: { primaryPort: stunSockPrimary.address().port, altPort: stunSockAlt.address().port },
+  })
+  cleanup.add(() => engine.stop())
+  await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && engine.status().natType === 'cone', 'initial dual-port STUN classifies known NAT cone')
+  await sleep(60)
+  assert.equal(engine.status().natType, 'cone', 'must enter keep-fresh (non-urgent) path with known NAT')
+
+  // Now break STUN and advance 480s in 15s ticks: keep-fresh path MUST back off to 120s/300s -> <= 5 failures in 480s (pre-fix was 8!).
+  stunReplyEnabled = false
+  for (let i = 0; i < 32; i += 1) {
+    clock.advance(15_000)
+    await sleep(65)
+  }
+  const failCount = engine.status().punchCounters.stunFailures
+  assert.equal(engine.status().natType, 'cone', 'NAT stays known so every retry used keep-fresh branch')
+  assert.ok(failCount >= 3 && failCount <= 5, `keep-fresh failure backoff must cap retries over 480s to <= 5 (got ${failCount})`)
+  engine.stop()
+
+  // 2. WS open + auth timeout (silent gateway never sends welcome) emits peer_ws:handshake_failed once.
+  const silentWsSrv = await startFakeWsGateway({ challenge: false, onAuth: () => {} })
+  // Override so server accepts WS upgrade and sends nothing at all.
+  silentWsSrv.welcome = null
+  cleanup.add(() => silentWsSrv.close())
+  const wsStateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-ws-authtimeout-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(wsStateFile))
+  const wsClock = manualClock(0)
+  const wsMetrics = []
+  const wsEngine = createPeerEngine({
+    stateFile: wsStateFile,
+    identity: ensurePeerIdentity(wsStateFile),
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'auth-timeout-node',
+    networkInterfaces: () => ({}),
+    clock: wsClock,
+    udpProbe: null,
+    wsAuthTimeoutMs: 5_000,
+    wsReconnectBaseMs: 60_000,
+    onTelemetryMetric: (ev) => wsMetrics.push(ev),
+  })
+  cleanup.add(() => wsEngine.stop())
+  await wsEngine.joinNetwork(`zr-net+insecure://127.0.0.1:${silentWsSrv.port}/${NET_ID}#join-key`)
+  await sleep(80)
+  wsClock.advance(5_000)
+  await waitFor(
+    () => wsMetrics.some((m) => m.metricKey === 'peer_ws' && m.dimension === 'handshake_failed'),
+    'auth timeout emits peer_ws:handshake_failed',
+  )
+  assert.deepEqual(wsMetrics, [{ metricKey: 'peer_ws', dimension: 'handshake_failed' }])
+  wsEngine.stop()
+
+  // 3. Real-runtime clock-skew backoff (no injected clock) must never jitter below 60_000ms even when Math.random() === 0.
+  const skewFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-skew-jitter-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(skewFile))
+  const scheduledDelays = []
+  let deniedSent = false
+  const origSetTimeout = globalThis.setTimeout
+  const origRandom = Math.random
+  Math.random = () => 0
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (deniedSent && typeof ms === 'number' && ms >= 10_000) scheduledDelays.push(ms)
+    return origSetTimeout(fn, ms, ...args)
+  }
+  const skewGw2 = await startFakeWsGateway({
+    challenge: true,
+    onAuth: () => {
+      deniedSent = true
+      skewGw2.welcome = { type: 'denied', reason: 'timestamp out of range' }
+    },
+  })
+  cleanup.add(() => skewGw2.close())
+  const skewEngine = createPeerEngine({
+    stateFile: skewFile,
+    identity: ensurePeerIdentity(skewFile),
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'skew-jitter-node',
+    networkInterfaces: () => ({}),
+    udpProbe: null,
+  })
+  cleanup.add(() => {
+    skewEngine.stop()
+    globalThis.setTimeout = origSetTimeout
+    Math.random = origRandom
+  })
+  await skewEngine.joinNetwork(`zr-net+insecure://127.0.0.1:${skewGw2.port}/${NET_ID}#join-key`)
+  await waitFor(() => skewEngine.status().clockSkew === true && scheduledDelays.length >= 1, 'clock-skew reconnect scheduled')
+  assert.ok(scheduledDelays[0] >= 60_000, `real-runtime clock-skew delay must be >= 60000ms, got ${scheduledDelays[0]}`)
+})
+
+test('telemetry overhaul: denied timestamp out of range sets clockSkew, emits ws_clock_skew once, backs off [60s,120s,300s,600s], and resets on welcome', async (t) => {
+  const cleanup = createCleanupStack(t)
+  let denyWithClockSkew = true
+  let connections = 0
+  const gateway = await startFakeWsGateway({
+    challenge: true,
+    onAuth: () => {
+      connections += 1
+      gateway.welcome = denyWithClockSkew
+        ? { type: 'denied', reason: 'timestamp out of range' }
+        : authorizedWelcome()
+    },
+  })
+  cleanup.add(() => gateway.close())
+
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-clock-skew-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFile))
+  const identity = ensurePeerIdentity(stateFile)
+  const clock = manualClock(1_000)
+  const errors = []
+  const metrics = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'skew-node',
+    networkInterfaces: () => ({}),
+    clock,
+    wsReconnectBaseMs: 1_000,
+    wsReconnectMaxMs: 25_000,
+    onTelemetryError: (ev) => errors.push(ev),
+    onTelemetryMetric: (ev) => metrics.push(ev),
+  })
+  cleanup.add(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+
+  // 1st denial -> clockSkew=true, ws_clock_skew emitted once, next retry scheduled at +60s (NOT +1s!)
+  await waitFor(
+    () =>
+      connections === 1 &&
+      engine.status().gatewayState === 'offline' &&
+      clock.pendingTimes().some((at) => at >= clock.now() + 60_000),
+    '1st clock-skew denial',
+  )
+  assert.equal(engine.status().clockSkew, true)
+  assert.equal(engine.status().deniedReason, 'timestamp out of range')
+  assert.deepEqual(errors, [{ subsystem: 'peer_ws', errorCode: 'ws_clock_skew' }])
+
+  clock.advance(59_000)
+  await sleep(30)
+  assert.equal(connections, 1, 'must not reconnect before 60s clock-skew backoff')
+
+  // +60s -> 2nd denial -> still only 1 ws_clock_skew error, next retry at +120s
+  clock.advance(1_000)
+  await waitFor(
+    () =>
+      connections === 2 &&
+      engine.status().gatewayState === 'offline' &&
+      clock.pendingTimes().some((at) => at >= clock.now() + 120_000),
+    '2nd clock-skew denial',
+  )
+  assert.equal(errors.length, 1, 'ws_clock_skew emitted only on first streak occurrence')
+
+  clock.advance(119_000)
+  await sleep(30)
+  assert.equal(connections, 2, 'must not reconnect before 120s second backoff step')
+
+  // +120s -> 3rd denial -> next retry at +300s
+  clock.advance(1_000)
+  await waitFor(
+    () =>
+      connections === 3 &&
+      engine.status().gatewayState === 'offline' &&
+      clock.pendingTimes().some((at) => at >= clock.now() + 300_000),
+    '3rd clock-skew denial',
+  )
+  clock.advance(299_000)
+  await sleep(30)
+  assert.equal(connections, 3, 'must not reconnect before 300s third backoff step')
+
+  // Fix clock -> +300s connects and welcome clears clockSkew
+  denyWithClockSkew = false
+  clock.advance(1_000)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'recovered after clock sync')
+  assert.equal(engine.status().clockSkew, false)
+  assert.equal(engine.status().deniedReason, null)
+  assert.ok(metrics.some((m) => m.metricKey === 'peer_ws' && m.dimension === 'connected'))
+})
+
+test('telemetry overhaul: peer_ws handshake_failed and peer_punch direct_lan metrics emit accurately', async (t) => {
+  const cleanup = createCleanupStack(t)
+
+  // 1. Handshake failure against closed local port -> peer_ws:handshake_failed
+  const closedSrv = http.createServer()
+  await new Promise((r) => closedSrv.listen(0, '127.0.0.1', r))
+  const deadPort = closedSrv.address().port
+  await new Promise((r) => closedSrv.close(r))
+
+  const stateFile1 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-ws-fail-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFile1))
+  const metrics1 = []
+  const engine1 = createPeerEngine({
+    stateFile: stateFile1,
+    identity: ensurePeerIdentity(stateFile1),
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'fail-node',
+    networkInterfaces: () => ({}),
+    udpProbe: null,
+    wsReconnectBaseMs: 60_000,
+    onTelemetryMetric: (ev) => metrics1.push(ev),
+  })
+  cleanup.add(() => engine1.stop())
+  await engine1.joinNetwork(`zr-net+insecure://127.0.0.1:${deadPort}/${NET_ID}#join-key`)
+  await waitFor(
+    () => metrics1.some((m) => m.metricKey === 'peer_ws' && m.dimension === 'handshake_failed'),
+    'peer_ws:handshake_failed emitted',
+  )
+  engine1.stop()
+
+  // 2. Direct LAN punch completion -> peer_punch:direct_lan emitted once
+  const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
+  const stateFileA = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-a-')), 'state.json')
+  const stateFileB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-b-')), 'state.json')
+  cleanup.rmTempDir(path.dirname(stateFileA))
+  cleanup.rmTempDir(path.dirname(stateFileB))
+  const idA = ensurePeerIdentity(stateFileA)
+  const idB = ensurePeerIdentity(stateFileB)
+  const sockA = await openUdp()
+  const sockB = await openUdp()
+  cleanup.add(() => { try { sockA.close() } catch {} })
+  cleanup.add(() => { try { sockB.close() } catch {} })
+
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    socket6: null,
+    interfaces: () => ({}),
+  })
+  cleanup.add(() => mgrB.close())
+  await mgrB.ready()
+  mgrB.beginPunch({
+    peerNodeId: idA.nodeId,
+    peerPublicKeyHex: idA.publicKeyHex,
+    lanEndpoints: [endpointOf(sockA)],
+  })
+
+  gateway.welcome = authorizedWelcome({
+    peers: [{
+      nodeId: idB.nodeId,
+      publicKeyHex: idB.publicKeyHex,
+      name: 'peer-b',
+      lanEndpoints: [endpointOf(sockB)],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    }],
+  })
+  const metricsA = []
+  const engineA = createPeerEngine({
+    stateFile: stateFileA,
+    identity: idA,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'node-a',
+    networkInterfaces: () => ({}),
+    udpSocket: sockA,
+    udpProbe: null,
+    directMaxRttMs: () => 0,
+    onTelemetryMetric: (ev) => metricsA.push(ev),
+  })
+  cleanup.add(() => engineA.stop())
+  await engineA.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  await waitFor(
+    () => metricsA.some((m) => m.metricKey === 'peer_punch' && m.dimension === 'direct_lan'),
+    'peer_punch:direct_lan emitted',
+  )
+  assert.deepEqual(
+    metricsA.filter((m) => m.metricKey === 'peer_punch'),
+    [{ metricKey: 'peer_punch', dimension: 'direct_lan' }],
+  )
 })

@@ -39,6 +39,7 @@
  */
 
 import dgram from 'node:dgram'
+import { createRequire } from 'node:module'
 import { isIP } from 'node:net'
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from 'node:crypto'
 import type { Socket as DgramSocket } from 'node:dgram'
@@ -55,6 +56,7 @@ import { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFr
 import type { PeerFrameHeader } from './wire.js'
 import { isExcludedVirtualInterface, safeNetworkInterfaces } from '../network-interfaces.js'
 import type { NetworkInterfacesDict } from '../network-interfaces.js'
+import { createTimerSlot } from '../timer-primitives.js'
 
 const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
@@ -74,6 +76,9 @@ export const DELAYED_COORDINATE_HOLD_GRACE_MS = 50
 const FAST_PROBE_COOLDOWN_MS = 5_000
 const SOCKET_RECOVER_COOLDOWN_MS = 1_000
 const SOCKET_RETRY_DELAYS_MS = [500, 1_000, 2_000, 5_000] as const
+const HELLO_WINDOW_EXTENSION_MS = 1_000
+const IDLE_REVIVAL_COOLDOWN_MS = [0, 5_000, 15_000, 60_000, 300_000] as const
+export const DEFAULT_REPROBE_BACKOFF_MS = [3_000, 8_000, 25_000, 60_000, 120_000, 300_000] as const
 const FATAL_UDP_SOCKET_ERROR_CODES = new Set(['ENETUNREACH', 'EINVAL', 'EBADF', 'EADDRNOTAVAIL'])
 
 function socketRetryDelayMs(attempt: number): number {
@@ -199,31 +204,13 @@ function parsePort(portPart: string): number | null {
   return port >= 1 && port <= 65535 ? port : null
 }
 
+const loadIpv6Core = createRequire(import.meta.url)
+const ipv6Core = loadIpv6Core('../../lan-gate/ipv6-core.cjs') as {
+  parseIpv6Groups(address: string, options?: { allowZone?: boolean; allowEmbeddedIpv4?: boolean }): number[] | null
+}
+
 function parseIpv6Groups(address: string): number[] | null {
-  const lower = address.toLowerCase()
-  if (lower.includes('%') || lower.includes('.')) return null
-  const dbl = lower.indexOf('::')
-  if (dbl !== -1 && lower.indexOf('::', dbl + 2) !== -1) return null
-  const parseSide = (part: string): number[] | null => {
-    if (part === '') return []
-    const tokens = part.split(':')
-    const out: number[] = []
-    for (const token of tokens) {
-      if (!/^[0-9a-f]{1,4}$/.test(token)) return null
-      out.push(Number.parseInt(token, 16))
-    }
-    return out
-  }
-  if (dbl === -1) {
-    const groups = parseSide(lower)
-    return groups !== null && groups.length === 8 ? groups : null
-  }
-  const head = parseSide(lower.slice(0, dbl))
-  const tail = parseSide(lower.slice(dbl + 2))
-  if (head === null || tail === null) return null
-  const fill = 8 - head.length - tail.length
-  if (fill < 1) return null
-  return [...head, ...new Array<number>(fill).fill(0), ...tail]
+  return ipv6Core.parseIpv6Groups(address, { allowZone: false, allowEmbeddedIpv4: false })
 }
 
 function canonicalIpv6(address: string): string | null {
@@ -1020,6 +1007,10 @@ export interface PeerPunchOptions {
   /** Initial delays (ms) for the first two silent reprobe attempts; defaults
    *  to [5000, 15000]. Tests inject smaller values. */
   reprobeInitialDelaysMs?: readonly [number, number]
+  /** Optional multi-step backoff schedule (ms) for silent reprobe attempts,
+   *  clamping to the last entry once exhausted. Takes precedence over
+   *  reprobeInitialDelaysMs / reprobeIntervalMs when provided. */
+  reprobeBackoffMs?: readonly number[]
   keepAliveMs?: number
   keepAliveLostFrames?: number
   /** Optional delay (ms) after the initial handshake PONG before firing one
@@ -1033,7 +1024,11 @@ export interface PeerPunchOptions {
   pingRetryDelayMs?: number
   onDirectReady?: (peerNodeId: string, info: DirectReadyInfo) => void
   onDirectEndpointChanged?: (peerNodeId: string, info: { mode: 'lan' | 'p2p'; endpoint: string }) => void
-  onPunchFallback?: (peerNodeId: string, reason: PunchFallbackReason) => void
+  onPunchFallback?: (
+    peerNodeId: string,
+    reason: PunchFallbackReason,
+    meta?: { isReprobe: boolean; isIdleRevival: boolean },
+  ) => void
   /** Fired once per real punch cycle started by `startPunchRounds`: the initial
    *  beginPunch, a scheduled reprobe, or an idle HELLO revival. Duplicate
    *  beginPunch calls on a live window do not start a cycle. */
@@ -1085,6 +1080,11 @@ interface PunchSession {
   windowExpiryTimer: unknown | null
   windowExpiresAt: number | null
   windowDeadlineAt: number | null
+  helloWindowExtended: boolean
+  consecutiveAckTimeoutRevivals: number
+  idleReviveBlockedUntil: number
+  startedFromReprobe: boolean
+  startedFromIdleRevival: boolean
   // At most one delayed-coordinate hold per punch-window cycle; base deadline restored on release.
   heldForDelayedCoordinate: boolean
   windowHoldBaseExpiresAt: number | null
@@ -1119,14 +1119,16 @@ export class PeerPunchManager {
   private lastSocketRecoverAt: number | null = null
   private recoveringSocket = false
   private primarySocketBound = false
-  private socketRetryTimer: unknown = null
+  private readonly primaryCooldownSlot: ReturnType<typeof createTimerSlot>
+  private readonly primaryBindRetrySlot: ReturnType<typeof createTimerSlot>
   private socketRetryAttempt = 0
   private socket6: DgramSocket | null = null
   private ownsSocket6 = false
   private lastSocket6RecoverAt: number | null = null
   private recoveringSocket6 = false
   private ipv6SocketBound = false
-  private socket6RetryTimer: unknown = null
+  private readonly ipv6CooldownSlot: ReturnType<typeof createTimerSlot>
+  private readonly ipv6BindRetrySlot: ReturnType<typeof createTimerSlot>
   private socket6RetryAttempt = 0
   private readonly readInterfaces: (() => NetworkInterfacesDict) | undefined
   private readonly pingRetryDelayMs: number
@@ -1156,6 +1158,14 @@ export class PeerPunchManager {
       knob(options.reprobeInitialDelaysMs[0], 5_000, 'reprobeInitialDelaysMs[0]')
       knob(options.reprobeInitialDelaysMs[1], 15_000, 'reprobeInitialDelaysMs[1]')
     }
+    if (options.reprobeBackoffMs !== undefined) {
+      if (!Array.isArray(options.reprobeBackoffMs) || options.reprobeBackoffMs.length === 0) {
+        throw new RangeError('reprobeBackoffMs must be a non-empty array of integers ≥ 1')
+      }
+      for (let i = 0; i < options.reprobeBackoffMs.length; i += 1) {
+        knob(options.reprobeBackoffMs[i], 5_000, `reprobeBackoffMs[${i}]`)
+      }
+    }
     const keepAliveMs = knob(options.keepAliveMs, 5000, 'keepAliveMs')
     knob(options.keepAliveLostFrames, 3, 'keepAliveLostFrames')
     if (options.fastConfirmDelayMs !== undefined && options.fastConfirmDelayMs !== 0) {
@@ -1170,6 +1180,24 @@ export class PeerPunchManager {
     }
     this.clock = options.clock ?? realClock
     this.readInterfaces = options.interfaces
+    this.primaryCooldownSlot = createTimerSlot(() => {
+      if (this.closed || !this.recoveringSocket) return
+      this.lastSocketRecoverAt = this.clock.now()
+      this.createReplacementPrimarySocket()
+    }, this.clock)
+    this.primaryBindRetrySlot = createTimerSlot(() => {
+      if (this.closed || !this.recoveringSocket) return
+      this.createReplacementPrimarySocket()
+    }, this.clock)
+    this.ipv6CooldownSlot = createTimerSlot(() => {
+      if (this.closed || !this.recoveringSocket6) return
+      this.lastSocket6RecoverAt = this.clock.now()
+      this.createReplacementIpv6Socket()
+    }, this.clock)
+    this.ipv6BindRetrySlot = createTimerSlot(() => {
+      if (this.closed || !this.recoveringSocket6) return
+      this.createReplacementIpv6Socket()
+    }, this.clock)
 
     let initialPrimary: DgramSocket
     if (options.socket) {
@@ -1368,12 +1396,7 @@ export class PeerPunchManager {
       ? SOCKET_RECOVER_COOLDOWN_MS - (now - this.lastSocketRecoverAt)
       : 0
     if (remaining > 0) {
-      this.socketRetryTimer = this.clock.setTimeout(() => {
-        this.socketRetryTimer = null
-        if (this.closed || !this.recoveringSocket) return
-        this.lastSocketRecoverAt = this.clock.now()
-        this.createReplacementPrimarySocket()
-      }, remaining)
+      this.primaryCooldownSlot.schedule(remaining)
       return
     }
     this.lastSocketRecoverAt = now
@@ -1446,20 +1469,15 @@ export class PeerPunchManager {
   }
 
   private schedulePrimaryRetry(): void {
-    if (this.closed || this.socketRetryTimer !== null) return
+    if (this.closed || this.primaryCooldownSlot.isScheduled() || this.primaryBindRetrySlot.isScheduled()) return
     const delay = socketRetryDelayMs(this.socketRetryAttempt)
     this.socketRetryAttempt += 1
-    this.socketRetryTimer = this.clock.setTimeout(() => {
-      this.socketRetryTimer = null
-      if (this.closed || !this.recoveringSocket) return
-      this.createReplacementPrimarySocket()
-    }, delay)
+    this.primaryBindRetrySlot.schedule(delay)
   }
 
   private clearSocketRetryTimer(): void {
-    if (this.socketRetryTimer === null) return
-    this.clock.clearTimeout(this.socketRetryTimer)
-    this.socketRetryTimer = null
+    this.primaryCooldownSlot.cancel()
+    this.primaryBindRetrySlot.cancel()
   }
 
   private beginIpv6Recovery(): void {
@@ -1476,12 +1494,7 @@ export class PeerPunchManager {
       ? SOCKET_RECOVER_COOLDOWN_MS - (now - this.lastSocket6RecoverAt)
       : 0
     if (remaining > 0) {
-      this.socket6RetryTimer = this.clock.setTimeout(() => {
-        this.socket6RetryTimer = null
-        if (this.closed || !this.recoveringSocket6) return
-        this.lastSocket6RecoverAt = this.clock.now()
-        this.createReplacementIpv6Socket()
-      }, remaining)
+      this.ipv6CooldownSlot.schedule(remaining)
       return
     }
     this.lastSocket6RecoverAt = now
@@ -1554,20 +1567,15 @@ export class PeerPunchManager {
   }
 
   private scheduleSocket6Retry(): void {
-    if (this.closed || this.socket6RetryTimer !== null) return
+    if (this.closed || this.ipv6CooldownSlot.isScheduled() || this.ipv6BindRetrySlot.isScheduled()) return
     const delay = socketRetryDelayMs(this.socket6RetryAttempt)
     this.socket6RetryAttempt += 1
-    this.socket6RetryTimer = this.clock.setTimeout(() => {
-      this.socket6RetryTimer = null
-      if (this.closed || !this.recoveringSocket6) return
-      this.createReplacementIpv6Socket()
-    }, delay)
+    this.ipv6BindRetrySlot.schedule(delay)
   }
 
   private clearSocket6RetryTimer(): void {
-    if (this.socket6RetryTimer === null) return
-    this.clock.clearTimeout(this.socket6RetryTimer)
-    this.socket6RetryTimer = null
+    this.ipv6CooldownSlot.cancel()
+    this.ipv6BindRetrySlot.cancel()
   }
 
   /** The primary socket moved to a new local port: sessions bound to the
@@ -1591,7 +1599,9 @@ export class PeerPunchManager {
       if (!usesFamily) continue
       this.clearSessionTimers(session)
       session.reprobeAttempts = 0
-      this.startPunchRounds(session)
+      session.consecutiveAckTimeoutRevivals = 0
+      session.idleReviveBlockedUntil = 0
+      this.startPunchRounds(session, 'initial')
     }
   }
 
@@ -1710,6 +1720,9 @@ export class PeerPunchManager {
           existing.reflexiveWindowResets < MAX_REFLEXIVE_WINDOW_RESETS
         if (shouldResetWindow) {
           existing.reflexiveWindowResets += 1
+          existing.reprobeAttempts = 0
+          existing.consecutiveAckTimeoutRevivals = 0
+          existing.idleReviveBlockedUntil = 0
           this.schedulePunchRounds(existing)
         } else {
           if (addedCandidates.length > 0) this.sendHellos(existing, addedCandidates)
@@ -1997,8 +2010,10 @@ export class PeerPunchManager {
   close(): void {
     if (this.closed) return
     this.closed = true
-    this.clearSocketRetryTimer()
-    this.clearSocket6RetryTimer()
+    this.primaryCooldownSlot.dispose()
+    this.primaryBindRetrySlot.dispose()
+    this.ipv6CooldownSlot.dispose()
+    this.ipv6BindRetrySlot.dispose()
     for (const session of this.sessions.values()) this.clearSessionTimers(session)
     this.sessions.clear()
     const primary = this.socket
@@ -2043,6 +2058,11 @@ export class PeerPunchManager {
       windowExpiryTimer: null,
       windowExpiresAt: null,
       windowDeadlineAt: null,
+      helloWindowExtended: false,
+      consecutiveAckTimeoutRevivals: 0,
+      idleReviveBlockedUntil: 0,
+      startedFromReprobe: false,
+      startedFromIdleRevival: false,
       heldForDelayedCoordinate: false,
       windowHoldBaseExpiresAt: null,
       pendingPings: [],
@@ -2189,8 +2209,18 @@ export class PeerPunchManager {
     return this.socket
   }
 
-  private startPunchRounds(session: PunchSession): void {
+  private startPunchRounds(
+    session: PunchSession,
+    origin: 'initial' | 'reprobe' | 'idle-revival' = 'initial',
+  ): void {
     session.state = 'punching'
+    session.helloWindowExtended = false
+    session.startedFromReprobe = origin === 'reprobe'
+    session.startedFromIdleRevival = origin === 'idle-revival'
+    if (origin === 'initial') {
+      session.consecutiveAckTimeoutRevivals = 0
+      session.idleReviveBlockedUntil = 0
+    }
     try {
       this.options.onPunchAttempt?.(session.peerNodeId)
     } catch {
@@ -2212,6 +2242,7 @@ export class PeerPunchManager {
 
   private schedulePunchRounds(session: PunchSession): void {
     this.clearSessionTimers(session)
+    session.helloWindowExtended = false
     let round = 0
     const fire = (): void => {
       if (this.closed || session.state !== 'punching') return
@@ -2272,6 +2303,8 @@ export class PeerPunchManager {
 
   private onPunchWindowExpired(session: PunchSession): void {
     if (this.closed || session.state !== 'punching') return
+    const isReprobe = session.startedFromReprobe
+    const isIdleRevival = session.startedFromIdleRevival
     session.state = 'idle'
     session.predictedTargets = []
     session.predictedSentInRound = 0
@@ -2281,21 +2314,34 @@ export class PeerPunchManager {
       : session.receivedHello
         ? 'ack-timeout'
         : 'hello-timeout'
-    this.options.onPunchFallback?.(session.peerNodeId, reason)
+    if (reason === 'ack-timeout' && isIdleRevival) {
+      session.consecutiveAckTimeoutRevivals += 1
+      const cooldownIdx = Math.min(session.consecutiveAckTimeoutRevivals, IDLE_REVIVAL_COOLDOWN_MS.length - 1)
+      const cooldownMs = IDLE_REVIVAL_COOLDOWN_MS[cooldownIdx]!
+      session.idleReviveBlockedUntil = cooldownMs > 0 ? this.clock.now() + cooldownMs : 0
+    }
+    this.options.onPunchFallback?.(session.peerNodeId, reason, { isReprobe, isIdleRevival })
     this.scheduleReprobe(session)
   }
 
   private scheduleReprobe(session: PunchSession): void {
     if (this.closed) return
-    // Back off instead of a flat 60s: a dead endpoint used to be hammered
-    // for a full minute before the first retry. Attempts 1/2 are quick
-    // (5s/15s); the option governs the 3rd-and-later cadence. The count
-    // resets on session rebuild (createSession) and on completeDirect.
     session.reprobeAttempts += 1
-    const [firstDelayMs, secondDelayMs] = this.options.reprobeInitialDelaysMs ?? [5_000, 15_000]
-    const delay = session.reprobeAttempts === 1 ? firstDelayMs
-      : session.reprobeAttempts === 2 ? secondDelayMs
-      : this.reprobeIntervalMsOrDefault()
+    let delay: number
+    const backoff = this.options.reprobeBackoffMs
+    if (backoff !== undefined && backoff.length > 0) {
+      delay = backoff[Math.min(session.reprobeAttempts - 1, backoff.length - 1)]!
+    } else if (
+      this.options.reprobeInitialDelaysMs !== undefined ||
+      this.options.reprobeIntervalMs !== undefined
+    ) {
+      const [firstDelayMs, secondDelayMs] = this.options.reprobeInitialDelaysMs ?? [5_000, 15_000]
+      delay = session.reprobeAttempts === 1 ? firstDelayMs
+        : session.reprobeAttempts === 2 ? secondDelayMs
+        : this.reprobeIntervalMsOrDefault()
+    } else {
+      delay = DEFAULT_REPROBE_BACKOFF_MS[Math.min(session.reprobeAttempts - 1, DEFAULT_REPROBE_BACKOFF_MS.length - 1)]!
+    }
     this.armTimer(session, () => {
       if (this.closed || session.state !== 'idle') return
       if (session.predictedRetryBudget > 0 && session.predictedRetryTargets.length > 0) {
@@ -2305,7 +2351,7 @@ export class PeerPunchManager {
           session.predictedRetryTargets = []
         }
       }
-      this.startPunchRounds(session)
+      this.startPunchRounds(session, 'reprobe')
     }, delay)
   }
 
@@ -2513,12 +2559,30 @@ export class PeerPunchManager {
     // Admission comes exclusively from beginPunch (gateway announcement + TOFU).
     const session = this.sessions.get(parsed.nodeId)
     if (!session || session.peerPublicKeyHex !== parsed.publicKeyHex) return
+    const now = this.clock.now()
     // A peer can recover just before our scheduled reprobe. Give this exchange
     // its own window now, so the old timer cannot rotate our key/nonce before
     // the reply arrives. Admission still requires the ACK to our fresh nonce.
     if (session.state === 'idle') {
+      if (now < session.idleReviveBlockedUntil) {
+        return
+      }
       this.clearSessionTimers(session)
-      this.startPunchRounds(session)
+      this.startPunchRounds(session, 'idle-revival')
+    } else if (
+      session.state === 'punching' &&
+      !session.helloWindowExtended &&
+      session.windowDeadlineAt !== null &&
+      session.windowDeadlineAt < now + HELLO_WINDOW_EXTENSION_MS
+    ) {
+      session.helloWindowExtended = true
+      session.windowDeadlineAt = now + HELLO_WINDOW_EXTENSION_MS
+      if (session.windowHoldBaseExpiresAt !== null) {
+        session.windowHoldBaseExpiresAt = Math.max(session.windowHoldBaseExpiresAt, session.windowDeadlineAt)
+        this.armWindowExpiryAt(session, Math.max(session.windowExpiresAt ?? 0, session.windowDeadlineAt))
+      } else {
+        this.armWindowExpiryAt(session, session.windowDeadlineAt)
+      }
     }
     // After startPunchRounds: that reset clears the flag for the new round, and
     // this HELLO is exactly the evidence a revived window must keep, so a
@@ -2626,6 +2690,8 @@ export class PeerPunchManager {
     // stale outstanding PING from a previous epoch is forgotten (otherwise
     // the first keepalive would count a bogus miss).
     session.reprobeAttempts = 0
+    session.consecutiveAckTimeoutRevivals = 0
+    session.idleReviveBlockedUntil = 0
     session.pendingPings.length = 0
     session.missedPings = 0
     session.lastFastProbeAt = null

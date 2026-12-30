@@ -1,5 +1,5 @@
 import { useRef } from 'react'
-import type { CSSProperties, HTMLAttributes, MouseEvent, ReactNode, RefObject } from 'react'
+import type { CSSProperties, HTMLAttributes, MouseEvent, ReactNode, Ref, RefObject } from 'react'
 import { useFocusTrap } from './useFocusTrap.ts'
 
 export type DataAttributes = {
@@ -28,6 +28,7 @@ export type ModalDialogProps = AccessibleNameProps & {
   initialFocusRef?: RefObject<HTMLElement | null> | undefined
   backdropClassName?: string | undefined
   backdropStyle?: CSSProperties | undefined
+  backdropRef?: Ref<HTMLDivElement> | undefined
   backdropProps?: (HTMLAttributes<HTMLDivElement> & DataAttributes) | undefined
   dialogClassName?: string | undefined
   dialogStyle?: CSSProperties | undefined
@@ -52,6 +53,7 @@ export function ModalDialog({
   'aria-labelledby': ariaLabelledBy,
   backdropClassName,
   backdropStyle,
+  backdropRef,
   backdropProps,
   dialogClassName,
   dialogStyle,
@@ -87,6 +89,7 @@ export function ModalDialog({
   return (
     <div
       {...backdropProps}
+      ref={backdropRef}
       className={mergedBackdropClass}
       style={backdropStyle ?? backdropProps?.style}
       onClick={handleBackdropClick}

@@ -17,8 +17,10 @@ import {
   type SessionReadState,
 } from '../relay-filter.js'
 import {
+  buildCatalogInvalidationFrame,
   isForwardableCancel,
   isForwardableWaterfall,
+  isHostCatalogInvalidationEmit,
   parseForwardableSessionEmit,
 } from '../shared/events-forward-guard.js'
 import type { ShareStore } from '../share-store.js'
@@ -124,8 +126,11 @@ function filterEventsFrame(
   }
   if (frame.type === 'emit') {
     const parsed = parseForwardableSessionEmit(frame)
-    if (parsed === null || !isAccessible(parsed.sessionId)) return null
-    return parsed.buildFrame()
+    if (parsed !== null) {
+      return isAccessible(parsed.sessionId) ? parsed.buildFrame() : null
+    }
+    if (isHostCatalogInvalidationEmit(frame)) return buildCatalogInvalidationFrame()
+    return null
   }
   return null
 }

@@ -16,6 +16,7 @@
  * value all fall back to the defaults rather than throwing into an effect.
  */
 
+import { createAsyncGenerationGate } from '../async-gate.ts'
 import { parseLocalPlugins, type LocalPluginInfo } from '../client-data/plugin-bridge.ts'
 import { parseCompatPolicyBundle, type CompatPolicyBundle } from '../compat-policy.ts'
 import { isPlainObject } from '../plain-object.ts'
@@ -87,15 +88,13 @@ export function parseClientConfig(body: unknown): ClientConfig {
 
 export const CLIENT_CONFIG_CHANGED_EVENT = 'zr:client-config-changed'
 
+const configGate = createAsyncGenerationGate()
 let cached: Promise<ClientConfig> | undefined
 let refreshing: Promise<ClientConfig | undefined> | undefined
-let refreshEpoch = 0
-let requestSeq = 0
-let latestAppliedSeq = 0
 let lastGood: ClientConfig | undefined
 
-function fetchClientConfigRaw(): Promise<ClientConfig | undefined> {
-  return fetch(CLIENT_CONFIG_ROUTE, { cache: 'no-store' })
+function fetchClientConfigRaw(signal: AbortSignal): Promise<ClientConfig | undefined> {
+  return fetch(CLIENT_CONFIG_ROUTE, { cache: 'no-store', signal })
     .then((res) => (res.ok ? res.json() as Promise<unknown> : undefined))
     .then((body) => (body !== undefined ? parseClientConfig(body) : undefined))
     .catch(() => undefined)
@@ -104,21 +103,17 @@ function fetchClientConfigRaw(): Promise<ClientConfig | undefined> {
 /** The row config, fetched at most once per page load until invalidated. Never rejects. */
 export function clientConfig(): Promise<ClientConfig> {
   if (cached === undefined) {
-    const mySeq = ++requestSeq
-    const epoch = refreshEpoch
-    const pending = fetchClientConfigRaw().then((cfg) => {
-      if (cfg !== undefined) {
-        if (epoch === refreshEpoch && mySeq >= latestAppliedSeq) {
-          latestAppliedSeq = mySeq
+    const attempt = configGate.begin()
+    const pending = fetchClientConfigRaw(attempt.signal).then((cfg) => {
+      if (attempt.isCurrent()) {
+        if (cfg !== undefined) {
           lastGood = cfg
           return cfg
         }
-        return lastGood ?? cfg
+        return parseClientConfig(undefined)
       }
-      if (mySeq < latestAppliedSeq && lastGood !== undefined) {
-        return lastGood
-      }
-      return parseClientConfig(undefined)
+      if (lastGood !== undefined) return lastGood
+      return cfg ?? parseClientConfig(undefined)
     })
     cached = pending
   }
@@ -127,13 +122,11 @@ export function clientConfig(): Promise<ClientConfig> {
 
 export function refreshClientConfig(): Promise<ClientConfig | undefined> {
   if (refreshing !== undefined) return refreshing
-  const mySeq = ++requestSeq
-  const epoch = refreshEpoch
-  const next = fetchClientConfigRaw().then((cfg) => {
-    if (cfg === undefined || epoch !== refreshEpoch || mySeq < latestAppliedSeq) {
+  const attempt = configGate.begin()
+  const next = fetchClientConfigRaw(attempt.signal).then((cfg) => {
+    if (cfg === undefined || !attempt.isCurrent()) {
       return undefined
     }
-    latestAppliedSeq = mySeq
     lastGood = cfg
     cached = Promise.resolve(cfg)
     return cfg
@@ -145,8 +138,7 @@ export function refreshClientConfig(): Promise<ClientConfig | undefined> {
 }
 
 export function notifyClientConfigChanged(): void {
-  refreshEpoch += 1
-  requestSeq += 1
+  configGate.invalidate()
   cached = undefined
   refreshing = undefined
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {

@@ -687,7 +687,7 @@ const workspaceClient = (() => {
 function createUiModel() {
   const model = new workspaceClient.ClientWorkspaceModel({})
   const apply = (frame) => {
-    if (frame.type === 'baseline' || frame.type === 'replace') model.replaceBaseline(frame.value)
+    if (frame.type === 'baseline' || frame.type === 'replace') model.replaceBaseline({ environments: [], ...frame.value })
     else if (frame.type === 'upsert') model.upsertView(frame.workspace)
     else if (frame.type === 'remove') model.removeView(frame.workspaceId)
     else if (frame.type === 'order') model.replaceOrder(frame.workspaceIds)
@@ -1707,16 +1707,59 @@ test('MS-3 parts(): a local-only frame keeps remote workspaces empty until carri
   assert.deepEqual(unpaired.parts().remote.workspaces, [], 'an unpaired server never-shown workspace is withheld')
 })
 
-test('virtualizeModelSelectionValue & mergeSessionList: remoteDefault seeds only 0-event blank sessions (asOfSeq === -1 or blank: true)', () => {
-  const { virtualizeModelSelectionValue, mergeSessionList } = require('../lib/merge-streams.js')
+test('rewriteRemoteProjectionValue, virtualizeProjectionValue, virtualizeProjectionValues & mergeSessionList: fail closed when default missing and seed across all asOfSeq values', () => {
+  const {
+    isUnselectedModelSelection,
+    rewriteRemoteProjectionValue,
+    virtualizeProjectionValue,
+    virtualizeModelSelectionValue,
+    virtualizeProjectionValues,
+    mergeSessionList,
+    sessionSummaryAddedFrames,
+  } = require('../lib/merge-streams.js')
   const { toVirtual } = require('../lib/virtual-id.js')
   const SID = 'a1b2c3d4'
   const remoteDefault = { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }
   const expectedNext = { provider: toVirtual(SID, 'deepseek'), model: 'deepseek-chat', reasoningEffort: 'high' }
 
+  assert.equal(isUnselectedModelSelection({ lastUsed: null, next: null }), true)
+  assert.equal(isUnselectedModelSelection({ lastUsed: { provider: 'codex', model: 'sol' }, next: null }), false)
+  assert.equal(isUnselectedModelSelection({ lastUsed: null, next: { provider: 'codex', model: 'sol' } }), false)
+  assert.equal(isUnselectedModelSelection(null), false)
+  assert.equal(isUnselectedModelSelection(undefined), false)
+
+  assert.deepEqual(
+    rewriteRemoteProjectionValue('modelSelection', { lastUsed: null, next: null }, SID, remoteDefault),
+    { kind: 'value', value: { lastUsed: null, next: expectedNext } },
+  )
+  assert.deepEqual(
+    rewriteRemoteProjectionValue('modelSelection', { lastUsed: null, next: null }, SID, undefined),
+    { kind: 'omit' },
+  )
+  assert.deepEqual(
+    rewriteRemoteProjectionValue('modelSelection', { lastUsed: { provider: 'codex', model: 'sol' }, next: null }, SID, undefined),
+    { kind: 'value', value: { lastUsed: { provider: toVirtual(SID, 'codex'), model: 'sol' }, next: null } },
+  )
+  assert.equal(
+    virtualizeProjectionValue('modelSelection', { lastUsed: null, next: null }, SID, undefined),
+    undefined,
+    'virtualizeProjectionValue must never silently pass through raw { lastUsed: null, next: null } without a default',
+  )
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      virtualizeProjectionValues({ modelSelection: { lastUsed: null, next: null }, title: 'T' }, SID, undefined),
+      'modelSelection',
+    ),
+    false,
+  )
+
   assert.deepEqual(
     virtualizeModelSelectionValue({ lastUsed: null, next: null }, SID, remoteDefault),
     { lastUsed: null, next: expectedNext },
+  )
+  assert.deepEqual(
+    virtualizeModelSelectionValue({ lastUsed: null, next: null }, SID, undefined),
+    { lastUsed: null, next: null },
   )
   assert.deepEqual(
     virtualizeModelSelectionValue({ lastUsed: null, next: { provider: 'codex', model: 'sol' } }, SID, remoteDefault),
@@ -1727,24 +1770,121 @@ test('virtualizeModelSelectionValue & mergeSessionList: remoteDefault seeds only
     { lastUsed: { provider: toVirtual(SID, 'codex'), model: 'sol' }, next: null },
   )
 
-  // mergeSessionList gates unselectedDefault strictly by asOfSeq === -1 (or legacy blank: true without projections)
-  const merged = mergeSessionList(
-    { items: [] },
-    {
-      items: [
-        { sessionId: 's-seq-blank', updatedAt: 4, projections: { asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } } },
-        { sessionId: 's-settled', updatedAt: 3, projections: { asOfSeq: 5, values: { modelSelection: { lastUsed: null, next: null } } } },
-        { sessionId: 's-legacy-blank', updatedAt: 2, blank: true, projectionValues: { modelSelection: { lastUsed: null, next: null } } },
-        { sessionId: 's-legacy-nonblank', updatedAt: 1, blank: false, projectionValues: { modelSelection: { lastUsed: null, next: null } } },
-      ],
-    },
-    SID,
-    remoteDefault,
+  assert.deepEqual(
+    virtualizeProjectionValues({ modelSelection: { lastUsed: null, next: null }, title: 't' }, SID, undefined),
+    { title: 't' },
   )
+  assert.deepEqual(
+    virtualizeProjectionValues({ modelSelection: { lastUsed: null, next: null }, title: 't' }, SID, remoteDefault),
+    { modelSelection: { lastUsed: null, next: expectedNext }, title: 't' },
+  )
+  assert.deepEqual(
+    virtualizeProjectionValues(
+      { modelSelection: { lastUsed: { provider: 'codex', model: 'sol' }, next: null }, title: 't' },
+      SID,
+      undefined,
+    ),
+    { modelSelection: { lastUsed: { provider: toVirtual(SID, 'codex'), model: 'sol' }, next: null }, title: 't' },
+  )
+
+  const listPayload = {
+    items: [
+      { sessionId: 's-seq-blank', updatedAt: 4, projections: { kind: 'sequenced', asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } } },
+      { sessionId: 's-seq-zero', updatedAt: 3, projections: { kind: 'sequenced', asOfSeq: 0, values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } } } },
+      { sessionId: 's-settled', updatedAt: 2, projections: { kind: 'sequenced', asOfSeq: 5, values: { modelSelection: { lastUsed: { provider: 'codex', model: 'sol' }, next: null } } } },
+      { sessionId: 's-legacy-unselected', updatedAt: 1, blank: false, projectionValues: { modelSelection: { lastUsed: null, next: null } } },
+    ],
+  }
+  const merged = mergeSessionList({ items: [] }, listPayload, SID, remoteDefault)
   assert.deepEqual(merged.items[0].projections.values.modelSelection, { lastUsed: null, next: expectedNext })
-  assert.deepEqual(merged.items[1].projections.values.modelSelection, { lastUsed: null, next: null })
-  assert.deepEqual(merged.items[2].projectionValues.modelSelection, { lastUsed: null, next: expectedNext })
-  assert.deepEqual(merged.items[3].projectionValues.modelSelection, { lastUsed: null, next: null })
+  assert.equal(merged.items[0].projections.kind, 'cached')
+  assert.deepEqual(merged.items[1].projections.values.modelSelection, { lastUsed: null, next: expectedNext })
+  assert.equal(merged.items[1].projections.kind, 'cached')
+  assert.deepEqual(merged.items[2].projections.values.modelSelection, { lastUsed: { provider: toVirtual(SID, 'codex'), model: 'sol' }, next: null })
+  assert.equal(merged.items[2].projections.kind, 'sequenced')
+  assert.deepEqual(merged.items[3].projectionValues.modelSelection, { lastUsed: null, next: expectedNext })
+
+  const mergedNoDefault = mergeSessionList({ items: [] }, listPayload, SID, undefined)
+  assert.equal('modelSelection' in mergedNoDefault.items[0].projections.values, false)
+  assert.equal('modelSelection' in mergedNoDefault.items[1].projections.values, false)
+  assert.deepEqual(mergedNoDefault.items[2].projections.values.modelSelection, { lastUsed: { provider: toVirtual(SID, 'codex'), model: 'sol' }, next: null })
+  assert.equal('modelSelection' in mergedNoDefault.items[3].projectionValues, false)
+
+  const summaryFrames = sessionSummaryAddedFrames(listPayload, SID, undefined)
+  assert.equal('modelSelection' in summaryFrames[1].args[0].projections.values, false)
+  assert.deepEqual(summaryFrames[2].args[0].projections.values.modelSelection, { lastUsed: { provider: toVirtual(SID, 'codex'), model: 'sol' }, next: null })
+})
+
+test('createControlMerger: getRemoteDefault seeds unselected modelSelection on baseline and live projection frames and omits fail-closed when unavailable', () => {
+  const remoteDefault = { provider: 'remote-openai', model: 'gpt-remote', reasoningEffort: 'high' }
+  const expectedNext = { provider: V('remote-openai'), model: 'gpt-remote', reasoningEffort: 'high' }
+  let activeDefault = remoteDefault
+  const m = createControlMerger({
+    serverId: SID,
+    serverName: 'Remote',
+    getRemoteDefault: () => activeDefault,
+  })
+  m.onLocal({ type: 'baseline', value: { projections: {} } })
+
+  const baselineSeeded = m.onRemote({
+    type: 'baseline',
+    value: {
+      projections: {
+        's-preset-0': { asOfSeq: 0, values: { title: 'Blank', modelSelection: { lastUsed: null, next: null } } },
+        's-settled': { asOfSeq: 4, values: { modelSelection: { lastUsed: { provider: 'codex', model: 'sol' }, next: null } } },
+      },
+    },
+  })
+  assert.deepEqual(
+    baselineSeeded.find((f) => f.sessionId === V('s-preset-0') && f.key === 'modelSelection')?.value,
+    { lastUsed: null, next: expectedNext },
+  )
+  assert.deepEqual(
+    baselineSeeded.find((f) => f.sessionId === V('s-settled') && f.key === 'modelSelection')?.value,
+    { lastUsed: { provider: V('codex'), model: 'sol' }, next: null },
+  )
+
+  const liveSeeded = m.onRemote({
+    type: 'projection',
+    sessionId: 's-live-1',
+    seq: 0,
+    changes: [
+      { key: 'title', val: 'Fresh' },
+      { key: 'modelSelection', val: { lastUsed: null, next: null } },
+    ],
+  })
+  assert.deepEqual(
+    liveSeeded.find((f) => f.key === 'modelSelection')?.value,
+    { lastUsed: null, next: expectedNext },
+  )
+
+  activeDefault = undefined
+  const baselineOmitted = m.onRemote({
+    type: 'baseline',
+    value: {
+      projections: {
+        's-no-default': { asOfSeq: 0, values: { title: 'StillHere', modelSelection: { lastUsed: null, next: null } } },
+        's-settled-2': { asOfSeq: 4, values: { modelSelection: { lastUsed: { provider: 'codex', model: 'sol' }, next: null } } },
+      },
+    },
+  })
+  assert.equal(baselineOmitted.some((f) => f.sessionId === V('s-no-default') && f.key === 'modelSelection'), false)
+  assert.equal(baselineOmitted.some((f) => f.sessionId === V('s-no-default') && f.key === 'title'), true)
+  assert.deepEqual(
+    baselineOmitted.find((f) => f.sessionId === V('s-settled-2') && f.key === 'modelSelection')?.value,
+    { lastUsed: { provider: V('codex'), model: 'sol' }, next: null },
+  )
+
+  const liveOmitted = m.onRemote({
+    type: 'projection',
+    sessionId: 's-live-2',
+    seq: 1,
+    changes: [
+      { key: 'title', val: 'Kept' },
+      { key: 'modelSelection', val: { lastUsed: null, next: null } },
+    ],
+  })
+  assert.deepEqual(liveOmitted.map((f) => f.key), ['title'])
 })
 
 test('MS-3 localWorkspaceLists(): reads the cumulative local lists one workspace/follow frame observes', () => {
@@ -1858,7 +1998,11 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
     hasMore: true,
   })
 
-  assert.equal(resolveRemotePresetName('standard', undefined, NAME, 'zh'), `[${NAME}] 标准模式`)
+  assert.equal(resolveRemotePresetName('standard', undefined, NAME, 'zh'), `[${NAME}] 传统模式`)
+  assert.equal(resolveRemotePresetName('standard', undefined, NAME, 'en'), `[${NAME}] Legacy mode`)
+  assert.equal(resolveRemotePresetName('ptc', undefined, NAME, 'zh'), `[${NAME}] 智能体模式`)
+  assert.equal(resolveRemotePresetName('ptc', undefined, NAME, 'en'), `[${NAME}] Agent Mode`)
+  assert.equal(resolveRemotePresetName('cordis', undefined, NAME, 'zh'), `[${NAME}] 创造模式`)
   assert.equal(resolveRemotePresetName('cordis', undefined, NAME, 'en'), `[${NAME}] Creator mode`)
   assert.equal(resolveRemotePresetName('custom', 'SpecWriter', NAME, 'en'), `[${NAME}] SpecWriter`)
 
@@ -1871,11 +2015,99 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
   assert.deepEqual(mergedPresets, {
     presets: [
       { id: 'standard', isDefault: true },
-      { id: V('standard'), name: `[${NAME}] 标准模式`, isDefault: false },
-      { id: V('ptc'), name: `[${NAME}] PTC 模式`, isDefault: false },
+      { id: V('standard'), name: `[${NAME}] 传统模式`, isDefault: false },
+      { id: V('ptc'), name: `[${NAME}] 智能体模式`, isDefault: false },
       { id: V('custom'), name: `[${NAME}] 审计`, isDefault: false },
     ],
   })
+  assert.equal(Object.hasOwn(mergedPresets, 'unavailable'), false)
+
+  const localWithUnavailable = {
+    presets: [{ id: 'standard', isDefault: true }],
+    unavailable: {
+      broken: { id: 'broken', name: 'Local broken', reason: 'missing-model' },
+    },
+  }
+  const mergedBothUnavailable = mergeAgentPresetRosters(
+    localWithUnavailable,
+    {
+      presets: [{ id: 'ptc', isDefault: false }],
+      unavailable: {
+        ptc: { reason: 'disabled' },
+        alias: { id: 'standard', name: '', reason: 'syntax-error' },
+        named: { id: 'named', name: 'Audit', reason: 'missing-tool' },
+        '': { id: 'empty-key', reason: 'ignored' },
+        badNull: null,
+        badArr: ['nope'],
+      },
+    },
+    { serverId: SID, serverName: NAME },
+    'en',
+  )
+  assert.deepEqual(mergedBothUnavailable, {
+    presets: [
+      { id: 'standard', isDefault: true },
+      { id: V('ptc'), name: `[${NAME}] Agent Mode`, isDefault: false },
+    ],
+    unavailable: {
+      broken: { id: 'broken', name: 'Local broken', reason: 'missing-model' },
+      [V('ptc')]: { id: V('ptc'), name: `[${NAME}] Agent Mode`, reason: 'disabled' },
+      [V('alias')]: { id: V('standard'), name: `[${NAME}] Legacy mode`, reason: 'syntax-error' },
+      [V('named')]: { id: V('named'), name: `[${NAME}] Audit`, reason: 'missing-tool' },
+    },
+  })
+  assert.deepEqual(Object.keys(localWithUnavailable.unavailable), ['broken'])
+
+  const mergedLocalOnlyUnavailable = mergeAgentPresetRosters(
+    localWithUnavailable,
+    { presets: [{ id: 'ptc', isDefault: false }] },
+    { serverId: SID, serverName: NAME },
+    'zh',
+  )
+  assert.deepEqual(mergedLocalOnlyUnavailable, {
+    presets: [
+      { id: 'standard', isDefault: true },
+      { id: V('ptc'), name: `[${NAME}] 智能体模式`, isDefault: false },
+    ],
+    unavailable: {
+      broken: { id: 'broken', name: 'Local broken', reason: 'missing-model' },
+    },
+  })
+
+  const mergedRemoteOnlyUnavailable = mergeAgentPresetRosters(
+    { presets: [{ id: 'standard', isDefault: true }] },
+    {
+      presets: [],
+      unavailable: {
+        ptc: { id: 'ptc', reason: 'missing-provider' },
+      },
+    },
+    { serverId: SID, serverName: NAME },
+    'zh',
+  )
+  assert.deepEqual(mergedRemoteOnlyUnavailable, {
+    presets: [{ id: 'standard', isDefault: true }],
+    unavailable: {
+      [V('ptc')]: { id: V('ptc'), name: `[${NAME}] 智能体模式`, reason: 'missing-provider' },
+    },
+  })
+
+  const localPre041 = { presets: [{ id: 'standard', isDefault: true }] }
+  const mergedMalformedUnavailable = mergeAgentPresetRosters(
+    localPre041,
+    {
+      presets: [],
+      unavailable: {
+        '': { id: 'ignored' },
+        badString: 'invalid',
+        badNull: null,
+      },
+    },
+    { serverId: SID, serverName: NAME },
+    'zh',
+  )
+  assert.equal(mergedMalformedUnavailable, localPre041)
+  assert.equal(Object.hasOwn(mergedMalformedUnavailable, 'unavailable'), false)
 
   assert.equal(virtualizeProjectionValue('agentPreset', 'ptc', SID), V('ptc'))
   assert.equal(virtualizeProjectionValue('agentPreset', '', SID), '')
@@ -2877,4 +3109,102 @@ test('0.4.0-alpha.2 searchStream helpers: splitSearchStreamRequest, virtualizeSe
     { type: 'done', hasMore: false, available: true, complete: false, progress: { state: 'warming' } },
     'falls back to first defined progress when none is indexing',
   )
+})
+
+test('mergeSessionList downgrades synthesized unselected blank rows from sequenced to cached while keeping settled rows sequenced', () => {
+  class ProjectionValueStore {
+    constructor() {
+      this.rows = new Map()
+    }
+    get(key) {
+      return this.rows.get(key)?.value
+    }
+    apply(key, value, seq) {
+      const row = this.rows.get(key)
+      if (row?.kind === 'sequenced' && seq <= row.seq) return
+      this.rows.set(key, { kind: 'sequenced', value, seq })
+    }
+    applyCached(values) {
+      for (const key of Object.keys(values)) {
+        if (this.rows.get(key)?.kind === 'sequenced') continue
+        this.rows.set(key, { kind: 'cached', value: values[key] })
+      }
+    }
+    applyListBlock(block) {
+      if (block.kind === 'cached') {
+        this.applyCached(block.values)
+        return
+      }
+      for (const key of Object.keys(block.values)) {
+        this.apply(key, block.values[key], block.asOfSeq)
+      }
+    }
+    seed(baseline) {
+      for (const [key, row] of this.rows) {
+        if (row.kind === 'cached') this.rows.delete(key)
+      }
+      for (const key of Object.keys(baseline.values)) {
+        this.apply(key, baseline.values[key], baseline.asOfSeq)
+      }
+      for (const [key, row] of this.rows) {
+        if (Object.hasOwn(baseline.values, key)) continue
+        if (row.kind === 'sequenced' && row.seq > baseline.asOfSeq) continue
+        this.rows.delete(key)
+      }
+    }
+  }
+
+  const defaultA = { provider: 'openai', model: 'gpt-a', reasoningEffort: 'high' }
+  const defaultB = { provider: 'claude', model: 'sonnet-b', reasoningEffort: 'medium' }
+  const expectedA = { provider: V('openai'), model: 'gpt-a', reasoningEffort: 'high' }
+  const expectedB = { provider: V('claude'), model: 'sonnet-b', reasoningEffort: 'medium' }
+  const settled = { lastUsed: { provider: 'codex', model: 'sol' }, next: null }
+  const expectedSettled = { lastUsed: { provider: V('codex'), model: 'sol' }, next: null }
+
+  const rawList = {
+    items: [
+      {
+        sessionId: 's-blank-neg',
+        updatedAt: 3,
+        projections: { kind: 'sequenced', asOfSeq: -1, values: { modelSelection: { lastUsed: null, next: null } } },
+      },
+      {
+        sessionId: 's-blank-0',
+        updatedAt: 2,
+        projections: { kind: 'sequenced', asOfSeq: 0, values: { agentPreset: 'default', modelSelection: { lastUsed: null, next: null } } },
+      },
+      {
+        sessionId: 's-settled',
+        updatedAt: 1,
+        projections: { kind: 'sequenced', asOfSeq: 5, values: { modelSelection: settled } },
+      },
+    ],
+  }
+
+  const mergedA = mergeSessionList({ items: [] }, rawList, SID, defaultA)
+  assert.equal(mergedA.items[0].projections.kind, 'cached')
+  assert.equal(mergedA.items[1].projections.kind, 'cached')
+  assert.equal(mergedA.items[2].projections.kind, 'sequenced')
+  assert.deepEqual(mergedA.items[0].projections.values.modelSelection, { lastUsed: null, next: expectedA })
+  assert.deepEqual(mergedA.items[1].projections.values.modelSelection, { lastUsed: null, next: expectedA })
+  assert.deepEqual(mergedA.items[2].projections.values.modelSelection, expectedSettled)
+
+  const storeBlankNeg = new ProjectionValueStore()
+  const storeBlank0 = new ProjectionValueStore()
+  const storeSettled = new ProjectionValueStore()
+  storeBlankNeg.applyListBlock(mergedA.items[0].projections)
+  storeBlank0.applyListBlock(mergedA.items[1].projections)
+  storeSettled.applyListBlock(mergedA.items[2].projections)
+  assert.deepEqual(storeBlank0.get('modelSelection'), { lastUsed: null, next: expectedA })
+
+  const mergedB = mergeSessionList({ items: [] }, rawList, SID, defaultB)
+  storeBlankNeg.applyListBlock(mergedB.items[0].projections)
+  storeBlank0.applyListBlock(mergedB.items[1].projections)
+  storeSettled.applyListBlock(mergedB.items[2].projections)
+  assert.deepEqual(storeBlankNeg.get('modelSelection'), { lastUsed: null, next: expectedB })
+  assert.deepEqual(storeBlank0.get('modelSelection'), { lastUsed: null, next: expectedB })
+  assert.deepEqual(storeSettled.get('modelSelection'), expectedSettled)
+
+  storeBlank0.seed({ asOfSeq: 0, values: { modelSelection: { lastUsed: null, next: expectedB } } })
+  assert.deepEqual(storeBlank0.get('modelSelection'), { lastUsed: null, next: expectedB })
 })

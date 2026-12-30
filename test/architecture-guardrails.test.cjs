@@ -11,7 +11,7 @@ const { pathToFileURL } = require('node:url')
 const zlib = require('node:zlib')
 const ts = require('typescript')
 const { request } = require('./util.cjs')
-const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs')
 
 const root = path.join(__dirname, '..')
 const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8')
@@ -31,6 +31,28 @@ function walk(dir, rel = '') {
 const srcFiles = walk(path.join(root, 'src'))
   .filter((f) => /\.tsx?$/.test(f) && !f.endsWith('.d.ts') && !/\.test\.tsx?$/.test(f))
   .map((f) => `src/${f}`)
+
+const gatewaySrcFiles = walk(path.join(root, 'gateway-server', 'src'))
+  .filter((f) => /\.tsx?$/.test(f) && !f.endsWith('.d.ts') && !/\.test\.tsx?$/.test(f))
+  .map((f) => `gateway-server/src/${f}`)
+
+const binScriptFiles = walk(path.join(root, 'bin'))
+  .filter((f) => /\.(?:mjs|cjs|js)$/.test(f))
+  .map((f) => `bin/${f}`)
+
+const lanGateModuleFiles = walk(path.join(root, 'lan-gate'))
+  .filter((f) => /\.(?:mjs|cjs|js)$/.test(f))
+  .map((f) => `lan-gate/${f}`)
+
+const ROOT_ENTRY_SCRIPTS = ['lan-gate.mjs', 'lan-gate-server.cjs', 'dsh-push.mjs']
+
+const crossPlatformGuardFiles = [
+  ...srcFiles,
+  ...gatewaySrcFiles,
+  ...binScriptFiles,
+  ...lanGateModuleFiles,
+  ...ROOT_ENTRY_SCRIPTS,
+]
 
 function scriptKindFor(filePath) {
   if (filePath.endsWith('.tsx')) return ts.ScriptKind.TSX
@@ -648,6 +670,102 @@ test('③ message fade has one phone-only owner in the active conversation, neve
   assert.deepEqual(checkMessageEdges(icon, 'icon').errors, [])
 })
 
+const FIXED_OVERLAY_WRAPPER_RE = /(?:wrap|overlay|toast|stack|dock)/i
+const FIXED_OVERLAY_EXCLUDED_RE = /(?:backdrop|modal|dialog|sheet|menu|banner|popover)/i
+const INTERACTIVE_TARGET_RE = /^(?:button|a|input|select|textarea)\b|\[role=["'](?:button|menuitem|link)["']\]/i
+
+function scanFixedOverlayPointerEvents(sheets) {
+  const offenders = []
+  for (const [where, css] of sheets) {
+    for (const rule of cssRules(css)) {
+      if (!/(?:^|;)\s*position\s*:\s*fixed(?:\s*!important)?\s*(?:;|$)/i.test(rule.body)) continue
+      const peMatches = [...rule.body.matchAll(/(?:^|;)\s*pointer-events\s*:\s*([^;!}]+)/gi)]
+      const peValues = peMatches.map((m) => m[1].trim().toLowerCase())
+      const hasAuto = peValues.includes('auto')
+      const endsWithNone = peValues.length > 0 && peValues[peValues.length - 1] === 'none'
+      if (!hasAuto && endsWithNone) continue
+
+      for (const rawSel of splitSelectorList(rule.head)) {
+        const sel = rawSel.trim().replace(/\s+/g, ' ')
+        if (!sel) continue
+        const target = sel.split(/[\s>+~]/).at(-1) ?? ''
+        if (!target) continue
+        if (INTERACTIVE_TARGET_RE.test(target)) continue
+        if (FIXED_OVERLAY_EXCLUDED_RE.test(target)) continue
+        if (!FIXED_OVERLAY_WRAPPER_RE.test(target)) continue
+        offenders.push(
+          `${where}: ${sel} 固定定位浮层容器（position: fixed）必须声明 pointer-events: none 且禁止 pointer-events: auto，`
+          + `仅在内部可交互子节点上重新启用 pointer-events: auto，避免透明热区拦截底层点击。`,
+        )
+      }
+    }
+  }
+  return offenders
+}
+
+test('③ fixed overlay wrappers declare pointer-events: none and never pointer-events: auto', () => {
+  // Negative proofs: pre-e4191007 tablet-compat-wrap regression + missing pointer-events on toast/overlay wrappers.
+  const preE4191007 = `
+    @media (min-width: 768px) and (max-width: 1023px) {
+      [data-mobile-nav="tablet-compat-wrap"] {
+        position: fixed;
+        top: 56px;
+        right: 16px;
+        z-index: 25;
+        pointer-events: auto;
+      }
+    }
+  `
+  const missingPointerEvents = `
+    .zr-toast-stack { position: fixed; bottom: 16px; right: 16px; }
+    [data-zen-remote="floating-overlay"] { position: fixed; inset: 0; }
+    .zr-action-dock { position: fixed; bottom: 12px; left: 12px; pointer-events: auto; }
+  `
+  const preHits = scanFixedOverlayPointerEvents(new Map([['src/client/styles/home.css.ts#HOME_CSS', preE4191007]]))
+  assert.equal(preHits.length, 1, `pre-e4191007 tablet-compat-wrap regression must fail: ${JSON.stringify(preHits)}`)
+  assert.ok(preHits[0].includes('tablet-compat-wrap'), preHits[0])
+  assert.ok(preHits[0].includes('pointer-events: none'), preHits[0])
+  assert.ok(preHits[0].includes('pointer-events: auto'), preHits[0])
+
+  const missingHits = scanFixedOverlayPointerEvents(new Map([['fixture.css', missingPointerEvents]]))
+  assert.equal(missingHits.length, 3, `expected all 3 fixed overlay wrappers without pointer-events: none to fail: ${JSON.stringify(missingHits)}`)
+
+  const allowedCss = `
+    [data-mobile-nav="tablet-compat-wrap"] { position: fixed; pointer-events: none; }
+    [data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-pill"] { pointer-events: auto; }
+    .modal-overlay { position: fixed; inset: 0; }
+    [data-zen-remote="ws-manage-backdrop"] { position: fixed; inset: 0; }
+    [data-mobile-nav="session-conn-banner"] { position: fixed; pointer-events: auto; }
+    .toast { position: fixed; pointer-events: none; }
+    .toast-wrap button { position: fixed; pointer-events: auto; }
+  `
+  assert.deepEqual(
+    scanFixedOverlayPointerEvents(new Map([['allowed.css', allowedCss]])),
+    [],
+    'valid pointer-events: none wrappers, modal/backdrop/banner overlays, and interactive descendants must pass',
+  )
+
+  const sheets = new Map()
+  for (const [key, css] of evaluateClientBundle()) {
+    if (/styles\/[^/]+\.css\.js#/.test(key)) sheets.set(key, css)
+  }
+  const { NOTIFICATION_CSS } = require('../src/client/notifications/notification-css.ts')
+  sheets.set('src/client/notifications/notification-css.ts#NOTIFICATION_CSS', NOTIFICATION_CSS)
+  const webStylesDir = path.join(root, 'gateway-server', 'src', 'web', 'styles')
+  for (const rel of walk(webStylesDir).filter((f) => f.endsWith('.css'))) {
+    const file = `gateway-server/src/web/styles/${rel}`
+    sheets.set(file, read(file))
+  }
+  assert.ok(sheets.size >= 6, `expected client and gateway-server CSS sheets to be scanned (got ${sheets.size})`)
+
+  const offenders = scanFixedOverlayPointerEvents(sheets)
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现未设置 pointer-events: none 或误用 pointer-events: auto 的固定定位浮层容器：\n  ' + offenders.join('\n  '),
+  )
+})
+
 // ---------------------------------------------------------------------------
 // ④ via 拒止墙完整性 — BEHAVIORAL: the real handlers run over real sockets
 // with recording stubs so every managed route must reject via-gateway BEFORE
@@ -719,7 +837,7 @@ test('④-behavioral wizard: EVERY route under the prefix rejects via-gateway be
     ...recording,
   })
   const { server, port } = await serve(handler)
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  t.after(() => closeServerGracefully(server))
 
   const bad = []
   for (const [name, routePath] of routes) {
@@ -764,7 +882,7 @@ test('④-behavioral admin: management routes reject via-gateway before same-ori
     res.end(JSON.stringify({ ok: true, pairing: { code: 'LIVECODE' }, lastForwardedSource: { ip: '1.1.1.1' }, lastWebClaim: { id: 'x' }, devices: [] }))
   })
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => gateway.close(resolve)))
+  t.after(() => closeServerGracefully(gateway))
   const gwPort = gateway.address().port
 
   let bridgeCalls = 0
@@ -787,7 +905,7 @@ test('④-behavioral admin: management routes reject via-gateway before same-ori
     timeoutMs: 800,
   })
   const { server, port } = await serve(handler)
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  t.after(() => closeServerGracefully(server))
 
   const POLICY = new Map([
     [admin.ADMIN_PAIR_ROUTE, { methods: ['POST'], expect: 'reject' }],
@@ -873,7 +991,7 @@ test('④-behavioral shares: the documented exception allows the toggle but keep
     res.end(JSON.stringify({ ok: true, devices: [] }))
   })
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve))
-  cleanup.add(() => new Promise((resolve) => gateway.close(resolve)))
+  cleanup.add(() => closeServerGracefully(gateway))
   const handler = admin.createAdminHandler({
     admit: () => ({ peer: {} }),
     gatewayBase: `http://127.0.0.1:${gateway.address().port}`,
@@ -882,7 +1000,7 @@ test('④-behavioral shares: the documented exception allows the toggle but keep
     timeoutMs: 800,
   })
   const { server, port } = await serve(handler)
-  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => closeServerGracefully(server))
 
   const noOrigin = await request(port, {
     method: 'POST', path: admin.ADMIN_SHARES_ROUTE, headers: { ...VIA },
@@ -2052,7 +2170,7 @@ test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-d
 
 // ---------------------------------------------------------------------------
 // ⑭ 共享判定函数单一来源：isPlainObject / isRecord / isLoopbackOrPrivateHostname
-// / isPwaAuthLost / isIosUserAgent 只能在各自的共享模块里定义，别处再定义
+// / isPwaAuthLost / isIosUserAgent / isValidWorkspaceRootSyntax 只能在各自的共享模块里定义，别处再定义
 // （含同名 const 箭头函数）即失败。
 // 此前 isPlainObject / isRecord 在 src/ 与 gateway-server/ 下有二十来份副本，
 // 其中两份不排除数组；isLoopbackOrPrivateHostname 的 invite.ts 副本漏了
@@ -2080,6 +2198,10 @@ const SHARED_HELPER_HOMES = {
   isIosUserAgent: {
     homes: ['src/client/ios-user-agent.ts'],
     hint: '请从 src/client/ios-user-agent.ts 导入 isIosUserAgent（忽略大小写）。phone-chrome 的 isIosDevice 与 pwa/inject.js 的 isIOS 有意保持区分大小写，不要强行合并',
+  },
+  isValidWorkspaceRootSyntax: {
+    homes: ['src/client-data/remote-path.ts'],
+    hint: '请从 src/client-data/remote-path.ts 导入 isValidWorkspaceRootSyntax',
   },
 }
 // src/intercept.ts 的 isPlainObject 副本暂留：该文件的 summarySync 队列正在观察期，本次整改约定不改它。
@@ -2117,7 +2239,7 @@ function sharedHelperScanInputs() {
   return [...srcFiles, ...gatewayFiles].map((file) => ({ file, text: read(file) }))
 }
 
-test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost / isIosUserAgent are defined only in their shared modules', () => {
+test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost / isIosUserAgent / isValidWorkspaceRootSyntax are defined only in their shared modules', () => {
   // Negative proof: the pre-refactor copies (function and const-arrow forms) must be caught.
   const pastCopies = [
     { file: 'src/relay-filter.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value)\n}\n" },
@@ -2130,6 +2252,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
     { file: 'src/client/MobileHome.tsx', text: "function isPwaAuthLost(): boolean {\n  if (authLostObserved) return true\n  return false\n}\n" },
     { file: 'src/client/index.tsx', text: "function isPwaAuthLost(): boolean {\n  return false\n}\n" },
     { file: 'src/client/pwa-install-guide.ts', text: "export function isIosUserAgent(ua, maxTouchPoints = 0) {\n  return /iPhone/i.test(ua)\n}\n" },
+    { file: 'src/config.ts', text: "function isValidWorkspaceRootSyntax(entry) {\n  return false\n}\n" },
+    { file: 'src/client-data/settings-form.ts', text: "function isValidWorkspaceRootSyntax(entry) {\n  return false\n}\n" },
   ]
   const detected = scanSharedHelperDefinitions(pastCopies)
   assert.strictEqual(detected.length, pastCopies.length, 'expected scanner to catch every past copy, got: ' + JSON.stringify(detected))
@@ -2143,6 +2267,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
       { file: 'src/client/MobileHome.tsx', text: "import { isPwaAuthLost } from './pwa-auth-lost.ts'\n" },
       { file: 'src/client/ios-user-agent.ts', text: 'export function isIosUserAgent(ua) { return false }\n' },
       { file: 'src/client/pwa-install-guide.ts', text: "export { isIosUserAgent } from './ios-user-agent.ts'\n" },
+      { file: 'src/client-data/remote-path.ts', text: 'export function isValidWorkspaceRootSyntax(entry) { return false }\n' },
+      { file: 'src/config.ts', text: "import { isValidWorkspaceRootSyntax } from './client-data/remote-path.js'\n" },
     ]),
     [],
     'imports and the shared modules themselves must not be flagged',
@@ -2153,6 +2279,85 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
     offenders,
     [],
     '共享判定函数只能在共享模块里定义：\n  ' + offenders.join('\n  '),
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ⑭b 插件清单逻辑单一来源：#287 把插件清单解析抽到 lan-gate/plugin-parts.cjs，
+// 但 lan-gate-server.cjs 仍保留了同名副本。这些名字在网关侧只能定义在
+// lan-gate/plugin-parts.cjs。pwa/sw.js 运行在浏览器 Service Worker 里，无法
+// require 网关模块，它的 isSafePluginId 不在本检查范围内。
+// ---------------------------------------------------------------------------
+const PLUGIN_MANIFEST_HELPERS = new Set([
+  'isSafePluginId',
+  'isSafePluginRev',
+  'dedupePluginEntries',
+  'normalizeRouteKey',
+  'parseBootManifestFromGraph',
+  'parseBootManifestFromHtml',
+])
+const PLUGIN_MANIFEST_HOME = 'lan-gate/plugin-parts.cjs'
+
+function scanPluginManifestHelperDefinitions(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (file === PLUGIN_MANIFEST_HOME) continue
+    const sf = getCachedSourceFile(file, text)
+    const visit = (node) => {
+      let name = null
+      if (ts.isFunctionDeclaration(node) && node.name) name = node.name.text
+      else if (
+        ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+      ) name = node.name.text
+      if (name !== null && PLUGIN_MANIFEST_HELPERS.has(name)) {
+        offenders.push(file + ':' + lineOf(sf, node) + ' 定义了 ' + name + '。请改用 lan-gate/plugin-parts.cjs 的导出（模块级导出或 createPluginParts 返回的方法）。')
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function pluginManifestScanInputs() {
+  const modules = walk(path.join(root, 'lan-gate'))
+    .filter((f) => f.endsWith('.cjs'))
+    .map((f) => 'lan-gate/' + f)
+  return ['lan-gate-server.cjs', ...modules].map((file) => ({ file, text: read(file) }))
+}
+
+test('⑭b plugin manifest helpers are defined only in lan-gate/plugin-parts.cjs', () => {
+  // Negative proof: the copies that lan-gate-server.cjs kept after #287 must be caught.
+  const pastServerCopies = {
+    file: 'lan-gate-server.cjs',
+    text: [
+      'function isSafePluginId(id) { return false }',
+      'function isSafePluginRev(rev) { return false }',
+      'function dedupePluginEntries(entries) { return [] }',
+      'const normalizeRouteKey = (rawUrl) => String(rawUrl)',
+      'function parseBootManifestFromGraph(graph) { return null }',
+      'function parseBootManifestFromHtml(html) { return null }',
+      '',
+    ].join('\n'),
+  }
+  const detected = scanPluginManifestHelperDefinitions([pastServerCopies])
+  assert.strictEqual(detected.length, PLUGIN_MANIFEST_HELPERS.size, 'expected scanner to catch every past server copy, got: ' + JSON.stringify(detected))
+  assert.ok(detected[0].includes(PLUGIN_MANIFEST_HOME), 'failure message must point at the shared module: ' + detected[0])
+  assert.deepEqual(
+    scanPluginManifestHelperDefinitions([
+      { file: 'lan-gate-server.cjs', text: "const { normalizeRouteKey, parseBootManifestFromGraph } = pluginPartsMod\nfunction remember(html) { return pluginParts.parseBootManifestFromHtml(html) }\n" },
+      { file: PLUGIN_MANIFEST_HOME, text: 'function isSafePluginId(id) { return false }\nfunction createPluginParts(ctx) {\n  function parseBootManifestFromHtml(html) { return null }\n}\n' },
+    ]),
+    [],
+    'imports and definitions inside lan-gate/plugin-parts.cjs must not be flagged',
+  )
+
+  const offenders = scanPluginManifestHelperDefinitions(pluginManifestScanInputs())
+  assert.deepEqual(
+    offenders,
+    [],
+    '插件清单逻辑只能在 lan-gate/plugin-parts.cjs 里定义：\n  ' + offenders.join('\n  '),
   )
 })
 
@@ -2301,11 +2506,12 @@ test('⑯ KMN-39/35 built-in VAPID default wiring and PWA reminder/WebView/iOS c
   assert.ok(localesSrc.includes('built-in default contact'))
   assert.equal(localesSrc.includes('Apple 可接受'), false, 'the missing-subject copy must describe the fallback, not claim Apple rejects it')
 
+  const pagesSrc = read('lan-gate', 'pages.cjs')
   const gatewaySrc = read('lan-gate-server.cjs')
-  assert.ok(gatewaySrc.includes("webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'"))
-  assert.ok(gatewaySrc.includes("webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'"))
-  assert.equal(gatewaySrc.includes('长按下方链接手动复制'), false, 'WebView hint must point at the link above it')
-  assert.equal(gatewaySrc.includes('long-press the link below to copy it manually'), false)
+  assert.ok(pagesSrc.includes("webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'"))
+  assert.ok(pagesSrc.includes("webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'"))
+  assert.equal((pagesSrc + gatewaySrc).includes('长按下方链接手动复制'), false, 'WebView hint must point at the link above it')
+  assert.equal((pagesSrc + gatewaySrc).includes('long-press the link below to copy it manually'), false)
 
   const injectSrc = read('pwa', 'inject.js')
   for (const needle of [
@@ -2946,6 +3152,194 @@ function testHygieneScanInputs() {
   return files
 }
 
+function allTestAndHelperScanInputs() {
+  const files = []
+  for (const dir of ['test', 'gateway-server/test']) {
+    for (const rel of walk(path.join(root, dir)).sort()) {
+      if (!/\.(?:cjs|mjs|js|ts)$/.test(rel)) continue
+      const file = `${dir}/${rel}`
+      files.push({ file, text: read(file) })
+    }
+  }
+  return files
+}
+
+const WAIT_HELPER_ALLOWED_FILES = new Set([
+  'test/helpers/wait.cjs',
+  'gateway-server/test/helpers/fixtures.mjs',
+])
+
+const DUPLICATE_WAIT_HELPER_RE = /^(?:waitFor|waitUntil)$/
+
+function scanDuplicateWaitHelpers(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (WAIT_HELPER_ALLOWED_FILES.has(file)) continue
+    const sf = getCachedSourceFile(file, text)
+    const recommended = file.startsWith('gateway-server/')
+      ? 'gateway-server/test/helpers/fixtures.mjs（或 test/helpers/wait.cjs）'
+      : 'test/helpers/wait.cjs'
+    const visit = (node) => {
+      if (ts.isFunctionDeclaration(node) && node.name && DUPLICATE_WAIT_HELPER_RE.test(node.name.text)) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止在测试中重复定义 ${node.name.text}()：`
+          + `本地副本易退化为非单调 Date.now() 或漂移语义。请统一复用 ${recommended} 导出的单调时钟 waitFor。`,
+        )
+      } else if (
+        ts.isVariableDeclaration(node)
+        && ts.isIdentifier(node.name)
+        && DUPLICATE_WAIT_HELPER_RE.test(node.name.text)
+        && node.initializer !== undefined
+      ) {
+        const init = unwrapParens(node.initializer)
+        if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+          offenders.push(
+            `${file}:${lineOf(sf, node)} 禁止在测试中重复定义 ${node.name.text} 函数：`
+            + `本地副本易退化为非单调 Date.now() 或漂移语义。请统一复用 ${recommended} 导出的单调时钟 waitFor。`,
+          )
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+const HTTP_MODULE_SPECIFIERS = new Set(['node:http', 'http', 'node:https', 'https'])
+const SHARED_SERVER_CLEANUP_MODULES = new Map([
+  ['./helpers/client-routes-harness.cjs', new Set(['closeServer'])],
+  ['../helpers/client-routes-harness.cjs', new Set(['closeServer'])],
+  ['./util.cjs', new Set(['stopAll'])],
+  ['../util.cjs', new Set(['stopAll'])],
+])
+
+function scanHttpCreateServerWithoutKeepAliveTeardown(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const sf = getCachedSourceFile(file, text)
+    const httpNamespaceBindings = new Set(['http', 'https'])
+    const httpCreateServerBindings = new Set()
+    const sharedCleanupBindings = new Set()
+
+    const collectImports = (node) => {
+      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+        const spec = node.moduleSpecifier.text
+        const clause = node.importClause
+        if (HTTP_MODULE_SPECIFIERS.has(spec)) {
+          if (clause?.name) httpNamespaceBindings.add(clause.name.text)
+          if (clause?.namedBindings) {
+            if (ts.isNamespaceImport(clause.namedBindings)) {
+              httpNamespaceBindings.add(clause.namedBindings.name.text)
+            } else if (ts.isNamedImports(clause.namedBindings)) {
+              for (const el of clause.namedBindings.elements) {
+                const orig = (el.propertyName ?? el.name).text
+                if (orig === 'createServer') httpCreateServerBindings.add(el.name.text)
+              }
+            }
+          }
+        } else if (SHARED_SERVER_CLEANUP_MODULES.has(spec) && clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          const allowed = SHARED_SERVER_CLEANUP_MODULES.get(spec)
+          for (const el of clause.namedBindings.elements) {
+            const orig = (el.propertyName ?? el.name).text
+            if (allowed.has(orig)) sharedCleanupBindings.add(el.name.text)
+          }
+        }
+      } else if (
+        ts.isVariableDeclaration(node)
+        && node.initializer !== undefined
+        && ts.isCallExpression(node.initializer)
+        && ts.isIdentifier(node.initializer.expression)
+        && node.initializer.expression.text === 'require'
+        && node.initializer.arguments.length >= 1
+        && ts.isStringLiteral(node.initializer.arguments[0])
+      ) {
+        const spec = node.initializer.arguments[0].text
+        if (HTTP_MODULE_SPECIFIERS.has(spec)) {
+          if (ts.isIdentifier(node.name)) {
+            httpNamespaceBindings.add(node.name.text)
+          } else if (ts.isObjectBindingPattern(node.name)) {
+            for (const el of node.name.elements) {
+              if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue
+              const orig = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
+              if (orig === 'createServer') httpCreateServerBindings.add(el.name.text)
+            }
+          }
+        } else if (SHARED_SERVER_CLEANUP_MODULES.has(spec) && ts.isObjectBindingPattern(node.name)) {
+          const allowed = SHARED_SERVER_CLEANUP_MODULES.get(spec)
+          for (const el of node.name.elements) {
+            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue
+            const orig = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
+            if (allowed.has(orig)) sharedCleanupBindings.add(el.name.text)
+          }
+        }
+      }
+      ts.forEachChild(node, collectImports)
+    }
+    ts.forEachChild(sf, collectImports)
+
+    const createServerLines = []
+    let hasKeepAliveTeardown = false
+
+    const inspect = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapParens(node.expression)
+        if (callee !== undefined) {
+          if (
+            ts.isPropertyAccessExpression(callee)
+            && callee.name.text === 'createServer'
+            && ts.isIdentifier(unwrapParens(callee.expression))
+            && httpNamespaceBindings.has(unwrapParens(callee.expression).text)
+          ) {
+            createServerLines.push(lineOf(sf, node))
+          } else if (ts.isIdentifier(callee) && httpCreateServerBindings.has(callee.text)) {
+            createServerLines.push(lineOf(sf, node))
+          }
+
+          if (ts.isIdentifier(callee) && (callee.text === 'closeServerGracefully' || sharedCleanupBindings.has(callee.text))) {
+            hasKeepAliveTeardown = true
+          } else if (
+            ts.isPropertyAccessExpression(callee)
+            && (callee.name.text === 'closeAllConnections' || callee.name.text === 'closeServerGracefully')
+          ) {
+            hasKeepAliveTeardown = true
+          }
+        }
+      } else if (
+        ts.isBinaryExpression(node)
+        && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        && ts.isPropertyAccessExpression(unwrapParens(node.left))
+      ) {
+        const prop = unwrapParens(node.left).name.text
+        if (prop === 'keepAliveTimeout' && ts.isNumericLiteral(unwrapParens(node.right)) && Number(unwrapParens(node.right).text) === 0) {
+          hasKeepAliveTeardown = true
+        } else if (prop === 'headersTimeout') {
+          hasKeepAliveTeardown = true
+        }
+      } else if (
+        ts.isPropertyAccessExpression(node)
+        && node.name.text === 'closeAllConnections'
+      ) {
+        hasKeepAliveTeardown = true
+      }
+      ts.forEachChild(node, inspect)
+    }
+    ts.forEachChild(sf, inspect)
+
+    if (createServerLines.length > 0 && !hasKeepAliveTeardown) {
+      const cleanupHint = file.startsWith('gateway-server/')
+        ? 'gateway-server/test/helpers/cleanup.mjs（或 test/helpers/cleanup.cjs）中的 closeServerGracefully()'
+        : 'test/helpers/cleanup.cjs 中的 closeServerGracefully()'
+      offenders.push(
+        `${file}:${createServerLines[0]} 使用 http/https.createServer 但缺少 keep-alive 连接收尾：`
+        + `undici fetch() 的空闲 keep-alive 连接会阻塞 server.close() 导致测试卡死。`
+        + `请改用 ${cleanupHint}、调用 server.closeAllConnections?.() 或设置 server.keepAliveTimeout = 0。`,
+      )
+    }
+  }
+  return offenders
+}
+
 const TEMP_DIR_ALWAYS_REMOVE_CALLEES = new Set(['rmdirSync', 'rmdir', 'rmTempDirSync'])
 const TEMP_DIR_CONDITIONAL_REMOVE_CALLEES = new Set(['rmSync', 'rm'])
 const RESOURCE_TEARDOWN_METHODS = new Set(['stop', 'close', 'kill', 'dispose', 'reset'])
@@ -3411,6 +3805,58 @@ function isTestRegistrationCall(node) {
   return false
 }
 
+const CSR_UNIT_TEST_FILE_RE = /(?:^|\/)(?:hosted-pwa-)?csr\.test\.(?:cjs|mjs)$/
+const HOSTED_CERT_INLINE_PATH_RE = /(?:^|[/\\])hosted-pwa[/\\](?:leaf\.)?(?:cert|key)\.pem|(?:^|[/\\])hosted-pwa[/\\]cert-meta\.json/i
+
+function isPathJoinOrResolveCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined) return false
+  if (ts.isIdentifier(callee) && (callee.text === 'join' || callee.text === 'resolve')) return true
+  if (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'join' || callee.name.text === 'resolve')) {
+    return true
+  }
+  return false
+}
+
+function scanHardcodedHostedCertPaths(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (!file.startsWith('test/') || CSR_UNIT_TEST_FILE_RE.test(file)) continue
+    if (!text.includes('hosted-pwa') && !text.includes('cert-meta.json')) continue
+    const { sf } = parseTestHygieneSource(file, text)
+    const visit = (node) => {
+      if (isPathJoinOrResolveCall(node)) {
+        const litArgs = node.arguments
+          .map((arg) => unwrapParens(arg))
+          .filter((arg) => arg !== undefined && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)))
+          .map((arg) => arg.text)
+        const isModuleImportPath = litArgs.includes('lib') || litArgs.includes('src')
+          || litArgs.some((arg) => /\.(?:[cm]?js|tsx?)$/.test(arg))
+        const joinsHostedDir = !isModuleImportPath && litArgs.includes('hosted-pwa')
+        const joinsMeta = litArgs.includes('cert-meta.json')
+        if (joinsHostedDir || joinsMeta) {
+          offenders.push(
+            `${file}:${lineOf(sf, node)} 禁止在测试中手工拼接托管证书存储路径（${litArgs.filter((a) => a === 'hosted-pwa' || a === 'cert-meta.json' || a.endsWith('.pem')).join(', ')}）：`
+            + `路径偏移会导致夹具写到错误目录（如在 hosted-pwa 子目录下手写 cert.pem 或 cert-meta.json）。请改用 ensureHostedKeyMaterial(home).certPath / .metaPath / .keyPath / .dir。`,
+          )
+        }
+      } else if (
+        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateTail(node) || ts.isTemplateMiddle(node))
+        && HOSTED_CERT_INLINE_PATH_RE.test(node.text)
+      ) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止在测试中硬编码托管证书路径字面量：`
+          + `请改用 ensureHostedKeyMaterial(home).certPath / .metaPath / .keyPath / .dir。`,
+        )
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
 function scanInvertedCleanupAfterCalls(files) {
   const offenders = []
   for (const { file, text } of files) {
@@ -3869,7 +4315,138 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     'correct t.after order, createCleanupStack(t), plain-file rmSync, mutually exclusive branches, early-return branches, single combined t.after, cleanup-stack helpers, and sibling tests must pass',
   )
 
+  const hardcodedCertSamples = scanHardcodedHostedCertPaths([
+    {
+      // pre-d8483a67 hosted-pwa-manager.test.cjs regression
+      file: 'test/hosted-pwa-manager.test.cjs',
+      text: [
+        "const hostedDir = path.join(home, 'zen-remote', 'hosted-pwa')",
+        "fs.writeFileSync(path.join(hostedDir, 'cert.pem'), 'PEM')",
+        "fs.writeFileSync(path.join(hostedDir, 'cert-meta.json'), '{}')",
+      ].join('\n') + '\n',
+    },
+    {
+      file: 'test/hosted-pwa-manager.test.cjs',
+      text: "const p = path.join(home, 'hosted-pwa', 'cert.pem')\n",
+    },
+    {
+      file: 'test/hosted-pwa-manager.test.cjs',
+      text: 'const p = `${home}/' + ['hosted-pwa', 'cert.pem'].join('/') + '`\n',
+    },
+  ])
+  assert.equal(
+    hardcodedCertSamples.length,
+    4,
+    'expected hardcoded hosted-cert path scanner to catch pre-d8483a67 hosted-pwa/cert-meta.json joins and inline paths: ' + JSON.stringify(hardcodedCertSamples),
+  )
+  for (const msg of hardcodedCertSamples) {
+    assert.ok(msg.includes('ensureHostedKeyMaterial(home).certPath'), 'error must direct to ensureHostedKeyMaterial(home).certPath: ' + msg)
+    assert.ok(msg.includes('.metaPath'), 'error must direct to .metaPath: ' + msg)
+  }
+  assert.deepEqual(
+    scanHardcodedHostedCertPaths([
+      {
+        file: 'test/hosted-pwa-manager.test.cjs',
+        text: "const CSR_URL = path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')\nconst mat = ensureHostedKeyMaterial(home)\nfs.writeFileSync(mat.certPath, pem)\nfs.writeFileSync(mat.metaPath, '{}')\nconst tmpCert = path.join(dir, 'signed.cert.pem')\n",
+      },
+      {
+        file: ['test', 'hosted-pwa-csr.test.cjs'].join('/'),
+        text: "const p = path.join(home, 'hosted-pwa', 'cert-meta.json')\n",
+      },
+      {
+        file: 'test/sw.test.cjs',
+        text: "const url = ORIGIN + '/api/v1/hosted-pwa/status'\n",
+      },
+    ]),
+    [],
+    'ensureHostedKeyMaterial callers, openssl temp cert helpers, csr unit tests, and API URLs must pass',
+  )
+
+  const duplicateWaitSamples = scanDuplicateWaitHelpers([
+    {
+      file: 'test/oauth-renewal.test.cjs',
+      text: 'async function waitFor(fn, ms = 2000) { while (!fn()) await new Promise((r) => setTimeout(r, 10)) }\n',
+    },
+    {
+      file: 'test/admin-routes.test.cjs',
+      text: 'const waitUntil = async (fn, ms = 2000) => { return fn() }\n',
+    },
+    {
+      file: 'gateway-server/test/peer-hub.test.mjs',
+      text: 'async function waitFor(fn) { return fn() }\n',
+    },
+  ])
+  assert.equal(
+    duplicateWaitSamples.length,
+    3,
+    'expected duplicate waitFor/waitUntil scanner to reject local declarations: ' + JSON.stringify(duplicateWaitSamples),
+  )
+  for (const msg of duplicateWaitSamples) {
+    assert.ok(msg.includes('test/helpers/wait.cjs'), 'waitFor error must name test/helpers/wait.cjs: ' + msg)
+  }
+  assert.deepEqual(
+    scanDuplicateWaitHelpers([
+      {
+        file: 'test/helpers/wait.cjs',
+        text: 'async function waitFor(predicate, options) { return predicate() }\nmodule.exports = { waitFor }\n',
+      },
+      {
+        file: 'gateway-server/test/helpers/fixtures.mjs',
+        text: 'export async function waitFor(predicate) { return predicate() }\n',
+      },
+      {
+        file: 'test/oauth-renewal.test.cjs',
+        text: "const { waitFor } = require('./helpers/wait.cjs')\nconst waitUntil = waitFor\n",
+      },
+    ]),
+    [],
+    'canonical wait helpers and re-exports/imports must pass',
+  )
+
+  const unguardedServerSamples = scanHttpCreateServerWithoutKeepAliveTeardown([
+    {
+      file: 'test/hosted-pwa-manager.test.cjs',
+      text: "const http = require('node:http')\nconst srv = http.createServer((req, res) => res.end('ok'))\nt.after(() => new Promise((r) => srv.close(r)))\n",
+    },
+    {
+      file: 'test/peer-ws-client.test.cjs',
+      text: "import { createServer } from 'node:https'\nconst srv = createServer({}, (req, res) => res.end('ok'))\nt.after(() => new Promise((r) => srv.close(r)))\n",
+    },
+  ])
+  assert.equal(
+    unguardedServerSamples.length,
+    2,
+    'expected http/https.createServer scanner to reject servers without keep-alive teardown: ' + JSON.stringify(unguardedServerSamples),
+  )
+  for (const msg of unguardedServerSamples) {
+    assert.ok(msg.includes('closeServerGracefully()'), 'server teardown error must name closeServerGracefully(): ' + msg)
+    assert.ok(msg.includes('test/helpers/cleanup.cjs'), 'server teardown error must name test/helpers/cleanup.cjs: ' + msg)
+  }
+  assert.deepEqual(
+    scanHttpCreateServerWithoutKeepAliveTeardown([
+      {
+        file: 'test/hosted-pwa-manager.test.cjs',
+        text: "const http = require('node:http')\nconst { closeServerGracefully } = require('./helpers/cleanup.cjs')\nconst srv = http.createServer(() => {})\nt.after(() => closeServerGracefully(srv))\n",
+      },
+      {
+        file: 'test/admin-routes.test.cjs',
+        text: "const http = require('node:http')\nconst srv = http.createServer(() => {})\nt.after(() => { srv.closeAllConnections?.(); srv.close() })\n",
+      },
+      {
+        file: 'test/wizard-routes.test.cjs',
+        text: "const http = require('node:http')\nconst srv = http.createServer(() => {})\nsrv.keepAliveTimeout = 0\n",
+      },
+      {
+        file: 'gateway-server/test/web-a11y.test.mjs',
+        text: "import { createServer } from 'vite'\nconst srv = await createServer({})\nawait srv.close()\n",
+      },
+    ]),
+    [],
+    'closeServerGracefully, closeAllConnections, keepAliveTimeout = 0, and non-http createServer (vite) must pass',
+  )
+
   const inputs = testHygieneScanInputs()
+  const allTestInputs = allTestAndHelperScanInputs()
   const shortOffenders = scanShortRealDeadlines(inputs)
   assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
   const budgetOffenders = scanNarrowCloseBudgets(inputs)
@@ -3878,6 +4455,12 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
   const cleanupOrderOffenders = scanInvertedCleanupAfterCalls(inputs)
   assert.deepEqual(cleanupOrderOffenders, [], '发现 t.after() 先删临时目录后停资源的先进先出倒置：\n  ' + cleanupOrderOffenders.join('\n  '))
+  const hardcodedCertOffenders = scanHardcodedHostedCertPaths(inputs)
+  assert.deepEqual(hardcodedCertOffenders, [], '发现测试中手工拼接托管证书存储路径：\n  ' + hardcodedCertOffenders.join('\n  '))
+  const duplicateWaitOffenders = scanDuplicateWaitHelpers(allTestInputs)
+  assert.deepEqual(duplicateWaitOffenders, [], '发现测试中重复定义的 waitFor / waitUntil 助手：\n  ' + duplicateWaitOffenders.join('\n  '))
+  const unguardedServerOffenders = scanHttpCreateServerWithoutKeepAliveTeardown(allTestInputs)
+  assert.deepEqual(unguardedServerOffenders, [], '发现缺少 keep-alive 收尾的 http/https.createServer 测试：\n  ' + unguardedServerOffenders.join('\n  '))
 })
 
 // ---------------------------------------------------------------------------
@@ -4004,12 +4587,23 @@ function collectFsRenameBindings(sf) {
   return { fsBindings, renameAliases }
 }
 
+const FS_ATOMIC_EXEMPT_FILES = new Set([
+  'src/fs-atomic.ts',
+  'gateway-server/src/shared/fs-atomic.ts',
+  'lan-gate/fs-atomic-core.cjs',
+])
+
 function scanBareRenameSyncViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
-    if (file === 'src/fs-atomic.ts') continue
+    if (FS_ATOMIC_EXEMPT_FILES.has(file)) continue
     const sf = getCachedSourceFile(file, text)
     const { renameAliases } = collectFsRenameBindings(sf)
+    const targetHelper = file.startsWith('gateway-server/')
+      ? 'gateway-server/src/shared/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync'
+      : (file === 'lan-gate-server.cjs' || file.startsWith('lan-gate/'))
+        ? 'lan-gate/fs-atomic-core.cjs 的 renameWithRetrySync / atomicWriteFileSync'
+        : 'src/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync'
     const visit = (node) => {
       if (ts.isCallExpression(node)) {
         const callee = node.expression
@@ -4022,7 +4616,7 @@ function scanBareRenameSyncViolations(files) {
             : '直接调用'
           offenders.push(
             `${file}:${lineOf(sf, node)} ${label} renameSync：Windows 上覆盖已有目标会因占用抛出 EPERM/EACCES/EBUSY。`
-            + `请改用 src/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync 统一收口。`,
+            + `请改用 ${targetHelper} 统一收口。`,
           )
         }
       }
@@ -4033,7 +4627,7 @@ function scanBareRenameSyncViolations(files) {
   return offenders
 }
 
-test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare renameSync in src)', () => {
+test('⑱ cross-platform atomic writes go through fs-atomic helpers (no bare renameSync across src, gateway-server/src, bin, and root entry scripts)', () => {
   const pastMistakes = [
     {
       file: EXAMPLE_STORE_FILE,
@@ -4093,11 +4687,76 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
     'alias error must name the alias: ' + JSON.stringify(detected),
   )
 
+  const expandedPastMistakes = [
+    {
+      file: 'gateway-server/src/master-key.ts',
+      text: "import fs from 'node:fs'\nexport function save(tmp: string, dest: string) { fs.renameSync(tmp, dest) }\n",
+    },
+    {
+      file: 'gateway-server/src/update/update-manager.ts',
+      text: "import fs from 'node:fs'\nexport function promote(a: string, b: string) { fs.renameSync(a, b) }\n",
+    },
+    {
+      file: 'lan-gate-server.cjs',
+      text: "const fs = require('node:fs')\nfunction renameWithRetrySync(a, b) { fs.renameSync(a, b) }\n",
+    },
+    {
+      file: 'lan-gate/state-store.cjs',
+      text: "const fs = require('node:fs')\nfunction save(tmp, dest) { fs.renameSync(tmp, dest) }\n",
+    },
+    {
+      file: 'bin/zen-remote.mjs',
+      text: "import { renameSync } from 'node:fs'\nrenameSync('a', 'b')\n",
+    },
+    {
+      file: 'lan-gate.mjs',
+      text: "import fs from 'node:fs'\nfs.renameSync('a', 'b')\n",
+    },
+    {
+      file: 'dsh-push.mjs',
+      text: "import fs from 'node:fs'\nfs.renameSync('a', 'b')\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import fs from 'node:fs'\nfunction renameWithRetrySync(a: string, b: string) { fs.renameSync(a, b) }\nexport { renameWithRetrySync }\n",
+    },
+  ]
+  const expandedDetected = scanBareRenameSyncViolations(expandedPastMistakes)
+  assert.equal(
+    expandedDetected.length,
+    expandedPastMistakes.length,
+    `expected scanner to catch bare renameSync in gateway-server/src, lan-gate-server.cjs, lan-gate/*.cjs, bin, and root scripts, got: ${JSON.stringify(expandedDetected)}`,
+  )
+  assert.ok(
+    expandedDetected[0].includes('gateway-server/src/shared/fs-atomic.ts'),
+    'gateway-server renameSync error must point at gateway-server/src/shared/fs-atomic.ts: ' + expandedDetected[0],
+  )
+  assert.ok(
+    expandedDetected[2].includes('lan-gate-server.cjs:2 ') && expandedDetected[2].includes('lan-gate/fs-atomic-core.cjs'),
+    'lan-gate-server.cjs must no longer exempt inline renameWithRetrySync and must point at lan-gate/fs-atomic-core.cjs: ' + expandedDetected[2],
+  )
+  assert.ok(
+    expandedDetected[3].includes('lan-gate/state-store.cjs:2 ') && expandedDetected[3].includes('lan-gate/fs-atomic-core.cjs'),
+    'lan-gate/*.cjs bare renameSync must point at lan-gate/fs-atomic-core.cjs: ' + expandedDetected[3],
+  )
+
   assert.deepEqual(
     scanBareRenameSyncViolations([
       {
         file: 'src/fs-atomic.ts',
         text: "import { renameSync } from 'node:fs'\nexport function renameWithRetrySync(a, b) { renameSync(a, b) }\n",
+      },
+      {
+        file: 'gateway-server/src/shared/fs-atomic.ts',
+        text: "import { renameSync } from 'node:fs'\nexport function renameWithRetrySync(a, b) { renameSync(a, b) }\n",
+      },
+      {
+        file: 'lan-gate/fs-atomic-core.cjs',
+        text: "const fs = require('node:fs')\nfunction renameWithRetrySync(a, b) { fs.renameSync(a, b) }\nmodule.exports = { renameWithRetrySync }\n",
+      },
+      {
+        file: 'lan-gate-server.cjs',
+        text: "const { renameWithRetrySync } = require('./lan-gate/fs-atomic-core.cjs')\nfunction loadState(sf, backup) { renameWithRetrySync(sf, backup) }\n",
       },
       {
         file: EXAMPLE_STORE_FILE,
@@ -4129,15 +4788,15 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
       },
     ]),
     [],
-    'fs-atomic implementation/callers, non-fs modules, local helpers, and string/comment mentions must pass',
+    'fs-atomic implementation/callers, lan-gate-server renameWithRetrySync body, non-fs modules, local helpers, and string/comment mentions must pass',
   )
 
-  const inputs = srcFiles.map((file) => ({ file, text: read(file) }))
+  const inputs = crossPlatformGuardFiles.map((file) => ({ file, text: read(file) }))
   const offenders = scanBareRenameSyncViolations(inputs)
   assert.deepEqual(
     offenders,
     [],
-    '发现绕过 src/fs-atomic.ts 的裸 renameSync：\n  ' + offenders.join('\n  '),
+    '发现绕过 fs-atomic 封装的裸 renameSync：\n  ' + offenders.join('\n  '),
   )
 })
 
@@ -5018,7 +5677,7 @@ function scanBareNetworkInterfacesViolations(files) {
   return offenders
 }
 
-test('⑳ network interface enumeration goes through src/network-interfaces.ts (no bare os.networkInterfaces in src)', () => {
+test('⑳ network interface enumeration goes through safeNetworkInterfaces (no bare os.networkInterfaces across src, gateway-server/src, bin, and root entry scripts)', () => {
   const pastMistakes = [
     {
       file: EXAMPLE_NETWORK_FILE,
@@ -5429,7 +6088,28 @@ test('⑳ network interface enumeration goes through src/network-interfaces.ts (
     'network-interfaces implementation/callers, non-os modules, local helpers, and string/comment mentions must pass',
   )
 
-  const inputs = srcFiles.map((file) => ({ file, text: read(file) }))
+  const expandedNetworkMistakes = [
+    {
+      file: ['gateway-server', 'src', 'example.ts'].join('/'),
+      text: "import os from 'node:os'\nexport function read() { return os.networkInterfaces() }\n",
+    },
+    {
+      file: 'lan-gate-server.cjs',
+      text: "const os = require('node:os')\nfunction read() { return os.networkInterfaces() }\n",
+    },
+    {
+      file: 'bin/zen-remote.mjs',
+      text: "import { networkInterfaces } from 'node:os'\nnetworkInterfaces()\n",
+    },
+  ]
+  const expandedNetworkDetected = scanBareNetworkInterfacesViolations(expandedNetworkMistakes)
+  assert.equal(
+    expandedNetworkDetected.length,
+    expandedNetworkMistakes.length,
+    `expected scanner to catch bare networkInterfaces in gateway-server/src, lan-gate-server.cjs, and bin: ${JSON.stringify(expandedNetworkDetected)}`,
+  )
+
+  const inputs = crossPlatformGuardFiles.map((file) => ({ file, text: read(file) }))
   const offenders = scanBareNetworkInterfacesViolations(inputs)
   assert.deepEqual(
     offenders,
@@ -5877,4 +6557,964 @@ test('㉒ compat-window.json, DEFAULT_COMPAT_POLICY, engines/peerDependencies fl
     parseSemver,
   })
   assert.deepEqual(offenders, [], `compat sunset guardrail failed:\n  ${offenders.join('\n  ')}`)
+})
+
+// ---------------------------------------------------------------------------
+// ㉓ 剪贴板封装单源与 TSX 定时器句柄收口护栏：
+//    1. 扫描 src/client/ 与 gateway-server/src/web/，禁止在 clipboard.ts 之外
+//       直接使用 navigator.clipboard 或 document.execCommand('copy')，统一走
+//       copyTextToClipboard / useCopyFeedback（覆盖非安全上下文与 dialog[open]）。
+//    2. 扫描 .tsx 文件，禁止丢弃返回值的裸 ExpressionStatement setTimeout /
+//       window.setTimeout 调用，必须保存句柄在卸载时清理或使用 useCopyFeedback。
+// ---------------------------------------------------------------------------
+const CLIPBOARD_HELPER_FILES = new Set([
+  'src/client/clipboard.ts',
+  'gateway-server/src/web/clipboard.ts',
+])
+
+const TIMER_GLOBAL_NAMES = new Set(['window', 'globalThis', 'self'])
+
+function isNavigatorExpression(expr) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined) return false
+  if (ts.isIdentifier(cur) && cur.text === 'navigator') return true
+  if (ts.isPropertyAccessExpression(cur) && cur.name.text === 'navigator') {
+    const base = unwrapParens(cur.expression)
+    return base !== undefined && ts.isIdentifier(base) && TIMER_GLOBAL_NAMES.has(base.text)
+  }
+  return false
+}
+
+function isDirectClipboardAccess(node) {
+  if (ts.isPropertyAccessExpression(node) && node.name.text === 'clipboard') {
+    return isNavigatorExpression(node.expression)
+  }
+  if (
+    ts.isElementAccessExpression(node)
+    && node.argumentExpression !== undefined
+    && ts.isStringLiteral(node.argumentExpression)
+    && node.argumentExpression.text === 'clipboard'
+  ) {
+    return isNavigatorExpression(node.expression)
+  }
+  return false
+}
+
+function isExecCommandCopyCall(node) {
+  if (!ts.isCallExpression(node) || node.arguments.length < 1) return false
+  const firstArg = unwrapParens(node.arguments[0])
+  if (firstArg === undefined || !ts.isStringLiteral(firstArg) || firstArg.text.toLowerCase() !== 'copy') {
+    return false
+  }
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined) return false
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'execCommand') return true
+  if (
+    ts.isElementAccessExpression(callee)
+    && callee.argumentExpression !== undefined
+    && ts.isStringLiteral(callee.argumentExpression)
+    && callee.argumentExpression.text === 'execCommand'
+  ) {
+    return true
+  }
+  return false
+}
+
+function scanDirectClipboardViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (CLIPBOARD_HELPER_FILES.has(file)) continue
+    const sf = getCachedSourceFile(file, text)
+    const helperPath = file.startsWith('gateway-server/')
+      ? 'gateway-server/src/web/clipboard.ts'
+      : 'src/client/clipboard.ts'
+    const visit = (node) => {
+      if (isDirectClipboardAccess(node)) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止直接访问 navigator.clipboard：`
+          + `非安全上下文（HTTP 局域网）下为 undefined 且易绕过模态层回退。请改用 ${helperPath} 的 copyTextToClipboard 或 useCopyFeedback。`,
+        )
+      } else if (isExecCommandCopyCall(node)) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止直接调用 document.execCommand('copy')：`
+          + `模态 dialog[open] 下挂 document.body 会静默失效。请改用 ${helperPath} 的 copyTextToClipboard 或 useCopyFeedback。`,
+        )
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function isSetTimeoutCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined) return false
+  if (ts.isIdentifier(callee) && callee.text === 'setTimeout') return true
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'setTimeout') {
+    const base = unwrapParens(callee.expression)
+    return base !== undefined && ts.isIdentifier(base) && TIMER_GLOBAL_NAMES.has(base.text)
+  }
+  if (
+    ts.isElementAccessExpression(callee)
+    && callee.argumentExpression !== undefined
+    && ts.isStringLiteral(callee.argumentExpression)
+    && callee.argumentExpression.text === 'setTimeout'
+  ) {
+    const base = unwrapParens(callee.expression)
+    return base !== undefined && ts.isIdentifier(base) && TIMER_GLOBAL_NAMES.has(base.text)
+  }
+  return false
+}
+
+function isDiscardedExpression(node) {
+  let cur = node
+  while (cur.parent !== undefined) {
+    const parent = cur.parent
+    if (ts.isExpressionStatement(parent)) return true
+    if (
+      ts.isParenthesizedExpression(parent)
+      || ts.isVoidExpression(parent)
+      || ts.isNonNullExpression(parent)
+      || ts.isAsExpression(parent)
+    ) {
+      cur = parent
+      continue
+    }
+    if (ts.isConditionalExpression(parent) && (parent.whenTrue === cur || parent.whenFalse === cur)) {
+      cur = parent
+      continue
+    }
+    if (ts.isBinaryExpression(parent)) {
+      const op = parent.operatorToken.kind
+      if (
+        op === ts.SyntaxKind.CommaToken
+        || ((op === ts.SyntaxKind.AmpersandAmpersandToken
+          || op === ts.SyntaxKind.BarBarToken
+          || op === ts.SyntaxKind.QuestionQuestionToken)
+          && parent.right === cur)
+      ) {
+        cur = parent
+        continue
+      }
+    }
+    return false
+  }
+  return false
+}
+
+function scanUntrackedSetTimeoutViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (!file.endsWith('.tsx')) continue
+    const sf = getCachedSourceFile(file, text)
+    const visit = (node) => {
+      if (isSetTimeoutCall(node) && isDiscardedExpression(node)) {
+        offenders.push(
+          `${file}:${lineOf(sf, node)} 禁止在 TSX 中丢弃 setTimeout 句柄：`
+          + `未追踪定时器在组件卸载或重复点击时会泄漏并触发过期状态更新。请存入 ref 并在 unmount 清理，或改用 useCopyFeedback。`,
+        )
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+test('㉓ clipboard access is centralized in clipboard.ts / useCopyFeedback', () => {
+  const clipboardNegatives = [
+    {
+      file: 'src/client/MobileHome.tsx',
+      text: 'export async function copy(url: string) { await navigator.clipboard?.writeText(url) }\n',
+    },
+    {
+      file: 'src/client/MobileHome.tsx',
+      text: "export function copy() { return document.execCommand('copy') }\n",
+    },
+    {
+      file: 'gateway-server/src/web/components/AdminView.tsx',
+      text: 'export async function copy(text: string) { await window.navigator.clipboard.writeText(text) }\n',
+    },
+    {
+      file: 'gateway-server/src/web/components/AdminView.tsx',
+      text: "export function copy() { return document['execCommand']('copy') }\n",
+    },
+  ]
+  const clipboardHits = scanDirectClipboardViolations(clipboardNegatives)
+  assert.equal(
+    clipboardHits.length,
+    clipboardNegatives.length,
+    `expected clipboard scanner to reject every direct clipboard/execCommand call: ${JSON.stringify(clipboardHits)}`,
+  )
+  for (const msg of clipboardHits) {
+    assert.ok(msg.includes('copyTextToClipboard'), 'clipboard error must name copyTextToClipboard: ' + msg)
+    assert.ok(msg.includes('useCopyFeedback'), 'clipboard error must name useCopyFeedback: ' + msg)
+  }
+  assert.deepEqual(
+    scanDirectClipboardViolations([
+      {
+        file: 'src/client/clipboard.ts',
+        text: "export async function copy(v: string) { await navigator.clipboard.writeText(v); document.execCommand('copy') }\n",
+      },
+      {
+        file: 'gateway-server/src/web/clipboard.ts',
+        text: "export async function copy(v: string) { await navigator.clipboard.writeText(v); document.execCommand('copy') }\n",
+      },
+      {
+        file: 'src/client/MobileHome.tsx',
+        text: "import { useCopyFeedback } from './use-copy-feedback.ts'\nexport function C() { return useCopyFeedback() }\n",
+      },
+    ]),
+    [],
+    'clipboard helpers and useCopyFeedback callers must pass',
+  )
+
+  const uiFiles = [
+    ...srcFiles.filter((f) => f.startsWith('src/client/')),
+    ...gatewaySrcFiles.filter((f) => f.startsWith('gateway-server/src/web/')),
+  ]
+  const uiInputs = uiFiles.map((file) => ({ file, text: read(file) }))
+  const clipboardOffenders = scanDirectClipboardViolations(uiInputs)
+  assert.deepEqual(
+    clipboardOffenders,
+    [],
+    '发现绕过 clipboard 封装的裸剪贴板调用：\n  ' + clipboardOffenders.join('\n  '),
+  )
+})
+
+test('㉓ TSX files never discard setTimeout handles', () => {
+  const timerNegatives = [
+    {
+      file: 'src/client/MobileHome.tsx',
+      text: 'export function f() { setTimeout(() => {}, 2000) }\n',
+    },
+    {
+      file: 'src/client/settings/SettingsSection.tsx',
+      text: 'export function f() { window.setTimeout(() => {}, 1800) }\n',
+    },
+    {
+      file: 'gateway-server/src/web/components/AdminView.tsx',
+      text: 'export function f(ok: boolean) { if (ok) globalThis.setTimeout(() => {}, 1800) }\n',
+    },
+    {
+      file: 'src/client/wizard/PeerSuccess.tsx',
+      text: 'export function f() { void setTimeout(() => {}, 1800) }\n',
+    },
+  ]
+  const timerHits = scanUntrackedSetTimeoutViolations(timerNegatives)
+  assert.equal(
+    timerHits.length,
+    timerNegatives.length,
+    `expected timer scanner to reject every discarded setTimeout in TSX: ${JSON.stringify(timerHits)}`,
+  )
+  for (const msg of timerHits) {
+    assert.ok(msg.includes('ref'), 'timer error must mention storing handle in a ref: ' + msg)
+    assert.ok(msg.includes('useCopyFeedback'), 'timer error must mention useCopyFeedback: ' + msg)
+  }
+  assert.deepEqual(
+    scanUntrackedSetTimeoutViolations([
+      {
+        file: 'src/client/MobileHome.tsx',
+        text: 'export function f(ref: { current: unknown }) { ref.current = setTimeout(() => {}, 1000); const id = window.setTimeout(() => {}, 500); return id }\n',
+      },
+      {
+        file: 'src/client/wizard/GatewayWizard.tsx',
+        text: 'export async function sleep() { await new Promise((resolve) => setTimeout(resolve, 350)) }\n',
+      },
+      {
+        file: ['src', 'client', 'effects', 'helper.ts'].join('/'),
+        text: 'export function f() { setTimeout(() => {}, 0) }\n',
+      },
+    ]),
+    [],
+    'tracked timer handles, Promise sleep arrows, and non-TSX files must pass',
+  )
+
+  const uiFiles = [
+    ...srcFiles.filter((f) => f.startsWith('src/client/')),
+    ...gatewaySrcFiles.filter((f) => f.startsWith('gateway-server/src/web/')),
+  ]
+  const uiInputs = uiFiles.map((file) => ({ file, text: read(file) }))
+  const timerOffenders = scanUntrackedSetTimeoutViolations(uiInputs)
+  assert.deepEqual(
+    timerOffenders,
+    [],
+    '发现 TSX 中丢弃返回值的未追踪 setTimeout 调用：\n  ' + timerOffenders.join('\n  '),
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ㉔ DSH 0.4 冒号命名空间 Cordis 服务键护栏：
+//    扫描 src/、lan-gate.mjs 与 dsh-push.mjs。DSH >=0.4.0 将 'timer' 迁至
+//    'std:timer'，将点号关联服务 'a.b' 迁至冒号键 'a:b'。任何非 slot 的
+//    ctx.get(lit) / ctx.reflect.get(lit) / ctx.inject([...]) 若使用 'timer'
+//    或点号服务键 'a.b'，必须与对应的冒号键配对（优先冒号键回退旧键），
+//    或改用 src/cordis-service.ts 的 getCompatService / injectCompatService。
+// ---------------------------------------------------------------------------
+const CORDIS_SERVICE_HELPER_FILE = 'src/cordis-service.ts'
+const LEGACY_DOTTED_SERVICE_RE = /^[a-z][a-zA-Z0-9]*(?:\.[a-z][a-zA-Z0-9]*)+$/
+const CORDIS_CTX_IDENT_RE = /^(?:.*ctx|context)$/i
+
+function legacyToColonServiceKey(key) {
+  if (key === 'timer') return 'std:timer'
+  if (LEGACY_DOTTED_SERVICE_RE.test(key)) return key.replaceAll('.', ':')
+  return null
+}
+
+function isCordisCtxExpression(expr) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined) return false
+  if (ts.isIdentifier(cur)) return CORDIS_CTX_IDENT_RE.test(cur.text)
+  if (ts.isPropertyAccessExpression(cur)) return CORDIS_CTX_IDENT_RE.test(cur.name.text)
+  return false
+}
+
+function isCordisGetCallee(expr) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined || !ts.isPropertyAccessExpression(cur) || cur.name.text !== 'get') return false
+  const recv = unwrapParens(cur.expression)
+  if (recv === undefined) return false
+  if (isCordisCtxExpression(recv)) return true
+  if (ts.isPropertyAccessExpression(recv) && recv.name.text === 'reflect') {
+    return isCordisCtxExpression(recv.expression)
+  }
+  return false
+}
+
+function extractInjectCallInfo(node) {
+  if (!ts.isCallExpression(node)) return null
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined || !ts.isPropertyAccessExpression(callee)) return null
+  if (callee.name.text === 'inject') {
+    const recv = unwrapParens(callee.expression)
+    if (recv === undefined) return null
+    if (ts.isPropertyAccessExpression(recv) && recv.name.text === 'slots') return null
+    if (!isCordisCtxExpression(recv)) return null
+    return { depsArg: node.arguments[0], node }
+  }
+  if (
+    callee.name.text === 'call'
+    && node.arguments.length >= 2
+    && isCordisCtxExpression(node.arguments[0])
+    && ts.isIdentifier(unwrapParens(callee.expression))
+    && /inject/i.test(unwrapParens(callee.expression).text)
+  ) {
+    return { depsArg: node.arguments[1], node }
+  }
+  return null
+}
+
+function extractStringKeysFromInjectArg(arg) {
+  const cur = unwrapParens(arg)
+  if (cur === undefined) return []
+  if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur)) {
+    return [{ key: cur.text, node: cur }]
+  }
+  if (ts.isArrayLiteralExpression(cur)) {
+    const out = []
+    for (const elem of cur.elements) {
+      const inner = unwrapParens(elem)
+      if (inner !== undefined && (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner))) {
+        out.push({ key: inner.text, node: inner })
+      }
+    }
+    return out
+  }
+  if (ts.isObjectLiteralExpression(cur)) {
+    const out = []
+    for (const prop of cur.properties) {
+      if (ts.isPropertyAssignment(prop) && prop.name !== undefined) {
+        const text = getPropertyNameText(prop.name)
+        if (text !== null) out.push({ key: text, node: prop.name })
+      }
+    }
+    return out
+  }
+  return []
+}
+
+function enclosingScopeNode(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (
+      ts.isBlock(cur)
+      || ts.isFunctionLike(cur)
+      || ts.isSourceFile(cur)
+    ) {
+      return cur
+    }
+    cur = cur.parent
+  }
+  return node
+}
+
+function collectScopeCordisLookups(scopeNode) {
+  const getCalls = []
+  const injectCalls = []
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      if (isCordisGetCallee(node.expression) && node.arguments.length >= 1) {
+        const arg = unwrapParens(node.arguments[0])
+        if (arg !== undefined && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+          getCalls.push({ key: arg.text, node })
+        }
+      } else {
+        const injectInfo = extractInjectCallInfo(node)
+        if (injectInfo !== null) {
+          for (const entry of extractStringKeysFromInjectArg(injectInfo.depsArg)) {
+            injectCalls.push({ key: entry.key, node: injectInfo.node })
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(scopeNode, visit)
+  return { getCalls, injectCalls }
+}
+
+function scanCordisLegacyServiceKeyViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (file === CORDIS_SERVICE_HELPER_FILE) continue
+    const sf = getCachedSourceFile(file, text)
+    const scopeCache = new WeakMap()
+    const getScopeData = (scopeNode) => {
+      let cached = scopeCache.get(scopeNode)
+      if (cached === undefined) {
+        cached = collectScopeCordisLookups(scopeNode)
+        scopeCache.set(scopeNode, cached)
+      }
+      return cached
+    }
+
+    const visit = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapParens(node.expression)
+        if (
+          callee !== undefined
+          && ts.isIdentifier(callee)
+          && (callee.text === 'getCompatService' || callee.text === 'injectCompatService')
+          && node.arguments.length >= 2
+        ) {
+          const keyArg = unwrapParens(node.arguments[1])
+          if (keyArg !== undefined && (ts.isStringLiteral(keyArg) || ts.isNoSubstitutionTemplateLiteral(keyArg))) {
+            const colon = legacyToColonServiceKey(keyArg.text)
+            if (colon !== null) {
+              offenders.push(
+                `${file}:${lineOf(sf, node)} ${callee.text}() 必须以 DSH 0.4 冒号键 '${colon}' 作为主键（勿传旧键 '${keyArg.text}'）。`,
+              )
+            }
+          }
+        } else if (isCordisGetCallee(node.expression) && node.arguments.length >= 1) {
+          const arg = unwrapParens(node.arguments[0])
+          if (arg !== undefined && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+            const colon = legacyToColonServiceKey(arg.text)
+            if (colon !== null) {
+              const scope = enclosingScopeNode(node)
+              const { getCalls } = getScopeData(scope)
+              const legacyStart = node.getStart(sf)
+              const hasPairedColonFirst = getCalls.some(
+                (entry) => entry.key === colon && entry.node.getStart(sf) < legacyStart,
+              )
+              if (!hasPairedColonFirst) {
+                offenders.push(
+                  `${file}:${lineOf(sf, node)} 禁止单独或优先使用旧 Cordis 服务键 '${arg.text}'：`
+                  + `DSH >=0.4.0 已迁至 '${colon}'。请优先查询 '${colon}' 再回退 '${arg.text}'（例如 ctx.get('${colon}') ?? ctx.get('${arg.text}') 或 src/cordis-service.ts 的 getCompatService）。`,
+                )
+              }
+            }
+          }
+        } else {
+          const injectInfo = extractInjectCallInfo(node)
+          if (injectInfo !== null) {
+            const keys = extractStringKeysFromInjectArg(injectInfo.depsArg)
+            const scope = enclosingScopeNode(node)
+            const { injectCalls } = getScopeData(scope)
+            for (const entry of keys) {
+              const colon = legacyToColonServiceKey(entry.key)
+              if (colon === null) continue
+              const hasSameCallColon = keys.some((other) => other.key === colon)
+              if (hasSameCallColon) {
+                offenders.push(
+                  `${file}:${lineOf(sf, node)} 禁止在同一次 inject() 中同时声明 '${colon}' 与 '${entry.key}'：`
+                  + `同一宿主不会同时提供新旧键会导致子纤程永不触发。请拆成双子纤程或改用 src/cordis-service.ts 的 injectCompatService。`,
+                )
+                continue
+              }
+              const hasPairedColon = injectCalls.some(
+                (other) => other.key === colon && other.node !== node,
+              )
+              if (!hasPairedColon) {
+                offenders.push(
+                  `${file}:${lineOf(sf, node)} 禁止单独注入旧 Cordis 服务键 '${entry.key}'：`
+                  + `DSH >=0.4.0 已迁至 '${colon}'。请与 '${colon}' 成对注入（优先 '${colon}' 回退 '${entry.key}'），或改用 src/cordis-service.ts 的 injectCompatService。`,
+                )
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+test('㉔ DSH 0.4 colon-namespaced Cordis service keys are always paired ahead of legacy timer/dotted keys', () => {
+  const pastMistakes = [
+    // pre-0fb7a248 lan-gate.mjs
+    {
+      file: 'lan-gate.mjs',
+      text: "export function apply(ctx) { const timer = ctx.get('timer'); return timer }\n",
+      expectColon: 'std:timer',
+    },
+    // pre-acf38220 src/client/effects/header-status.ts
+    {
+      file: 'src/client/effects/header-status.ts',
+      text: "export function resolve(ctx) { return ctx.get('uiSession.sessionStatus') }\n",
+      expectColon: 'uiSession:sessionStatus',
+    },
+    // pre-acf38220 src/index.ts
+    {
+      file: 'src/index.ts',
+      text: "export function createAdmitFn(routeCtx) { routeCtx.inject(['connection.authentication'], () => {}) }\n",
+      expectColon: 'connection:authentication',
+    },
+    // bare ctx.reflect.get('timer')
+    {
+      file: 'dsh-push.mjs',
+      text: "export function apply(ctx) { return ctx.reflect.get('timer') }\n",
+      expectColon: 'std:timer',
+    },
+    // bare dotted remote.workspaceFiles
+    {
+      file: 'src/client/remote-file-save.ts',
+      text: "export function resolve(ctx) { return ctx.get('remote.workspaceFiles') }\n",
+      expectColon: 'remote:workspaceFiles',
+    },
+    // legacy-first ordering (wrong precedence)
+    {
+      file: 'lan-gate.mjs',
+      text: "export function apply(ctx) { const timer = ctx.get('timer') ?? ctx.get('std:timer'); return timer }\n",
+      expectColon: 'std:timer',
+    },
+    // both colon and legacy inside the same inject array (blocks forever)
+    {
+      file: 'src/index.ts',
+      text: "export function createAdmitFn(routeCtx) { routeCtx.inject(['connection:authentication', 'connection.authentication'], () => {}) }\n",
+      expectColon: 'connection:authentication',
+    },
+    // legacy key passed as primary key to getCompatService
+    {
+      file: 'src/client/effects/header-status.ts',
+      text: "export function resolve(ctx) { return getCompatService(ctx, 'uiSession.sessionStatus') }\n",
+      expectColon: 'uiSession:sessionStatus',
+    },
+  ]
+  for (const sample of pastMistakes) {
+    const hits = scanCordisLegacyServiceKeyViolations([{ file: sample.file, text: sample.text }])
+    assert.equal(hits.length, 1, `expected 1 violation for ${sample.file}, got: ${JSON.stringify(hits)}`)
+    assert.ok(hits[0].includes(sample.expectColon), `error must name colon key ${sample.expectColon}: ${hits[0]}`)
+  }
+
+  assert.deepEqual(
+    scanCordisLegacyServiceKeyViolations([
+      {
+        file: 'lan-gate.mjs',
+        text: "export function apply(ctx) { const timer = ctx.get('std:timer') ?? ctx.get('timer'); return timer }\n",
+      },
+      {
+        file: 'src/client/effects/header-status.ts',
+        text: "import { getCompatService } from '../../cordis-service.ts'\nexport function resolve(ctx) { return getCompatService(ctx, 'uiSession:sessionStatus') }\n",
+      },
+      {
+        file: 'src/index.ts',
+        text: "import { injectCompatService } from './cordis-service.ts'\nexport function createAdmitFn(routeCtx) { injectCompatService(routeCtx, 'connection:authentication', () => {}) }\n",
+      },
+      {
+        file: 'src/client/index.tsx',
+        text: "export function apply(ctx) { ctx.slots.inject(['conversation.header'], () => null); return ctx.get('connection') }\n",
+      },
+      {
+        file: 'src/http.ts',
+        text: "export function read(headers, map) { return [headers.get('x.custom'), map.get('timer')] }\n",
+      },
+      {
+        file: 'src/cordis-service.ts',
+        text: "export function getCompatService(ctx, colon, legacy) { return ctx.get(colon) ?? ctx.get(legacy) }\n",
+      },
+    ]),
+    [],
+    'paired colon-first lookups, compat helpers, ctx.slots.inject, non-Cordis .get(), and plain keys must pass',
+  )
+
+  const cordisScanFiles = [...srcFiles, 'lan-gate.mjs', 'dsh-push.mjs']
+  const offenders = scanCordisLegacyServiceKeyViolations(cordisScanFiles.map((file) => ({ file, text: read(file) })))
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现未与 DSH 0.4 冒号服务键配对的旧 Cordis 服务键查找：\n  ' + offenders.join('\n  '),
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ㉕ GatewayStore 双后端契约覆盖护栏：
+//    解析 gateway-server/src/store/types.ts 中的 export interface GatewayStore，
+//    确保除 close() 外的每一个存储方法都在 gateway-server/test/helpers/store-contract.mjs
+//    中被真实调用并覆盖，防止 SqliteStore 与 PgStore 各自演进产生行为漂移。
+// ---------------------------------------------------------------------------
+const GATEWAY_STORE_CONTRACT_EXCLUDED = new Set(['close'])
+
+function extractGatewayStoreMethods(typesText, fileName = 'gateway-server/src/store/types.ts') {
+  const sf = ts.createSourceFile(fileName, typesText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  let found = false
+  const methods = []
+  ts.forEachChild(sf, (node) => {
+    if (!ts.isInterfaceDeclaration(node) || node.name.text !== 'GatewayStore') return
+    const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined
+    if (!mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return
+    found = true
+    for (const member of node.members) {
+      if (
+        (ts.isMethodSignature(member)
+          || (ts.isPropertySignature(member) && member.type !== undefined && ts.isFunctionTypeNode(member.type)))
+        && member.name !== undefined
+      ) {
+        const name = getPropertyNameText(member.name)
+        if (name !== null) methods.push(name)
+      }
+    }
+  })
+  return { found, methods }
+}
+
+function extractContractInvokedStoreMethods(contractText, fileName = 'gateway-server/test/helpers/store-contract.mjs') {
+  const sf = ts.createSourceFile(fileName, contractText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const invoked = new Set()
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (callee !== undefined && ts.isPropertyAccessExpression(callee)) {
+        const recv = unwrapParens(callee.expression)
+        if (recv !== undefined && ts.isIdentifier(recv) && recv.text === 'store') {
+          invoked.add(callee.name.text)
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(sf, visit)
+  return invoked
+}
+
+function scanGatewayStoreContractCoverage({ typesText, contractText, excludedMethods = GATEWAY_STORE_CONTRACT_EXCLUDED }) {
+  const { found, methods } = extractGatewayStoreMethods(typesText)
+  if (!found || methods.length === 0) {
+    return ['无法在 gateway-server/src/store/types.ts 中解析出 export interface GatewayStore 的方法列表。']
+  }
+  const invoked = extractContractInvokedStoreMethods(contractText)
+  const offenders = []
+  for (const method of methods) {
+    if (excludedMethods.has(method)) continue
+    if (!invoked.has(method)) {
+      offenders.push(
+        `GatewayStore.${method}() 未在 gateway-server/test/helpers/store-contract.mjs 中被调用覆盖：`
+        + `新增或既有存储方法必须进入双后端契约测试，防止 SqliteStore 与 PgStore 实现漂移。`,
+      )
+    }
+  }
+  return offenders
+}
+
+test('㉕ every GatewayStore method (except close) is covered in gateway-server/test/helpers/store-contract.mjs', () => {
+  const realTypesText = read('gateway-server/src/store/types.ts')
+  const realContractText = read('gateway-server/test/helpers/store-contract.mjs')
+
+  // Negative fixture: synthetic GatewayStore method missing from store-contract.mjs must fail RED.
+  const syntheticTypes = realTypesText.replace(
+    'close(): Promise<void>;',
+    'fooBar(): Promise<void>;\n  close(): Promise<void>;',
+  )
+  assert.notEqual(syntheticTypes, realTypesText, 'negative fixture must inject fooBar() into GatewayStore')
+  const syntheticHits = scanGatewayStoreContractCoverage({
+    typesText: syntheticTypes,
+    contractText: realContractText,
+  })
+  assert.ok(
+    syntheticHits.some((msg) => msg.includes('GatewayStore.fooBar()')),
+    `expected synthetic GatewayStore.fooBar() to be flagged: ${JSON.stringify(syntheticHits)}`,
+  )
+  const fooBarMsg = syntheticHits.find((msg) => msg.includes('GatewayStore.fooBar()'))
+  assert.ok(fooBarMsg.includes('gateway-server/test/helpers/store-contract.mjs'), fooBarMsg)
+  assert.ok(fooBarMsg.includes('SqliteStore') && fooBarMsg.includes('PgStore'), fooBarMsg)
+
+  // Negative fixture: comments or non-store receivers must not satisfy contract coverage.
+  const decoyHits = scanGatewayStoreContractCoverage({
+    typesText: 'export interface GatewayStore { fooBar(): Promise<void>; close(): Promise<void>; }\n',
+    contractText: '// store.fooBar()\nexport function registerStoreContractSuite() { otherObj.fooBar() }\n',
+  })
+  assert.equal(decoyHits.length, 1, `decoy comment/non-store call must not pass: ${JSON.stringify(decoyHits)}`)
+
+  // Positive fixture: explicit store.fooBar() call passes; close() is excluded.
+  assert.deepEqual(
+    scanGatewayStoreContractCoverage({
+      typesText: 'export interface GatewayStore { fooBar(): Promise<void>; close(): Promise<void>; }\n',
+      contractText: 'export function registerStoreContractSuite() { return store.fooBar() }\n',
+    }),
+    [],
+    'covered GatewayStore method and excluded close() must pass',
+  )
+
+  const offenders = scanGatewayStoreContractCoverage({
+    typesText: realTypesText,
+    contractText: realContractText,
+  })
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现未被双后端契约套件覆盖的 GatewayStore 方法（请补齐 gateway-server/test/helpers/store-contract.mjs）：\n  '
+      + offenders.join('\n  '),
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ㉖ 定时器槽位多路复用 AST 护栏：
+//    扫描 src/ 与 gateway-server/src/ 中所有类：若同一个 /Timer$/ 字段
+//    （如 this.retryTimer 或 this.#retryTimer）在 >= 2 个不同的类方法体中
+//    被赋值为 setTimeout(...)（含 clock.setTimeout(...) 及同方法内局部句柄转发），
+//    则判定为单槽复用（例如 TunnelDuplex 将信用恢复与发包重试混用同一 retryTimer）。
+//    单一专用 schedule* 辅助方法供多方法调用仅计 1 处写入，合法放行。
+// ---------------------------------------------------------------------------
+function isAnySetTimeoutCall(node) {
+  if (!ts.isCallExpression(node)) return false
+  const callee = unwrapParens(node.expression)
+  if (callee === undefined) return false
+  if (ts.isIdentifier(callee) && callee.text === 'setTimeout') return true
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'setTimeout') return true
+  if (
+    ts.isElementAccessExpression(callee)
+    && callee.argumentExpression !== undefined
+    && ts.isStringLiteral(callee.argumentExpression)
+    && callee.argumentExpression.text === 'setTimeout'
+  ) {
+    return true
+  }
+  return false
+}
+
+function timerFieldNameFromLhs(lhs) {
+  const target = unwrapParens(lhs)
+  if (target === undefined) return null
+  if (ts.isPropertyAccessExpression(target)) {
+    const obj = unwrapParens(target.expression)
+    if (obj === undefined || obj.kind !== ts.SyntaxKind.ThisKeyword) return null
+    const name = target.name.text
+    return /Timer$/.test(name) ? name : null
+  }
+  if (
+    ts.isElementAccessExpression(target)
+    && target.argumentExpression !== undefined
+    && ts.isStringLiteral(target.argumentExpression)
+  ) {
+    const obj = unwrapParens(target.expression)
+    if (obj === undefined || obj.kind !== ts.SyntaxKind.ThisKeyword) return null
+    const name = target.argumentExpression.text
+    return /Timer$/.test(name) ? name : null
+  }
+  return null
+}
+
+function classMemberLabel(member, idx) {
+  if (ts.isConstructorDeclaration(member)) return 'constructor'
+  if (member.name !== undefined) {
+    const text = getPropertyNameText(member.name)
+    if (text !== null) return text
+    if (ts.isPrivateIdentifier(member.name)) return member.name.text
+  }
+  return `member#${idx}`
+}
+
+function scanMultiplexedTimerFields(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const sf = getCachedSourceFile(file, text)
+    const inspectClass = (classNode) => {
+      const className = classNode.name?.text ?? '<anonymous class>'
+      // fieldName -> Map<methodName, firstLine>
+      const writersByField = new Map()
+      for (const [idx, member] of classNode.members.entries()) {
+        let bodyNode = null
+        if (
+          ts.isMethodDeclaration(member)
+          || ts.isConstructorDeclaration(member)
+          || ts.isGetAccessorDeclaration(member)
+          || ts.isSetAccessorDeclaration(member)
+        ) {
+          bodyNode = member.body ?? null
+        } else if (
+          ts.isPropertyDeclaration(member)
+          && member.initializer !== undefined
+          && (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer))
+        ) {
+          bodyNode = member.initializer.body
+        }
+        if (bodyNode === null) continue
+        const methodName = classMemberLabel(member, idx)
+        const timeoutVars = new Set()
+        const collectTimeoutVars = (node) => {
+          if (ts.isClassLike(node)) return
+          if (
+            ts.isVariableDeclaration(node)
+            && ts.isIdentifier(node.name)
+            && node.initializer !== undefined
+            && isAnySetTimeoutCall(unwrapParens(node.initializer))
+          ) {
+            timeoutVars.add(node.name.text)
+          }
+          ts.forEachChild(node, collectTimeoutVars)
+        }
+        collectTimeoutVars(bodyNode)
+
+        const visitMember = (node) => {
+          if (ts.isClassLike(node)) return
+          if (
+            ts.isBinaryExpression(node)
+            && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+          ) {
+            const fieldName = timerFieldNameFromLhs(node.left)
+            if (fieldName !== null) {
+              const rhs = unwrapParens(node.right)
+              const writesTimeout = rhs !== undefined && (
+                isAnySetTimeoutCall(rhs)
+                || (ts.isIdentifier(rhs) && timeoutVars.has(rhs.text))
+              )
+              if (writesTimeout) {
+                let methods = writersByField.get(fieldName)
+                if (methods === undefined) {
+                  methods = new Map()
+                  writersByField.set(fieldName, methods)
+                }
+                if (!methods.has(methodName)) methods.set(methodName, lineOf(sf, node))
+              }
+            }
+          }
+          ts.forEachChild(node, visitMember)
+        }
+        visitMember(bodyNode)
+      }
+
+      for (const [fieldName, methods] of writersByField) {
+        if (methods.size < 2) continue
+        const entries = [...methods.entries()].map(([m, ln]) => `${m} (L${ln})`).join(', ')
+        offenders.push(
+          `${file}:${[...methods.values()][0]} ${className}.${fieldName} is assigned setTimeout(...) across ${methods.size} methods [${entries}]. `
+          + `Split dedicated timer fields (or use createTimerSlot) per behavior instead of multiplexing one *Timer slot across multiple methods.`,
+        )
+      }
+    }
+
+    const visitAll = (node) => {
+      if (ts.isClassLike(node)) inspectClass(node)
+      ts.forEachChild(node, visitAll)
+    }
+    ts.forEachChild(sf, visitAll)
+  }
+  return offenders
+}
+
+test('㉖ class *Timer fields are never multiplexed across >= 2 distinct methods', () => {
+  // Negative fixtures: pre-f2a499ea TunnelDuplex multiplexing retryTimer,
+  // private #retryTimer multiplexing, and local-variable indirection.
+  const preF2a499eaSnippet = `
+    class TunnelDuplex {
+      private retryTimer: NodeJS.Timeout | null = null
+      private scheduleOrEmitCredit(delayMs: number) {
+        this.retryTimer = setTimeout(() => { this.retryTimer = null }, delayMs)
+      }
+      private flushOut() {
+        this.retryTimer = setTimeout(() => { this.retryTimer = null }, 50)
+      }
+    }
+  `
+  const privateMultiplexSnippet = `
+    class Worker {
+      #retryTimer: ReturnType<typeof setTimeout> | null = null
+      armA() {
+        const handle = setTimeout(() => {}, 100)
+        this.#retryTimer = handle
+      }
+      armB() {
+        this.#retryTimer = globalThis.setTimeout(() => {}, 200)
+      }
+    }
+  `
+  const negHits = scanMultiplexedTimerFields([
+    { file: 'gateway-server/src/pwa-tunnel/tunnel-proxy.ts', text: preF2a499eaSnippet },
+    { file: 'fixture-worker.ts', text: privateMultiplexSnippet },
+  ])
+  assert.equal(negHits.length, 2, `expected both multiplexed *Timer fixtures to fail: ${JSON.stringify(negHits)}`)
+  for (const hit of negHits) {
+    assert.ok(
+      hit.includes('Split dedicated timer fields (or use createTimerSlot) per behavior instead of multiplexing one *Timer slot across multiple methods.'),
+      hit,
+    )
+  }
+
+  // When git history is present, also verify against the real pre-f2a499ea tunnel-proxy.ts revision.
+  const preFixProbe = spawnSync('git', ['show', 'f2a499ea^:gateway-server/src/pwa-tunnel/tunnel-proxy.ts'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  })
+  if (preFixProbe.status === 0 && typeof preFixProbe.stdout === 'string' && preFixProbe.stdout.length > 0) {
+    const histHits = scanMultiplexedTimerFields([
+      { file: 'gateway-server/src/pwa-tunnel/tunnel-proxy.ts', text: preFixProbe.stdout },
+    ])
+    assert.equal(histHits.length, 1, `expected real pre-f2a499ea tunnel-proxy.ts to trigger 1 violation: ${JSON.stringify(histHits)}`)
+    assert.ok(histHits[0].includes('TunnelDuplex.retryTimer'), histHits[0])
+    assert.ok(histHits[0].includes('scheduleOrEmitCredit') && histHits[0].includes('flushOut'), histHits[0])
+  }
+
+  // Positive fixtures: split fields (post-f2a499ea), single schedule* helper called from multiple methods,
+  // and null-clearing across multiple methods must all pass.
+  const allowedSnippet = `
+    class GoodTunnel {
+      private creditRetryTimer: NodeJS.Timeout | null = null
+      private outRetryTimer: NodeJS.Timeout | null = null
+      private idleTimer: NodeJS.Timeout | null = null
+      scheduleOrEmitCredit() {
+        this.creditRetryTimer = setTimeout(() => { this.creditRetryTimer = null }, 50)
+      }
+      flushOut() {
+        this.outRetryTimer = setTimeout(() => { this.outRetryTimer = null }, 50)
+      }
+      private scheduleIdle(ms: number) {
+        this.idleTimer = setTimeout(() => { this.idleTimer = null }, ms)
+      }
+      onRead() { this.scheduleIdle(1000) }
+      onWrite() { this.scheduleIdle(1000) }
+      clearTimers() {
+        this.creditRetryTimer = null
+        this.outRetryTimer = null
+        this.idleTimer = null
+      }
+    }
+  `
+  assert.deepEqual(
+    scanMultiplexedTimerFields([{ file: 'fixture-good-tunnel.ts', text: allowedSnippet }]),
+    [],
+    'split *Timer fields, single-writer schedule* helpers, and cleanup nulling must pass',
+  )
+
+  const scanInputs = [...srcFiles, ...gatewaySrcFiles].map((file) => ({ file, text: read(file) }))
+  const offenders = scanMultiplexedTimerFields(scanInputs)
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现被多个方法复用的类 *Timer 字段：\n  ' + offenders.join('\n  '),
+  )
 })

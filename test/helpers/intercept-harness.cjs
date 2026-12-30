@@ -5,6 +5,7 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { waitFor } = require('./wait.cjs')
 
 const createdTmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-intercept-'))
 const prevDshHome = process.env.DSH_HOME
@@ -58,7 +59,7 @@ class FakeTypertGateway {
     this.wireTap = (endpoint, payload, uplink, peer, signal, control, window) =>
       this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window)
   }
-  operatorPeer() { return { id: 'operator-peer' } }
+  operatorPeer() { return (this._operatorPeer ??= { id: 'operator-peer' }) }
   dispatchRpc(endpoint, payload, signal, peer) {
     this.rpcCalls.push({ endpoint, payload, signal, peer })
     const scripted = this.spec.rpc ? this.spec.rpc[endpoint] : undefined
@@ -408,7 +409,7 @@ function createUiModel() {
   }
   const model = new workspaceClient.ClientWorkspaceModel({})
   const apply = (frame) => {
-    if (frame.type === 'baseline') model.replaceBaseline(frame.value)
+    if (frame.type === 'baseline') model.replaceBaseline({ environments: [], ...frame.value })
     else if (frame.type === 'upsert') model.upsertView(frame.workspace)
     else if (frame.type === 'remove') model.removeView(frame.workspaceId)
     else if (frame.type === 'order') model.replaceOrder(frame.workspaceIds)
@@ -459,13 +460,7 @@ async function openMergedEvents(relay, overrides = {}) {
   return { controller, gateway, localGate, handle, log, merged, iterator: merged[Symbol.asyncIterator]() }
 }
 
-async function waitUntil(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitUntil timeout')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-}
+const waitUntil = waitFor
 
 module.exports = {
   SERVER_ID,

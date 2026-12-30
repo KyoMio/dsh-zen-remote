@@ -4,9 +4,10 @@
 //   2. `<dataDir>/master.key`——首次生成 32B 随机密钥，原子写入、权限 0600，重启复读。
 // encryptSecret 专门用于加密数据库里的 `join_key_enc`：数据库单表泄露时看不到明文口令，
 // 归属用户/管理员查询网络时用主密钥解密拼装完整 joinUri。
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFileSync } from './shared/fs-atomic.js';
 
 const HKDF_INFO = 'zr-gw-master-v1';
 const MASTER_KEY_BYTES = 32;
@@ -57,9 +58,7 @@ export function loadOrCreateMasterKey(dataDir: string, env: Record<string, strin
   }
 
   const fresh = randomBytes(MASTER_KEY_BYTES);
-  const tmpPath = `${keyPath}.tmp-${randomUUID()}`;
-  fs.writeFileSync(tmpPath, fresh, { mode: 0o600 });
-  fs.renameSync(tmpPath, keyPath); // 同目录 rename，原子落盘
+  atomicWriteFileSync(keyPath, fresh, { mode: 0o600 });
   return fresh;
 }
 

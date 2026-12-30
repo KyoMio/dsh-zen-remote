@@ -11,7 +11,7 @@ import {
   type LocalPluginInfo,
   type PluginBridgeStatusView,
 } from './plugin-bridge.ts'
-import { isFullyQualifiedPath } from './remote-path.ts'
+import { isValidWorkspaceRootSyntax } from './remote-path.ts'
 import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance-types.ts'
 export type { HostedPwaGuidance, HostedPwaTunnelMode, LocalPluginInfo }
 
@@ -145,6 +145,8 @@ export interface AdminStatusBody {
   viaGateway?: boolean
   peerOverview?: {
     gatewayState: string
+    networkId?: string
+    networkName?: string
     peerCount: number
     directCount: number
     relayCount: number
@@ -489,9 +491,11 @@ export interface PeerStatusView {
   gatewayState: string
   identityError?: string | undefined
   deniedReason?: string | undefined
+  clockSkew?: boolean | undefined
   pauseReason?: 'member' | 'quota' | undefined
   relayQuotaExhausted?: boolean | undefined
   networkId: string | undefined
+  networkName?: string | undefined
   gatewayOrigin: string | undefined
   relayRoute?: string
   preferredRelayId?: string | null
@@ -757,15 +761,19 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
   }) : undefined
   const pauseReason = safe.pauseReason === 'member' || safe.pauseReason === 'quota' ? safe.pauseReason : undefined
   const relayQuotaExhausted = safe.relayQuotaExhausted === true
+  const clockSkew = safe.clockSkew === true
+  const networkName = asStringSet(safe.networkName) || undefined
   return {
     configured: safe.configured === true,
     nodeId: asStringSet(safe.nodeId),
     gatewayState: typeof safe.gatewayState === 'string' && safe.gatewayState !== '' ? safe.gatewayState : 'unconfigured',
     identityError: asStringSet(safe.identityError) || undefined,
     deniedReason: asStringSet(safe.deniedReason) || undefined,
+    ...(clockSkew ? { clockSkew: true } : {}),
     ...(pauseReason !== undefined ? { pauseReason } : {}),
     ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
     networkId: asStringSet(safe.networkId) || undefined,
+    ...(networkName !== undefined ? { networkName } : {}),
     gatewayOrigin: asStringSet(safe.gatewayOrigin) || undefined,
     ...(relayRoute !== '' ? { relayRoute } : {}),
     ...(preferredRelayId !== undefined ? { preferredRelayId } : {}),
@@ -1109,11 +1117,6 @@ export function boolField(field: string, defaultValue = false): SettingsFieldSpe
     format: (value) => ((defaultValue ? value !== false : value === true) ? 'true' : 'false'),
     parse: (text) => (text === 'true' || text === 'false' ? { kind: 'set', value: text === 'true' } : undefined),
   }
-}
-
-function isValidWorkspaceRootSyntax(entry: string): boolean {
-  if (entry.startsWith('//')) return isFullyQualifiedPath(entry, 'win32')
-  return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
 }
 
 export function normalizeValidWorkspaceRoots(value: unknown): string[] | undefined {

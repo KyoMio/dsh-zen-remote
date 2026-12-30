@@ -49,6 +49,13 @@ export function isFullyQualifiedPath(input: string, platform?: RemotePlatform): 
   return input.startsWith('/')
 }
 
+/** Whether a workspace root entry is an absolute path on POSIX or Windows.
+ * Shared by src/config.ts and src/client-data/settings-form.ts. */
+export function isValidWorkspaceRootSyntax(entry: string): boolean {
+  if (entry.startsWith('//')) return isFullyQualifiedPath(entry, 'win32')
+  return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
+}
+
 export function validateDirectorySegment(name: string, platform?: RemotePlatform): SegmentValidationResult {
   if (typeof name !== 'string') {
     return { ok: false, reason: 'Directory name must be a string' }

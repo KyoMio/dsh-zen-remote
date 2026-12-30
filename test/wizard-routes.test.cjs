@@ -19,6 +19,7 @@ const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 const fs = require('node:fs')
 const os = require('node:os')
 
@@ -85,7 +86,7 @@ before(async () => {
   ;({ server: wizardServer, port: wizardPort } = await serve(wizard.createWizardHandler(wizardOptions())))
 })
 
-after(() => new Promise((resolve) => wizardServer.close(resolve)))
+after(() => closeServerGracefully(wizardServer))
 
 test('GET status answers the sanitized projection from live config + runtime', async () => {
   const readsBefore = configReads
@@ -122,7 +123,7 @@ test('a throwing runtime probe degrades to the empty answer, the route still ans
     assert.equal(body.cfTokenConfigured, false)
     assert.equal(body.gatewayActualPort, null)
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -156,7 +157,7 @@ test('admit rejections relay verbatim BEFORE the via wall; via loses to admit (G
       assert.equal(post.status, status)
       assert.equal(JSON.parse(post.body).error.code, code)
     } finally {
-      await new Promise((resolve) => server.close(resolve))
+      await closeServerGracefully(server)
     }
   }
 })
@@ -170,7 +171,7 @@ test('a throwing admit degrades to the JSON 500 envelope, not an unhandled rejec
     assert.equal(res.status, 500)
     assert.equal(JSON.parse(res.body).error.code, 'internal')
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -183,7 +184,7 @@ test('a malformed request URL (new URL throws) degrades to the JSON 500 envelope
     assert.equal(res.status, 500)
     assert.equal(JSON.parse(res.body).error.code, 'internal')
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -321,7 +322,7 @@ test('relay-probe route: via wall, same-origin, strict whitelist validation, and
     ])
     assert.equal(calls[0].hasSignal, true)
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -377,7 +378,7 @@ test('verify routes: POST starts, GET polls, the walls hold, unwired is 501', as
     assert.equal(JSON.parse(bad.body).error.code, 'bad-request')
     assert.equal(calls.filter((entry) => entry[0] === 'start').length, 1, 'no start ran for the malformed body')
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 
   // Unwired: the placeholder answer, walls still first.
@@ -392,7 +393,7 @@ test('verify routes: POST starts, GET polls, the walls hold, unwired is 501', as
     assert.equal(notWired.status, 501)
     assert.equal(JSON.parse(notWired.body).error.code, 'not-implemented')
   } finally {
-    await new Promise((resolve) => bare.server.close(resolve))
+    await closeServerGracefully(bare.server)
   }
 })
 
@@ -444,7 +445,7 @@ test('admin/status never carries the ingress fields; wizard/status does (same se
     }
     assert.ok(!adminRes.body.includes('dsh.example.com'), 'the ingress domain must not leak through admin/status')
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -582,7 +583,7 @@ test('cf-token: POST stores 0600, DELETE removes, the token never echoes (GW-13a
       assert.equal(tunnel.status, 200)
       assert.equal(fixture.tunnelWritten(), 'connector-secret')
     } finally {
-      await new Promise((resolve) => server.close(resolve))
+      await closeServerGracefully(server)
     }
   } finally {
     fixture.cleanup()
@@ -603,7 +604,7 @@ test('cf-token unwired is 501; the via wall holds (GW-13a)', async () => {
     assert.equal(via.status, 403)
     assert.equal(JSON.parse(via.body).error.code, 'via-gateway')
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -656,7 +657,7 @@ test('caddy routes: start reads the SAVED config, stop and the three-state statu
       assert.equal(refused.status, 400)
       assert.equal(JSON.parse(refused.body).error.code, 'no-domain')
     } finally {
-      await new Promise((resolve) => bare.server.close(resolve))
+      await closeServerGracefully(bare.server)
     }
 
     // Cross-site start is refused before the manager runs.
@@ -665,7 +666,7 @@ test('caddy routes: start reads the SAVED config, stop and the three-state statu
     assert.equal(cross.status, 403)
     assert.equal(calls.length, before2, 'no start ran')
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -683,7 +684,7 @@ test('a GET on the stop routes answers 405 — never stops a process (GW-fix-4/H
     assert.equal(tunnelGet.status, 405)
     assert.equal(calls.length, 0, 'no stop ran')
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -696,7 +697,7 @@ test('caddy routes unwired answer 501 (GW-13a compatibility)', async () => {
       assert.equal(JSON.parse(res.body).error.code, 'not-implemented')
     }
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 })
 
@@ -757,7 +758,7 @@ test('tunnel routes: walls, then wiring; setup carries no connector token (GW-13
       assert.equal(JSON.parse(listed.body).reason, 'tunnel-conflict')
       assert.deepEqual(JSON.parse(listed.body).existing, [{ id: 'tun-old', name: 'dsh-zen-remote', status: 'down' }])
     } finally {
-      await new Promise((resolve) => conflict.server.close(resolve))
+      await closeServerGracefully(conflict.server)
     }
 
     const cross = await request(port, { method: 'POST', path: wizard.WIZARD_TUNNEL_SETUP_ROUTE, headers: { origin: 'http://evil.example' }, body: { domain: 'x' } })
@@ -772,7 +773,7 @@ test('tunnel routes: walls, then wiring; setup carries no connector token (GW-13
     const put = await request(port, { method: 'PUT', path: wizard.WIZARD_TUNNEL_SETUP_ROUTE, headers: sameOrigin(port) })
     assert.equal(put.status, 405)
   } finally {
-    await new Promise((resolve) => server.close(resolve))
+    await closeServerGracefully(server)
   }
 
   const bare = await serve(wizard.createWizardHandler(wizardOptions()))
@@ -782,7 +783,7 @@ test('tunnel routes: walls, then wiring; setup carries no connector token (GW-13
       assert.equal(res.status, 501, path)
     }
   } finally {
-    await new Promise((resolve) => bare.server.close(resolve))
+    await closeServerGracefully(bare.server)
   }
 })
 
@@ -879,7 +880,7 @@ test('the wizard effect disposal stops the managed Caddy before unregistering', 
       assert.equal(runChild.terminated, true, 'the managed Caddy was terminated by the row disposal')
       assert.equal(JSON.parse((await request(port, { method: 'GET', path: '/_dsh/zen-remote/admin/wizard/caddy/status', headers: { origin: `http://127.0.0.1:${port}` } })).body).state, 'stopped', 'degraded, not never-started')
     } finally {
-      if (server?.listening) await new Promise((resolve) => server.close(resolve))
+      if (server?.listening) await closeServerGracefully(server)
       if (savedHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = savedHome
     }

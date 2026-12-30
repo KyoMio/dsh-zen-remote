@@ -9,7 +9,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
 const { fakeRelay, fakePool, makeEntry, sameOrigin } = require('./helpers/client-routes-harness.cjs')
-const { waitFor: waitForMonotonic } = require('./helpers/wait.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const ROOT = path.join(__dirname, '..')
 const loadRoutes = () => import(pathToFileURL(path.join(ROOT, 'lib', 'client-routes.js')).href)
@@ -184,20 +184,6 @@ function drainStream(iter, out) {
     } catch {
     }
   })()
-}
-
-async function waitFor(predicate, label, timeoutMs = 1500) {
-  try {
-    return await waitForMonotonic(predicate, {
-      label: typeof label === 'function' ? 'condition' : label,
-      timeoutMs,
-    })
-  } catch (err) {
-    if (typeof label === 'function' && err instanceof Error && err.message.startsWith('Timed out waiting for ')) {
-      throw new Error(`Timed out waiting for ${label()} (${err.message})`)
-    }
-    throw err
-  }
 }
 
 test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-gateway wall while other /client/* routes stay unconditionally locked', async (t) => {

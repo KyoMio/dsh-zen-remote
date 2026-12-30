@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import http from 'node:http'
 import { createRequire } from 'node:module'
 import { performance } from 'node:perf_hooks'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { waitFor } from './helpers/wait.cjs'
+import { closeServerGracefully } from './helpers/cleanup.cjs'
 
 const require = createRequire(import.meta.url)
 
@@ -178,4 +180,33 @@ test('waitFor propagates predicate errors and validates arguments', async () => 
   await assert.rejects(() => waitFor(() => true, { timeoutMs: Number.NaN }), RangeError)
   await assert.rejects(() => waitFor(() => true, { intervalMs: -5 }), RangeError)
   await assert.rejects(() => waitFor(() => true, { maxIterations: 0 }), RangeError)
+})
+
+test('waitFor supports positional timeoutMs, intervalMs, and eager/lazy label shorthands', async () => {
+  let n = 0
+  assert.equal(await waitFor(() => (++n >= 2 ? 'ok' : false), 500, 5), 'ok')
+  await assert.rejects(
+    () => waitFor(() => false, 25, 'positional-label'),
+    /positional-label.*timeout: 25ms/,
+  )
+  await assert.rejects(
+    () => waitFor(() => false, () => 'lazy-label-fn', 25),
+    /lazy-label-fn.*timeout: 25ms/,
+  )
+})
+
+test('closeServerGracefully closes idle undici fetch keep-alive sockets without stalling teardown', async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('ok')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  const res = await fetch(`http://127.0.0.1:${port}/ping`)
+  assert.equal(await res.text(), 'ok')
+
+  const start = performance.now()
+  await closeServerGracefully(server, 500)
+  const elapsed = performance.now() - start
+  assert.ok(elapsed < 400, `expected closeServerGracefully to tear down idle keep-alive promptly, took ${Math.round(elapsed)}ms`)
 })

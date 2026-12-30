@@ -96,11 +96,35 @@ export const WIZARD_CSS = `
   color: var(--zr-success-fg);
 }
 
-/* Inline Status Overview Card (2x2 spacious layout, full text visibility) */
+[data-zen-remote="wizard"] .zr-wizard-degradedBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--zr-warn-border, rgba(217, 119, 6, 0.35));
+  background: var(--zr-warn-bg, rgba(217, 119, 6, 0.08));
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+[data-zen-remote="wizard"] .zr-wizard-degradedBody {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
 [data-zen-remote="wizard"] .zr-wizard-overviewGrid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 0;
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+[data-zen-remote="wizard"] .zr-wizard-overviewGrid[data-degraded="true"] {
+  opacity: 0.78;
 }
 @media (max-width: 560px) {
   [data-zen-remote="wizard"] .zr-wizard-overviewGrid {
@@ -110,12 +134,31 @@ export const WIZARD_CSS = `
 [data-zen-remote="wizard"] .zr-wizard-overviewItem {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 13px 15px;
-  border-radius: 10px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform));
+  gap: 4px;
+  padding: 12px 16px;
+  background: transparent;
   min-width: 0;
+}
+[data-zen-remote="wizard"] .zr-wizard-overviewItem:nth-child(odd) {
+  padding-left: 0;
+  border-right: 1px solid var(--dsw-alias-border-l2);
+}
+[data-zen-remote="wizard"] .zr-wizard-overviewItem:nth-child(even) {
+  padding-right: 0;
+}
+[data-zen-remote="wizard"] .zr-wizard-overviewItem:nth-child(n + 3) {
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+[data-zen-remote="wizard"] .zr-wizard-metaRow {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+[data-zen-remote="wizard"] .zr-wizard-monoId {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary);
 }
 [data-zen-remote="wizard"] .zr-wizard-overviewHead {
   display: flex;
@@ -234,6 +277,9 @@ export const WIZARD_CSS = `
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-modalFooter > .zr-wizard-row:last-child {
+  margin-left: auto;
 }
 
 /* Non-clickable 3-step visual progress indicator */
@@ -629,11 +675,17 @@ export const WIZARD_CSS = `
     gap: 12px;
   }
   [data-zen-remote="wizard"] .zr-wizard-overviewGrid {
-    gap: 8px;
+    gap: 0;
   }
   [data-zen-remote="wizard"] .zr-wizard-overviewItem {
-    padding: 10px 12px;
+    padding: 10px 0;
     gap: 4px;
+  }
+  [data-zen-remote="wizard"] .zr-wizard-overviewItem:nth-child(odd) {
+    border-right: none;
+  }
+  [data-zen-remote="wizard"] .zr-wizard-overviewItem + .zr-wizard-overviewItem {
+    border-top: 1px solid var(--dsw-alias-border-l2);
   }
   [data-zen-remote="wizard"] .zr-wizard-overviewValue {
     text-wrap: balance;
@@ -737,6 +789,19 @@ export const WIZARD_CSS = `
 [data-zen-remote="wizard"] .zr-wizard-btnPrimary:hover:not(:disabled),
 [data-zen-remote="wizard-card"] .zr-wizard-btnPrimary:hover:not(:disabled) {
   opacity: 0.9;
+}
+[data-zen-remote="wizard"] .zr-wizard-btnDanger,
+[data-zen-remote="wizard-card"] .zr-wizard-btnDanger {
+  color: var(--zr-n-danger-accent, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
+  border-color: var(--zr-n-danger-border, color-mix(in srgb, var(--dsw-alias-state-error-primary, #c23b3b) 42%, transparent));
+  background: var(--zr-n-danger-bg, color-mix(in srgb, var(--dsw-alias-state-error-primary, #c23b3b) 8%, transparent));
+}
+[data-zen-remote="wizard"] .zr-wizard-btnDanger:hover:not(:disabled),
+[data-zen-remote="wizard-card"] .zr-wizard-btnDanger:hover:not(:disabled) {
+  border-color: var(--zr-n-danger-accent, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
+}
+[data-zen-remote="wizard"] .zr-wizard-footerDangerGroup {
+  margin-left: auto;
 }
 [data-zen-remote="wizard"] .zr-wizard-btn:disabled,
 [data-zen-remote="wizard-card"] .zr-wizard-btn:disabled {
@@ -1071,11 +1136,13 @@ export const WIZARD_CSS = `
 [data-zen-remote="wizard-card"] .zr-wizard-cardWhy {
   color: var(--dsw-alias-label-tertiary);
 }
-[data-zen-remote="wizard-card"] .zr-wizard-cardTabs {
+[data-zen-remote="wizard-card"] .zr-wizard-cardTabs,
+[data-zen-remote="wizard-modal"] .zr-wizard-cardTabs {
   display: flex;
   gap: 6px;
 }
-[data-zen-remote="wizard-card"] .zr-wizard-cardTab {
+[data-zen-remote="wizard-card"] .zr-wizard-cardTab,
+[data-zen-remote="wizard-modal"] .zr-wizard-cardTab {
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -1086,10 +1153,23 @@ export const WIZARD_CSS = `
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
 }
-[data-zen-remote="wizard-card"] .zr-wizard-cardTab[data-selected="true"] {
+[data-zen-remote="wizard-card"] .zr-wizard-cardTab[data-selected="true"],
+[data-zen-remote="wizard-modal"] .zr-wizard-cardTab[data-selected="true"] {
   color: var(--dsw-alias-bg-layer-2, #fff);
   background: var(--dsw-alias-label-primary);
   border-color: var(--dsw-alias-label-primary);
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-inlineHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-inlineTitle {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+  margin: 0;
 }
 [data-zen-remote="wizard-card"] .zr-wizard-cardStep {
   font-size: 12.5px;
@@ -1261,7 +1341,7 @@ export const WIZARD_CSS = `
   border-color: var(--dsw-alias-label-secondary);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerCard.zr-wizard-peerSplitCard[data-selected="true"] {
-  border: 2px solid var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l2);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerPane {
   --zr-peer-layer-shift: -8px;

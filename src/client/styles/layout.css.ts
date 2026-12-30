@@ -299,30 +299,29 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     min-width: 0 !important;
     max-width: 24vw !important;
   }
-  /* Mode label (AgentPresetLabel): the official pill uses inline-flex, whose
-     direct text node is only clipped — no ellipsis. Convert the pill to a
-     block container, keep its icon absolutely positioned on the left, and let
-     it size naturally up to 42vw so the mode name stays readable while the
-     subagent/Files cluster still fits on a phone. */
-  ${CONVERSATION_HEADER} [class$="_label"]:has(> svg) {
-    order: 1 !important;
-    flex: 0 1 auto !important;
-    min-width: 0 !important;
-    max-width: 42vw !important;
-    display: block !important;
-    position: relative !important;
-    box-sizing: border-box !important;
-    padding-left: 18px !important;
-    padding-right: 2px !important;
-    overflow: hidden !important;
-    text-overflow: ellipsis !important;
-    white-space: nowrap !important;
-  }
-  ${CONVERSATION_HEADER} [class$="_label"]:has(> svg) > svg {
-    position: absolute !important;
-    left: 0 !important;
-    top: 50% !important;
-    transform: translateY(-50%) !important;
+  @media (min-width: 768px) {
+    ${CONVERSATION_HEADER} [class$="_label"]:has(> svg) {
+      order: 1 !important;
+      flex: 0 1 auto !important;
+      min-width: 0 !important;
+      max-width: 42vw !important;
+    }
+    ${CONVERSATION_HEADER} [class$="_label"]:has(> svg):not(:has([class$="_name"])) {
+      display: block !important;
+      position: relative !important;
+      box-sizing: border-box !important;
+      padding-left: 18px !important;
+      padding-right: 2px !important;
+      overflow: hidden !important;
+      text-overflow: ellipsis !important;
+      white-space: nowrap !important;
+    }
+    ${CONVERSATION_HEADER} [class$="_label"]:has(> svg):not(:has([class$="_name"])) > svg {
+      position: absolute !important;
+      left: 0 !important;
+      top: 50% !important;
+      transform: translateY(-50%) !important;
+    }
   }
   /* Subagent/jobs helpers: keep their triggers on one line and never let the
      row grow artificial empty space. */

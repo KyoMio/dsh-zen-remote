@@ -17,6 +17,7 @@ const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { closeServerGracefully } = require('./helpers/cleanup.cjs')
 const {
   makeHome,
   cleanup,
@@ -467,7 +468,7 @@ test('client pair：内网 http 地址兑换成功写入连接池并轮询至 on
   } finally {
     if (handle !== undefined) await handle.close()
     pool.stop()
-    await new Promise((resolve) => mock.close(resolve))
+    await closeServerGracefully(mock)
     cleanup(home)
   }
 })

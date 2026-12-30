@@ -12,6 +12,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
@@ -21,15 +22,6 @@ function sendJson(res, status, body) {
   const bytes = Buffer.from(JSON.stringify(body))
   res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(bytes.length) })
   res.end(bytes)
-}
-
-async function waitFor(predicate, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await sleep(10)
-  }
-  return predicate()
 }
 
 function makeIndexCtx(services) {
