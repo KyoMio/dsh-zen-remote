@@ -11450,4 +11450,104 @@ test('ConfirmDialogHost promotes backdrop into Top Layer via manual popover to e
   assert.equal(await pending, false)
 })
 
+test('M2 follow-up: canceling PeerOAuthPairing during joining binds expectedNetworkId and preserves OAuth session on 409 network-changed', async (t) => {
+  const leaveBodies = []
+  let pairingCancelCalls = 0
+  let statusPolls = 0
+  let currentNetworkId = 'net-a'
+  const actionsRef = { current: null }
+  const observedStates = []
+  const contextChanges = []
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/pairing')) {
+        const payload = JSON.parse(String(init?.body ?? '{}'))
+        if (payload.action === 'status') {
+          return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+        }
+        if (payload.action === 'networks') {
+          return new Response(JSON.stringify({
+            ok: true,
+            networks: [
+              { id: 'net-a', name: 'Network A', admissionMode: 'both', frozen: false },
+              { id: 'net-b', name: 'Network B', admissionMode: 'both', frozen: false },
+            ],
+          }), { status: 200 })
+        }
+        if (payload.action === 'profile') {
+          return new Response(JSON.stringify({ ok: true, email: 'ops@example.test' }), { status: 200 })
+        }
+        if (payload.action === 'join') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        if (payload.action === 'cancel') {
+          pairingCancelCalls += 1
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/status')) {
+        statusPolls += 1
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'bb22cc33',
+          networkId: currentNetworkId,
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        leaveBodies.push(body)
+        if (body.expectedNetworkId !== currentNetworkId) {
+          return new Response(
+            JSON.stringify({ ok: false, error: { code: 'network-changed', currentNetworkId } }),
+            { status: 409 },
+          )
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      t: (k) => zh[k] ?? k,
+      active: true,
+      selectedRole: true,
+      prepare: async () => {},
+      onStep: () => {},
+      onNetworkContextChange: (id) => { contextChanges.push(id) },
+      onStateChange: (s) => { observedStates.push(s) },
+      actionsRef,
+      hideInlineActions: true,
+    }),
+  })
+  await h.settle()
+  assert.equal(observedStates.at(-1)?.stage, 'select')
+
+  // Host switches to Network B while user starts joining Network A
+  currentNetworkId = 'net-b'
+  actionsRef.current.join()
+  await h.settle()
+  assert.equal(observedStates.at(-1)?.stage, 'joining')
+
+  const pollsBeforeCancel = statusPolls
+  actionsRef.current.cancel()
+  await h.settle()
+
+  assert.deepEqual(leaveBodies, [{ expectedNetworkId: 'net-a' }], 'sends expectedNetworkId bound at join time')
+  assert.equal(pairingCancelCalls, 0, 'does not revoke OAuth session when leave returns 409 network-changed')
+  assert.ok(statusPolls > pollsBeforeCancel, 'refreshes peer status after 409 network-changed')
+  assert.equal(contextChanges.at(-1), 'net-b', 'syncs refreshed network context')
+  assert.equal(observedStates.at(-1)?.stage, 'select', 'returns to select instead of resetting OAuth to input')
+  assert.ok(
+    h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.networkChanged']),
+    'surfaces networkChanged error alert',
+  )
+  h.dispose()
+})
+
+
 

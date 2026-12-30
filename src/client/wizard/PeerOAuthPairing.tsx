@@ -297,6 +297,7 @@ export function PeerOAuthPairing({
   tRef.current = t
   const stageRef = useRef<PeerOAuthStage>(stage)
   stageRef.current = stage
+  const joiningNetworkIdRef = useRef<string | null>(null)
   const initialNetworkIdRef = useRef(initialNetworkId)
   initialNetworkIdRef.current = initialNetworkId
   const initialPreferredRelayIdRef = useRef(initialPreferredRelayId)
@@ -336,6 +337,8 @@ export function PeerOAuthPairing({
           ? (t('wizard.peer.pairing.entitlementRequired'))
           : error === 'QUOTA_EXCEEDED'
             ? (t('wizard.peer.pairing.quotaExceeded'))
+            : error === 'network-changed'
+              ? (t('wizard.peer.pairing.networkChanged'))
             : transientError
               ? (t('wizard.peer.pairing.transient'))
             : (t('wizard.peer.pairing.failed'))
@@ -379,6 +382,7 @@ export function PeerOAuthPairing({
       handshakeNeedsCleanupRef.current = false
       started.current = false
       hydratedRef.current = false
+      joiningNetworkIdRef.current = null
       const hadStage = stageRef.current
       stageRef.current = 'input'
       if (hadStage !== 'input') setStage('input')
@@ -554,6 +558,7 @@ export function PeerOAuthPairing({
             return
           }
           if (status?.networkId === selected && status?.gatewayState === 'authorized' && status.nodeId) {
+            joiningNetworkIdRef.current = null
             onNetworkContextChange?.(status.networkId ?? null)
             setLive(status)
             setStage('online')
@@ -572,6 +577,7 @@ export function PeerOAuthPairing({
           return
         }
         setError(isTransientPairingError(err) ? 'transient' : (err instanceof Error ? err.message : 'network'))
+        joiningNetworkIdRef.current = null
         if (stage === 'online') onNetworkContextChange?.(null)
         setStage(stage === 'joining' || stage === 'online' ? 'select' : 'input')
       }
@@ -693,19 +699,41 @@ export function PeerOAuthPairing({
   }, [resetCopyCodeState, run])
 
   const cancel = useCallback(() => {
-    signedOutRef.current = true
-    hydratedRef.current = true
-    authEpochRef.current += 1
-    hydrateAbortRef.current?.abort()
-    hydrateAbortRef.current = null
-    flow.current?.abort()
-    flow.current = null
+    const isJoining = stage === 'joining'
+    const expectedNetworkId = joiningNetworkIdRef.current ?? (selected.trim() || null)
     return run(async () => {
-      if (stage === 'joining') {
-        await fetch(CLIENT_PEER_LEAVE_ROUTE, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      if (isJoining) {
+        const leaveRes = await fetch(CLIENT_PEER_LEAVE_ROUTE, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(expectedNetworkId ? { expectedNetworkId } : {}),
         })
+        const leaveBody = (await leaveRes.json().catch(() => ({}))) as { ok?: boolean; error?: { code?: string } }
+        if (!leaveRes.ok || leaveBody.ok !== true) {
+          joiningNetworkIdRef.current = null
+          const statusRes = await fetch(CLIENT_PEER_STATUS_ROUTE, { cache: 'no-store' }).catch(() => null)
+          if (statusRes?.ok) {
+            const latest = derivePeerStatusView(await statusRes.json().catch(() => null))
+            if (latest !== null) {
+              setLive(latest)
+              onNetworkContextChange?.(latest.networkId ?? null)
+            }
+          }
+          setStage('select')
+          const code = leaveRes.status === 409 || leaveBody.error?.code === 'network-changed'
+            ? 'network-changed'
+            : 'failed'
+          throw new Error(code)
+        }
       }
+      signedOutRef.current = true
+      hydratedRef.current = true
+      joiningNetworkIdRef.current = null
+      authEpochRef.current += 1
+      hydrateAbortRef.current?.abort()
+      hydrateAbortRef.current = null
+      flow.current?.abort()
+      flow.current = null
       await pairing('cancel')
       handshakeNeedsCleanupRef.current = false
       setAuthorizationUrl('')
@@ -717,16 +745,18 @@ export function PeerOAuthPairing({
       setPreferredRelayId(null)
       setStage('input')
     })
-  }, [resetCopyCodeState, run, stage])
+  }, [onNetworkContextChange, resetCopyCodeState, run, selected, stage])
 
   const joinSelected = useCallback(() => {
     if (stage !== 'select' || selected === '') return
+    const targetNetworkId = selected
     onNetworkContextChange?.(null)
     void run(async () => {
       await pairing('join', {
-        networkId: selected,
+        networkId: targetNetworkId,
         preferredRelayId,
       })
+      joiningNetworkIdRef.current = targetNetworkId
       setPending(false)
       setClockSkew(false)
       setStage('joining')
@@ -739,6 +769,7 @@ export function PeerOAuthPairing({
         cancel: () => { void cancel() },
         join: joinSelected,
         backToSelect: () => {
+          joiningNetworkIdRef.current = null
           onNetworkContextChange?.(null)
           setStage('select')
         },
