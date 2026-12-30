@@ -9302,3 +9302,174 @@ test('inject.js: landscape auth-lost after real UI mount re-arms the viewport wa
   for (const fn of [...fx.retry.listeners.click]) fn()
   assert.deepStrictEqual(fx.replacedUrls, ['/'], 'pairing Retry navigates to pairing once')
 })
+
+test('gateway: inline bootShellScript fallback retry() preserves root session parameter and falls back cleanly', async () => {
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+  const cases = [
+    { pathname: '/', search: '?session=sess-42', expected: '/?session=sess-42&__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/', search: '?session=sess-42', expected: '/?session=sess-42&__dsh_pwa_retry=1', withUsp: false },
+    { pathname: '/', search: '?session=' + encodeURIComponent('a/b&c=d'), expected: '/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/', search: '?session=', expected: '/?__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/', search: '?session=%20%20', expected: '/?__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/', search: '', expected: '/?__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/lan-gate/pwa-handoff', search: '?session=sess-42', expected: '/?__dsh_pwa_retry=1', withUsp: true },
+  ]
+  for (const c of cases) {
+    const fx = createLandscapeBootFixture({ desktop: false })
+    fx.win.location.pathname = c.pathname
+    fx.win.location.search = c.search
+    if (c.withUsp) fx.sandbox.URLSearchParams = URLSearchParams
+    vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+    assert.strictEqual(fx.retry.listeners.click.length, 1, `inline fallback binds retry click (${c.pathname}${c.search})`)
+    fx.retry.listeners.click[0]()
+    assert.deepStrictEqual(
+      fx.replacedUrls,
+      [c.expected],
+      `inline fallback retry target for ${c.pathname}${c.search} (URLSearchParams=${c.withUsp})`
+    )
+  }
+})
+
+test('gateway: retired bootstrap 404 recovery script preserves root session parameter', async () => {
+  const paired = await pairDevice(SHARED_PORT, 'upgrade-session-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  const bootstrap = '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev='
+  const live = '123456789abc'
+  const old = '987654321abc'
+  sharedHandler = (req, res) => {
+    if (req.url !== '/') { res.writeHead(404); res.end('missing'); return }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end('<html><head><script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=' + live + '"></script></head><body><div id="root"></div></body></html>')
+  }
+  const retired = await request(SHARED_PORT, { path: bootstrap + old, headers })
+  assert.strictEqual(retired.status, 200)
+  const origin = 'https://example.test'
+  const runCase = (pathname, search) => {
+    const calls = []
+    const win = {}
+    win.top = win
+    win.stop = () => calls.push('stop')
+    const loc = { origin, pathname, search, replace: (target) => calls.push(target) }
+    const doc = { currentScript: { src: origin + bootstrap + old } }
+    vm.runInNewContext(retired.body, {
+      document: doc,
+      window: win,
+      location: loc,
+      URL,
+      URLSearchParams,
+      matchMedia: () => ({ matches: false }),
+    })
+    return calls
+  }
+  assert.deepStrictEqual(runCase('/', '?session=sess-42'), ['stop', '/?session=sess-42&__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(
+    runCase('/', '?session=' + encodeURIComponent('a/b&c=d')),
+    ['stop', '/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1']
+  )
+  assert.deepStrictEqual(runCase('/', '?session='), ['stop', '/?__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(runCase('/', '?session=%20'), ['stop', '/?__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(runCase('/', ''), ['stop', '/?__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(runCase('/lan-gate/pwa-handoff', '?t=expired&session=sess-42'), ['stop', '/?__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(runCase('/', '?session=sess-42&__dsh_pwa_retry=1'), [], 'retry marker prevents reload loop')
+})
+
+test('inject.js: retryFromNetwork preserves root session and pendingNotificationSession across reload, boot failure, and manual retry', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+
+  const bootInject = ({ pathname = '/', search = '', omitUrlApis = false } = {}) => {
+    const fx = createLandscapeBootFixture({ desktop: false, readyState: 'loading', serviceWorker: true })
+    fx.win.location.pathname = pathname
+    fx.win.location.search = search
+    if (omitUrlApis) {
+      delete fx.sandbox.URL
+      delete fx.sandbox.URLSearchParams
+    }
+    vm.runInNewContext(injectSrc, fx.sandbox, { filename: 'inject.js' })
+    vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+    fx.doc.readyState = 'interactive'
+    for (const fn of [...(fx.docListeners.readystatechange || [])]) fn()
+    return fx
+  }
+
+  // 1. Pre-mount shell-updated reload preserves ?session=sess-42
+  const shellReload = bootInject({ search: '?session=sess-42' })
+  for (const fn of [...(shellReload.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-1"' } })
+  }
+  assert.deepStrictEqual(shellReload.replacedUrls, ['/?session=sess-42&__dsh_pwa_retry=1'])
+
+  // 2. Bootstrap failure auto-retry and manual retry preserve special characters even without URL/URLSearchParams
+  const bootFail = bootInject({ search: '?session=' + encodeURIComponent('a/b&c=d'), omitUrlApis: true })
+  const failure = bootFail.makeEl('div')
+  failure.setAttribute('data-dsh-boot', '')
+  failure.textContent = 'HARNESS Failed to load plugins'
+  bootFail.root.appendChild(failure)
+  for (const obs of bootFail.observers) { if (!obs.disconnected) obs.cb() }
+  assert.deepStrictEqual(bootFail.replacedUrls, ['/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1'])
+  bootFail.win.location.search = '?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1'
+  bootFail.retry.listeners.click[0]()
+  assert.deepStrictEqual(bootFail.replacedUrls, [
+    '/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1',
+    '/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1',
+  ])
+
+  // 3. Pre-mount pendingNotificationSession fallback via sessionId
+  const pendingDirect = bootInject({ search: '' })
+  for (const fn of [...(pendingDirect.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: 'notif-99', url: '/' } })
+  }
+  for (const fn of [...(pendingDirect.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-2"' } })
+  }
+  assert.deepStrictEqual(pendingDirect.replacedUrls, ['/?session=notif-99&__dsh_pwa_retry=1'])
+
+  // 4. Pre-mount pendingNotificationSession fallback via url query string
+  const pendingUrl = bootInject({ search: '' })
+  for (const fn of [...(pendingUrl.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: null, url: '/?session=from%2Furl#top' } })
+  }
+  for (const fn of [...(pendingUrl.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-3"' } })
+  }
+  assert.deepStrictEqual(pendingUrl.replacedUrls, ['/?session=from%2Furl&__dsh_pwa_retry=1'])
+
+  // 5. Post-mount idle home reload does NOT resurrect pendingNotificationSession
+  const postMount = bootInject({ search: '' })
+  const homeEl = postMount.makeEl('div')
+  homeEl.setAttribute('data-mobile-nav', 'home')
+  postMount.root.appendChild(homeEl)
+  postMount.doc.querySelector = (sel) => (sel === '[data-mobile-nav="home"]' ? homeEl : null)
+  for (const fn of [...(postMount.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: 'stale-notif', url: '/' } })
+  }
+  for (const fn of [...(postMount.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-5"' } })
+  }
+  assert.deepStrictEqual(postMount.replacedUrls, ['/?__dsh_pwa_retry=1'])
+
+  // 6. Empty session, missing session, and non-root pathname stay /?__dsh_pwa_retry=1
+  for (const opts of [
+    { pathname: '/', search: '?session=' },
+    { pathname: '/', search: '?session=%20' },
+    { pathname: '/', search: '' },
+    { pathname: '/lan-gate/pwa-handoff', search: '?session=sess-42' },
+  ]) {
+    const fx = bootInject(opts)
+    for (const fn of [...(fx.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-4"' } })
+    }
+    assert.deepStrictEqual(fx.replacedUrls, ['/?__dsh_pwa_retry=1'], `fallback for ${opts.pathname}${opts.search}`)
+  }
+
+  // 7. authLost still redirects to '/' even when ?session=sess-42 is present
+  const authLostFx = bootInject({ search: '?session=sess-42' })
+  authLostFx.sessionStorageStub.setItem('dsh_auth_lost_redirect_at', String(authLostFx.now() - 1000))
+  for (const fn of [...(authLostFx.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  }
+  authLostFx.retry.listeners.click[0]()
+  assert.deepStrictEqual(authLostFx.replacedUrls, ['/'], 'authLost manual retry still navigates to /')
+})

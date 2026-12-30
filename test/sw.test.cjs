@@ -1764,6 +1764,149 @@ test('sw: inject.js entry script failure navigates with __dsh_pwa_retry=2 once',
   assert.strictEqual(navigations.length, 1, 'one-shot retry guard prevents loops')
 })
 
+test('sw: inject.js entry script failure preserves root session and pendingNotificationSession on __dsh_pwa_retry=2', async (t) => {
+  const vm = require('node:vm')
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const activeTimeouts = new Set()
+  const activeIntervals = new Set()
+  t.after(() => {
+    for (const handle of activeTimeouts) clearTimeout(handle)
+    activeTimeouts.clear()
+    for (const handle of activeIntervals) clearInterval(handle)
+    activeIntervals.clear()
+  })
+
+  const runEntryFail = ({ search = '', notification = null }) => {
+    const winListeners = {}
+    const docListeners = {}
+    const swListeners = {}
+    const navigations = []
+    const makeEl = (tag) => ({
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      textContent: '',
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {},
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      getAttribute(k) { return this.attributes[k] ?? null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener() {},
+      querySelector() { return null }
+    })
+    const body = makeEl('body')
+    const root = makeEl('div'); root.id = 'root'
+    body.appendChild(root)
+    const scriptEl = { tagName: 'SCRIPT', type: 'module', src: 'https://d.example/assets/index-HashOne1.js' }
+    const doc = {
+      readyState: 'loading',
+      documentElement: { getAttribute: () => null },
+      head: makeEl('head'),
+      body,
+      createElement: (tag) => makeEl(tag),
+      addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn) },
+      getElementById: (id) => (id === 'root' ? root : null),
+      querySelector: (sel) => (sel === 'script[type="module"][src]' ? scriptEl : null)
+    }
+    const win = {
+      location: { origin: 'https://d.example', pathname: '/', search, replace: (u) => navigations.push(u) },
+      matchMedia: () => ({ matches: false }),
+      fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      Response,
+      URL,
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: { getItem: () => null, setItem: () => {} },
+      Notification: { permission: 'default' },
+      navigator: {
+        language: 'zh-CN',
+        serviceWorker: {
+          addEventListener: (type, fn) => { (swListeners[type] ||= []).push(fn) },
+          register: async () => ({}),
+          ready: Promise.resolve({})
+        }
+      },
+      document: doc,
+      addEventListener: (type, fn) => { (winListeners[type] ||= []).push(fn) },
+      dispatchEvent: () => true
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: doc,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      MutationObserver: function (cb) { this.cb = cb; this.observe = () => {}; this.disconnect = () => {} },
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      setTimeout: (fn, ms, ...args) => {
+        const handle = setTimeout((...cbArgs) => {
+          activeTimeouts.delete(handle)
+          return fn(...cbArgs)
+        }, ms, ...args)
+        activeTimeouts.add(handle)
+        handle?.unref?.()
+        return handle
+      },
+      clearTimeout: (handle) => {
+        activeTimeouts.delete(handle)
+        clearTimeout(handle)
+      },
+      setInterval: (fn, ms, ...args) => {
+        const handle = setInterval(fn, ms, ...args)
+        activeIntervals.add(handle)
+        handle?.unref?.()
+        return handle
+      },
+      clearInterval: (handle) => {
+        activeIntervals.delete(handle)
+        clearInterval(handle)
+      },
+      console
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    doc.readyState = 'interactive'
+    for (const fn of docListeners.readystatechange || []) fn()
+    if (notification) {
+      for (const fn of swListeners.message || []) fn({ data: notification })
+    }
+    for (const fn of winListeners.error || []) fn({ target: scriptEl })
+    return navigations
+  }
+
+  assert.deepStrictEqual(
+    runEntryFail({ search: '?session=sess-42' }),
+    ['/?session=sess-42&__dsh_pwa_retry=2'],
+    'entry script failure preserves normal session parameter'
+  )
+  assert.deepStrictEqual(
+    runEntryFail({ search: '?session=' + encodeURIComponent('a/b&c=d') }),
+    ['/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=2'],
+    'entry script failure percent-encodes special characters in session parameter'
+  )
+  assert.deepStrictEqual(
+    runEntryFail({ search: '?session=' }),
+    ['/?__dsh_pwa_retry=2'],
+    'empty session parameter falls back to /?__dsh_pwa_retry=2'
+  )
+  assert.deepStrictEqual(
+    runEntryFail({
+      search: '',
+      notification: { type: 'dsh-pwa-notification-click', sessionId: 'notif-2', url: '/' }
+    }),
+    ['/?session=notif-2&__dsh_pwa_retry=2'],
+    'entry script failure falls back to pendingNotificationSession when URL lacks session'
+  )
+})
+
 test('sw: /pwa/direct/ice and Cache-Control no-store/private responses never enter CacheStorage', async () => {
   let online = true
   const sw = loadSw(async (req) => {
