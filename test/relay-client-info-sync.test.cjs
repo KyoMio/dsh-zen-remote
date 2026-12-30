@@ -271,3 +271,81 @@ test('infoSync: rapid A->B->C serializes pushes so stale B never overwrites C an
   assert.equal(h.handshakeInfo.deviceName, 'C')
 })
 
+test('infoSync: A->B->A with offline drop and non-handshake onOnline() still pushes A', async () => {
+  const sent = []
+  const resolvers = []
+  const h = makeHarness(async (_url, init) => {
+    const { name } = JSON.parse(String(init.body))
+    sent.push(name)
+    return await new Promise((resolve) => {
+      resolvers.push(() => resolve({ ok: true, payload: { ok: true, name } }))
+    })
+  }, {
+    infoRefreshMs: 0,
+    handshakeInfo: {
+      relayProtocol: 1,
+      serverId: 'srv-1',
+      serverName: 'InitialServer',
+      dshVersion: '0.4.0',
+      fingerprints: {},
+      deviceName: 'A',
+    },
+  })
+
+  h.infoSync.queueDeviceName('B')
+  h.infoSync.queueDeviceName('A')
+  assert.deepEqual(sent, ['B'])
+
+  // Drop offline before B's response arrives; handshakeInfo.deviceName remains stale 'A'.
+  h.setState('offline')
+  resolvers[0]()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.infoSync.deviceNameSyncing, true)
+  assert.equal(h.handshakeInfo.deviceName, 'A')
+
+  // Recover online without a fresh handshake (simulating an in-flight invoke succeeding).
+  h.setState('online')
+  h.infoSync.onOnline()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(sent, ['B', 'A'])
+  assert.equal(h.infoSync.deviceNameSyncing, true)
+
+  resolvers[1]()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.infoSync.deviceNameSyncing, false)
+  assert.equal(h.handshakeInfo.deviceName, 'A')
+})
+
+test('infoSync: failed push B while online followed by revert to A pushes A instead of dropping against stale cache', async () => {
+  const sent = []
+  const h = makeHarness(async (_url, init) => {
+    const { name } = JSON.parse(String(init.body))
+    sent.push(name)
+    if (sent.length === 1) return { ok: false, payload: undefined }
+    return { ok: true, payload: { ok: true, name } }
+  }, {
+    infoRefreshMs: 0,
+    handshakeInfo: {
+      relayProtocol: 1,
+      serverId: 'srv-1',
+      serverName: 'InitialServer',
+      dshVersion: '0.4.0',
+      fingerprints: {},
+      deviceName: 'A',
+    },
+  })
+
+  h.infoSync.queueDeviceName('B')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(sent, ['B'])
+  assert.equal(h.infoSync.deviceNameSyncing, true)
+
+  // Revert to A after B failed (gateway may have persisted B before the error).
+  h.infoSync.queueDeviceName('A')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(sent, ['B', 'A'])
+  assert.equal(h.infoSync.deviceNameSyncing, false)
+  assert.equal(h.handshakeInfo.deviceName, 'A')
+})
+
+

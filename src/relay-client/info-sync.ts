@@ -42,6 +42,7 @@ export function createRelayInfoSync(deps: {
   } = deps
 
   let deviceNameAuthoritative = false
+  let deviceNameServerUncertain = false
   let pendingDeviceName: string | undefined
   let deviceNamePushBusy = false
   let deviceNamePushSeq = 0
@@ -87,6 +88,7 @@ export function createRelayInfoSync(deps: {
         }
         const digestAtStart = getCredentialsDigest()
         deviceNamePushSeq += 1
+        deviceNameServerUncertain = true
         let payload: unknown
         try {
           const result = await transport.fetchJsonWithTimeout(
@@ -111,6 +113,7 @@ export function createRelayInfoSync(deps: {
             setHandshakeInfo({ ...currentInfo, deviceName: name })
           }
           deviceNameAuthoritative = true
+          deviceNameServerUncertain = false
           lastConfirmed = true
           if (pendingDeviceName === undefined) return true
           const next = pendingDeviceName
@@ -142,7 +145,7 @@ export function createRelayInfoSync(deps: {
       pendingDeviceName = name
       return
     }
-    if (name === (handshakeInfo.deviceName ?? '')) return
+    if (!deviceNameServerUncertain && name === (handshakeInfo.deviceName ?? '')) return
     void pushDeviceName(name)
   }
 
@@ -158,7 +161,7 @@ export function createRelayInfoSync(deps: {
       pendingDeviceName = trimmed
       return
     }
-    if (trimmed === (handshakeInfo.deviceName ?? '')) {
+    if (!deviceNameServerUncertain && trimmed === (handshakeInfo.deviceName ?? '')) {
       pendingDeviceName = undefined
       return
     }
@@ -193,7 +196,10 @@ export function createRelayInfoSync(deps: {
     const serverDeviceName = infoString(payload.deviceName)
     const pushedDuringRefresh = deviceNamePushSeq !== pushSeqAtStart || deviceNamePushBusy || pendingDeviceName !== undefined
     const deviceName = pushedDuringRefresh ? undefined : serverDeviceName
-    if (deviceName !== undefined) deviceNameAuthoritative = false
+    if (deviceName !== undefined) {
+      deviceNameAuthoritative = false
+      deviceNameServerUncertain = false
+    }
     let plugins = previous.plugins
     if (isRecord(payload.plugins)) {
       const incoming = payload.plugins as Record<string, ServerPluginEntry>
@@ -256,6 +262,16 @@ export function createRelayInfoSync(deps: {
     }, infoRefreshMs)
   }
 
+  function beginHandshake(): number {
+    return deviceNamePushSeq
+  }
+
+  function confirmHandshake(pushSeqAtStart: number): void {
+    if (!deviceNamePushBusy && deviceNamePushSeq === pushSeqAtStart) {
+      deviceNameServerUncertain = false
+    }
+  }
+
   function onOnline(): void {
     deviceNameAuthoritative = false
     armInfoRefresh()
@@ -278,6 +294,8 @@ export function createRelayInfoSync(deps: {
     applyInfoDelta,
     refreshInfo,
     refreshInfoNow,
+    beginHandshake,
+    confirmHandshake,
     onOnline,
     stop,
   }

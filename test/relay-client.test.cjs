@@ -2465,6 +2465,107 @@ test('T59-fix2: a push whose connection dies MID-FLIGHT re-queues instead of dro
   } finally { await relay.stop() }
 })
 
+test('T59-fix3: A->B->A with offline drop and invoke-based online recovery still pushes final A', async () => {
+  let serverDeviceName = 'A'
+  const pushedNames = []
+  let resolvePushB
+  let resolveRecoveryInvoke
+  let invokeCount = 0
+  let handshakeCount = 0
+
+  const jsonResponse = (status, body) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+  const { client } = makeClient(1, {
+    infoRefreshMs: 0,
+    fetchImpl: async (url, init) => {
+      const route = new URL(String(url)).pathname
+      if (route === HANDSHAKE) {
+        handshakeCount += 1
+        return jsonResponse(200, {
+          ok: true,
+          relayProtocol: 1,
+          serverId: 'abcd1234',
+          serverName: '假服务器',
+          dshVersion: '9.9.9-test',
+          fingerprints: {},
+          deviceName: serverDeviceName,
+        })
+      }
+      if (route === DEVICE_NAME) {
+        const body = JSON.parse(String(init.body))
+        const name = body.name
+        pushedNames.push(name)
+        // Gateway persists the name immediately; hold the first push ('B') until offline.
+        serverDeviceName = name
+        if (pushedNames.length === 1) {
+          return await new Promise((resolve) => {
+            resolvePushB = () => resolve(jsonResponse(200, { ok: true, name }))
+          })
+        }
+        return jsonResponse(200, { ok: true, name })
+      }
+      if (route === INVOKE) {
+        invokeCount += 1
+        if (invokeCount === 1) {
+          // In-flight invoke that will succeed later and lift the client back online.
+          return await new Promise((resolve) => {
+            resolveRecoveryInvoke = () => resolve(jsonResponse(200, { ok: true, value: { ok: 1 } }))
+          })
+        }
+        return jsonResponse(502, { ok: false })
+      }
+      return jsonResponse(404, { ok: false })
+    },
+  })
+
+  try {
+    await client.connect()
+    assert.equal(client.handshakeInfo.deviceName, 'A')
+    assert.equal(handshakeCount, 1)
+
+    // Start pushing B, then revert to A while B is still in flight.
+    client.queueDeviceName('B')
+    await waitFor(() => resolvePushB !== undefined)
+    client.queueDeviceName('A')
+    assert.deepEqual(pushedNames, ['B'])
+    assert.equal(serverDeviceName, 'B')
+
+    // Stage an in-flight invoke, then drop offline via a 502 from another invoke.
+    const recoveryInvoke = client.invoke('session', 'page', {})
+    await waitFor(() => resolveRecoveryInvoke !== undefined)
+    await assert.rejects(() => client.invoke('session', 'page', {}), (err) => err.code === 'offline')
+    assert.equal(client.state, 'offline')
+
+    // B's 200 response arrives while offline; A must remain pending.
+    resolvePushB()
+    await sleep(20)
+    assert.equal(client.deviceNameSyncing, true)
+    assert.equal(client.handshakeInfo.deviceName, 'A')
+
+    // The in-flight invoke succeeds and restores online without a new handshake.
+    resolveRecoveryInvoke()
+    assert.deepEqual(await recoveryInvoke, { ok: 1 })
+    assert.equal(client.state, 'online')
+    assert.equal(handshakeCount, 1, 'recovered via normal invoke, not a new handshake')
+
+    // The pending revert to A must be pushed so server and client both converge on A.
+    await waitFor(() => pushedNames.length === 2)
+    await waitFor(() => client.deviceNameSyncing === false)
+    assert.deepEqual(pushedNames, ['B', 'A'])
+    assert.equal(serverDeviceName, 'A')
+    assert.equal(client.handshakeInfo.deviceName, 'A')
+
+    // Refreshing from the server confirms A is persisted on the gateway too.
+    client.refreshInfoNow()
+    await waitFor(() => handshakeCount === 2)
+    await sleep(20)
+    assert.equal(client.handshakeInfo.deviceName, 'A')
+  } finally {
+    client.stop()
+  }
+})
+
 /** A test-side uplink source shaped like the host's UplinkInbox: push() feeds
  * frames, end() finishes it, `returned` records a return() call — the pump's
  * release discipline is observable. The waiter is a SINGLE-SHOT handoff: one

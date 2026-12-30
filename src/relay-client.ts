@@ -411,6 +411,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     const attempt = (async (): Promise<RelayHandshake> => {
       const creds = requireCredentials()
       const previous = state
+      const handshakePushSeq = infoSync.beginHandshake()
       setState('connecting')
       let payload: Record<string, unknown>
       try {
@@ -454,6 +455,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       }
       lastHandshakeDigest = relayCredentialsDigest(creds.url, creds.token)
       snapshotUnsupported = false
+      infoSync.confirmHandshake(handshakePushSeq)
       setState('online')
       return handshakeInfo
     })()
