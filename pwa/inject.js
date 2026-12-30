@@ -1,6 +1,8 @@
 (function () {
   'use strict'
   if (!window.__DSH_PWA__) window.__DSH_PWA__ = {}
+  if (typeof window.__DSH_PWA__.quotaBannerMounted !== 'boolean') window.__DSH_PWA__.quotaBannerMounted = false
+  if (typeof window.__DSH_PWA__.quotaBannerOwned !== 'boolean') window.__DSH_PWA__.quotaBannerOwned = false
   var VAPID_PAGE_ID = 'p' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
   var vapidSentWorkers = typeof WeakMap === 'function' ? new WeakMap() : null
 
@@ -17,7 +19,7 @@
   var LANG = window.__DSH_PWA__.lang === 'en' || window.__DSH_PWA__.lang === 'zh'
     ? window.__DSH_PWA__.lang
     : (String(navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en')
-  var T = {
+  var T_TABLES = {
     zh: {
       unsupported: '当前浏览器不支持推送通知',
       unsupportedPush: '当前浏览器不支持 Web Push 通知',
@@ -51,7 +53,19 @@
       later: '稍后',
       retry: '重试',
       retrying: '正在重试…',
-      stillUnreachable: '仍无法连接，请检查网络后重试'
+      stillUnreachable: '仍无法连接，请检查网络后重试',
+      quotaWarn: '本月中转流量已用 {pct}%',
+      quotaCritical: '本月中转流量即将用尽（已用 {pct}%）',
+      quotaExhaustedSoft: '本月流量已达上限，当前连接速率受限',
+      quotaExhaustedSoftTopup: '本月流量已达上限，购买流量包以恢复高速连接',
+      quotaExhaustedSoftUpgrade: '本月流量已达上限，升级套餐以恢复高速连接',
+      quotaExhaustedHard: '中转流量已耗尽，中转已暂停',
+      quotaLegacyExhausted: '本月网关中转流量限额已用尽，中转已暂停；局域网与端到端直连通道不受影响。',
+      quotaActionTopup: '流量包',
+      quotaActionPlans: '查看套餐',
+      quotaDismiss: '今日不再提示',
+      quotaSnooze7d: '7天不再提醒',
+      quotaClose: '关闭'
     },
     en: {
       unsupported: 'This browser does not support push notifications',
@@ -86,9 +100,38 @@
       later: 'Later',
       retry: 'Retry',
       retrying: 'Retrying…',
-      stillUnreachable: 'Still unable to connect. Check your network and try again.'
+      stillUnreachable: 'Still unable to connect. Check your network and try again.',
+      quotaWarn: 'Relay data {pct}% used this month',
+      quotaCritical: 'Relay data almost used up ({pct}% used)',
+      quotaExhaustedSoft: 'Monthly traffic limit reached. Relay speed is currently limited.',
+      quotaExhaustedSoftTopup: 'Monthly traffic limit reached. Purchase a traffic pack to restore high-speed relay.',
+      quotaExhaustedSoftUpgrade: 'Monthly traffic limit reached. Upgrade your plan to restore high-speed relay.',
+      quotaExhaustedHard: 'Relay data is exhausted — relay is paused',
+      quotaLegacyExhausted: 'Monthly gateway relay quota is exhausted — relay is paused; LAN and direct peer links keep working.',
+      quotaActionTopup: 'Traffic pack',
+      quotaActionPlans: 'Plans',
+      quotaDismiss: 'Dismiss today',
+      quotaSnooze7d: 'Hide 7d',
+      quotaClose: 'Close'
     }
-  }[LANG]
+  }
+  var T = T_TABLES[LANG] || T_TABLES.zh
+  function quotaText(key, params) {
+    var current = T && T[key] !== undefined ? T[key] : undefined
+    if (current === undefined) {
+      var fallback = T_TABLES.en[key] !== undefined ? T_TABLES.en[key] : T_TABLES.zh[key]
+      current = fallback !== undefined ? fallback : key
+    }
+    var text = String(current)
+    if (params) {
+      for (var name in params) {
+        if (Object.prototype.hasOwnProperty.call(params, name)) {
+          text = text.split('{' + name + '}').join(String(params[name]))
+        }
+      }
+    }
+    return text
+  }
 
   // Explicit scope: '/' — the script lives at /pwa/sw.js, so its default
   // scope is only /pwa/ and it would never control the app itself (start_url
@@ -311,6 +354,7 @@
           pendingShellVersionKey = null
           dismissedShellVersionKey = null
           hideUpdateBanner()
+          stopQuotaWatcher()
           stopPendingShellWatcher()
           showBoot('issue', T.authLost)
           try {
@@ -497,7 +541,12 @@
   // anything that isn't explicitly desktop gets touch gestures.
   var isNonDesktop = document.documentElement.getAttribute('data-lan-device') !== 'desktop'
   function isDesktopWidth() {
-    return typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 1024px)').matches
+    if (typeof window.matchMedia === 'function') {
+      try {
+        return window.matchMedia('(min-width: 1024px)').matches
+      } catch (e) {}
+    }
+    return typeof window.innerWidth === 'number' ? window.innerWidth >= 1024 : false
   }
   function isRealUiMounted() {
     var root = typeof document.getElementById === 'function' ? document.getElementById('root') : null
@@ -1459,51 +1508,82 @@
   var pendingShellVisibilityListener = null
   var pendingShellPopstateListener = null
   var UPDATE_BANNER_CSS =
-    '#dsh-zen-update-banner{position:fixed;top:max(80px,calc(env(safe-area-inset-top) + 80px));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
-    '#dsh-zen-update-banner[data-avoid-conn="1"],body:has([data-mobile-nav="session-conn-banner"]:not([aria-hidden="true"])) #dsh-zen-update-banner{top:max(130px,calc(env(safe-area-inset-top) + 130px))}' +
-    '#dsh-zen-update-banner span{min-width:0;flex:1 1 auto}' +
-    '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;flex-shrink:0;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
+    '#dsh-zen-update-banner{position:fixed;top:calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px);left:calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);transform:translateX(-50%);z-index:2147483008;box-sizing:border-box;display:inline-flex;align-items:center;gap:8px;width:max-content;max-width:calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));padding:6px 8px 6px 14px;border-radius:999px;border:none;background:rgba(255,255,255,.94);color:#111318;font:12.5px/1.35 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 8px 28px rgba(15,17,21,.12),0 2px 8px rgba(15,17,21,.06);-webkit-backdrop-filter:blur(16px) saturate(1.2);backdrop-filter:blur(16px) saturate(1.2);pointer-events:none}' +
+    '#dsh-zen-update-banner[data-avoid-conn="1"],body:has([data-mobile-nav="session-conn-banner"]:not([aria-hidden="true"])) #dsh-zen-update-banner{top:calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px)}' +
+    '#dsh-zen-update-banner span{min-width:0;flex:0 1 auto}' +
+    '#dsh-zen-update-banner button{appearance:none;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:999px;padding:0 12px;min-height:28px;flex-shrink:0;background:#3D5CFF;color:#fff;font:inherit;font-size:12px;line-height:1;font-weight:600;cursor:pointer;touch-action:manipulation;pointer-events:auto}' +
     '#dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318;font-weight:500}' +
-    '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}#dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}}' +
-    'body[data-ds-dark-theme] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}body[data-ds-dark-theme] #dsh-zen-update-banner button{background:#8299ff;color:#151517}body[data-ds-dark-theme] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}' +
-    'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}html[data-ds-theme-source="light"] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318}' +
-    'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}' +
-    '@media (min-width:768px) and (max-width:1023px){#dsh-zen-update-banner{left:max(58px,calc(env(safe-area-inset-left) + 58px));right:max(16px,env(safe-area-inset-right));max-width:520px;margin-left:auto}}' +
-    '@media (min-width:1024px){#dsh-zen-update-banner{display:none!important}}'
+    '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.94);color:#f4f5f7;box-shadow:0 12px 34px rgba(0,0,0,.48)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}#dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}}' +
+    'body[data-ds-dark-theme] #dsh-zen-update-banner{background:rgba(28,31,38,.94);color:#f4f5f7;box-shadow:0 12px 34px rgba(0,0,0,.48)}body[data-ds-dark-theme] #dsh-zen-update-banner button{background:#8299ff;color:#151517}body[data-ds-dark-theme] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}' +
+    'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.94);color:#111318;box-shadow:0 8px 28px rgba(15,17,21,.12),0 2px 8px rgba(15,17,21,.06)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}html[data-ds-theme-source="light"] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318}' +
+    'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.94);color:#f4f5f7;box-shadow:0 12px 34px rgba(0,0,0,.48)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}' +
+    '@media (min-width:768px) and (max-width:1023.98px){#dsh-zen-update-banner{max-width:min(520px,calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)))}}' +
+    '@media (min-width:1024px){#dsh-zen-update-banner{display:none!important}}' +
+    '@media (forced-colors:active){#dsh-zen-update-banner{border:1px solid CanvasText}}'
   var NOTIF_BELL_SVG =
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>' +
     '<path d="M13.73 21a2 2 0 0 1-3.46 0"/>' +
     '</svg>'
+  var QUOTA_CAUTION_SVG =
+    '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M8 2.2 14.2 13H1.8L8 2.2Z"/><path d="M8 6.2v3.3"/><circle cx="8" cy="11.4" r=".7" fill="currentColor" stroke="none"/>' +
+    '</svg>'
+  var QUOTA_DANGER_SVG =
+    '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="8" cy="8" r="6.2"/><path d="M8 4.8v3.8"/><circle cx="8" cy="11.2" r=".75" fill="currentColor" stroke="none"/>' +
+    '</svg>'
+  var QUOTA_BANNER_CSS =
+    '#dsh-zen-quota-banner{position:fixed;top:calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px);left:calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);transform:translateX(-50%);z-index:2147482990;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;gap:7px;width:max-content;max-width:calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));padding:9px 14px;border-radius:22px;border:none;background:rgba(255,255,255,.94);color:#111318;font:12px/1.38 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 8px 28px rgba(15,17,21,.12),0 2px 8px rgba(15,17,21,.06);-webkit-backdrop-filter:blur(16px) saturate(1.25);backdrop-filter:blur(16px) saturate(1.25);pointer-events:none}' +
+    '#dsh-zen-quota-banner[data-tone="caution"]{background:rgba(255,245,222,.92);color:#4a3208;box-shadow:none}' +
+    '#dsh-zen-quota-banner[data-tone="danger"]{background:rgba(255,236,236,.92);color:#4a1111;box-shadow:none}' +
+    '#dsh-zen-quota-banner[data-avoid-conn="1"],body:has([data-mobile-nav="session-conn-banner"]:not([aria-hidden="true"])) #dsh-zen-quota-banner{top:calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 130px)}' +
+    '#dsh-zen-quota-banner .dsh-zen-quota-head{display:inline-flex;align-items:center;justify-content:center;gap:6px;max-width:100%}' +
+    '#dsh-zen-quota-banner .dsh-zen-quota-icon{flex:none;width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;color:currentColor}' +
+    '#dsh-zen-quota-banner[data-tone="caution"] .dsh-zen-quota-icon{color:#8a5508}' +
+    '#dsh-zen-quota-banner[data-tone="danger"] .dsh-zen-quota-icon{color:#c23b3b}' +
+    '#dsh-zen-quota-banner .dsh-zen-quota-text{min-width:0;flex:0 1 auto;text-align:center;text-wrap:balance}' +
+    '#dsh-zen-quota-banner .dsh-zen-quota-actions{display:inline-flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;max-width:100%}' +
+    '#dsh-zen-quota-banner a,#dsh-zen-quota-banner button{appearance:none;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:999px;padding:0 11px;min-height:26px;flex-shrink:0;background:#3D5CFF;color:#fff;font:inherit;font-size:11.5px;line-height:1;font-weight:600;cursor:pointer;touch-action:manipulation;text-decoration:none;pointer-events:auto}' +
+    '#dsh-zen-quota-banner button[data-act="snooze-7d"],#dsh-zen-quota-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318;font-weight:500}' +
+    '#dsh-zen-quota-banner button[data-act="close"]{background:rgba(15,17,21,.06);color:#4d5664;font-weight:500}' +
+    '@media (prefers-color-scheme:dark){#dsh-zen-quota-banner{background:rgba(28,31,38,.94);color:#f4f5f7;box-shadow:0 12px 34px rgba(0,0,0,.48)}#dsh-zen-quota-banner[data-tone="caution"]{background:rgba(56,42,16,.90);color:#fde8bf;box-shadow:none}#dsh-zen-quota-banner[data-tone="caution"] .dsh-zen-quota-icon{color:#d9a14a}#dsh-zen-quota-banner[data-tone="danger"]{background:rgba(62,22,25,.90);color:#ffd7d7;box-shadow:none}#dsh-zen-quota-banner[data-tone="danger"] .dsh-zen-quota-icon{color:#e06666}#dsh-zen-quota-banner a,#dsh-zen-quota-banner button{background:#8299ff;color:#151517}#dsh-zen-quota-banner button[data-act="snooze-7d"],#dsh-zen-quota-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}#dsh-zen-quota-banner button[data-act="close"]{background:rgba(255,255,255,.09);color:#cbd5e1}}' +
+    'body[data-ds-dark-theme] #dsh-zen-quota-banner{background:rgba(28,31,38,.94);color:#f4f5f7;box-shadow:0 12px 34px rgba(0,0,0,.48)}body[data-ds-dark-theme] #dsh-zen-quota-banner[data-tone="caution"]{background:rgba(56,42,16,.90);color:#fde8bf;box-shadow:none}body[data-ds-dark-theme] #dsh-zen-quota-banner[data-tone="caution"] .dsh-zen-quota-icon{color:#d9a14a}body[data-ds-dark-theme] #dsh-zen-quota-banner[data-tone="danger"]{background:rgba(62,22,25,.90);color:#ffd7d7;box-shadow:none}body[data-ds-dark-theme] #dsh-zen-quota-banner[data-tone="danger"] .dsh-zen-quota-icon{color:#e06666}body[data-ds-dark-theme] #dsh-zen-quota-banner a,body[data-ds-dark-theme] #dsh-zen-quota-banner button{background:#8299ff;color:#151517}body[data-ds-dark-theme] #dsh-zen-quota-banner button[data-act="snooze-7d"],body[data-ds-dark-theme] #dsh-zen-quota-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}body[data-ds-dark-theme] #dsh-zen-quota-banner button[data-act="close"]{background:rgba(255,255,255,.09);color:#cbd5e1}' +
+    'html[data-ds-theme-source="light"] #dsh-zen-quota-banner{background:rgba(255,255,255,.94);color:#111318;box-shadow:0 8px 28px rgba(15,17,21,.12),0 2px 8px rgba(15,17,21,.06)}html[data-ds-theme-source="light"] #dsh-zen-quota-banner[data-tone="caution"]{background:rgba(255,245,222,.92);color:#4a3208;box-shadow:none}html[data-ds-theme-source="light"] #dsh-zen-quota-banner[data-tone="caution"] .dsh-zen-quota-icon{color:#8a5508}html[data-ds-theme-source="light"] #dsh-zen-quota-banner[data-tone="danger"]{background:rgba(255,236,236,.92);color:#4a1111;box-shadow:none}html[data-ds-theme-source="light"] #dsh-zen-quota-banner[data-tone="danger"] .dsh-zen-quota-icon{color:#c23b3b}html[data-ds-theme-source="light"] #dsh-zen-quota-banner a,html[data-ds-theme-source="light"] #dsh-zen-quota-banner button{background:#3D5CFF;color:#fff}html[data-ds-theme-source="light"] #dsh-zen-quota-banner button[data-act="snooze-7d"],html[data-ds-theme-source="light"] #dsh-zen-quota-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318}html[data-ds-theme-source="light"] #dsh-zen-quota-banner button[data-act="close"]{background:rgba(15,17,21,.06);color:#4d5664}' +
+    'html[data-ds-theme-source="dark"] #dsh-zen-quota-banner{background:rgba(28,31,38,.94);color:#f4f5f7;box-shadow:0 12px 34px rgba(0,0,0,.48)}html[data-ds-theme-source="dark"] #dsh-zen-quota-banner[data-tone="caution"]{background:rgba(56,42,16,.90);color:#fde8bf;box-shadow:none}html[data-ds-theme-source="dark"] #dsh-zen-quota-banner[data-tone="caution"] .dsh-zen-quota-icon{color:#d9a14a}html[data-ds-theme-source="dark"] #dsh-zen-quota-banner[data-tone="danger"]{background:rgba(62,22,25,.90);color:#ffd7d7;box-shadow:none}html[data-ds-theme-source="dark"] #dsh-zen-quota-banner[data-tone="danger"] .dsh-zen-quota-icon{color:#e06666}html[data-ds-theme-source="dark"] #dsh-zen-quota-banner a,html[data-ds-theme-source="dark"] #dsh-zen-quota-banner button{background:#8299ff;color:#151517}html[data-ds-theme-source="dark"] #dsh-zen-quota-banner button[data-act="snooze-7d"],html[data-ds-theme-source="dark"] #dsh-zen-quota-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}html[data-ds-theme-source="dark"] #dsh-zen-quota-banner button[data-act="close"]{background:rgba(255,255,255,.09);color:#cbd5e1}' +
+    '@media (min-width:768px) and (max-width:1023.98px){#dsh-zen-quota-banner{max-width:min(520px,calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)))}}' +
+    '@media (min-width:1024px){#dsh-zen-quota-banner{display:none!important}}' +
+    '@media (forced-colors:active){#dsh-zen-quota-banner{border:1px solid CanvasText}}'
   var NOTIF_THEME_LIGHT =
-    '--n-bg:rgba(255,255,255,.97);--n-border:rgba(15,17,21,.10);--n-fg:#111318;--n-sub:#5c6470;' +
-    '--n-shadow:0 12px 32px rgba(15,17,21,.12);--n-badge-bg:rgba(61,92,255,.10);--n-badge-fg:#3D5CFF;' +
-    '--n-primary-bg:#111318;--n-primary-fg:#fff;--n-secondary-bg:rgba(15,17,21,.06);--n-secondary-fg:#111318'
+    '--n-bg:rgba(255,255,255,.97);--n-fg:#111318;--n-sub:#5c6470;' +
+    '--n-shadow:0 8px 28px rgba(15,17,21,.12),0 2px 8px rgba(15,17,21,.06);--n-badge-bg:rgba(61,92,255,.10);--n-badge-fg:#3D5CFF;' +
+    '--n-primary-bg:#3D5CFF;--n-primary-fg:#fff;--n-secondary-bg:rgba(15,17,21,.08);--n-secondary-fg:#111318'
   var NOTIF_THEME_DARK =
-    '--n-bg:rgba(28,31,38,.96);--n-border:rgba(255,255,255,.12);--n-fg:#f4f5f7;--n-sub:#a3aab8;' +
+    '--n-bg:rgba(28,31,38,.96);--n-fg:#f4f5f7;--n-sub:#a3aab8;' +
     '--n-shadow:0 12px 34px rgba(0,0,0,.48);--n-badge-bg:rgba(130,153,255,.16);--n-badge-fg:#8299ff;' +
-    '--n-primary-bg:#f4f5f7;--n-primary-fg:#111318;--n-secondary-bg:rgba(255,255,255,.09);--n-secondary-fg:#f4f5f7'
+    '--n-primary-bg:#8299ff;--n-primary-fg:#151517;--n-secondary-bg:rgba(255,255,255,.12);--n-secondary-fg:#f4f5f7'
   var NOTIF_HINT_CSS =
     '#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{' + NOTIF_THEME_LIGHT + '}' +
-    '#dsh-pwa-notif-hint{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483005;max-width:420px;margin:0 auto;box-sizing:border-box;padding:16px;border:1px solid var(--n-border);border-radius:16px;background:var(--n-bg);color:var(--n-fg);font:13px/1.55 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:var(--n-shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}' +
+    '#dsh-pwa-notif-hint{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483005;max-width:420px;margin:0 auto;box-sizing:border-box;padding:16px;border:none;border-radius:16px;background:var(--n-bg);color:var(--n-fg);font:13px/1.55 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:var(--n-shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}' +
     '#dsh-pwa-notif-hint .dsh-pwa-notif-head{display:flex;align-items:center;gap:10px;margin-bottom:8px}' +
     '#dsh-pwa-notif-hint .dsh-pwa-notif-badge{flex:none;width:32px;height:32px;border-radius:10px;display:grid;place-items:center;background:var(--n-badge-bg);color:var(--n-badge-fg)}' +
     '#dsh-pwa-notif-hint .dsh-pwa-notif-badge svg{width:17px;height:17px;display:block}' +
     '#dsh-pwa-notif-hint .dsh-pwa-notif-title{flex:1 1 auto;min-width:0;color:var(--n-fg);font-size:15px;font-weight:650;line-height:1.35}' +
     '#dsh-pwa-notif-hint .dsh-pwa-notif-body{color:var(--n-sub);font-size:13px;line-height:1.55}' +
     '#dsh-pwa-notif-hint .dsh-pwa-notif-actions{display:flex;gap:10px;margin-top:14px}' +
-    '#dsh-pwa-notif-hint button.dsh-pwa-notif-btn{appearance:none;-webkit-appearance:none;flex:1 1 0;min-height:40px;padding:0 14px;border:0;border-radius:11px;font:inherit;font-size:13.5px;font-weight:600;line-height:1.2;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-btn{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;flex:1 1 0;min-height:36px;padding:0 16px;border:0;border-radius:999px;font:inherit;font-size:13px;font-weight:600;line-height:1;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}' +
     '#dsh-pwa-notif-hint button.dsh-pwa-notif-primary{background:var(--n-primary-bg);color:var(--n-primary-fg)}' +
     '#dsh-pwa-notif-hint button.dsh-pwa-notif-secondary{background:var(--n-secondary-bg);color:var(--n-secondary-fg);font-weight:500}' +
     '#dsh-pwa-notif-hint button.dsh-pwa-notif-btn:active{opacity:.82}' +
-    '#dsh-pwa-foreground-reminder{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483004;max-width:420px;margin:0 auto;box-sizing:border-box;display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--n-border);border-radius:14px;background:var(--n-bg);color:var(--n-fg);font:13px/1.5 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:var(--n-shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}' +
-    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge{flex:none;width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:var(--n-badge-bg);color:var(--n-badge-fg)}' +
-    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge svg{width:15px;height:15px;display:block}' +
-    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-reminder-text{flex:1 1 auto;min-width:0;color:var(--n-fg)}' +
+    '#dsh-pwa-foreground-reminder{position:fixed;left:calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2);transform:translateX(-50%);bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483004;width:max-content;max-width:calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));box-sizing:border-box;display:inline-flex;align-items:center;gap:10px;padding:8px 16px 8px 10px;border:none;border-radius:999px;background:var(--n-bg);color:var(--n-fg);font:12.5px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:var(--n-shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge{flex:none;width:26px;height:26px;border-radius:999px;display:grid;place-items:center;background:var(--n-badge-bg);color:var(--n-badge-fg)}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge svg{width:14px;height:14px;display:block}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-reminder-text{flex:0 1 auto;min-width:0;color:var(--n-fg)}' +
     '@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}}' +
     '@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}}' +
     'html[data-ds-theme-source="light"] #dsh-pwa-notif-hint,html[data-ds-theme-source="light"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_LIGHT + '}' +
-    'html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}'
+    'html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}' +
+    '@media (forced-colors:active){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{border:1px solid CanvasText}}'
   function ensureNotifStyle() {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') return
     if (typeof document.getElementById === 'function' && document.getElementById('dsh-pwa-notif-style')) return
@@ -1561,13 +1641,16 @@
   }
 
   function syncUpdateBannerLayout() {
-    if (!updateBanner || !updateBanner.parentNode) return
-    setOrRemoveBootAttr(updateBanner, 'data-avoid-conn', hasVisibleSessionConnBanner() ? '1' : '')
+    if (updateBanner && updateBanner.parentNode) {
+      setOrRemoveBootAttr(updateBanner, 'data-avoid-conn', hasVisibleSessionConnBanner() ? '1' : '')
+    }
+    syncQuotaBannerLayout()
   }
 
   function hideUpdateBanner() {
     if (updateBanner && updateBanner.parentNode) updateBanner.remove()
     updateBanner = null
+    syncQuotaBannerLayout()
   }
 
   function showUpdateBanner() {
@@ -1626,6 +1709,951 @@
     document.body.appendChild(el)
     updateBanner = el
     syncUpdateBannerLayout()
+  }
+
+  var QUOTA_STATUS_PATH = '/_dsh/zen-remote/client/remote-status'
+  var QUOTA_POLL_INTERVAL_MS = 30000
+  var QUOTA_FETCH_TIMEOUT_MS = 8000
+  var QUOTA_STACK_GAP_PX = 8
+  var quotaBannerEl = null
+  var quotaPollTimer = null
+  var quotaFetchTimer = null
+  var quotaAbortController = null
+  var quotaPollGen = 0
+  var quotaInFlight = false
+  var quotaPageSuspended = false
+  var quotaPollStopped = false
+  var quotaWatcherStarted = false
+  var quotaLifecycleInstalled = false
+  var quotaBannerSignature = ''
+  var quotaLayoutObserver = null
+  var quotaResizeObserver = null
+  var quotaResizeObserved = []
+  var quotaLastDesktopWidth = null
+  var quotaMatchMedia = null
+  var quotaMemoryDismissed = {}
+  var quotaLastPayload = null
+  var quotaBannerViewMounted = false
+  var quotaLastSyncedSeq = 0
+  var QUOTA_BANNER_CHANGE_EVENT = 'dsh-zen-quota-banner-change'
+  var QUOTA_SYNC_KEY = '__DSH_ZEN_QUOTA_SYNC__'
+  var QUOTA_SYNC_EVENT = 'dsh-zen-quota-status-sync'
+
+  function quotaSyncStateJs() {
+    try {
+      var existing = window[QUOTA_SYNC_KEY]
+      if (existing && typeof existing === 'object' && Object.prototype.toString.call(existing) !== '[object Array]') {
+        if (typeof existing.nextReqId !== 'number' || !isFinite(existing.nextReqId)) existing.nextReqId = 0
+        if (typeof existing.appliedReqId !== 'number' || !isFinite(existing.appliedReqId)) existing.appliedReqId = 0
+        if (typeof existing.seq !== 'number' || !isFinite(existing.seq)) existing.seq = 0
+        if (existing.latest === undefined) existing.latest = null
+        return existing
+      }
+    } catch (e) {}
+    var created = { nextReqId: 0, appliedReqId: 0, seq: 0, latest: null }
+    try {
+      window[QUOTA_SYNC_KEY] = created
+    } catch (e) {}
+    return created
+  }
+
+  function beginQuotaSyncReqJs() {
+    var sync = quotaSyncStateJs()
+    sync.nextReqId += 1
+    return sync.nextReqId
+  }
+
+  function extractQuotaSyncPayloadJs(body) {
+    if (!body || typeof body !== 'object') return null
+    var origins = []
+    function addOrigin(rawOrigin) {
+      if (typeof rawOrigin !== 'string') return
+      try {
+        var parsedOrigin = new URL(rawOrigin.replace(/^\s+|\s+$/g, ''))
+        if ((parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') && parsedOrigin.origin !== 'null' && origins.indexOf(parsedOrigin.origin) === -1) {
+          origins.push(parsedOrigin.origin)
+        }
+      } catch (e) {}
+    }
+    if (Object.prototype.toString.call(body.relayQuotaActionOrigins) === '[object Array]') {
+      for (var i = 0; i < body.relayQuotaActionOrigins.length; i += 1) addOrigin(body.relayQuotaActionOrigins[i])
+    }
+    addOrigin(body.gatewayOrigin)
+    addOrigin(body.gatewayConsoleUrl)
+    return {
+      relayQuotaState: body.relayQuotaState !== undefined ? body.relayQuotaState : undefined,
+      relayQuotaExhausted: body.relayQuotaExhausted === true,
+      relayQuotaActionOrigins: origins
+    }
+  }
+
+  function publishQuotaSyncJs(reqId, body) {
+    var sync = quotaSyncStateJs()
+    if (typeof reqId === 'number' && reqId > 0 && reqId < sync.appliedReqId) {
+      return sync.latest
+    }
+    if (typeof reqId === 'number' && reqId > sync.appliedReqId) {
+      sync.appliedReqId = reqId
+    }
+    var payload = extractQuotaSyncPayloadJs(body)
+    sync.seq += 1
+    sync.latest = payload
+    quotaLastSyncedSeq = sync.seq
+    try {
+      if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent(QUOTA_SYNC_EVENT, { detail: { seq: sync.seq, source: 'pwa' } }))
+      }
+    } catch (e) {}
+    return payload
+  }
+
+  function syncQuotaFromSharedJs() {
+    var sync = quotaSyncStateJs()
+    if (sync.seq > 0) {
+      quotaLastSyncedSeq = sync.seq
+      quotaLastPayload = sync.latest
+      applyQuotaStatusBody(sync.latest)
+      return true
+    }
+    return false
+  }
+
+  function handleQuotaExternalSync(ev) {
+    if (quotaPollStopped || authLost || isAuthLost()) return
+    if (ev && ev.detail && ev.detail.source === 'pwa') return
+    var sync = quotaSyncStateJs()
+    if (sync.seq === quotaLastSyncedSeq) return
+    quotaLastSyncedSeq = sync.seq
+    quotaLastPayload = sync.latest
+    if (!isDesktopWidth() && !quotaPageSuspended && document.visibilityState !== 'hidden') {
+      applyQuotaStatusBody(sync.latest)
+    }
+  }
+
+  function quotaMemStoreJs() {
+    try {
+      var existing = window.__DSH_ZEN_QUOTA_DISMISSED__
+      if (existing && typeof existing === 'object' && Object.prototype.toString.call(existing) !== '[object Array]') return existing
+    } catch (e) {}
+    try {
+      window.__DSH_ZEN_QUOTA_DISMISSED__ = quotaMemoryDismissed
+    } catch (e) {}
+    return quotaMemoryDismissed
+  }
+
+  function syncQuotaBannerOwnership(mounted) {
+    try {
+      if (window.__DSH_PWA__) {
+        window.__DSH_PWA__.quotaBannerMounted = mounted === true
+        window.__DSH_PWA__.quotaBannerOwned = mounted === true
+      }
+    } catch (e) {}
+    try {
+      if (window.__DSH_PWA__ && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent(QUOTA_BANNER_CHANGE_EVENT, { detail: { mounted: mounted === true } }))
+      }
+    } catch (e) {}
+  }
+
+  function safeQuotaActionHrefJs(actionUrl, allowedOrigins) {
+    if (typeof actionUrl !== 'string') return null
+    var trimmed = actionUrl.replace(/^\s+|\s+$/g, '')
+    if (trimmed === '' || trimmed.length > 2048 || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
+    var parsed
+    try { parsed = new URL(trimmed) } catch (e) { return null }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (!parsed.hostname || parsed.origin === 'null' || parsed.username || parsed.password) return null
+    if (!allowedOrigins || allowedOrigins.length === 0) return null
+    for (var i = 0; i < allowedOrigins.length; i += 1) {
+      var candidate = allowedOrigins[i]
+      if (typeof candidate !== 'string') continue
+      var allowedTrimmed = candidate.replace(/^\s+|\s+$/g, '')
+      if (allowedTrimmed === '') continue
+      try {
+        var allowedUrl = new URL(allowedTrimmed)
+        if ((allowedUrl.protocol === 'http:' || allowedUrl.protocol === 'https:') && allowedUrl.origin === parsed.origin) {
+          return parsed.href
+        }
+      } catch (e) {}
+    }
+    return null
+  }
+
+  function classifyQuotaStateJs(quota, exhaustedFlag) {
+    if (exhaustedFlag === true || quota.hardStopped === true) {
+      return {
+        state: Object.assign({}, quota, { level: 'exhausted', softThrottled: false, hardStopped: true }),
+        level: 'exhausted',
+        hardStop: true,
+        softThrottle: false
+      }
+    }
+    if (quota.level === 'ok') {
+      return {
+        state: Object.assign({}, quota, { softThrottled: false, hardStopped: false }),
+        level: 'ok',
+        hardStop: false,
+        softThrottle: false
+      }
+    }
+    if (quota.softThrottled === true && quota.hardStopped !== true) {
+      return {
+        state: Object.assign({}, quota, { level: 'exhausted', softThrottled: true, hardStopped: false }),
+        level: 'exhausted',
+        hardStop: false,
+        softThrottle: true
+      }
+    }
+    if (quota.level === 'exhausted') {
+      return {
+        state: Object.assign({}, quota, { level: 'exhausted', softThrottled: false, hardStopped: true }),
+        level: 'exhausted',
+        hardStop: true,
+        softThrottle: false
+      }
+    }
+    return {
+      state: Object.assign({}, quota, { softThrottled: false, hardStopped: false }),
+      level: quota.level,
+      hardStop: false,
+      softThrottle: false
+    }
+  }
+
+  function parseQuotaStateJs(raw, allowedOrigins) {
+    if (!raw || typeof raw !== 'object' || Object.prototype.toString.call(raw) === '[object Array]') return null
+    var level = raw.level
+    if (level !== 'ok' && level !== 'warning' && level !== 'critical' && level !== 'exhausted') return null
+    function safeInt(v) {
+      return typeof v === 'number' && isFinite(v) && Math.floor(v) === v && v >= 0 && v <= 9007199254740991
+    }
+    if (!safeInt(raw.pct) || !safeInt(raw.usedBytes) || !safeInt(raw.baseQuotaBytes) || raw.baseQuotaBytes <= 0 || !safeInt(raw.packRemainingBytes)) {
+      return null
+    }
+    if (typeof raw.softThrottled !== 'boolean' || typeof raw.hardStopped !== 'boolean') return null
+    var out = {
+      level: level,
+      pct: raw.pct,
+      usedBytes: raw.usedBytes,
+      baseQuotaBytes: raw.baseQuotaBytes,
+      packRemainingBytes: raw.packRemainingBytes,
+      softThrottled: raw.softThrottled,
+      hardStopped: raw.hardStopped
+    }
+    if (typeof raw.softThrottleRateKbps === 'number' && isFinite(raw.softThrottleRateKbps) && raw.softThrottleRateKbps > 0 && raw.softThrottleRateKbps <= 1000000000) {
+      out.softThrottleRateKbps = raw.softThrottleRateKbps
+    }
+    if (raw.actionKind === 'topup' || raw.actionKind === 'upgrade') out.actionKind = raw.actionKind
+    if (raw.actionUrl !== undefined && raw.actionUrl !== null) {
+      var href = safeQuotaActionHrefJs(raw.actionUrl, allowedOrigins)
+      if (href !== null) out.actionUrl = href
+    }
+    return classifyQuotaStateJs(out, false).state
+  }
+
+  function deriveQuotaViewJs(quota, exhaustedFlag, allowedOrigins) {
+    if (!quota) {
+      if (exhaustedFlag !== true) return null
+      return {
+        tone: 'danger',
+        level: 'exhausted',
+        legacy: true,
+        pct: null,
+        softThrottled: false,
+        hardStopped: true,
+        rate: null,
+        actionHref: null,
+        actionKind: 'upgrade'
+      }
+    }
+    var classified = classifyQuotaStateJs(quota, exhaustedFlag === true)
+    if (classified.level === 'ok') return null
+    var danger = classified.level === 'exhausted'
+    return {
+      tone: danger ? 'danger' : 'caution',
+      level: classified.level,
+      legacy: false,
+      pct: classified.state.pct,
+      softThrottled: classified.softThrottle,
+      hardStopped: classified.hardStop,
+      rate: classified.softThrottle && typeof quota.softThrottleRateKbps === 'number' ? quota.softThrottleRateKbps : null,
+      actionHref: quota.actionUrl ? safeQuotaActionHrefJs(quota.actionUrl, allowedOrigins) : null,
+      actionKind: quota.actionKind === 'topup' ? 'topup' : 'upgrade'
+    }
+  }
+
+  function quotaDateStampJs(now) {
+    var d = new Date(now)
+    function pad(n) { return n < 10 ? '0' + n : String(n) }
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+  }
+
+  var QUOTA_SNOOZE_7D_MS = 7 * 24 * 60 * 60 * 1000
+  var QUOTA_FLOAT_BASE_TOP_PX = 12
+
+  function quotaDismissKeyJs(origin, level, now) {
+    return 'dsh-zen-quota-banner-dismissed:' + origin + ':' + quotaDateStampJs(now) + ':' + level
+  }
+
+  function quotaSnoozeKeyJs(origin, level) {
+    return 'dsh-zen-quota-banner-snooze:' + origin + ':' + level
+  }
+
+  function quotaClosedKeyJs(origin, level) {
+    return 'dsh-zen-quota-banner-closed:' + origin + ':' + level
+  }
+
+  function isQuotaDismissedJs(origin, level) {
+    var now = Date.now()
+    var mem = quotaMemStoreJs()
+    var closedKey = quotaClosedKeyJs(origin, level)
+    if (mem[closedKey] === true) return true
+    try {
+      var sess = window.sessionStorage || (typeof sessionStorage !== 'undefined' ? sessionStorage : null)
+      if (sess && sess.getItem(closedKey) === '1') return true
+    } catch (e) {}
+    var snoozeKey = quotaSnoozeKeyJs(origin, level)
+    if (typeof mem[snoozeKey] === 'number' && mem[snoozeKey] > now) return true
+    try {
+      var storage = window.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null)
+      if (storage) {
+        var rawUntil = storage.getItem(snoozeKey)
+        if (rawUntil) {
+          var until = Number(rawUntil)
+          if (isFinite(until) && until > now) return true
+        }
+      }
+    } catch (e) {}
+    if (level === 'warning' || level === 'critical') {
+      var key = quotaDismissKeyJs(origin, level, now)
+      if (mem[key] === true) return true
+      try {
+        var dailyStorage = window.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null)
+        if (dailyStorage && dailyStorage.getItem(key) === '1') return true
+      } catch (e) {}
+    }
+    return false
+  }
+
+  function closeQuotaForSessionJs(origin, level) {
+    var key = quotaClosedKeyJs(origin, level)
+    quotaMemStoreJs()[key] = true
+    try {
+      var sess = window.sessionStorage || (typeof sessionStorage !== 'undefined' ? sessionStorage : null)
+      if (sess) sess.setItem(key, '1')
+    } catch (e) {}
+  }
+
+  function snoozeQuotaFor7DaysJs(origin, level) {
+    var now = Date.now()
+    var until = now + QUOTA_SNOOZE_7D_MS
+    var key = quotaSnoozeKeyJs(origin, level)
+    quotaMemStoreJs()[key] = until
+    try {
+      var storage = window.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null)
+      if (storage) storage.setItem(key, String(until))
+    } catch (e) {}
+    if (level === 'warning' || level === 'critical') {
+      var dailyKey = quotaDismissKeyJs(origin, level, now)
+      quotaMemStoreJs()[dailyKey] = true
+    }
+  }
+
+  function quotaCopyForViewJs(view) {
+    if (view.level === 'warning') return quotaText('quotaWarn', { pct: String(view.pct) })
+    if (view.level === 'critical') return quotaText('quotaCritical', { pct: String(view.pct) })
+    if (view.legacy) return quotaText('quotaLegacyExhausted')
+    if (view.softThrottled) {
+      if (view.actionHref !== null) {
+        return quotaText(view.actionKind === 'upgrade' ? 'quotaExhaustedSoftUpgrade' : 'quotaExhaustedSoftTopup')
+      }
+      return quotaText('quotaExhaustedSoft')
+    }
+    return quotaText('quotaExhaustedHard')
+  }
+
+  function quotaActionLabelForViewJs(view) {
+    return quotaText(view.actionKind === 'topup' ? 'quotaActionTopup' : 'quotaActionPlans')
+  }
+
+  function quotaElementHeight(el) {
+    if (!el) return 0
+    try {
+      if (typeof el.getBoundingClientRect === 'function') {
+        var rect = el.getBoundingClientRect()
+        if (rect && typeof rect.height === 'number' && isFinite(rect.height) && rect.height > 0) return rect.height
+      }
+    } catch (e) {}
+    if (typeof el.offsetHeight === 'number' && el.offsetHeight > 0) return el.offsetHeight
+    if (typeof el.clientHeight === 'number' && el.clientHeight > 0) return el.clientHeight
+    return 0
+  }
+
+  function readQuotaCssPx(name) {
+    try {
+      if (typeof getComputedStyle !== 'function' || typeof document === 'undefined' || !document.documentElement) return 0
+      var raw = getComputedStyle(document.documentElement).getPropertyValue(name)
+      var parsed = parseFloat(raw)
+      return isFinite(parsed) ? parsed : 0
+    } catch (e) {
+      return 0
+    }
+  }
+
+  function setRootQuotaOffset(offsetPx) {
+    try {
+      var root = document.documentElement
+      if (root && root.style && typeof root.style.setProperty === 'function') {
+        root.style.setProperty('--zr-quota-banner-offset', offsetPx > 0 ? offsetPx + 'px' : '0px')
+      }
+    } catch (e) {}
+  }
+
+  var QUOTA_AVOID_SELECTORS = [
+    '[data-mobile-nav="conn-banner"]',
+    '[data-mobile-nav="compat-soft-wrap"]',
+    '[data-mobile-nav="compat-hard-wrap"]',
+    '[data-mobile-nav="compat-pill"]',
+    '[data-mobile-nav="compat-card"]',
+    '[data-mobile-nav="tablet-compat-wrap"]',
+    '[data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-soft-wrap"]',
+    '[data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-hard-wrap"]',
+    '[data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-pill"]',
+    '[data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-card"]'
+  ]
+
+  function isQuotaAvoidElementVisible(el) {
+    if (!el) return false
+    try {
+      var node = el
+      while (node && node !== document.body && node !== document.documentElement) {
+        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return false
+        if (node.getAttribute && node.getAttribute('data-mobile-nav') === 'home' && node.getAttribute('data-view') === 'session') return false
+        if (node.hidden === true || (node.hasAttribute && node.hasAttribute('hidden'))) return false
+        node = node.parentNode || node.parentElement
+      }
+      if (typeof el.getBoundingClientRect !== 'function') return false
+      var rect = el.getBoundingClientRect()
+      return Boolean(rect && rect.height > 0 && rect.width > 0 && rect.bottom > 0)
+    } catch (e) {
+      return false
+    }
+  }
+
+  function queryQuotaAvoidElements(selector) {
+    var out = []
+    try {
+      if (typeof document.querySelectorAll === 'function') {
+        var list = document.querySelectorAll(selector)
+        if (list) {
+          for (var i = 0; i < list.length; i += 1) out.push(list[i])
+        }
+        return out
+      }
+      if (typeof document.querySelector === 'function') {
+        var one = document.querySelector(selector)
+        if (one) out.push(one)
+      }
+    } catch (e) {}
+    return out
+  }
+
+  function quotaHomeElement() {
+    try {
+      if (typeof document.querySelector !== 'function') return null
+      var home = document.querySelector('[data-mobile-nav="home"]')
+      if (!home) return null
+      if (home.getAttribute && home.getAttribute('aria-hidden') === 'true') return null
+      if (home.getAttribute && home.getAttribute('data-view') === 'session') return null
+      return home
+    } catch (e) {
+      return null
+    }
+  }
+
+  function collectQuotaAvoidElements() {
+    var elements = []
+    var maxBottom = 0
+    for (var i = 0; i < QUOTA_AVOID_SELECTORS.length; i += 1) {
+      var matches = queryQuotaAvoidElements(QUOTA_AVOID_SELECTORS[i])
+      for (var j = 0; j < matches.length; j += 1) {
+        var el = matches[j]
+        if (!el || elements.indexOf(el) !== -1) continue
+        elements.push(el)
+        if (!isQuotaAvoidElementVisible(el)) continue
+        try {
+          var rect = el.getBoundingClientRect()
+          if (rect && isFinite(rect.bottom) && rect.bottom > maxBottom) maxBottom = rect.bottom
+        } catch (e) {}
+      }
+    }
+    var home = quotaHomeElement()
+    if (home && elements.indexOf(home) === -1) elements.push(home)
+    return { elements: elements, maxBottom: maxBottom }
+  }
+
+  function stopQuotaDomObserver() {
+    if (quotaLayoutObserver) {
+      try { quotaLayoutObserver.disconnect() } catch (e) {}
+      quotaLayoutObserver = null
+    }
+  }
+
+  function stopQuotaResizeObserver() {
+    if (quotaResizeObserver) {
+      try { quotaResizeObserver.disconnect() } catch (e) {}
+    }
+    quotaResizeObserver = null
+    quotaResizeObserved = []
+  }
+
+  function startQuotaDomObserver() {
+    if (quotaLayoutObserver || typeof MutationObserver !== 'function' || !document.body) return
+    try {
+      quotaLayoutObserver = new MutationObserver(function () {
+        syncQuotaBannerLayout()
+      })
+      quotaLayoutObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['aria-hidden', 'data-mobile-nav', 'data-state', 'data-view', 'hidden']
+      })
+    } catch (e) {
+      quotaLayoutObserver = null
+    }
+  }
+
+  function sameQuotaObservedElements(a, b) {
+    if (a.length !== b.length) return false
+    for (var i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false
+    }
+    return true
+  }
+
+  function observeQuotaResize(updateEl, avoidElements) {
+    if (typeof ResizeObserver !== 'function' || !quotaBannerEl) return
+    var desired = [quotaBannerEl]
+    if (updateEl && updateEl.parentNode && desired.indexOf(updateEl) === -1) desired.push(updateEl)
+    if (avoidElements && avoidElements.length) {
+      for (var i = 0; i < avoidElements.length; i += 1) {
+        var el = avoidElements[i]
+        if (el && desired.indexOf(el) === -1) desired.push(el)
+      }
+    }
+    if (quotaResizeObserver !== null && sameQuotaObservedElements(quotaResizeObserved, desired)) return
+    if (quotaResizeObserver) {
+      try { quotaResizeObserver.disconnect() } catch (e) {}
+    }
+    quotaResizeObserver = new ResizeObserver(function () {
+      syncQuotaBannerLayout()
+    })
+    quotaResizeObserved = desired.slice()
+    try {
+      for (var j = 0; j < desired.length; j += 1) quotaResizeObserver.observe(desired[j])
+    } catch (e) {}
+  }
+
+  function syncQuotaBannerLayout() {
+    if (!quotaBannerEl || !quotaBannerEl.parentNode) {
+      return
+    }
+    var connVisible = hasVisibleSessionConnBanner()
+    setOrRemoveBootAttr(quotaBannerEl, 'data-avoid-conn', connVisible ? '1' : '')
+    var update = typeof document.getElementById === 'function' ? document.getElementById('dsh-zen-update-banner') : null
+    var hasUpdate = Boolean(update && update.parentNode)
+    setOrRemoveBootAttr(quotaBannerEl, 'data-avoid-update', hasUpdate ? '1' : '')
+    var offset = connVisible ? 130 : QUOTA_FLOAT_BASE_TOP_PX
+    if (hasUpdate) {
+      var updateHeight = quotaElementHeight(update)
+      if (updateHeight > 0) offset += updateHeight + QUOTA_STACK_GAP_PX
+    }
+    var avoid = collectQuotaAvoidElements()
+    if (avoid.maxBottom > 0) {
+      var safeArea = readQuotaCssPx('--mnav-sat') + readQuotaCssPx('--mnav-vvt')
+      var avoidOffset = avoid.maxBottom + QUOTA_STACK_GAP_PX - safeArea
+      if (avoidOffset > offset) offset = avoidOffset
+    }
+    if (quotaBannerEl.style) {
+      quotaBannerEl.style.top = 'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + ' +
+        (Math.round(offset * 100) / 100) + 'px)'
+    }
+    var bannerHeight = quotaElementHeight(quotaBannerEl)
+    var rootOffset = Math.max(0, Math.round((offset + bannerHeight + QUOTA_STACK_GAP_PX - 82) * 100) / 100)
+    setRootQuotaOffset(rootOffset)
+    observeQuotaResize(update, avoid.elements)
+  }
+
+  function hideQuotaBanner() {
+    stopQuotaDomObserver()
+    stopQuotaResizeObserver()
+    if (quotaBannerEl && quotaBannerEl.parentNode) quotaBannerEl.remove()
+    else if (typeof document.getElementById === 'function') {
+      var old = document.getElementById('dsh-zen-quota-banner')
+      if (old && old.parentNode && typeof old.remove === 'function') old.remove()
+    }
+    quotaBannerEl = null
+    quotaBannerSignature = ''
+    setRootQuotaOffset(0)
+    if (quotaBannerViewMounted) {
+      quotaBannerViewMounted = false
+      syncQuotaBannerOwnership(false)
+    }
+  }
+
+  function ensureQuotaBannerStyle() {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return
+    if (typeof document.getElementById === 'function' && document.getElementById('dsh-zen-quota-banner-style')) return
+    var style = document.createElement('style')
+    style.id = 'dsh-zen-quota-banner-style'
+    style.textContent = QUOTA_BANNER_CSS
+    var parent = document.head || document.body
+    if (parent && typeof parent.appendChild === 'function') parent.appendChild(style)
+  }
+
+  function renderQuotaBanner(view) {
+    if (!view || authLost || quotaPollStopped || !isNonDesktop || isDesktopWidth()) {
+      hideQuotaBanner()
+      return
+    }
+    var copy = quotaCopyForViewJs(view)
+    var signature = [view.tone, view.level, view.pct, view.rate, view.actionHref, view.actionKind, view.legacy ? '1' : '0', copy].join('|')
+    if (quotaBannerEl && quotaBannerEl.parentNode && quotaBannerSignature === signature) {
+      if (!quotaBannerViewMounted) {
+        quotaBannerViewMounted = true
+        syncQuotaBannerOwnership(true)
+      }
+      syncQuotaBannerLayout()
+      return
+    }
+    hideQuotaBanner()
+    if (!document.body || typeof document.createElement !== 'function') return
+    ensureQuotaBannerStyle()
+    var el = document.createElement('div')
+    el.id = 'dsh-zen-quota-banner'
+    el.setAttribute('role', 'status')
+    el.setAttribute('aria-live', 'polite')
+    el.setAttribute('data-zen-remote', 'quota-banner')
+    el.setAttribute('data-tone', view.tone)
+    el.setAttribute('data-level', view.level)
+    var head = document.createElement('div')
+    head.className = 'dsh-zen-quota-head'
+    var icon = document.createElement('span')
+    icon.className = 'dsh-zen-quota-icon'
+    icon.setAttribute('aria-hidden', 'true')
+    icon.innerHTML = view.tone === 'caution' ? QUOTA_CAUTION_SVG : QUOTA_DANGER_SVG
+    head.appendChild(icon)
+    var label = document.createElement('span')
+    label.className = 'dsh-zen-quota-text'
+    label.textContent = copy
+    head.appendChild(label)
+    el.appendChild(head)
+    var actions = document.createElement('div')
+    actions.className = 'dsh-zen-quota-actions'
+    if (view.actionHref !== null) {
+      var action = document.createElement('a')
+      action.setAttribute('href', view.actionHref)
+      action.setAttribute('target', '_blank')
+      action.setAttribute('rel', 'noopener noreferrer')
+      action.setAttribute('data-act', 'action')
+      action.textContent = quotaActionLabelForViewJs(view)
+      actions.appendChild(action)
+    }
+    var snooze7d = document.createElement('button')
+    snooze7d.type = 'button'
+    snooze7d.setAttribute('data-act', 'snooze-7d')
+    snooze7d.textContent = quotaText('quotaSnooze7d')
+    if (typeof snooze7d.addEventListener === 'function') {
+      snooze7d.addEventListener('click', function () {
+        var origin = window.location && window.location.origin ? String(window.location.origin) : ''
+        if (view.level === 'warning' || view.level === 'critical' || view.level === 'exhausted') {
+          snoozeQuotaFor7DaysJs(origin, view.level)
+        }
+        hideQuotaBanner()
+      })
+    }
+    actions.appendChild(snooze7d)
+    var closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.setAttribute('data-act', 'close')
+    closeBtn.textContent = quotaText('quotaClose')
+    if (typeof closeBtn.addEventListener === 'function') {
+      closeBtn.addEventListener('click', function () {
+        var origin = window.location && window.location.origin ? String(window.location.origin) : ''
+        if (view.level === 'warning' || view.level === 'critical' || view.level === 'exhausted') {
+          closeQuotaForSessionJs(origin, view.level)
+        }
+        hideQuotaBanner()
+      })
+    }
+    actions.appendChild(closeBtn)
+    el.appendChild(actions)
+    document.body.appendChild(el)
+    quotaBannerEl = el
+    quotaBannerSignature = signature
+    quotaBannerViewMounted = true
+    syncQuotaBannerOwnership(true)
+    startQuotaDomObserver()
+    syncQuotaBannerLayout()
+  }
+
+  function applyQuotaStatusBody(body) {
+    if (!body || typeof body !== 'object') {
+      quotaLastPayload = null
+      renderQuotaBanner(null)
+      return
+    }
+    quotaLastPayload = body
+    var allowed = []
+    function addQuotaOrigin(rawOrigin) {
+      if (typeof rawOrigin !== 'string') return
+      try {
+        var parsedOrigin = new URL(rawOrigin.replace(/^\s+|\s+$/g, ''))
+        if ((parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') && parsedOrigin.origin !== 'null' && allowed.indexOf(parsedOrigin.origin) === -1) {
+          allowed.push(parsedOrigin.origin)
+        }
+      } catch (e) {}
+    }
+    if (Object.prototype.toString.call(body.relayQuotaActionOrigins) === '[object Array]') {
+      for (var i = 0; i < body.relayQuotaActionOrigins.length; i += 1) addQuotaOrigin(body.relayQuotaActionOrigins[i])
+    }
+    addQuotaOrigin(body.gatewayOrigin)
+    addQuotaOrigin(body.gatewayConsoleUrl)
+    var quota = parseQuotaStateJs(body.relayQuotaState, allowed)
+    var view = deriveQuotaViewJs(quota, body.relayQuotaExhausted === true, allowed)
+    if (view && (view.level === 'warning' || view.level === 'critical' || view.level === 'exhausted')) {
+      var origin = window.location && window.location.origin ? String(window.location.origin) : ''
+      if (isQuotaDismissedJs(origin, view.level)) view = null
+    }
+    renderQuotaBanner(view)
+  }
+
+  function clearQuotaPollTimer() {
+    if (quotaPollTimer !== null && typeof clearTimeout === 'function') {
+      try { clearTimeout(quotaPollTimer) } catch (e) {}
+    }
+    quotaPollTimer = null
+  }
+
+  function clearQuotaFetchTimer() {
+    if (quotaFetchTimer !== null && typeof clearTimeout === 'function') {
+      try { clearTimeout(quotaFetchTimer) } catch (e) {}
+    }
+    quotaFetchTimer = null
+  }
+
+  function cancelQuotaInFlight() {
+    quotaPollGen += 1
+    if (quotaAbortController && typeof quotaAbortController.abort === 'function') {
+      try { quotaAbortController.abort() } catch (e) {}
+    }
+    quotaAbortController = null
+    quotaInFlight = false
+    clearQuotaFetchTimer()
+    clearQuotaPollTimer()
+  }
+
+  function canQuotaPollNow() {
+    return quotaWatcherStarted &&
+      !quotaPollStopped &&
+      !authLost &&
+      !isAuthLost() &&
+      !quotaPageSuspended &&
+      !isDesktopWidth() &&
+      document.visibilityState !== 'hidden'
+  }
+
+  function scheduleQuotaPoll(delay) {
+    if (quotaPollStopped || typeof setTimeout !== 'function') return
+    clearQuotaPollTimer()
+    quotaPollTimer = setTimeout(function () {
+      quotaPollTimer = null
+      refreshQuotaStatus()
+    }, delay)
+    if (quotaPollTimer && typeof quotaPollTimer.unref === 'function') {
+      try { quotaPollTimer.unref() } catch (e) {}
+    }
+  }
+
+  function finishQuotaRefresh(gen) {
+    if (gen !== quotaPollGen) return
+    clearQuotaFetchTimer()
+    quotaInFlight = false
+    quotaAbortController = null
+    if (canQuotaPollNow()) scheduleQuotaPoll(QUOTA_POLL_INTERVAL_MS)
+  }
+
+  function refreshQuotaStatus() {
+    if (quotaPollStopped || authLost || isAuthLost()) return
+    if (isDesktopWidth()) {
+      cancelQuotaInFlight()
+      hideQuotaBanner()
+      return
+    }
+    if (document.visibilityState === 'hidden' || quotaPageSuspended) return
+    if (quotaInFlight) return
+    var fetchFn = window && typeof window.fetch === 'function'
+      ? window.fetch.bind(window)
+      : (typeof fetch === 'function' ? fetch : null)
+    if (!fetchFn) {
+      hideQuotaBanner()
+      return
+    }
+    quotaInFlight = true
+    var gen = ++quotaPollGen
+    var syncReqId = beginQuotaSyncReqJs()
+    var controller = typeof AbortController === 'function' ? new AbortController() : null
+    quotaAbortController = controller
+    if (typeof setTimeout === 'function') {
+      quotaFetchTimer = setTimeout(function () {
+        quotaFetchTimer = null
+        if (gen !== quotaPollGen) return
+        quotaPollGen += 1
+        if (controller && typeof controller.abort === 'function') {
+          try { controller.abort() } catch (e) {}
+        }
+        quotaAbortController = null
+        quotaInFlight = false
+        if (canQuotaPollNow()) scheduleQuotaPoll(QUOTA_POLL_INTERVAL_MS)
+      }, QUOTA_FETCH_TIMEOUT_MS)
+      if (quotaFetchTimer && typeof quotaFetchTimer.unref === 'function') {
+        try { quotaFetchTimer.unref() } catch (e) {}
+      }
+    }
+    function stale() {
+      return gen !== quotaPollGen ||
+        quotaPollStopped ||
+        authLost ||
+        isAuthLost() ||
+        quotaPageSuspended ||
+        isDesktopWidth() ||
+        document.visibilityState === 'hidden'
+    }
+    var options = {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: { accept: 'application/json' }
+    }
+    if (controller) options.signal = controller.signal
+    var request
+    try {
+      request = fetchFn(QUOTA_STATUS_PATH, options)
+    } catch (e) {
+      finishQuotaRefresh(gen)
+      return
+    }
+    Promise.resolve(request).then(function (res) {
+      if (stale()) return
+      if (!res || res.ok !== true) {
+        if (res && (res.status === 401 || res.status === 403)) {
+          var effectiveAfterAuthErr = publishQuotaSyncJs(syncReqId, null)
+          applyQuotaStatusBody(effectiveAfterAuthErr)
+        }
+        return
+      }
+      if (typeof res.json !== 'function') return
+      return res.json().then(function (body) {
+        if (stale()) return
+        var effective = publishQuotaSyncJs(syncReqId, body)
+        applyQuotaStatusBody(effective)
+      })
+    }).catch(function () {}).then(function () {
+      finishQuotaRefresh(gen)
+    }, function () {
+      finishQuotaRefresh(gen)
+    })
+  }
+
+  function handleQuotaViewportChange() {
+    var desktop = isDesktopWidth()
+    if (quotaLastDesktopWidth === desktop) return
+    quotaLastDesktopWidth = desktop
+    if (desktop) {
+      cancelQuotaInFlight()
+      hideQuotaBanner()
+      return
+    }
+    if (quotaWatcherStarted && !quotaPollStopped && !authLost && !isAuthLost() && !quotaPageSuspended) {
+      if (document.visibilityState !== 'hidden') {
+        if (!syncQuotaFromSharedJs() && quotaLastPayload !== null) applyQuotaStatusBody(quotaLastPayload)
+      }
+      refreshQuotaStatus()
+    }
+  }
+
+  function installQuotaLifecycle() {
+    if (quotaLifecycleInstalled || typeof window === 'undefined') return
+    quotaLifecycleInstalled = true
+    quotaLastDesktopWidth = isDesktopWidth()
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('online', function () {
+        if (quotaWatcherStarted && !quotaPollStopped && !authLost && !isAuthLost() && !quotaPageSuspended) {
+          refreshQuotaStatus()
+        }
+      })
+      window.addEventListener('pageshow', function () {
+        quotaPageSuspended = false
+        if (quotaWatcherStarted && !quotaPollStopped && !authLost && !isAuthLost()) {
+          if (!isDesktopWidth() && document.visibilityState !== 'hidden') syncQuotaFromSharedJs()
+          refreshQuotaStatus()
+        }
+      })
+      window.addEventListener('pagehide', function () {
+        quotaPageSuspended = true
+        cancelQuotaInFlight()
+      })
+      window.addEventListener('beforeunload', function () {
+        quotaPageSuspended = true
+        cancelQuotaInFlight()
+      })
+      window.addEventListener('resize', function () {
+        handleQuotaViewportChange()
+      })
+      window.addEventListener(QUOTA_SYNC_EVENT, handleQuotaExternalSync)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (!quotaWatcherStarted || quotaPollStopped || authLost || isAuthLost()) return
+        if (document.visibilityState === 'visible' || (document.visibilityState === undefined && document.hidden === false)) {
+          quotaPageSuspended = false
+          if (!isDesktopWidth()) syncQuotaFromSharedJs()
+          refreshQuotaStatus()
+        } else {
+          cancelQuotaInFlight()
+        }
+      })
+    }
+    if (typeof window.matchMedia === 'function') {
+      try {
+        quotaMatchMedia = window.matchMedia('(min-width: 1024px)')
+        if (quotaMatchMedia && typeof quotaMatchMedia.addEventListener === 'function') {
+          quotaMatchMedia.addEventListener('change', handleQuotaViewportChange)
+        } else if (quotaMatchMedia && typeof quotaMatchMedia.addListener === 'function') {
+          quotaMatchMedia.addListener(handleQuotaViewportChange)
+        }
+      } catch (e) {}
+    }
+  }
+
+  function startQuotaWatcher() {
+    if (quotaWatcherStarted || quotaPollStopped || authLost || isAuthLost()) return
+    var hasFetch = (window && typeof window.fetch === 'function') || (typeof fetch === 'function')
+    if (!isNonDesktop || !hasFetch) return
+    quotaWatcherStarted = true
+    installQuotaLifecycle()
+    if (!isDesktopWidth() && document.visibilityState !== 'hidden') {
+      syncQuotaFromSharedJs()
+      refreshQuotaStatus()
+    }
+  }
+
+  function stopQuotaWatcher() {
+    quotaPollStopped = true
+    quotaWatcherStarted = false
+    quotaLastPayload = null
+    cancelQuotaInFlight()
+    hideQuotaBanner()
   }
 
   function stopPendingShellWatcher() {
@@ -2930,6 +3958,11 @@
     } else if (window.Notification.permission === 'denied') {
       window.__DSH_PWA__.pushFallback = { active: true, reason: 'permission-denied' }
     }
+  }
+
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    if (document.readyState === 'complete') startQuotaWatcher()
+    else if (typeof window.addEventListener === 'function') window.addEventListener('load', startQuotaWatcher)
   }
 
   var isPhoneViewport = Boolean(window.matchMedia && window.matchMedia('(max-width: 767px)').matches)

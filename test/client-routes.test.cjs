@@ -2393,6 +2393,78 @@ test('peer-mode remote-status: offline/revoked/unconfigured with 0 entries and m
   }
 })
 
+test('peer-mode remote-status carries sanitized relayQuotaState and legacy exhaustion for PWA polls', async () => {
+  const quotaState = {
+    level: 'exhausted',
+    pct: 100,
+    usedBytes: 10000,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    softThrottled: true,
+    hardStopped: false,
+    softThrottleRateKbps: 128,
+    actionUrl: 'https://gw.example.com/topup',
+    actionKind: 'topup',
+  }
+  const peerStatus = {
+    gatewayState: 'authorized',
+    relayQuotaState: quotaState,
+    peers: [],
+  }
+  const peerEngine = {
+    status: () => peerStatus,
+    offlinePeers: () => [],
+  }
+  let peerNetwork = { gatewayHttpOrigin: 'https://gw.example.com' }
+  const pool = fakePool([])
+  const { server, port } = await startClientServer(
+    makeRow(),
+    {
+      pool,
+      getPeerEngine: () => peerEngine,
+      getPeerNetwork: () => peerNetwork,
+      getPeerNetworkOrigin: () => 'https://gw.example.com',
+    },
+  )
+  try {
+    const res = await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })
+    assert.equal(res.status, 200)
+    const body = JSON.parse(res.body)
+    assert.equal(body.peerMode, true)
+    assert.equal(body.relayQuotaState.level, 'exhausted')
+    assert.equal(body.relayQuotaState.softThrottled, true)
+    assert.equal(body.relayQuotaState.actionUrl, 'https://gw.example.com/topup')
+    assert.deepEqual(body.relayQuotaActionOrigins, ['https://gw.example.com'])
+
+    peerNetwork = {
+      gatewayHttpOrigin: 'https://gw.example.com',
+      gatewayConsoleOrigin: 'https://console.example.com/path?ignored=1',
+    }
+    peerStatus.relayQuotaState = { ...quotaState, actionUrl: 'https://console.example.com/plans' }
+    const consoleBody = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
+    assert.equal(consoleBody.relayQuotaState.actionUrl, 'https://console.example.com/plans')
+    assert.deepEqual(consoleBody.relayQuotaActionOrigins, ['https://gw.example.com', 'https://console.example.com'])
+
+    peerStatus.relayQuotaState = { ...quotaState, actionUrl: 'https://hosted-pwa.example/plans' }
+    const hostedPwaRejected = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
+    assert.equal('actionUrl' in hostedPwaRejected.relayQuotaState, false, 'non-console hosted PWA origin is not trusted')
+    assert.equal('relayQuotaActionOrigins' in hostedPwaRejected, false)
+
+    peerStatus.relayQuotaState = { ...quotaState, actionUrl: 'https://evil.example/topup' }
+    const rejected = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
+    assert.equal('actionUrl' in rejected.relayQuotaState, false)
+    assert.equal('relayQuotaActionOrigins' in rejected, false)
+
+    delete peerStatus.relayQuotaState
+    peerStatus.relayQuotaExhausted = true
+    const legacy = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
+    assert.equal(legacy.relayQuotaExhausted, true)
+    assert.equal(legacy.relayQuotaState, undefined)
+  } finally {
+    await closeServer(server)
+  }
+})
+
 test('status and remote-status expose localDshVersion, localPlugins, per-server dshVersion, and pluginBridge compatibility metadata', async () => {
   const entries = [
     makeEntry('e1', 'abcd1234', 'http://10.0.0.1:3080', 'A', {

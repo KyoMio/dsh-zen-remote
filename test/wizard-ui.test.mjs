@@ -1096,6 +1096,27 @@ test('derivePeerStatusView parses pauseReason and relayQuotaExhausted and wizard
   })
   assert.equal(exhaustedView.relayQuotaExhausted, true)
 
+  const quotaView = derivePeerStatusView({
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'authorized',
+    gatewayOrigin: 'https://gw.example.com',
+    relayQuotaState: {
+      level: 'warning',
+      pct: 82,
+      usedBytes: 8200,
+      baseQuotaBytes: 10000,
+      packRemainingBytes: 0,
+      softThrottled: false,
+      hardStopped: false,
+      actionUrl: 'https://gw.example.com/topup',
+      actionKind: 'topup',
+    },
+    peers: [],
+  })
+  assert.equal(quotaView.relayQuotaState.level, 'warning')
+  assert.equal(quotaView.relayQuotaState.actionUrl, 'https://gw.example.com/topup')
+
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
   const settings = readFileSync(new URL('../src/client/settings/SettingsSection.tsx', import.meta.url), 'utf8')
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
@@ -1103,7 +1124,11 @@ test('derivePeerStatusView parses pauseReason and relayQuotaExhausted and wizard
   assert.match(wizard, /wizard\.peer\.pausedQuota/)
   assert.match(wizard, /wizard\.peer\.relayQuotaExhaustedBanner/)
   assert.match(settings, /wizard\.peer\.pausedQuota/)
-  assert.match(settings, /wizard\.peer\.relayQuotaExhaustedBanner/)
+  assert.match(settings, /relayQuotaCopyParts/)
+  assert.match(settings, /relay-quota-pill/)
+  assert.match(settings, /deriveRelayQuotaWarning/)
+  assert.match(settings, /quota\.meta\.usedBase/)
+  assert.match(settings, /quota\.action\.topup/)
   assert.match(pairing, /ENTITLEMENT_REQUIRED/)
   assert.match(pairing, /QUOTA_EXCEEDED/)
   assert.match(pairing, /wizard\.peer\.pairing\.frozenBadge/)
@@ -11615,6 +11640,145 @@ test('M2 follow-up: canceling PeerOAuthPairing during joining binds expectedNetw
   assert.equal(throwLeaveContexts.at(-1), null, 'syncs cleared network context after leave fetch throws')
   assert.equal(throwLeaveStates.at(-1)?.stage, 'select', 'exits joining back to select so modal unlocks')
   hErr.dispose()
+})
+
+test('SettingsSection renders all six relay quota states and filters quick links by configured origins', async (t) => {
+  const baseQuota = {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8200,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 512,
+    softThrottled: false,
+    hardStopped: false,
+  }
+  const versionSync = {
+    pluginVersion: '3.1.12',
+    gatewayVersion: '0.2.13',
+    recommendedGatewayVersion: '0.2.13',
+    wireCompatLevel: 1,
+    gatewayOutdated: false,
+    pluginOutdated: false,
+    newerPluginVersion: null,
+    inferredLegacyGateway: false,
+    gatewayConsoleUrl: 'https://console.example.test',
+  }
+  let currentBody = {
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'authorized',
+    networkId: 'net-1',
+    gatewayOrigin: 'https://gw.example.test',
+    versionSync,
+    relayQuotaState: {
+      ...baseQuota,
+      actionUrl: 'https://gw.example.test/topup',
+      actionKind: 'topup',
+    },
+    peers: [],
+  }
+  const scope = {
+    getSnapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  }
+  const form = new ZenRemoteSettingsForm(scope)
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'peer', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) return new Response(JSON.stringify(currentBody), { status: 200 })
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { devices: [] },
+          config: { values: { role: 'peer' }, sources: {} },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (key) => key,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  const pill = () => h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'relay-quota-pill')[0]
+  const link = () => {
+    const p = pill()
+    return p === undefined ? undefined : h.collectNodes(p, (n) => n.type === 'a')[0]
+  }
+  const refresh = async (relayQuotaState, relayQuotaExhausted = false) => {
+    currentBody = { ...currentBody, relayQuotaState }
+    if (relayQuotaExhausted) currentBody.relayQuotaExhausted = true
+    else delete currentBody.relayQuotaExhausted
+    if (relayQuotaState === undefined) delete currentBody.relayQuotaState
+    h.runIntervals()
+    await h.settle()
+  }
+  await h.settle()
+
+  // 1. warning with same-origin quick link
+  assert.ok(pill(), 'warning renders quota pill')
+  assert.equal(pill().props['data-tone'], 'caution')
+  assert.equal(link().props.href, 'https://gw.example.test/topup')
+  assert.equal(h.textOf(link()), 'quota.action.topup')
+
+  // 2. critical with console-origin link
+  await refresh({ ...baseQuota, level: 'critical', pct: 96, actionUrl: 'https://console.example.test/plans', actionKind: 'upgrade' })
+  assert.equal(pill().props['data-tone'], 'caution')
+  assert.equal(link().props.href, 'https://console.example.test/plans')
+  assert.equal(h.textOf(link()), 'quota.action.upgrade')
+
+  // 3. soft throttle with third-party link stripped
+  await refresh({
+    ...baseQuota,
+    level: 'exhausted',
+    pct: 100,
+    softThrottled: true,
+    hardStopped: false,
+    softThrottleRateKbps: 128,
+    actionUrl: 'https://evil.example/topup',
+  })
+  assert.equal(pill().props['data-tone'], 'danger')
+  assert.equal(link(), undefined, 'third-party link is hidden')
+  assert.match(h.textOf(pill()), /quota\.meta\.softThrottle/)
+
+  // 4. hard stop with javascript: link stripped
+  await refresh({
+    ...baseQuota,
+    level: 'exhausted',
+    pct: 100,
+    softThrottled: false,
+    hardStopped: true,
+    actionUrl: 'javascript:alert(1)',
+  })
+  assert.equal(pill().props['data-tone'], 'danger')
+  assert.equal(link(), undefined, 'javascript action link is hidden')
+  assert.match(h.textOf(pill()), /quota\.meta\.hardStop/)
+
+  // 5. legacy gateway exhaustion without quotaState
+  await refresh(undefined, true)
+  assert.equal(pill().props['data-tone'], 'danger')
+  assert.equal(link(), undefined)
+  assert.match(h.textOf(pill()), /wizard\.peer\.relayQuotaExhaustedBanner/)
+
+  // 6. level ok clears the region
+  await refresh({ ...baseQuota, level: 'ok', pct: 0, usedBytes: 0 }, false)
+  assert.equal(pill(), undefined, 'level ok hides the quota region')
 })
 
 

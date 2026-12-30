@@ -12,6 +12,12 @@ import {
   type PluginBridgeStatusView,
 } from './plugin-bridge.ts'
 import { isValidWorkspaceRootSyntax } from './remote-path.ts'
+import {
+  classifyRelayQuotaState,
+  parseRelayQuotaState,
+  safeQuotaActionHref,
+  type RelayQuotaState,
+} from '../peer/version-sync.ts'
 import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance-types.ts'
 export type { HostedPwaGuidance, HostedPwaTunnelMode, LocalPluginInfo }
 
@@ -494,6 +500,7 @@ export interface PeerStatusView {
   clockSkew?: boolean | undefined
   pauseReason?: 'member' | 'quota' | undefined
   relayQuotaExhausted?: boolean | undefined
+  relayQuotaState?: RelayQuotaState | undefined
   networkId: string | undefined
   networkName?: string | undefined
   gatewayOrigin: string | undefined
@@ -763,6 +770,11 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
   const relayQuotaExhausted = safe.relayQuotaExhausted === true
   const clockSkew = safe.clockSkew === true
   const networkName = asStringSet(safe.networkName) || undefined
+  const gatewayOrigin = asStringSet(safe.gatewayOrigin) || undefined
+  const relayQuotaState = parseRelayQuotaState(safe.relayQuotaState, [
+    gatewayOrigin,
+    versionSync?.gatewayConsoleUrl,
+  ]) ?? undefined
   return {
     configured: safe.configured === true,
     nodeId: asStringSet(safe.nodeId),
@@ -772,9 +784,10 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     ...(clockSkew ? { clockSkew: true } : {}),
     ...(pauseReason !== undefined ? { pauseReason } : {}),
     ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
+    ...(relayQuotaState !== undefined ? { relayQuotaState } : {}),
     networkId: asStringSet(safe.networkId) || undefined,
     ...(networkName !== undefined ? { networkName } : {}),
-    gatewayOrigin: asStringSet(safe.gatewayOrigin) || undefined,
+    gatewayOrigin,
     ...(relayRoute !== '' ? { relayRoute } : {}),
     ...(preferredRelayId !== undefined ? { preferredRelayId } : {}),
     ...(natType !== '' ? { natType } : {}),
@@ -789,6 +802,262 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     ...(revokedNotice !== undefined ? { revokedNotice } : {}),
     ...(versionSync !== undefined ? { versionSync } : {}),
     ...(safe.joinedOfficialViaInvite === true ? { joinedOfficialViaInvite: true } : {}),
+  }
+}
+
+export type RelayQuotaWarningLevel = 'warning' | 'critical' | 'exhausted'
+
+export interface RelayQuotaWarningView {
+  readonly tone: 'caution' | 'danger'
+  readonly level: RelayQuotaWarningLevel
+  readonly pct: number | null
+  readonly usedBytes: number | null
+  readonly baseQuotaBytes: number | null
+  readonly packRemainingBytes: number | null
+  readonly softThrottled: boolean
+  readonly hardStopped: boolean
+  readonly softThrottleRateKbps: number | null
+  readonly actionHref: string | null
+  readonly actionKind: 'topup' | 'upgrade'
+  readonly legacy: boolean
+}
+
+export type RelayQuotaCopyKey =
+  | 'quota.pill.warning'
+  | 'quota.pill.critical'
+  | 'quota.pill.exhaustedSoft'
+  | 'quota.pill.exhausted'
+  | 'quota.meta.usedBase'
+  | 'quota.meta.packRemaining'
+  | 'quota.meta.softThrottle'
+  | 'quota.meta.softThrottleUpgrade'
+  | 'quota.meta.softThrottleNoRate'
+  | 'quota.meta.hardStop'
+  | 'wizard.peer.relayQuotaExhaustedBanner'
+
+export interface RelayQuotaCopyParts {
+  readonly titleKey: RelayQuotaCopyKey
+  readonly titleParams?: Readonly<Record<string, string>>
+  readonly detailKey: RelayQuotaCopyKey
+  readonly detailParams?: Readonly<Record<string, string>>
+}
+
+export function deriveRelayQuotaWarning(
+  quota: RelayQuotaState | undefined | null,
+  relayQuotaExhausted: boolean | undefined,
+  allowedOrigins?: readonly (string | null | undefined)[],
+): RelayQuotaWarningView | null {
+  const base = {
+    softThrottled: false,
+    hardStopped: false,
+    softThrottleRateKbps: null,
+    actionHref: null,
+    actionKind: 'upgrade' as const,
+    legacy: false,
+  }
+  if (quota === undefined || quota === null) {
+    if (relayQuotaExhausted !== true) return null
+    return {
+      ...base,
+      tone: 'danger',
+      level: 'exhausted',
+      pct: null,
+      usedBytes: null,
+      baseQuotaBytes: null,
+      packRemainingBytes: null,
+      hardStopped: true,
+      legacy: true,
+    }
+  }
+  const classified = classifyRelayQuotaState(quota, relayQuotaExhausted === true)
+  if (classified.level === 'ok') return null
+  const warningLevel: RelayQuotaWarningLevel = classified.level === 'exhausted'
+    ? 'exhausted'
+    : classified.level === 'critical'
+      ? 'critical'
+      : 'warning'
+  const actionHref = safeQuotaActionHref(quota.actionUrl, allowedOrigins)
+  return {
+    tone: warningLevel === 'exhausted' ? 'danger' : 'caution',
+    level: warningLevel,
+    pct: quota.pct,
+    usedBytes: quota.usedBytes,
+    baseQuotaBytes: quota.baseQuotaBytes,
+    packRemainingBytes: quota.packRemainingBytes,
+    softThrottled: classified.softThrottle,
+    hardStopped: classified.hardStop,
+    softThrottleRateKbps: classified.softThrottle ? (quota.softThrottleRateKbps ?? null) : null,
+    actionHref,
+    actionKind: quota.actionKind === 'topup' ? 'topup' : 'upgrade',
+    legacy: false,
+  }
+}
+
+export function relayQuotaCopyParts(warning: RelayQuotaWarningView): RelayQuotaCopyParts {
+  if (warning.legacy) {
+    return {
+      titleKey: 'quota.pill.exhausted',
+      detailKey: 'wizard.peer.relayQuotaExhaustedBanner',
+    }
+  }
+  if (warning.softThrottled) {
+    return {
+      titleKey: 'quota.pill.exhaustedSoft',
+      detailKey: warning.actionHref !== null
+        ? (warning.actionKind === 'upgrade' ? 'quota.meta.softThrottleUpgrade' : 'quota.meta.softThrottle')
+        : 'quota.meta.softThrottleNoRate',
+    }
+  }
+  if (warning.hardStopped) {
+    return {
+      titleKey: 'quota.pill.exhausted',
+      detailKey: 'quota.meta.hardStop',
+    }
+  }
+  if (warning.level === 'critical') {
+    return {
+      titleKey: 'quota.pill.critical',
+      titleParams: { pct: String(warning.pct ?? 0) },
+      detailKey: 'quota.meta.usedBase',
+      detailParams: {
+        used: formatQuotaBytes(warning.usedBytes ?? 0),
+        base: formatQuotaBytes(warning.baseQuotaBytes ?? 0),
+      },
+    }
+  }
+  return {
+    titleKey: 'quota.pill.warning',
+    titleParams: { pct: String(warning.pct ?? 0) },
+    detailKey: 'quota.meta.usedBase',
+    detailParams: {
+      used: formatQuotaBytes(warning.usedBytes ?? 0),
+      base: formatQuotaBytes(warning.baseQuotaBytes ?? 0),
+    },
+  }
+}
+
+export function formatQuotaBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let value = bytes
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024
+    unitIndex += 1
+  }
+  const digits = unitIndex === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2
+  return `${value.toFixed(digits)} ${units[unitIndex]}`
+}
+
+export interface QuotaDismissStorageLike {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+}
+
+function quotaLocalDateStamp(now: number): string {
+  const date = new Date(now)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+export function quotaBannerDismissKey(
+  origin: string,
+  level: 'warning' | 'critical',
+  now: number = Date.now(),
+): string {
+  return `dsh-zen-quota-banner-dismissed:${origin}:${quotaLocalDateStamp(now)}:${level}`
+}
+
+export function isQuotaBannerDismissed(
+  storage: QuotaDismissStorageLike | null | undefined,
+  origin: string,
+  level: 'warning' | 'critical',
+  now: number = Date.now(),
+): boolean {
+  if (!storage) return false
+  try {
+    return storage.getItem(quotaBannerDismissKey(origin, level, now)) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function dismissQuotaBanner(
+  storage: QuotaDismissStorageLike | null | undefined,
+  origin: string,
+  level: 'warning' | 'critical',
+  now: number = Date.now(),
+): void {
+  if (!storage) return
+  try {
+    storage.setItem(quotaBannerDismissKey(origin, level, now), '1')
+  } catch {
+  }
+}
+
+const QUOTA_DISMISS_MEMORY_KEY = '__DSH_ZEN_QUOTA_DISMISSED__'
+let fallbackQuotaDismissMemory: Record<string, unknown> = Object.create(null)
+
+function quotaDismissMemoryStore(): Record<string, unknown> {
+  const host = (typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : undefined)) as
+    | (Record<string, unknown> & { __DSH_ZEN_QUOTA_DISMISSED__?: unknown })
+    | undefined
+  if (host === undefined) return fallbackQuotaDismissMemory
+  try {
+    const existing = host[QUOTA_DISMISS_MEMORY_KEY]
+    if (existing !== null && typeof existing === 'object' && !Array.isArray(existing)) {
+      return existing as Record<string, unknown>
+    }
+    const created = Object.create(null) as Record<string, unknown>
+    host[QUOTA_DISMISS_MEMORY_KEY] = created
+    return created
+  } catch {
+    return fallbackQuotaDismissMemory
+  }
+}
+
+export function getSafeLocalStorage(): QuotaDismissStorageLike | null {
+  try {
+    if (typeof window === 'undefined') return null
+    const storage = window.localStorage
+    if (storage === null || typeof storage !== 'object') return null
+    if (typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') return null
+    return storage
+  } catch {
+    return null
+  }
+}
+
+export function isQuotaWarningDismissed(
+  origin: string,
+  level: 'warning' | 'critical',
+  now: number = Date.now(),
+): boolean {
+  const key = quotaBannerDismissKey(origin, level, now)
+  if (quotaDismissMemoryStore()[key] === true) return true
+  const storage = getSafeLocalStorage()
+  if (storage !== null) {
+    try {
+      return storage.getItem(key) === '1'
+    } catch {
+    }
+  }
+  return false
+}
+
+export function dismissQuotaWarning(
+  origin: string,
+  level: 'warning' | 'critical',
+  now: number = Date.now(),
+): void {
+  const key = quotaBannerDismissKey(origin, level, now)
+  quotaDismissMemoryStore()[key] = true
+  const storage = getSafeLocalStorage()
+  if (storage !== null) {
+    try {
+      storage.setItem(key, '1')
+    } catch {
+    }
   }
 }
 

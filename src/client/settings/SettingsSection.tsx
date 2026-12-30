@@ -41,9 +41,12 @@ import {
   clientStatusLineOf,
   deriveClientStatusView,
   derivePeerStatusView,
+  deriveRelayQuotaWarning,
   deriveSettingsView,
+  formatQuotaBytes,
   localOpsAllowed,
   normalizePairingCode,
+  relayQuotaCopyParts,
   resolveHostedPwaPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
@@ -796,6 +799,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       })
     : undefined
   const peerVersionPrompt = shouldShowPeerVersionPrompt(peerView, isVersionDismissed)
+  const peerQuotaWarning = peerView?.gatewayState === 'authorized'
+    ? deriveRelayQuotaWarning(
+        peerView.relayQuotaState,
+        peerView.relayQuotaExhausted,
+        [peerView.gatewayOrigin, peerView.versionSync?.gatewayConsoleUrl],
+      )
+    : null
 
   const runPeerNodeAction = async (route: string, nodeId: string, payload: Record<string, unknown>): Promise<void> => {
     setPeerBusyNode(nodeId)
@@ -1994,11 +2004,70 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     {t('wizard.peer.clockSkewBanner')}
                   </p>
                 )}
-                {peerView.gatewayState === 'authorized' && peerView.relayQuotaExhausted === true && (
-                  <p className="zr-settings-hint" data-invalid="true" style={{ paddingTop: 4 }}>
-                    {t('wizard.peer.relayQuotaExhaustedBanner')}
-                  </p>
-                )}
+                {peerQuotaWarning !== null && (() => {
+                  const quotaCopy = relayQuotaCopyParts(peerQuotaWarning)
+                  return (
+                  <div
+                    className="zr-settings-version-pill zr-settings-quota-pill"
+                    data-zen-remote="relay-quota-pill"
+                    data-tone={peerQuotaWarning.tone}
+                    role="status"
+                  >
+                    <div className="zr-settings-quota-main">
+                      <span className="zr-settings-quota-title">
+                        {t(quotaCopy.titleKey, quotaCopy.titleParams)}
+                      </span>
+                      {peerQuotaWarning.pct !== null
+                        && peerQuotaWarning.usedBytes !== null
+                        && peerQuotaWarning.baseQuotaBytes !== null
+                        && peerQuotaWarning.packRemainingBytes !== null && (
+                        <>
+                          <div
+                            className="zr-settings-quota-bar"
+                            role="progressbar"
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={Math.min(100, Math.max(0, peerQuotaWarning.pct))}
+                          >
+                            <div
+                              className="zr-settings-quota-barFill"
+                              style={{ width: `${Math.min(100, Math.max(0, peerQuotaWarning.pct))}%` }}
+                            />
+                          </div>
+                          <span className="zr-settings-quota-meta">
+                            {t('quota.meta.usedBase', {
+                              used: formatQuotaBytes(peerQuotaWarning.usedBytes),
+                              base: formatQuotaBytes(peerQuotaWarning.baseQuotaBytes),
+                            })}
+                          </span>
+                          <span className="zr-settings-quota-meta">
+                            {t('quota.meta.packRemaining', {
+                              pack: formatQuotaBytes(peerQuotaWarning.packRemainingBytes),
+                            })}
+                          </span>
+                        </>
+                      )}
+                      {quotaCopy.detailKey !== 'quota.meta.usedBase' && (
+                        <span className="zr-settings-quota-meta">
+                          {t(quotaCopy.detailKey, quotaCopy.detailParams)}
+                        </span>
+                      )}
+                    </div>
+                    {peerQuotaWarning.actionHref !== null && (
+                      <div className="zr-settings-version-actions">
+                        <a
+                          className="zr-settings-version-link"
+                          href={peerQuotaWarning.actionHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t(peerQuotaWarning.actionKind === 'topup' ? 'quota.action.topup' : 'quota.action.upgrade')}
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                  )
+                })()}
                 {peerView.gatewayState === 'incompatible' && (
                   <p className="zr-settings-hint" data-invalid="true" style={{ paddingTop: 4 }}>
                     {t('wizard.peer.incompatibleHint')}

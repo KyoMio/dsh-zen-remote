@@ -138,7 +138,7 @@ export interface ClientHandlerOptions {
   getMaxServers?: () => number
   getPeerEngine?: () => PeerEngine | undefined
   getPeerIdentityError?: () => string | undefined
-  getPeerNetwork?: () => { gatewayHttpOrigin: string; joinKey?: string | undefined } | undefined
+  getPeerNetwork?: () => { gatewayHttpOrigin: string; gatewayConsoleOrigin?: string | undefined; joinKey?: string | undefined } | undefined
   getPeerNetworkOrigin?: () => string | undefined
   officialPairingOrigin?: string | undefined
   pairingStateFile?: string | undefined
@@ -205,6 +205,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
     getPluginVersion: options.getPluginVersion,
     getMaxServers: options.getMaxServers,
     getPeerEngine: options.getPeerEngine,
+    getPeerNetwork: options.getPeerNetwork,
+    getPeerNetworkOrigin: options.getPeerNetworkOrigin,
     getHostedDiagnostics: options.getHostedDiagnostics,
     getAllowRemoteWorkspaceManage: options.getAllowRemoteWorkspaceManage,
     mismatchMessage,

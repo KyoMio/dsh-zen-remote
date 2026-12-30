@@ -23,6 +23,12 @@ import {
   type OpenWizardFocus,
 } from '../client-data/desktop-onboarding.ts'
 import { parseLocalPlugins } from '../client-data/plugin-bridge.ts'
+import {
+  beginQuotaSyncRequest,
+  publishQuotaSyncPayload,
+  QUOTA_SYNC_EVENT,
+  readQuotaSyncState,
+} from '../client-data/quota-sync.ts'
 import { parseCompatPolicyBundle } from '../compat-policy.ts'
 import { isPlainObject } from '../plain-object.ts'
 import { REMOTE_STATUS_ROUTE, parseRemoteStatusBody } from '../client-data/remote-status.ts'
@@ -32,11 +38,17 @@ import {
   CLIENT_STATUS_ROUTE,
   deriveClientStatusView,
   derivePeerStatusView,
+  deriveRelayQuotaWarning,
+  dismissQuotaWarning,
+  formatQuotaBytes,
+  isQuotaWarningDismissed,
+  relayQuotaCopyParts,
   type AdminStatusBody,
   type ClientConnectionView,
   type ClientStatusBody,
   type PeerStatusView,
 } from '../client-data/settings-form.ts'
+import type { RelayQuotaState } from '../peer/version-sync.ts'
 import { compatWarningPresentation, formatCompatWarningCopy } from './compat-warning-copy.ts'
 import { isViaGatewayContext } from './pwa-install-guide.ts'
 import { getFocusableElements } from './a11y/useFocusTrap.ts'
@@ -47,25 +59,29 @@ import { NS } from './locales.ts'
 export const DESKTOP_ONBOARDING_CSS = `
 [data-zen-remote="desktop-onboarding"] {
   position: relative;
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  width: 100%;
   max-width: 100%;
   min-width: 0;
+  flex: 1 1 100%;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-pill {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
+  width: 100%;
   max-width: 100%;
   min-width: 0;
-  height: 28px;
-  min-height: 28px;
+  height: 32px;
+  min-height: 32px;
   box-sizing: border-box;
-  padding: 0 10px;
+  padding: 0 12px;
   border-radius: var(--dsw-radius-sm, 8px);
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  background: var(--dsw-alias-bg-module-platform, var(--zr-surface-bg, #f5f6f8));
-  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+  border: none;
+  box-shadow: none;
+  background: var(--zr-n-neutral-bg, var(--dsw-alias-bg-module-platform, var(--zr-surface-bg, #f5f6f8)));
+  color: var(--zr-n-neutral-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
   font-size: 12px;
   line-height: 18px;
   font-weight: 500;
@@ -79,27 +95,39 @@ export const DESKTOP_ONBOARDING_CSS = `
   color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
 }
 [data-zen-remote="desktop-onboarding"][data-kind="official_invite_migration"] .zr-onboarding-pill {
-  border-color: var(--zr-n-caution-border, color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 36%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25))));
-  background: var(--dsw-alias-bg-module-platform, var(--zr-surface-bg, #f5f6f8));
-  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+  background: var(--zr-n-caution-bg, var(--dsw-alias-state-warn-tertiary, var(--zr-warn-bg, #fbf5e8)));
+  color: var(--zr-n-caution-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
 }
 [data-zen-remote="desktop-onboarding"][data-kind="compat_soft"] .zr-onboarding-pill {
-  border-color: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  background: var(--dsw-alias-bg-module-platform, var(--zr-surface-bg, #f5f6f8));
-  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+  background: var(--zr-n-neutral-bg, var(--dsw-alias-bg-module-platform, var(--zr-surface-bg, #f5f6f8)));
+  color: var(--zr-n-neutral-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
 }
 [data-zen-remote="desktop-onboarding"][data-kind="compat_hard"] .zr-onboarding-pill {
-  border-color: var(--zr-n-danger-border, color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 48%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25))));
   background: var(--zr-n-danger-bg, color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 8%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8))));
-  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+  color: var(--zr-n-danger-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
+}
+[data-zen-remote="desktop-onboarding"][data-kind="relay_quota"][data-tone="caution"] .zr-onboarding-pill {
+  background: var(--zr-n-caution-bg, var(--dsw-alias-state-warn-tertiary, var(--zr-warn-bg, #fbf5e8)));
+  color: var(--zr-n-caution-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
+}
+[data-zen-remote="desktop-onboarding"][data-kind="relay_quota"][data-tone="danger"] .zr-onboarding-pill {
+  background: var(--zr-n-danger-bg, color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 8%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8))));
+  color: var(--zr-n-danger-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
+}
+[data-zen-remote="desktop-onboarding"][data-kind="relay_quota"][data-tone="danger"] .zr-onboarding-dot {
+  background: var(--zr-n-danger-icon, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-pillText {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-count {
   flex: none;
+  margin-left: auto;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
@@ -140,11 +168,11 @@ export const DESKTOP_ONBOARDING_CSS = `
   z-index: 1000;
   width: min(320px, calc(100vw - 24px));
   box-sizing: border-box;
-  border-radius: 12px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+  border-radius: 14px;
+  border: none;
   background: var(--dsw-alias-bg-layer-2, var(--zr-surface-card, #ffffff));
   color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--zr-n-card-shadow, 0 8px 28px rgba(15, 17, 21, 0.12), 0 2px 8px rgba(15, 17, 21, 0.06));
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -169,7 +197,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
   cursor: pointer;
   padding: 2px 4px;
-  border-radius: 6px;
+  border-radius: 999px;
   font-size: 14px;
   line-height: 1;
 }
@@ -197,32 +225,60 @@ export const DESKTOP_ONBOARDING_CSS = `
   gap: 8px;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-btnPrimary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
   border: none;
-  border-radius: 8px;
-  padding: 6px 12px;
+  border-radius: 999px;
+  padding: 0 12px;
   font-size: 12px;
+  line-height: 1;
   font-weight: 600;
   cursor: pointer;
-  background: var(--dsw-alias-state-business-primary, var(--zr-accent-solid, #2f55c6));
-  color: #ffffff;
+  background: var(--zr-n-btn-primary-bg, var(--dsw-alias-state-business-primary, var(--zr-accent-solid, #2f55c6)));
+  color: var(--zr-n-btn-primary-fg, #ffffff);
+  text-decoration: none;
+}
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-btnPrimary:hover {
+  opacity: 0.9;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-btn {
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3));
-  border-radius: 8px;
-  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  border: none;
+  border-radius: 999px;
+  padding: 0 12px;
   font-size: 12px;
+  line-height: 1;
+  font-weight: 500;
+  cursor: pointer;
+  background: var(--zr-n-btn-secondary-bg, rgba(15, 17, 21, 0.08));
+  color: var(--zr-n-btn-secondary-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
+}
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-btn:hover {
+  background: var(--zr-n-btn-secondary-hover, rgba(15, 17, 21, 0.13));
+}
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-btnSubtle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  border: none;
+  border-radius: 999px;
+  padding: 0 8px;
+  font-size: 12px;
+  line-height: 1;
   font-weight: 500;
   cursor: pointer;
   background: transparent;
-  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+  color: var(--zr-n-btn-subtle-fg, var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b)));
 }
-[data-zen-remote="desktop-onboarding"] .zr-onboarding-btnSubtle {
-  border: none;
-  padding: 4px 6px;
-  font-size: 12px;
-  cursor: pointer;
-  background: transparent;
-  color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-btnSubtle:hover {
+  background: var(--zr-n-btn-subtle-hover, rgba(15, 17, 21, 0.06));
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-list {
   display: flex;
@@ -237,16 +293,15 @@ export const DESKTOP_ONBOARDING_CSS = `
   gap: 4px;
   padding: 8px 10px;
   border-radius: var(--dsw-radius-sm, 8px);
-  border: 1px solid var(--zr-n-neutral-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  border: none;
+  box-shadow: none;
   background: var(--zr-n-neutral-bg, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-item[data-tone="caution"] {
-  border-color: var(--zr-n-caution-border, color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 28%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2))));
   background: var(--zr-n-caution-bg, var(--dsw-alias-state-warn-tertiary, var(--zr-warn-bg, #fbf5e8)));
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-item[data-severity="hard"],
 [data-zen-remote="desktop-onboarding"] .zr-compat-item[data-tone="danger"] {
-  border-color: var(--zr-n-danger-border, color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 34%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2))));
   background: var(--zr-n-danger-bg, color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 9%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8))));
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-itemHead {
@@ -276,18 +331,17 @@ export const DESKTOP_ONBOARDING_CSS = `
   flex: none;
   padding: 0 6px;
   border-radius: 999px;
-  border: 1px solid var(--zr-n-neutral-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  border: none;
+  background: var(--zr-n-btn-secondary-bg, rgba(15, 17, 21, 0.08));
   font-size: 10.5px;
   line-height: 17px;
   font-weight: 600;
   color: var(--zr-n-neutral-accent, var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664)));
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-item[data-tone="caution"] .zr-compat-badge {
-  border-color: var(--zr-n-caution-border);
   color: var(--zr-n-caution-accent);
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-item[data-tone="danger"] .zr-compat-badge {
-  border-color: var(--zr-n-danger-border);
   color: var(--zr-n-danger-accent);
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-itemMeta {
@@ -297,9 +351,47 @@ export const DESKTOP_ONBOARDING_CSS = `
   line-height: 1.45;
   color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
 }
+[data-zen-remote="desktop-onboarding"] .zr-quota-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+[data-zen-remote="desktop-onboarding"] .zr-quota-bar {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.16));
+}
+[data-zen-remote="desktop-onboarding"] .zr-quota-barFill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--zr-n-caution-icon, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)));
+}
+[data-zen-remote="desktop-onboarding"] .zr-quota-meter[data-tone="danger"] .zr-quota-barFill {
+  background: var(--zr-n-danger-icon, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
+}
+[data-zen-remote="desktop-onboarding"] .zr-quota-meta,
+[data-zen-remote="desktop-onboarding"] .zr-quota-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+}
+[data-zen-remote="desktop-onboarding"] a.zr-onboarding-btnPrimary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
 @media (max-width: 1023px) {
   [data-zen-remote="desktop-onboarding"] {
     display: none !important;
+  }
+}
+@media (forced-colors: active) {
+  [data-zen-remote="desktop-onboarding"] .zr-onboarding-pill,
+  [data-zen-remote="desktop-onboarding"] .zr-onboarding-popover {
+    border: 1px solid CanvasText;
   }
 }
 `
@@ -315,6 +407,9 @@ interface ProbeSnapshot {
   authorizedDevicesCount: number
   clientPaired: boolean
   peerView: PeerStatusView | undefined
+  relayQuotaExhausted: boolean
+  relayQuotaState: RelayQuotaState | undefined
+  relayQuotaActionOrigins: readonly string[]
   compatWarnings: readonly CompatWarningItem[]
 }
 
@@ -325,6 +420,9 @@ const INITIAL_PROBE: ProbeSnapshot = {
   authorizedDevicesCount: 0,
   clientPaired: false,
   peerView: undefined,
+  relayQuotaExhausted: false,
+  relayQuotaState: undefined,
+  relayQuotaActionOrigins: [],
   compatWarnings: [],
 }
 
@@ -444,6 +542,8 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     readOnboardingFlag(typeof window !== 'undefined' ? window.sessionStorage : undefined, OFFICIAL_MIGRATION_SNOOZE_SESSION_KEY),
   )
   const [compatSnoozeTick, setCompatSnoozeTick] = useState(0)
+  const [quotaDismissTick, setQuotaDismissTick] = useState(0)
+  const [quotaSyncTick, setQuotaSyncTick] = useState(0)
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [popoverAnchor, setPopoverAnchor] = useState<{ left: number; bottom: number }>({ left: 12, bottom: 56 })
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -466,11 +566,21 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     if (!isDesktopViewport) return
     try {
       if (viaGateway) {
+        const remoteQuotaReqId = beginQuotaSyncRequest()
         const remoteRes = await fetch(REMOTE_STATUS_ROUTE, { signal })
         if (!remoteRes.ok) return
         const remoteBody = (await remoteRes.json().catch(() => undefined)) as unknown
-        if (signal.aborted || remoteBody === undefined || remoteBody === null || typeof remoteBody !== 'object') return
+        if (signal.aborted || !isPlainObject(remoteBody)) return
         const remoteView = parseRemoteStatusBody(remoteBody, Date.now())
+        publishQuotaSyncPayload(
+          remoteQuotaReqId,
+          {
+            relayQuotaState: remoteView.relayQuotaState,
+            relayQuotaExhausted: remoteView.relayQuotaExhausted === true,
+            relayQuotaActionOrigins: remoteView.relayQuotaActionOrigins ?? [],
+          },
+          'pill',
+        )
         setSnapshot({
           loaded: true,
           role: 'host',
@@ -478,6 +588,9 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
           authorizedDevicesCount: 0,
           clientPaired: false,
           peerView: undefined,
+          relayQuotaExhausted: remoteView.relayQuotaExhausted === true,
+          relayQuotaState: remoteView.relayQuotaState,
+          relayQuotaActionOrigins: remoteView.relayQuotaActionOrigins ?? [],
           compatWarnings: deriveCompatWarningsFromRemoteStatus(remoteView),
         })
         return
@@ -497,6 +610,9 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
           authorizedDevicesCount: 0,
           clientPaired: clientView.servers.length > 0 || clientView.state !== 'unpaired',
           peerView: undefined,
+          relayQuotaExhausted: false,
+          relayQuotaState: undefined,
+          relayQuotaActionOrigins: [],
           compatWarnings: deriveCompatWarnings({
             localDshVersion: clientView.localDshVersion,
             localPlugins: clientView.localPlugins,
@@ -543,15 +659,31 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
       }
 
       let peerView: PeerStatusView | undefined
+      let peerQuotaReqId: number | undefined
+      let peerBodyValid = false
       if (role === 'peer') {
+        peerQuotaReqId = beginQuotaSyncRequest()
         const peerRes = await fetch(CLIENT_PEER_STATUS_ROUTE, { signal })
         if (peerRes.ok) {
-          const peerBody = await peerRes.json().catch(() => undefined)
+          const peerBody = (await peerRes.json().catch(() => undefined)) as unknown
+          peerBodyValid = isPlainObject(peerBody)
           peerView = derivePeerStatusView(peerBody)
         }
       }
 
       if (signal.aborted) return
+      if (peerBodyValid && peerView !== undefined && peerQuotaReqId !== undefined) {
+        publishQuotaSyncPayload(
+          peerQuotaReqId,
+          {
+            relayQuotaState: peerView.relayQuotaState,
+            relayQuotaExhausted: peerView.relayQuotaExhausted === true,
+            relayQuotaActionOrigins: [peerView.gatewayOrigin, peerView.versionSync?.gatewayConsoleUrl]
+              .filter((value): value is string => typeof value === 'string' && value.trim() !== ''),
+          },
+          'pill',
+        )
+      }
       const localDshVersion = typeof adminBody.dshVersion === 'string' && adminBody.dshVersion !== ''
         ? adminBody.dshVersion
         : clientView?.localDshVersion
@@ -574,6 +706,10 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
         authorizedDevicesCount,
         clientPaired,
         peerView,
+        relayQuotaExhausted: peerView?.relayQuotaExhausted === true,
+        relayQuotaState: peerView?.relayQuotaState,
+        relayQuotaActionOrigins: [peerView?.gatewayOrigin, peerView?.versionSync?.gatewayConsoleUrl]
+          .filter((value): value is string => typeof value === 'string' && value.trim() !== ''),
         compatWarnings,
       })
     } catch {
@@ -587,6 +723,41 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     return filterVisibleCompatWarnings(snapshot.compatWarnings, Date.now(), sessionStore, localStore)
   }, [snapshot.compatWarnings, compatSnoozeTick])
 
+  const rawQuotaWarning = useMemo(() => {
+    void quotaSyncTick
+    const shared = typeof window !== 'undefined' ? readQuotaSyncState(window) : { initialized: false, payload: null }
+    const effectiveState = shared.initialized
+      ? shared.payload?.relayQuotaState
+      : snapshot.relayQuotaState
+    const effectiveExhausted = shared.initialized
+      ? shared.payload?.relayQuotaExhausted === true
+      : snapshot.relayQuotaExhausted
+    const effectiveOrigins = shared.initialized
+      ? (shared.payload?.relayQuotaActionOrigins ?? [])
+      : snapshot.relayQuotaActionOrigins
+    return deriveRelayQuotaWarning(
+      effectiveState,
+      effectiveExhausted,
+      effectiveOrigins,
+    )
+  }, [snapshot.relayQuotaState, snapshot.relayQuotaExhausted, snapshot.relayQuotaActionOrigins, quotaSyncTick])
+
+  const quotaOrigin = typeof window !== 'undefined' && window.location !== undefined
+    ? String(window.location.origin ?? '')
+    : ''
+  const quotaWarning = useMemo(() => {
+    void quotaDismissTick
+    if (rawQuotaWarning === null) return null
+    if (
+      rawQuotaWarning.tone === 'caution'
+      && (rawQuotaWarning.level === 'warning' || rawQuotaWarning.level === 'critical')
+      && isQuotaWarningDismissed(quotaOrigin, rawQuotaWarning.level, Date.now())
+    ) {
+      return null
+    }
+    return rawQuotaWarning
+  }, [rawQuotaWarning, quotaOrigin, quotaDismissTick])
+
   const state = deriveDesktopOnboardingState({
     viaGateway,
     isDesktopViewport,
@@ -596,12 +767,28 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     authorizedDevicesCount: snapshot.authorizedDevicesCount,
     clientPaired: snapshot.clientPaired,
     peerView: snapshot.peerView,
+    quotaWarning,
     firstRunDismissed,
     firstRunSnoozed,
     migrationSnoozed,
     compatHardItems: filteredCompat.visibleHard,
     compatSoftItems: filteredCompat.visibleSoft,
   })
+
+  const alertCategory = state.kind === 'hidden'
+    ? 'hidden'
+    : state.kind === 'relay_quota'
+      ? `relay_quota:${state.warning.level}:${state.warning.tone}:${state.warning.legacy
+        ? 'legacy'
+        : state.warning.softThrottled
+          ? 'soft'
+          : state.warning.hardStopped
+            ? 'hard'
+            : 'normal'}`
+      : state.kind
+  useEffect(() => {
+    setPopoverOpen(false)
+  }, [alertCategory])
 
   const active = isDesktopViewport
   const pollInterval = snapshot.loaded && state.kind === 'hidden'
@@ -613,11 +800,18 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
 
   useEffect(() => {
     if (!active || typeof window === 'undefined') return
+    const onQuotaSync = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ source?: unknown }>).detail
+      if (detail !== undefined && detail !== null && detail.source === 'pill') return
+      setQuotaSyncTick((n) => n + 1)
+    }
     window.addEventListener?.('focus', runSnapshot)
     window.addEventListener?.(ONBOARDING_REFRESH_EVENT, runSnapshot)
+    window.addEventListener?.(QUOTA_SYNC_EVENT, onQuotaSync)
     return () => {
       window.removeEventListener?.('focus', runSnapshot)
       window.removeEventListener?.(ONBOARDING_REFRESH_EVENT, runSnapshot)
+      window.removeEventListener?.(QUOTA_SYNC_EVENT, onQuotaSync)
     }
   }, [active, runSnapshot])
 
@@ -726,22 +920,31 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
 
   if (state.kind === 'hidden') return null
 
+  const isQuota = state.kind === 'relay_quota'
+  const quotaWarningView = isQuota ? state.warning : null
+  const quotaCopy = quotaWarningView !== null ? relayQuotaCopyParts(quotaWarningView) : null
   const isCompat = state.kind === 'compat_hard' || state.kind === 'compat_soft'
   const softCompatItems = isCompat ? state.items.filter((item) => item.severity === 'soft') : []
   const isMigration = state.kind === 'official_invite_migration'
-  const pillLabel = isCompat
-    ? t(state.kind === 'compat_hard' ? 'compat.pill.hardSingle' : 'compat.pill.softSingle')
-    : t(isMigration ? 'onboarding.pill.migration' : 'onboarding.pill.setup')
-  const pillTone = state.kind === 'compat_hard'
-    ? 'danger'
-    : state.kind === 'compat_soft'
-      ? (state.items.some((item) => item.kind === 'plugin_reload_pending' || item.kind === 'plugin_bridge_blocked') ? 'caution' : 'info')
-      : isMigration
-        ? 'caution'
-        : 'info'
-  const dialogTitle = isCompat
-    ? t(state.kind === 'compat_hard' ? 'compat.popover.hardTitle' : 'compat.popover.softTitle')
-    : t(isMigration ? 'onboarding.popover.migrationTitle' : 'onboarding.popover.setupTitle')
+  const pillLabel = quotaWarningView !== null && quotaCopy !== null
+    ? t(quotaCopy.titleKey, quotaCopy.titleParams)
+    : isCompat
+      ? t(state.kind === 'compat_hard' ? 'compat.pill.hardSingle' : 'compat.pill.softSingle')
+      : t(isMigration ? 'onboarding.pill.migration' : 'onboarding.pill.setup')
+  const pillTone = quotaWarningView !== null
+    ? quotaWarningView.tone
+    : state.kind === 'compat_hard'
+      ? 'danger'
+      : state.kind === 'compat_soft'
+        ? (state.items.some((item) => item.kind === 'plugin_reload_pending' || item.kind === 'plugin_bridge_blocked') ? 'caution' : 'info')
+        : isMigration
+          ? 'caution'
+          : 'info'
+  const dialogTitle = quotaWarningView !== null && quotaCopy !== null
+    ? t(quotaCopy.titleKey, quotaCopy.titleParams)
+    : isCompat
+      ? t(state.kind === 'compat_hard' ? 'compat.popover.hardTitle' : 'compat.popover.softTitle')
+      : t(isMigration ? 'onboarding.popover.migrationTitle' : 'onboarding.popover.setupTitle')
   const compatCanOpenPlugins = isCompat && state.items.some((item) => item.canOpenPlugins)
   const compatHasRemoteDiag = isCompat && !viaGateway && (
     state.kind === 'compat_hard'
@@ -799,7 +1002,70 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
               ×
             </button>
           </div>
-          {isCompat ? (
+          {isQuota && quotaWarningView !== null && quotaCopy !== null ? (
+            <>
+              {quotaCopy.detailKey !== 'quota.meta.usedBase' ? (
+                <p className="zr-onboarding-popoverBody">{t(quotaCopy.detailKey, quotaCopy.detailParams)}</p>
+              ) : null}
+              {quotaWarningView.pct !== null && quotaWarningView.usedBytes !== null && quotaWarningView.baseQuotaBytes !== null && quotaWarningView.packRemainingBytes !== null ? (
+                <div className="zr-quota-meter" data-tone={quotaWarningView.tone}>
+                  <div
+                    className="zr-quota-bar"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.min(100, Math.max(0, quotaWarningView.pct))}
+                  >
+                    <div
+                      className="zr-quota-barFill"
+                      style={{ width: `${Math.min(100, Math.max(0, quotaWarningView.pct))}%` }}
+                    />
+                  </div>
+                  <p className="zr-quota-meta">
+                    {t('quota.meta.usedBase', {
+                      used: formatQuotaBytes(quotaWarningView.usedBytes),
+                      base: formatQuotaBytes(quotaWarningView.baseQuotaBytes),
+                    })}
+                  </p>
+                  <p className="zr-quota-meta">
+                    {t('quota.meta.packRemaining', {
+                      pack: formatQuotaBytes(quotaWarningView.packRemainingBytes),
+                    })}
+                  </p>
+                </div>
+              ) : null}
+              {(quotaWarningView.actionHref !== null || quotaWarningView.tone === 'caution') ? (
+                <div className="zr-onboarding-popoverActions">
+                  {quotaWarningView.actionHref !== null ? (
+                    <a
+                      className="zr-onboarding-btnPrimary"
+                      href={quotaWarningView.actionHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {t(quotaWarningView.actionKind === 'topup' ? 'quota.action.topup' : 'quota.action.upgrade')}
+                    </a>
+                  ) : null}
+                  {quotaWarningView.tone === 'caution' ? (
+                    <button
+                      type="button"
+                      className="zr-onboarding-btnSubtle"
+                      data-act="quota-dismiss"
+                      onClick={() => {
+                        if (quotaWarningView.level === 'warning' || quotaWarningView.level === 'critical') {
+                          dismissQuotaWarning(quotaOrigin, quotaWarningView.level, Date.now())
+                        }
+                        setPopoverOpen(false)
+                        setQuotaDismissTick((n) => n + 1)
+                      }}
+                    >
+                      {t('quota.action.dismissToday')}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </>
+          ) : isCompat ? (
             <>
               <div className="zr-compat-list">
                 {state.items.map((item) => {

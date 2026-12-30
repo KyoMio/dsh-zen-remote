@@ -78,21 +78,21 @@ export const WIZARD_CSS = `
 
 [data-zen-remote="wizard"] .zr-wizard-notice {
   font-size: 12.5px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 8px;
+  border: none;
+  box-shadow: none;
+  border-radius: 10px;
   padding: 9px 12px;
-  background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform));
+  background: var(--zr-n-neutral-bg, var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform)));
   color: var(--dsw-alias-label-secondary);
   margin: 0;
   line-height: 1.45;
 }
 [data-zen-remote="wizard"] .zr-wizard-notice[data-tone="error"] {
-  border-color: var(--zr-n-danger-border, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
   background: var(--zr-n-danger-bg, var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform)));
   color: var(--zr-n-danger-accent, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
 }
 [data-zen-remote="wizard"] .zr-wizard-notice[data-tone="ok"] {
-  border-color: var(--zr-success-border);
+  background: var(--zr-n-positive-bg, var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform)));
   color: var(--zr-success-fg);
 }
 
@@ -103,9 +103,10 @@ export const WIZARD_CSS = `
   gap: 12px;
   flex-wrap: wrap;
   padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--zr-warn-border, rgba(217, 119, 6, 0.35));
-  background: var(--zr-warn-bg, rgba(217, 119, 6, 0.08));
+  border-radius: 10px;
+  border: none;
+  box-shadow: none;
+  background: var(--zr-n-caution-bg, var(--zr-warn-bg, rgba(217, 119, 6, 0.08)));
   color: var(--dsw-alias-label-primary);
   font-size: 12.5px;
   line-height: 1.45;
@@ -1262,13 +1263,14 @@ export const WIZARD_CSS = `
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: none;
+  box-shadow: none;
   font-size: 12px;
   line-height: 1.4;
   color: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
   background: var(--zr-warn-pill-bg, rgba(245, 158, 11, 0.1));
-  border: 1px solid var(--zr-warn-pill-border, rgba(245, 158, 11, 0.35));
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"] {
   width: min(740px, calc(100vw - 24px));

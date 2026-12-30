@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { normalizeServerUrl } from './client-pairing.js'
 import { atomicWriteFileSync, renameWithRetrySync } from './fs-atomic.js'
 import { generatePeerIdentity, verifySelfCertifyingNodeId } from './peer/crypto.js'
+import { sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { TelemetryDailyCounters } from './telemetry/schema.js'
 import { isPlainObject } from './plain-object.js'
 
@@ -70,6 +71,8 @@ export interface PeerNetworkRecord {
   gatewayWsUrl: string
   /** The gateway's HTTP origin. */
   gatewayHttpOrigin: string
+  /** The configured independent web-console origin for quota actions. */
+  gatewayConsoleOrigin?: string
   networkId: string
   joinKey?: string
   disabledNodes?: string[]
@@ -213,6 +216,10 @@ function normalizePeerNetwork(value: unknown): PeerNetworkRecord | undefined {
   }
   if (value.everAdmitted === true) {
     record.everAdmitted = true
+  }
+  if (typeof value.gatewayConsoleOrigin === 'string') {
+    const gatewayConsoleOrigin = sanitizeConsoleOrigin(value.gatewayConsoleOrigin)
+    if (gatewayConsoleOrigin !== null) record.gatewayConsoleOrigin = gatewayConsoleOrigin
   }
   return record
 }
@@ -787,7 +794,17 @@ export function readPeerNetwork(filePath: string): PeerNetworkRecord | undefined
  * passthrough contract.
  */
 export function writePeerNetwork(filePath: string, net: PeerNetworkRecord | undefined): void {
-  writeStateFile(filePath, (current) => ({ ...current, version: 1, peerNetwork: net }))
+  let next = net
+  if (net !== undefined && typeof net.gatewayConsoleOrigin === 'string') {
+    const gatewayConsoleOrigin = sanitizeConsoleOrigin(net.gatewayConsoleOrigin)
+    if (gatewayConsoleOrigin === null) {
+      const { gatewayConsoleOrigin: _removed, ...rest } = net
+      next = rest
+    } else if (gatewayConsoleOrigin !== net.gatewayConsoleOrigin) {
+      next = { ...net, gatewayConsoleOrigin }
+    }
+  }
+  writeStateFile(filePath, (current) => ({ ...current, version: 1, peerNetwork: next }))
 }
 
 export function readPeerRevokedNotice(filePath: string): PeerRevokedNotice | undefined {

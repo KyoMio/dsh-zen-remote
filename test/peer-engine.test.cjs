@@ -310,9 +310,16 @@ test('joinNetwork: repeated rejoin and leave+rejoin do not hang on self-managed 
   assert.deepEqual(first, { ok: true })
   assert.equal(engine.status().networkId, '0123456789abcdef')
 
-  const second = await withJoinTimeout(engine.joinNetwork('zr-net+insecure://127.0.0.1:9/fedcba9876543210#key-2'), 'second join')
+  const second = await withJoinTimeout(
+    engine.joinNetwork('zr-net+insecure://127.0.0.1:9/fedcba9876543210#key-2', undefined, {
+      gatewayConsoleOrigin: 'https://console.example.com/path?ignored=1',
+    }),
+    'second join',
+  )
   assert.deepEqual(second, { ok: true })
   assert.equal(engine.status().networkId, 'fedcba9876543210')
+  assert.equal(readPeerNetwork(stateFile).gatewayConsoleOrigin, 'https://console.example.com')
+  assert.equal(engine.status().gatewayConsoleOrigin, 'https://console.example.com')
 
   await engine.leaveNetwork()
   assert.equal(engine.status().gatewayState, 'unconfigured', 'stale ws close must not overwrite unconfigured after leaveNetwork')
@@ -320,6 +327,8 @@ test('joinNetwork: repeated rejoin and leave+rejoin do not hang on self-managed 
   const third = await withJoinTimeout(engine.joinNetwork('zr-net+insecure://127.0.0.1:9/1111222233334444#key-3'), 'third join')
   assert.deepEqual(third, { ok: true })
   assert.equal(engine.status().networkId, '1111222233334444')
+  assert.equal(readPeerNetwork(stateFile).gatewayConsoleOrigin, undefined)
+  assert.equal(engine.status().gatewayConsoleOrigin, undefined)
 })
 
 test('PAS-3: everAdmitted/peerRevokedNotice persistence and leaveNetwork syncs or tolerates offline gateway', async (t) => {
@@ -4091,35 +4100,105 @@ test('quota pause, auto-resume, relay-quota-status, and legacy paused deny prese
   engine.resumeFromState()
   await waitFor(() => engine.status().gatewayState === 'authorized', 'initial authorized')
   assert.equal(engine.status().relayQuotaExhausted, true)
+  assert.equal(engine.status().relayQuotaState, undefined)
 
-  // Live relay-quota-status clears and sets relayQuotaExhausted.
+  const quotaState = {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8200,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+  }
+  upstream.write(wsFrame({ type: 'relay-quota-status', exhausted: false, quotaState }))
+  await waitFor(() => engine.status().relayQuotaState?.level === 'warning', 'warning quota state stored')
+  assert.equal(engine.status().relayQuotaExhausted, undefined)
+  upstream.write(wsFrame({
+    type: 'relay-quota-status',
+    exhausted: false,
+    quotaState: { ...quotaState, level: 'exhausted', pct: 100, softThrottled: true, hardStopped: false, softThrottleRateKbps: 128 },
+  }))
+  await waitFor(() => engine.status().relayQuotaState?.softThrottled === true, 'soft throttle stored')
+  assert.equal(engine.status().relayQuotaExhausted, undefined, 'soft throttle keeps relay available')
+  upstream.write(wsFrame({
+    type: 'relay-quota-status',
+    exhausted: true,
+    quotaState: { ...quotaState, level: 'exhausted', pct: 104, hardStopped: true },
+  }))
+  await waitFor(() => engine.status().relayQuotaExhausted === true, 'hard stop exhausted')
+  assert.equal(engine.status().relayQuotaState.hardStopped, true)
+  upstream.write(wsFrame({ type: 'auth-ok', relayQuotaExhausted: false, quotaState: { ...quotaState, level: 'ok', pct: 0, usedBytes: 0 } }))
+  await waitFor(() => engine.status().relayQuotaState === undefined && engine.status().relayQuotaExhausted === undefined, 'level ok clears quota')
+
+  // Live relay-quota-status clears and sets legacy relayQuotaExhausted.
   upstream.write(wsFrame({ type: 'relay-quota-status', exhausted: false }))
   await waitFor(() => engine.status().relayQuotaExhausted !== true, 'quota cleared')
   upstream.write(wsFrame({ type: 'relay-quota-status', exhausted: true }))
   await waitFor(() => engine.status().relayQuotaExhausted === true, 'quota set')
+  assert.equal(engine.status().relayQuotaState, undefined)
 
   // Gateway pushes pauseReason:'quota' keeping connection held and preserving peerNetwork credentials.
   upstream.write(wsFrame({ type: 'paused', pauseReason: 'quota' }))
   await waitFor(() => engine.status().gatewayState === 'paused', 'paused by quota')
   assert.equal(engine.status().pauseReason, 'quota')
   assert.equal(engine.status().relayQuotaExhausted, undefined)
+  assert.equal(engine.status().relayQuotaState, undefined)
   assert.ok(readPeerNetwork(stateFile), 'peerNetwork credentials preserved on quota pause')
 
   // Renewal auto-resumes in place via welcome authorized.
-  upstream.write(wsFrame({ type: 'welcome', status: 'authorized', maxPeers: 8, relayQuotaExhausted: false, peers: [] }))
+  upstream.write(wsFrame({ type: 'welcome', status: 'authorized', maxPeers: 8, relayQuotaExhausted: false, quotaState: { ...quotaState, level: 'critical', pct: 96 }, peers: [] }))
   await waitFor(() => engine.status().gatewayState === 'authorized', 'auto-resumed')
   assert.equal(engine.status().pauseReason, undefined)
+  assert.equal(engine.status().relayQuotaState?.level, 'critical')
 
   // Legacy denied containing 'paused' + 'quota' preserves credentials and reprobePunch() reconnects cleanly.
   upstream.write(wsFrame({ type: 'denied', reason: 'network paused: owner quota suspended' }))
   await waitFor(() => engine.status().gatewayState === 'paused', 'denied quota paused')
   assert.equal(engine.status().pauseReason, 'quota')
+  assert.equal(engine.status().relayQuotaState, undefined)
   assert.ok(readPeerNetwork(stateFile), 'peerNetwork credentials preserved on quota paused deny')
 
   nextWelcome = { type: 'welcome', status: 'authorized', maxPeers: 8, relayQuotaExhausted: false, peers: [] }
   engine.reprobePunch()
   await waitFor(() => engine.status().gatewayState === 'authorized', 'reprobe reconnected after quota pause')
   assert.equal(engine.status().pauseReason, undefined)
+
+  upstream.write(wsFrame({ type: 'relay-quota-status', exhausted: false, quotaState }))
+  await waitFor(() => engine.status().relayQuotaState?.level === 'warning', 'quota state before disconnect')
+  upstream.end()
+  await waitFor(
+    () => engine.status().relayQuotaState === undefined && engine.status().relayQuotaExhausted === undefined,
+    'disconnect clears quota state and exhaustion',
+  )
+  engine.stop()
+  assert.equal(engine.status().relayQuotaState, undefined)
+  assert.equal(engine.status().relayQuotaExhausted, undefined)
+})
+
+test('stop() clears an active relay quota warning while the connection is still open', async (t) => {
+  const { gateway, engine } = await startManualClockEngine(t)
+  const quotaState = {
+    level: 'warning',
+    pct: 84,
+    usedBytes: 8400,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+  }
+  gateway.send({ type: 'relay-quota-status', exhausted: false, quotaState })
+  await waitFor(() => engine.status().relayQuotaState?.level === 'warning', 'quota warning active')
+  gateway.send({
+    type: 'relay-quota-status',
+    exhausted: true,
+    quotaState: { ...quotaState, level: 'exhausted', pct: 100, hardStopped: true },
+  })
+  await waitFor(() => engine.status().relayQuotaExhausted === true, 'quota exhaustion active')
+  assert.equal(engine.status().relayQuotaState.hardStopped, true)
+  engine.stop()
+  assert.equal(engine.status().relayQuotaState, undefined)
+  assert.equal(engine.status().relayQuotaExhausted, undefined)
 })
 
 const CONTINUITY_ID = '0123456789abcdef0123456789abcdef'

@@ -12,6 +12,10 @@ import {
   consumePendingOpenWizardFocus,
   deriveDesktopOnboardingState,
 } from '../src/client-data/desktop-onboarding.ts'
+import {
+  derivePeerStatusView,
+  deriveRelayQuotaWarning,
+} from '../src/client-data/settings-form.ts'
 import { en, zh } from '../src/client/locales.ts'
 
 test('isOfficialGatewayHost matches console/app/gateway apex and relay hosts across URI schemes and rejects non-official domains', () => {
@@ -118,6 +122,24 @@ test('deriveDesktopOnboardingState handles first-run, dismiss/snooze, and non-di
     }),
     { kind: 'hidden' },
   )
+  const quotaWarning = deriveRelayQuotaWarning({
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8200,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+  }, false, ['https://gw.example.com'])
+  assert.deepEqual(
+    deriveDesktopOnboardingState({ ...base, role: 'peer', quotaWarning }),
+    { kind: 'relay_quota', warning: quotaWarning },
+  )
+  assert.equal(
+    deriveRelayQuotaWarning({ level: 'ok', pct: 0, usedBytes: 0, baseQuotaBytes: 1, packRemainingBytes: 0, softThrottled: false, hardStopped: false }, false),
+    null,
+  )
+  assert.equal(derivePeerStatusView({}).relayQuotaState, undefined)
 })
 
 function mountPillHarness(opts) {
@@ -1200,5 +1222,262 @@ test('DesktopOnboardingPill propagates custom compatPolicy from admin/status, cl
     assert.equal(viaHarness.getTree().props['data-kind'], 'compat_hard')
   } finally {
     viaHarness.dispose()
+  }
+})
+
+test('DesktopOnboardingPill shows quota warning pill, usage progress, sanitized quick link, and stays a no-op when ok', async () => {
+  const quotaState = {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 512 * 1024,
+    softThrottled: false,
+    hardStopped: false,
+    actionUrl: 'https://gw.example.com/topup',
+    actionKind: 'topup',
+  }
+  const peerBodyFor = (relayQuotaState, extra = {}) => ({
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'authorized',
+    networkId: '0123456789abcdef',
+    gatewayOrigin: 'https://gw.example.com',
+    relayQuotaState,
+    peers: [],
+    ...extra,
+  })
+  const mountPeerPill = (peerBody) => mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          ingressMode: 'off',
+          config: { values: { role: 'peer' } },
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      if (u.endsWith('/client/peer/status')) return new Response(JSON.stringify(peerBody), { status: 200 })
+      return new Response(JSON.stringify({ state: 'unpaired', servers: [] }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+
+  const warningView = derivePeerStatusView(peerBodyFor(quotaState))
+  assert.equal(warningView.relayQuotaState.actionUrl, 'https://gw.example.com/topup')
+  const warningHarness = mountPeerPill(peerBodyFor(quotaState))
+  try {
+    await warningHarness.settle()
+    const wrap = warningHarness.getTree()
+    assert.ok(wrap)
+    assert.equal(wrap.props['data-kind'], 'relay_quota')
+    assert.equal(wrap.props['data-tone'], 'caution')
+    const pill = warningHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.match(warningHarness.textOf(pill), /82%/)
+    pill.props.onClick()
+    await warningHarness.settle()
+    const dialog = warningHarness.collect(warningHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.ok(dialog)
+    const progress = warningHarness.collect(dialog, (n) => n.props?.role === 'progressbar')[0]
+    assert.equal(progress.props['aria-valuenow'], 82)
+    const text = warningHarness.textOf(dialog)
+    assert.match(text, /8\.00 MB/)
+    assert.match(text, /10\.0 MB/)
+    assert.match(text, /512 KB/)
+    const link = warningHarness.collect(dialog, (n) => n.type === 'a')[0]
+    assert.equal(link.props.href, 'https://gw.example.com/topup')
+    assert.equal(link.props.target, '_blank')
+    assert.equal(link.props.rel, 'noopener noreferrer')
+    assert.equal(warningHarness.textOf(link), en['quota.action.topup'])
+  } finally {
+    warningHarness.dispose()
+  }
+
+  const softHarness = mountPeerPill(peerBodyFor({
+    ...quotaState,
+    level: 'exhausted',
+    pct: 100,
+    softThrottled: true,
+    hardStopped: false,
+    softThrottleRateKbps: 256,
+    actionUrl: undefined,
+  }))
+  try {
+    await softHarness.settle()
+    const wrap = softHarness.getTree()
+    assert.equal(wrap.props['data-kind'], 'relay_quota')
+    assert.equal(wrap.props['data-tone'], 'danger')
+    const pill = softHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.match(softHarness.textOf(pill), /Monthly traffic limit reached/)
+    assert.doesNotMatch(softHarness.textOf(pill), /low-speed|fallback|兜底|软限速/i)
+    pill.props.onClick()
+    await softHarness.settle()
+    const dialog = softHarness.collect(softHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const softText = softHarness.textOf(dialog)
+    assert.match(softText, /Relay speed is currently limited/)
+    assert.equal(softText.split('Relay speed is currently limited').length - 1, 1, 'soft limit explanation renders exactly once')
+    assert.equal(softHarness.collect(dialog, (n) => n.type === 'a').length, 0, 'no actionUrl hides quick link')
+  } finally {
+    softHarness.dispose()
+  }
+
+  const softTopupHarness = mountPeerPill(peerBodyFor({
+    ...quotaState,
+    level: 'exhausted',
+    pct: 100,
+    softThrottled: true,
+    hardStopped: false,
+    actionUrl: 'https://gw.example.com/topup',
+    actionKind: 'topup',
+  }))
+  try {
+    await softTopupHarness.settle()
+    const wrap = softTopupHarness.getTree()
+    const pill = softTopupHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await softTopupHarness.settle()
+    const dialog = softTopupHarness.collect(softTopupHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const softTopupText = softTopupHarness.textOf(dialog)
+    assert.match(softTopupText, /Purchase a traffic pack to restore high-speed relay/)
+    const link = softTopupHarness.collect(dialog, (n) => n.type === 'a')[0]
+    assert.equal(softTopupHarness.textOf(link), en['quota.action.topup'])
+  } finally {
+    softTopupHarness.dispose()
+  }
+
+  const hostileHarness = mountPeerPill(peerBodyFor({ ...quotaState, actionUrl: 'https://evil.example/topup' }))
+  try {
+    await hostileHarness.settle()
+    const wrap = hostileHarness.getTree()
+    const pill = hostileHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await hostileHarness.settle()
+    const dialog = hostileHarness.collect(hostileHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.equal(hostileHarness.collect(dialog, (n) => n.type === 'a').length, 0, 'third-party actionUrl is dropped')
+  } finally {
+    hostileHarness.dispose()
+  }
+
+  const legacyHarness = mountPeerPill({
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'authorized',
+    networkId: '0123456789abcdef',
+    gatewayOrigin: 'https://gw.example.com',
+    relayQuotaExhausted: true,
+    peers: [],
+  })
+  try {
+    await legacyHarness.settle()
+    const wrap = legacyHarness.getTree()
+    assert.equal(wrap.props['data-kind'], 'relay_quota')
+    assert.equal(wrap.props['data-tone'], 'danger')
+    const pill = legacyHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.match(legacyHarness.textOf(pill), /Relay data exhausted/)
+    pill.props.onClick()
+    await legacyHarness.settle()
+    const dialog = legacyHarness.collect(legacyHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const legacyText = legacyHarness.textOf(dialog)
+    assert.match(legacyText, /Monthly gateway relay quota is exhausted/)
+    assert.equal(legacyText.split('Monthly gateway relay quota is exhausted').length - 1, 1, 'legacy explanation renders exactly once')
+    assert.equal(legacyHarness.collect(dialog, (n) => n.type === 'a').length, 0)
+  } finally {
+    legacyHarness.dispose()
+  }
+
+  const okHarness = mountPeerPill(peerBodyFor({ ...quotaState, level: 'ok', pct: 0, usedBytes: 0 }))
+  try {
+    await okHarness.settle()
+    assert.equal(okHarness.getTree(), null, 'level ok renders no DOM')
+  } finally {
+    okHarness.dispose()
+  }
+})
+
+test('DesktopOnboardingPill resets open popover when quota warning hides or changes category', async () => {
+  const quotaState = {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+  }
+  const bodyFor = (relayQuotaState) => ({
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'authorized',
+    networkId: '0123456789abcdef',
+    gatewayOrigin: 'https://gw.example.com',
+    relayQuotaState,
+    peers: [],
+  })
+  let currentBody = bodyFor(quotaState)
+  let pollTick = null
+  const harness = mountPillHarness({
+    isDesktop: true,
+    setInterval: (fn) => {
+      pollTick = fn
+      return 1
+    },
+    clearInterval: () => {},
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          ingressMode: 'off',
+          config: { values: { role: 'peer' } },
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      if (u.endsWith('/client/peer/status')) return new Response(JSON.stringify(currentBody), { status: 200 })
+      return new Response(JSON.stringify({ state: 'unpaired', servers: [] }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await harness.settle()
+    assert.equal(typeof pollTick, 'function')
+    let wrap = harness.getTree()
+    let pill = harness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await harness.settle()
+    assert.equal(harness.collect(harness.getTree(), (n) => n.props?.role === 'dialog').length, 1, 'popover opens on click')
+
+    currentBody = bodyFor({ ...quotaState, level: 'ok', pct: 0, usedBytes: 0 })
+    pollTick()
+    await harness.settle()
+    assert.equal(harness.getTree(), null, 'quota ok hides the pill')
+    currentBody = bodyFor(quotaState)
+    pollTick()
+    await harness.settle()
+    wrap = harness.getTree()
+    assert.equal(wrap.props['data-kind'], 'relay_quota')
+    assert.equal(
+      harness.collect(wrap, (n) => n.props?.role === 'dialog').length,
+      0,
+      'warn again after hidden must not auto-open the popover',
+    )
+
+    pill = harness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await harness.settle()
+    assert.equal(harness.collect(harness.getTree(), (n) => n.props?.role === 'dialog').length, 1)
+    currentBody = bodyFor({ ...quotaState, level: 'critical', pct: 96 })
+    pollTick()
+    await harness.settle()
+    wrap = harness.getTree()
+    assert.equal(wrap.props['data-kind'], 'relay_quota')
+    assert.equal(
+      harness.collect(wrap, (n) => n.props?.role === 'dialog').length,
+      0,
+      'category escalation closes the stale popover',
+    )
+  } finally {
+    harness.dispose()
   }
 })

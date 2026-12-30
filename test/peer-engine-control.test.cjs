@@ -8,6 +8,8 @@ const path = require('node:path')
 
 const { createPeerControlDispatcher } = require('../lib/peer/engine-control.js')
 const { generatePeerIdentity, verifyGatewayChallenge } = require('../lib/peer/crypto.js')
+const { parseRelayQuotaState, safeQuotaActionHref } = require('../lib/peer/version-sync.js')
+const { peerOverview } = require('../lib/admin-routes.js')
 const {
   readPeerNetwork,
   readPeerRevokedNotice,
@@ -36,6 +38,7 @@ function makeHarness(stateFile, overrides = {}) {
     deniedReason: null,
     pauseReason: null,
     relayQuotaExhausted: false,
+    relayQuotaState: null,
     maxPeers: null,
     capFromGateway: null,
     forceRelay: false,
@@ -73,6 +76,7 @@ function makeHarness(stateFile, overrides = {}) {
     setPauseReason: (r) => { state.pauseReason = r },
     getRelayQuotaExhausted: () => state.relayQuotaExhausted,
     setRelayQuotaExhausted: (v) => { state.relayQuotaExhausted = v },
+    setRelayQuotaState: (v) => { state.relayQuotaState = v },
     getMaxPeers: () => state.maxPeers,
     setMaxPeers: (v) => { state.maxPeers = v },
     getCapFromGateway: () => state.capFromGateway,
@@ -442,8 +446,408 @@ describe('createPeerControlDispatcher', () => {
       assert.equal(state.pauseReason, 'quota')
       assert.equal(state.connEpoch, epochBefore + 1)
       assert.equal(members.size, 0)
+      assert.equal(state.relayQuotaExhausted, false)
+      assert.equal(state.relayQuotaState, null)
     } finally {
       tmp.cleanup()
     }
   })
+})
+
+function quotaState(overrides = {}) {
+  return {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8200,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+    ...overrides,
+  }
+}
+
+test('relay-quota-status and auth-ok consume quotaState with soft-throttle, hard-stop, legacy, recovery, and malformed defenses', () => {
+  const tmp = makeTempStateFile()
+  try {
+    writePeerNetwork(tmp.stateFile, {
+      networkId: '0123456789abcdef',
+      gatewayWsUrl: 'wss://gw.example.com/peer/v1/ws',
+      gatewayHttpOrigin: 'https://gw.example.com',
+      joinedAt: 1_700_000_000_000,
+    })
+    const { dispatcher, state, calls } = makeHarness(tmp.stateFile)
+    state.gatewayState = 'authorized'
+
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: false,
+      quotaState: quotaState(),
+    })
+    assert.equal(state.relayQuotaExhausted, false)
+    assert.deepEqual(state.relayQuotaState, quotaState())
+    assert.equal(calls.filter(([n]) => n === 'onTelemetryError').length, 0)
+
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: false,
+      quotaState: quotaState({
+        level: 'exhausted',
+        pct: 100,
+        softThrottled: true,
+        hardStopped: false,
+        softThrottleRateKbps: 256,
+      }),
+    })
+    assert.equal(state.relayQuotaExhausted, false, 'soft throttle keeps relay available')
+    assert.equal(state.relayQuotaState.level, 'exhausted')
+    assert.equal(state.relayQuotaState.softThrottled, true)
+    assert.equal(state.relayQuotaState.softThrottleRateKbps, 256)
+    assert.equal(
+      peerOverview({
+        gatewayState: 'authorized',
+        relayQuotaExhausted: state.relayQuotaExhausted,
+        peers: [{ state: 'eligible', path: 'relay' }],
+      }).relayCount,
+      1,
+      'peerOverview treats soft-throttled relay as available',
+    )
+    assert.equal(calls.filter(([n]) => n === 'onTelemetryError').length, 0)
+
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: true,
+      quotaState: quotaState({
+        level: 'exhausted',
+        pct: 104,
+        hardStopped: true,
+        softThrottled: false,
+      }),
+    })
+    assert.equal(state.relayQuotaExhausted, true)
+    assert.equal(state.relayQuotaState.hardStopped, true)
+    assert.equal(
+      peerOverview({
+        gatewayState: 'authorized',
+        relayQuotaExhausted: state.relayQuotaExhausted,
+        peers: [{ state: 'eligible', path: 'relay' }],
+      }).relayCount,
+      0,
+      'hard stop removes relay availability',
+    )
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: true,
+      quotaState: quotaState({ level: 'exhausted', hardStopped: true }),
+    })
+    assert.equal(
+      calls.filter(([n, ev]) => n === 'onTelemetryError' && ev.errorCode === 'quota_exceeded').length,
+      1,
+      'quota telemetry fires once per exhausted edge',
+    )
+
+    dispatcher.handleControl({ type: 'relay-quota-status', exhausted: true })
+    assert.equal(state.relayQuotaExhausted, true, 'legacy exhausted without quotaState still hard stops')
+    assert.equal(state.relayQuotaState, null)
+    dispatcher.handleControl({ type: 'relay-quota-status', exhausted: false })
+    assert.equal(state.relayQuotaExhausted, false, 'legacy clear works without quotaState')
+    assert.equal(state.relayQuotaState, null)
+
+    dispatcher.handleControl({
+      type: 'auth-ok',
+      relayQuotaExhausted: false,
+      quotaState: quotaState({ level: 'critical', pct: 96 }),
+    })
+    assert.equal(state.relayQuotaExhausted, false)
+    assert.equal(state.relayQuotaState.level, 'critical')
+    dispatcher.handleControl({ type: 'auth-ok', relayQuotaExhausted: true })
+    assert.equal(state.relayQuotaExhausted, true)
+    assert.equal(state.relayQuotaState, null)
+    dispatcher.handleControl({
+      type: 'auth-ok',
+      relayQuotaExhausted: false,
+      quotaState: quotaState({ level: 'ok', pct: 0, usedBytes: 0 }),
+    })
+    assert.equal(state.relayQuotaExhausted, false)
+    assert.equal(state.relayQuotaState, null, 'level ok clears the stored quota state')
+
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: false,
+      quotaState: quotaState({ level: 'exhausted', softThrottled: true }),
+    })
+    assert.notEqual(state.relayQuotaState, null)
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: false,
+      quotaState: { level: 'warning', pct: -1, usedBytes: 1, baseQuotaBytes: 10, packRemainingBytes: 0, softThrottled: false, hardStopped: false },
+    })
+    assert.equal(state.relayQuotaState, null, 'malformed quotaState is rejected, not stored')
+    assert.equal(state.relayQuotaExhausted, false)
+  } finally {
+    tmp.cleanup()
+  }
+})
+
+test('parseRelayQuotaState validates fields strictly and safeQuotaActionHref enforces origin allowlists', () => {
+  assert.equal(parseRelayQuotaState(null), null)
+  assert.equal(parseRelayQuotaState([]), null)
+  assert.equal(parseRelayQuotaState('warning'), null)
+  assert.equal(parseRelayQuotaState({ ...quotaState(), pct: 82.5 }), null)
+  assert.equal(parseRelayQuotaState({ ...quotaState(), usedBytes: -1 }), null)
+  assert.equal(parseRelayQuotaState({ ...quotaState(), baseQuotaBytes: 0 }), null)
+  assert.equal(parseRelayQuotaState({ ...quotaState(), packRemainingBytes: 1.5 }), null)
+  assert.equal(parseRelayQuotaState({ ...quotaState(), level: 'bogus' }), null)
+  assert.equal(parseRelayQuotaState({ ...quotaState(), softThrottled: 'yes' }), null)
+  assert.equal(parseRelayQuotaState({ ...quotaState(), hardStopped: 1 }), null)
+  const parsed = parseRelayQuotaState({
+    ...quotaState(),
+    softThrottleRateKbps: 512,
+    actionUrl: 'https://gw.example.com/topup?x=1',
+    actionKind: 'topup',
+  })
+  assert.equal(parsed.softThrottleRateKbps, 512)
+  assert.equal(parsed.actionUrl, 'https://gw.example.com/topup?x=1')
+  assert.equal(parsed.actionKind, 'topup')
+  const junkOptional = parseRelayQuotaState({
+    ...quotaState(),
+    softThrottleRateKbps: -5,
+    actionUrl: 'javascript:alert(1)',
+    actionKind: 'evil',
+  })
+  assert.equal('softThrottleRateKbps' in junkOptional, false)
+  assert.equal('actionUrl' in junkOptional, false)
+  assert.equal('actionKind' in junkOptional, false)
+
+  const allowed = ['https://gw.example.com/console', 'https://console.example.com']
+  assert.equal(safeQuotaActionHref('https://gw.example.com/topup', allowed), 'https://gw.example.com/topup')
+  assert.equal(safeQuotaActionHref('https://console.example.com/plans', allowed), 'https://console.example.com/plans')
+  assert.equal(safeQuotaActionHref('https://evil.example/topup', allowed), null)
+  assert.equal(safeQuotaActionHref('https://gw.example.com.evil.example/topup', allowed), null)
+  assert.equal(safeQuotaActionHref('http://gw.example.com/topup', allowed), null)
+  assert.equal(safeQuotaActionHref('javascript:alert(1)', allowed), null)
+  assert.equal(safeQuotaActionHref('data:text/html,hi', allowed), null)
+  assert.equal(safeQuotaActionHref('/relative/path', allowed), null)
+  assert.equal(safeQuotaActionHref('', allowed), null)
+  assert.equal(safeQuotaActionHref('https://user:pass@gw.example.com/topup', allowed), null)
+  assert.equal(safeQuotaActionHref('https://gw.example.com/topup', []), null)
+  assert.equal(safeQuotaActionHref('https://gw.example.com/topup', ['javascript:alert(1)']), null)
+  const restricted = parseRelayQuotaState(
+    { ...quotaState(), actionUrl: 'https://evil.example/topup' },
+    allowed,
+  )
+  assert.equal('actionUrl' in restricted, false)
+
+  const exhaustedSoftFalse = parseRelayQuotaState({ ...quotaState(), level: 'exhausted', softThrottled: false, hardStopped: false })
+  assert.equal(exhaustedSoftFalse.level, 'exhausted')
+  assert.equal(exhaustedSoftFalse.softThrottled, false)
+  assert.equal(exhaustedSoftFalse.hardStopped, true, 'exhausted level without soft throttle normalizes to hard stop')
+  const exhaustedSoftTrueHardTrue = parseRelayQuotaState({ ...quotaState(), level: 'exhausted', softThrottled: true, hardStopped: true })
+  assert.equal(exhaustedSoftTrueHardTrue.softThrottled, false)
+  assert.equal(exhaustedSoftTrueHardTrue.hardStopped, true)
+  const softOk = parseRelayQuotaState({ ...quotaState(), level: 'exhausted', softThrottled: true, hardStopped: false })
+  assert.equal(softOk.softThrottled, true)
+  assert.equal(softOk.hardStopped, false)
+  const warningHard = parseRelayQuotaState({ ...quotaState(), level: 'warning', hardStopped: true })
+  assert.equal(warningHard.level, 'exhausted')
+  assert.equal(warningHard.hardStopped, true)
+  assert.equal(warningHard.softThrottled, false)
+})
+
+test('auth-ok never authorizes or resets members/forceRelay, welcome carries initial quota, and contradictory quota inputs normalize', () => {
+  const tmp = makeTempStateFile()
+  try {
+    writePeerNetwork(tmp.stateFile, {
+      networkId: '0123456789abcdef',
+      gatewayWsUrl: 'wss://gw.example.com/peer/v1/ws',
+      gatewayHttpOrigin: 'https://gw.example.com',
+      joinedAt: 1_700_000_000_000,
+    })
+    const { dispatcher, state, members, calls } = makeHarness(tmp.stateFile)
+    state.gatewayState = 'connecting'
+    state.forceRelay = true
+    members.set('peer0001', { nodeId: 'peer0001', name: 'KeepMe', directActive: true, path: 'p2p' })
+    const callsBefore = calls.length
+
+    dispatcher.handleControl({
+      type: 'auth-ok',
+      status: 'authorized',
+      forceRelay: false,
+      peers: [],
+      relayQuotaExhausted: true,
+      quotaState: quotaState({ level: 'exhausted', softThrottled: true, hardStopped: false }),
+    })
+    assert.equal(state.gatewayState, 'connecting', 'auth-ok must never complete authorization')
+    assert.equal(state.forceRelay, true, 'auth-ok must not reset forceRelay')
+    assert.equal(members.get('peer0001')?.name, 'KeepMe', 'auth-ok must not reconcile members')
+    const welcomeSideEffects = calls.slice(callsBefore).filter(([name]) => name !== 'onTelemetryError')
+    assert.deepEqual(welcomeSideEffects, [], 'auth-ok triggers no welcome-side effects')
+    assert.equal(state.relayQuotaExhausted, false, 'unauthorized auth-ok cannot write quota warnings')
+    assert.equal(state.relayQuotaState, null)
+
+    state.gatewayState = 'authorized'
+    dispatcher.handleControl({
+      type: 'auth-ok',
+      status: 'authorized',
+      forceRelay: false,
+      peers: [],
+      relayQuotaExhausted: true,
+      quotaState: quotaState({ level: 'exhausted', softThrottled: true, hardStopped: false }),
+    })
+    assert.equal(state.gatewayState, 'authorized', 'auth-ok still must not set authorization state')
+    assert.equal(state.forceRelay, true, 'auth-ok must not reset forceRelay even when authorized')
+    assert.equal(members.get('peer0001')?.name, 'KeepMe', 'auth-ok must not reconcile members even when authorized')
+    assert.equal(state.relayQuotaExhausted, true, 'relayQuotaExhausted legacy field forces hard stop')
+    assert.equal(state.relayQuotaState.level, 'exhausted')
+    assert.equal(state.relayQuotaState.softThrottled, false)
+    assert.equal(state.relayQuotaState.hardStopped, true)
+
+    dispatcher.handleControl({ type: 'auth-ok', exhausted: true, quotaState: quotaState({ level: 'warning' }) })
+    assert.equal(state.gatewayState, 'authorized')
+    assert.equal(state.relayQuotaExhausted, true, 'auth-ok accepts the exhausted legacy field too')
+    assert.equal(state.relayQuotaState.hardStopped, true)
+
+    dispatcher.handleControl({
+      type: 'auth-ok',
+      exhausted: false,
+      quotaState: quotaState({ level: 'exhausted', softThrottled: true, hardStopped: false }),
+    })
+    assert.equal(state.relayQuotaExhausted, false)
+    assert.equal(state.relayQuotaState.softThrottled, true)
+    assert.equal(state.relayQuotaState.hardStopped, false)
+
+    state.gatewayState = 'connecting'
+    dispatcher.handleControl({
+      type: 'welcome',
+      status: 'authorized',
+      maxPeers: 8,
+      forceRelay: false,
+      exhausted: true,
+      quotaState: quotaState({ level: 'warning', actionUrl: 'https://evil.example/topup' }),
+      gatewayOrigin: 'https://gw.example.com',
+      gatewayConsoleUrl: 'https://console.example.com',
+      peers: [],
+    })
+    assert.equal(state.gatewayState, 'authorized')
+    assert.equal(state.relayQuotaExhausted, true, 'welcome exhausted legacy field forces hard stop')
+    assert.equal(state.relayQuotaState.level, 'exhausted')
+    assert.equal('actionUrl' in state.relayQuotaState, false)
+    dispatcher.handleControl({
+      type: 'welcome',
+      status: 'authorized',
+      maxPeers: 8,
+      relayQuotaExhausted: false,
+      quotaState: quotaState({
+        level: 'exhausted',
+        softThrottled: true,
+        hardStopped: false,
+        actionUrl: 'https://console.example.com/plans',
+      }),
+      gatewayOrigin: 'https://gw.example.com',
+      gatewayConsoleUrl: 'https://console.example.com',
+      peers: [],
+    })
+    assert.equal(state.relayQuotaExhausted, false)
+    assert.equal(state.relayQuotaState.softThrottled, true)
+    assert.equal(state.relayQuotaState.actionUrl, 'https://console.example.com/plans')
+
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: false,
+      quotaState: quotaState({ level: 'exhausted', softThrottled: false, hardStopped: false }),
+    })
+    assert.equal(state.relayQuotaExhausted, true, 'exhausted level with softThrottled false is a hard stop')
+    assert.equal(state.relayQuotaState.hardStopped, true)
+
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: true,
+      quotaState: quotaState({ level: 'warning', softThrottled: true, hardStopped: false }),
+    })
+    assert.equal(state.relayQuotaExhausted, true, 'exhausted flag wins over soft throttle')
+    assert.equal(state.relayQuotaState.level, 'exhausted')
+    assert.equal(state.relayQuotaState.softThrottled, false)
+    assert.equal(state.relayQuotaState.hardStopped, true)
+
+    dispatcher.handleControl({
+      type: 'relay-quota-status',
+      exhausted: false,
+      quotaState: quotaState({ level: 'exhausted', softThrottled: true, hardStopped: true }),
+    })
+    assert.equal(state.relayQuotaExhausted, true, 'hardStopped flag wins over softThrottled')
+    assert.equal(state.relayQuotaState.softThrottled, false)
+    assert.equal(state.relayQuotaState.hardStopped, true)
+  } finally {
+    tmp.cleanup()
+  }
+})
+
+test('empty incremental auth-ok preserves quota warnings and restricted states reject delayed quota updates', () => {
+  const tmp = makeTempStateFile()
+  try {
+    writePeerNetwork(tmp.stateFile, {
+      networkId: '0123456789abcdef',
+      gatewayWsUrl: 'wss://gw.example.com/peer/v1/ws',
+      gatewayHttpOrigin: 'https://gw.example.com',
+      gatewayConsoleOrigin: 'https://console.example.com',
+      joinedAt: 1_700_000_000_000,
+    })
+    const { dispatcher, state } = makeHarness(tmp.stateFile)
+    state.gatewayState = 'authorized'
+
+    dispatcher.handleControl({
+      type: 'auth-ok',
+      quotaState: quotaState({
+        level: 'warning',
+        actionUrl: 'https://console.example.com/plans',
+        actionKind: 'upgrade',
+      }),
+      gatewayOrigin: 'https://gw.example.com',
+      gatewayConsoleUrl: 'https://console.example.com',
+    })
+    assert.equal(state.relayQuotaState.level, 'warning')
+    assert.equal(state.relayQuotaState.actionUrl, 'https://console.example.com/plans')
+    const preserved = { ...state.relayQuotaState }
+
+    dispatcher.handleControl({ type: 'auth-ok' })
+    assert.deepEqual(state.relayQuotaState, preserved, 'empty auth-ok incremental update must not clear an active warning')
+    assert.equal(state.relayQuotaExhausted, false)
+
+    for (const restricted of ['paused', 'pending-approval', 'mismatch', 'revoked', 'identity-error', 'offline', 'connecting']) {
+      state.gatewayState = 'authorized'
+      state.relayQuotaExhausted = false
+      state.relayQuotaState = { ...preserved }
+      state.gatewayState = restricted
+      dispatcher.handleControl({
+        type: 'auth-ok',
+        relayQuotaExhausted: true,
+        quotaState: quotaState({ level: 'exhausted', hardStopped: true }),
+      })
+      dispatcher.handleControl({
+        type: 'relay-quota-status',
+        exhausted: true,
+        quotaState: quotaState({ level: 'exhausted', hardStopped: true }),
+      })
+      assert.deepEqual(state.relayQuotaState, preserved, `auth-ok and relay-quota-status are ignored while ${restricted}`)
+      assert.equal(state.relayQuotaExhausted, false, `exhaustion is not written while ${restricted}`)
+    }
+
+    state.gatewayState = 'paused'
+    state.relayQuotaExhausted = false
+    state.relayQuotaState = null
+    dispatcher.handleControl({
+      type: 'welcome',
+      status: 'authorized',
+      maxPeers: 8,
+      relayQuotaExhausted: false,
+      quotaState: quotaState({ level: 'critical', pct: 96 }),
+      gatewayOrigin: 'https://gw.example.com',
+      gatewayConsoleUrl: 'https://console.example.com',
+      peers: [],
+    })
+    assert.equal(state.gatewayState, 'authorized', 'welcome still performs normal authorization')
+    assert.equal(state.relayQuotaState.level, 'critical', 'welcome still initializes quota state')
+  } finally {
+    tmp.cleanup()
+  }
 })

@@ -28,6 +28,7 @@ import {
   CLIENT_STATUS_ROUTE,
   CLIENT_UNSHARE_ROUTE,
 } from './constants.js'
+import { configuredConsoleOriginOf, relayQuotaStatusFieldsOf } from './peer-routes.js'
 import {
   effectiveMaxServers,
   PROBE_TIMEOUT_MS,
@@ -65,6 +66,8 @@ export interface StatusRoutesContext {
   readonly getPluginVersion?: () => string
   readonly getMaxServers?: () => number
   readonly getPeerEngine?: () => PeerEngine | undefined
+  readonly getPeerNetwork?: () => { gatewayHttpOrigin: string; gatewayConsoleOrigin?: string | undefined; joinKey?: string | undefined } | undefined
+  readonly getPeerNetworkOrigin?: () => string | undefined
   readonly getHostedDiagnostics?: () => Record<string, unknown> | undefined
   readonly getAllowRemoteWorkspaceManage?: () => boolean
   readonly mismatchMessage: () => string
@@ -555,6 +558,9 @@ function handleRemoteStatusRoute(
     const firstStatuses = first !== undefined ? bridgeStatusesOf(first.serverId, first.client) : []
     const firstDshVersion = first?.client.handshakeInfo?.dshVersion
     const workspaceManage = ctx.getAllowRemoteWorkspaceManage?.() ?? true
+    const remotePeerNet = ctx.getPeerNetwork?.()
+    const peerGatewayOrigin = remotePeerNet?.gatewayHttpOrigin ?? ctx.getPeerNetworkOrigin?.()
+    const peerConsoleOrigin = configuredConsoleOriginOf(peerStatus, peerGatewayOrigin, remotePeerNet?.gatewayConsoleOrigin)
     responseJson(res, 200, {
       state: topState,
       versionMismatch: (first?.client.compat?.different?.length ?? 0) > 0,
@@ -569,6 +575,7 @@ function handleRemoteStatusRoute(
       workspaceManage,
       ...(workspaceManage ? { hostHome: canonicalHome(), hostPlatform: process.platform } : {}),
       ...(peerEngine !== undefined ? { peerMode: true } : {}),
+      ...(peerStatus !== undefined ? relayQuotaStatusFieldsOf(peerStatus, peerGatewayOrigin, peerConsoleOrigin ?? undefined) : {}),
       ...(peerStatus !== undefined && req.headers['x-zen-remote-via'] !== undefined
         ? { peerOverview: peerOverview(peerStatus) } : {}),
       ...localMeta,

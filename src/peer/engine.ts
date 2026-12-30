@@ -23,6 +23,7 @@ import {
   maxSemver,
   parseSemver,
   PEER_WIRE_COMPAT_LEVEL,
+  sanitizeConsoleOrigin,
 } from './version-sync.js'
 import type { PeerVersionSyncEvaluation } from './version-sync.js'
 import {
@@ -62,6 +63,7 @@ import { createPeerWsSession } from './engine-ws-session.js'
 import type { PeerWsSession, PeerWsSessionDeps, WsClientLike } from './engine-ws-session.js'
 import { createPeerControlDispatcher } from './engine-control.js'
 import type { PeerControlDispatcher, PeerControlDispatcherDeps } from './engine-control.js'
+import type { RelayQuotaState } from './version-sync.js'
 
 export { arqProfileForPath, DEFAULT_PEER_TUNING, parsePeerTuning }
 export type { ArqTransportProfile, PeerTuningConfig }
@@ -125,6 +127,8 @@ export interface PeerEngineStatus {
   clockSkew: boolean
   pauseReason?: 'member' | 'quota' | null
   relayQuotaExhausted?: boolean
+  relayQuotaState?: RelayQuotaState
+  gatewayConsoleOrigin?: string
   revokedNotice?: PeerRevokedNotice | null
   networkId: string | null
   maxPeers: number | null
@@ -242,7 +246,7 @@ export interface PeerEngineLeaveResult {
 export type { PeerOfflineRecord } from './engine-mounts.js'
 
 export interface PeerEngine {
-  joinNetwork(inviteUri: string, joinPermit?: string, options?: { preferredRelayId?: string | null }): Promise<{ ok: true } | { ok: false; code: string }>
+  joinNetwork(inviteUri: string, joinPermit?: string, options?: { preferredRelayId?: string | null; gatewayConsoleOrigin?: string }): Promise<{ ok: true } | { ok: false; code: string }>
   pairingIdentity(): { publicKeyHex: string; deviceName: string }
   resumeFromState(): boolean
   leaveNetwork(): Promise<PeerEngineLeaveResult>
@@ -315,6 +319,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let deniedReason: string | null = null
   let pauseReason: 'member' | 'quota' | null = null
   let relayQuotaExhausted = false
+  let relayQuotaState: RelayQuotaState | null = null
+  const clearRelayQuota = (): void => {
+    relayQuotaExhausted = false
+    relayQuotaState = null
+  }
   let maxPeers: number | null = null
   let capFromGateway: number | null = null
   let punch: PeerPunchManager | null = null
@@ -521,7 +530,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       stun.stopAddressWatch()
       directPolicy.clearAllPendingPunchTimers()
       stun.clearReportedLanEndpoints()
-      relayQuotaExhausted = false
+      clearRelayQuota()
       stun.cancelFlight()
       stun.clearLossProbeCooldown()
     },
@@ -563,7 +572,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     relayLineReporter?.reset()
     pendingJoinPermit = undefined
     pauseReason = null
-    relayQuotaExhausted = false
+    clearRelayQuota()
     wsSession.clearAuthDeadline()
     directPolicy.clearAllPendingPunchTimers()
     for (const member of [...members.values()]) {
@@ -613,6 +622,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     setPauseReason: (reason) => { pauseReason = reason },
     getRelayQuotaExhausted: () => relayQuotaExhausted,
     setRelayQuotaExhausted: (exhausted) => { relayQuotaExhausted = exhausted },
+    setRelayQuotaState: (state) => { relayQuotaState = state },
     getMaxPeers: () => maxPeers,
     setMaxPeers: (cap) => { maxPeers = cap },
     getCapFromGateway: () => capFromGateway,
@@ -805,6 +815,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       const resolvedPreferred = allowEdge && typeof nextPreferred === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(nextPreferred)
         ? nextPreferred
         : null
+      const nextConsoleOrigin = joinOptions?.gatewayConsoleOrigin !== undefined
+        ? sanitizeConsoleOrigin(joinOptions.gatewayConsoleOrigin)
+        : (sameNet ? (existing?.gatewayConsoleOrigin ?? null) : null)
       resetActiveSession()
       edgeRelayEnabled = allowEdge
       pendingJoinPermit = joinPermit
@@ -813,6 +826,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         inviteUri: invite,
         gatewayWsUrl: parsed.wsUrl,
         gatewayHttpOrigin: parsed.httpOrigin,
+        ...(nextConsoleOrigin !== null ? { gatewayConsoleOrigin: nextConsoleOrigin } : {}),
         networkId: parsed.networkId,
         joinedAt: clock.now(),
         ...(parsed.joinKey !== undefined ? { joinKey: parsed.joinKey } : {}),
@@ -1060,6 +1074,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
               inferredLegacyGateway: false,
             }
       const stunSnapshot = stun.statusSnapshot()
+      const persistedNetwork = readPeerNetwork(stateFile)
       return {
         nodeId: identity.nodeId,
         gatewayState,
@@ -1067,6 +1082,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         clockSkew: wsSession.isClockSkewDetected(),
         ...(pauseReason !== null ? { pauseReason } : {}),
         ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
+        ...(relayQuotaState !== null ? { relayQuotaState: { ...relayQuotaState } } : {}),
+        ...(persistedNetwork?.gatewayConsoleOrigin !== undefined
+          ? { gatewayConsoleOrigin: persistedNetwork.gatewayConsoleOrigin }
+          : {}),
         revokedNotice: readPeerRevokedNotice(stateFile) ?? null,
         networkId,
         maxPeers,
@@ -1114,7 +1133,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       directPolicy.clearAllPendingPunchTimers()
       deniedReason = null
       pauseReason = null
-      relayQuotaExhausted = false
+      clearRelayQuota()
       edgeRelay.reset()
       relayLineReporter?.reset()
       try {

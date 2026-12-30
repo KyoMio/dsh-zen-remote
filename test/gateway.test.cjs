@@ -2342,18 +2342,23 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   assert.equal(effectiveCssDecl(bannerRules, null, '#dsh-zen-update-banner', 'position').value, 'fixed', 'banner uses fixed positioning')
   assert.equal(
     effectiveCssDecl(bannerRules, null, '#dsh-zen-update-banner', 'top').value,
-    'max(80px,calc(env(safe-area-inset-top) + 80px))',
-    'banner effective top sits below the 76px mobile conversation header and respects safe-area-inset-top'
+    'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px)',
+    'banner effective top floats at +12px and aligns with --mnav-sat / --mnav-vvt'
   )
   assert.equal(
     effectiveCssDecl(bannerRules, null, '#dsh-zen-update-banner[data-avoid-conn="1"]', 'top').value,
-    'max(130px,calc(env(safe-area-inset-top) + 130px))',
-    'banner shifts below session-conn-banner when data-avoid-conn is active'
+    'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px)',
+    'floating update pill stays cleanly above session-conn-banner at +12px'
   )
   assert.equal(
-    effectiveCssDecl(bannerRules, '(min-width:768px) and (max-width:1023px)', '#dsh-zen-update-banner', 'left').value,
-    'max(58px,calc(env(safe-area-inset-left) + 58px))',
-    'banner clears the 768-1023px sidebar FAB on tablet/landscape viewports'
+    effectiveCssDecl(bannerRules, null, '#dsh-zen-update-banner', 'left').value,
+    'calc(50% + (env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) / 2)',
+    'banner centers horizontally as a floating pill'
+  )
+  assert.equal(
+    effectiveCssDecl(bannerRules, '(min-width:768px) and (max-width:1023.98px)', '#dsh-zen-update-banner', 'max-width').value,
+    'min(520px,calc(100vw - 32px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)))',
+    'centered floating pill stays >=124px inside 768-1023.98px viewports, clearing the 58px sidebar FAB'
   )
   for (const [media, prefix, expectedBg, expectedColor] of [
     [null, '', 'rgba(15,17,21,.08)', '#111318'],

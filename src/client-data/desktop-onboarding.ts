@@ -1,9 +1,11 @@
 import type { CompatWarningItem } from './compat-warnings.ts'
+import type { RelayQuotaWarningView } from './settings-form.ts'
 
 export type DesktopOnboardingState =
   | { readonly kind: 'hidden' }
   | { readonly kind: 'first_run_unconfigured' }
   | { readonly kind: 'official_invite_migration'; readonly gatewayHost: string }
+  | { readonly kind: 'relay_quota'; readonly warning: RelayQuotaWarningView }
   | { readonly kind: 'compat_hard'; readonly items: readonly CompatWarningItem[] }
   | { readonly kind: 'compat_soft'; readonly items: readonly CompatWarningItem[] }
 
@@ -52,6 +54,7 @@ export interface DeriveDesktopOnboardingInput {
     readonly gatewayOrigin?: string | undefined
     readonly joinedOfficialViaInvite?: boolean | undefined
   } | undefined
+  readonly quotaWarning?: RelayQuotaWarningView | null | undefined
   readonly firstRunDismissed?: boolean | undefined
   readonly firstRunSnoozed?: boolean | undefined
   readonly migrationSnoozed?: boolean | undefined
@@ -85,6 +88,12 @@ export function deriveDesktopOnboardingState(input: DeriveDesktopOnboardingInput
     return {
       kind: 'compat_hard',
       items: [...compatHard, ...compatSoft],
+    }
+  }
+  if (input.quotaWarning !== undefined && input.quotaWarning !== null) {
+    return {
+      kind: 'relay_quota',
+      warning: input.quotaWarning,
     }
   }
   if (!input.viaGateway) {

@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { deriveSessionHardCompatBanner } from '../client-data/compat-warnings.ts'
 import { bannerText, resolveServerStatusView, subscribeIfVirtual } from '../client-data/remote-status.ts'
 import type { RemoteStatusStore, RemoteStatusView } from '../client-data/remote-status.ts'
 import { CLIENT_RECONNECT_ROUTE } from '../client-data/settings-form.ts'
 import { fromVirtual, isVirtual } from '../virtual-id.ts'
-import { formatCompatWarningCopy } from './compat-warning-copy.ts'
 import { NS } from './locales.ts'
 import { isHostConnBannerVisible, subscribeHostConnBanner } from './notifications/banner-arbiter.ts'
 import { NoticeIcon } from './notifications/NoticeIcon.tsx'
@@ -94,9 +92,6 @@ export function RemoteComposerBanner({ sessionId, status, t, setComposerBlock }:
   const text = virtual && snap.ready ? bannerText(snap.view, sessionId, t) : undefined
   const visual = virtual && snap.ready && text !== undefined
     ? classifySessionBanner(snap.view, sessionId)
-    : undefined
-  const hardCompat = virtual && snap.ready && text === undefined
-    ? deriveSessionHardCompatBanner(snap.view, sessionId)
     : undefined
   const visualKind = visual?.kind
 
@@ -194,52 +189,33 @@ export function RemoteComposerBanner({ sessionId, status, t, setComposerBlock }:
     }
   }, [reconnecting, serverId, status, t])
 
-  if (!virtual || !snap.ready) return null
-  if (text !== undefined) {
-    if (inOfflinePending) return null
-    if (hostConnBannerActive && isDuplicateTransportBanner(visualKind)) return null
-    const tone = visual?.tone ?? 'neutral'
-    const iconKind = reconnecting ? 'spin' : (visual?.icon ?? 'info')
-    const showReconnect = visualKind === 'offline' && !viaGateway && serverId !== undefined
-    return (
-      <div
-        className="zr-remote-banner"
-        data-zen-remote="remote-banner"
-        data-tone={tone}
-        data-banner-kind={visualKind}
-        role="status"
-      >
-        <NoticeIcon kind={iconKind} className="zr-remote-bannerIcon" />
-        <span className="zr-remote-bannerText">{text}</span>
-        {showReconnect ? (
-          <button
-            type="button"
-            className="zr-remote-bannerAction"
-            disabled={reconnecting}
-            aria-busy={reconnecting || undefined}
-            onClick={() => { void handleReconnect() }}
-          >
-            {t(reconnecting ? 'remoteBannerReconnecting' : 'remoteBannerReconnect')}
-          </button>
-        ) : null}
-      </div>
-    )
-  }
-  if (hardCompat === undefined) return null
-  const copy = formatCompatWarningCopy(hardCompat, t)
+  if (!virtual || !snap.ready || text === undefined) return null
+  if (inOfflinePending) return null
+  if (hostConnBannerActive && isDuplicateTransportBanner(visualKind)) return null
+  const tone = visual?.tone ?? 'neutral'
+  const iconKind = reconnecting ? 'spin' : (visual?.icon ?? 'info')
+  const showReconnect = visualKind === 'offline' && !viaGateway && serverId !== undefined
   return (
     <div
       className="zr-remote-banner"
       data-zen-remote="remote-banner"
-      data-tone="danger"
-      data-compat-severity="hard"
+      data-tone={tone}
+      data-banner-kind={visualKind}
       role="status"
     >
-      <NoticeIcon kind="danger" className="zr-remote-bannerIcon" />
-      <span className="zr-remote-bannerBody">
-        <strong className="zr-remote-bannerTitle">{copy.title}</strong>
-        <span className="zr-remote-bannerDetail">{copy.detail}</span>
-      </span>
+      <NoticeIcon kind={iconKind} className="zr-remote-bannerIcon" />
+      <span className="zr-remote-bannerText">{text}</span>
+      {showReconnect ? (
+        <button
+          type="button"
+          className="zr-remote-bannerAction"
+          disabled={reconnecting}
+          aria-busy={reconnecting || undefined}
+          onClick={() => { void handleReconnect() }}
+        >
+          {t(reconnecting ? 'remoteBannerReconnecting' : 'remoteBannerReconnect')}
+        </button>
+      ) : null}
     </div>
   )
 }

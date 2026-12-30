@@ -287,4 +287,124 @@ describe('createPeerWsSession', () => {
       tmp.cleanup()
     }
   })
+
+  test('normalizes and validates quotaState on auth-ok and relay-quota-status frames before dispatch', () => {
+    const tmp = makeTempStateFile()
+    try {
+      writePeerNetwork(tmp.stateFile, {
+        networkId: '0123456789abcdef',
+        gatewayWsUrl: 'wss://gw.example.com',
+        gatewayHttpOrigin: 'https://gw.example.com',
+        gatewayConsoleOrigin: 'https://console.example.com/some-path?q=1',
+        joinedAt: 1_700_000_000_000,
+      })
+      const clients = []
+      const controls = []
+      let gatewayState = 'authorized'
+      const session = createPeerWsSession({
+        stateFile: tmp.stateFile,
+        clock: makeFakeClock(10_000),
+        hasCustomClock: true,
+        wsBaseMs: 1_000,
+        wsMaxMs: 30_000,
+        wsAuthTimeoutMs: 5_000,
+        isStopped: () => false,
+        setNetworkId: () => {},
+        getGatewayState: () => gatewayState,
+        setGatewayState: (s) => { gatewayState = s },
+        onControlMessage: (msg) => controls.push(msg),
+        onBinaryRelayFrame: () => {},
+        hasMux: () => false,
+        onWsOpenResetStunEpoch: () => {},
+        onWsCloseCleanup: () => {},
+        log: () => {},
+        createWsClient: (url) => {
+          const c = new FakeWsClient(url)
+          clients.push(c)
+          return c
+        },
+      })
+      session.connect()
+      clients[0].triggerOpen()
+      const send = (obj) => clients[0].emit('message', Buffer.from(JSON.stringify(obj)), false)
+
+      send({
+        type: 'relay-quota-status',
+        exhausted: true,
+        gatewayOrigin: 'https://evil.example',
+        gatewayConsoleUrl: 'https://evil.example',
+        gatewayConsoleOrigin: 'https://evil.example',
+        relayQuotaActionOrigins: ['https://evil.example'],
+        quotaState: {
+          level: 'exhausted',
+          pct: 101,
+          usedBytes: 101,
+          baseQuotaBytes: 100,
+          packRemainingBytes: 5,
+          softThrottled: true,
+          hardStopped: false,
+          softThrottleRateKbps: 128,
+          actionUrl: 'https://evil.example/topup',
+          actionKind: 'topup',
+          extra: 'drop-me',
+        },
+      })
+      assert.equal(controls[0].quotaState.level, 'exhausted')
+      assert.equal(controls[0].quotaState.softThrottleRateKbps, 128)
+      assert.equal('actionUrl' in controls[0].quotaState, false)
+      assert.equal('extra' in controls[0].quotaState, false)
+      assert.equal(controls[0].gatewayOrigin, 'https://gw.example.com')
+      assert.equal(controls[0].gatewayConsoleUrl, 'https://console.example.com', 'configured console origin overrides untrusted frame data')
+      assert.equal('relayQuotaActionOrigins' in controls[0], false, 'untrusted action origin hints are stripped')
+      assert.equal(JSON.stringify(controls[0]).includes('evil.example'), false)
+
+      send({ type: 'relay-quota-status', exhausted: false, quotaState: { level: 'warning', pct: 'bad' } })
+      assert.equal('quotaState' in controls[1], false, 'malformed quotaState is stripped at the frame boundary')
+      assert.equal(controls[1].gatewayOrigin, 'https://gw.example.com')
+
+      send({ type: 'auth-ok', relayQuotaExhausted: false, quotaState: { level: 'warning', pct: 80, usedBytes: 8, baseQuotaBytes: 10, packRemainingBytes: 0, softThrottled: false, hardStopped: false, actionUrl: 'https://gw.example.com/topup' } })
+      assert.equal(controls[2].quotaState.actionUrl, 'https://gw.example.com/topup')
+      assert.equal(controls[2].type, 'auth-ok')
+      assert.equal(controls[2].gatewayOrigin, 'https://gw.example.com')
+      assert.equal(controls[2].gatewayConsoleUrl, 'https://console.example.com')
+
+      send({
+        type: 'welcome',
+        status: 'authorized',
+        relayQuotaExhausted: false,
+        quotaState: {
+          level: 'exhausted',
+          pct: 100,
+          usedBytes: 100,
+          baseQuotaBytes: 100,
+          packRemainingBytes: 0,
+          softThrottled: false,
+          hardStopped: true,
+          actionUrl: 'https://evil.example/topup',
+        },
+      })
+      assert.equal(controls[3].type, 'welcome')
+      assert.equal(controls[3].gatewayOrigin, 'https://gw.example.com', 'welcome receives the configured gateway origin')
+      assert.equal(controls[3].gatewayConsoleUrl, 'https://console.example.com', 'welcome receives the configured console origin')
+      assert.equal('actionUrl' in controls[3].quotaState, false, 'welcome quota actionUrl is origin-checked')
+
+      send({
+        type: 'relay-quota-status',
+        exhausted: false,
+        quotaState: {
+          level: 'warning',
+          pct: 80,
+          usedBytes: 8,
+          baseQuotaBytes: 10,
+          packRemainingBytes: 0,
+          softThrottled: false,
+          hardStopped: false,
+          actionUrl: 'https://console.example.com/plans',
+        },
+      })
+      assert.equal(controls[4].quotaState.actionUrl, 'https://console.example.com/plans', 'configured console action URLs pass validation')
+    } finally {
+      tmp.cleanup()
+    }
+  })
 })

@@ -7,7 +7,6 @@ import {
   COMPAT_WARN_SNOOZE_7D_MS,
   deriveCompatWarnings,
   deriveCompatWarningsFromRemoteStatus,
-  deriveSessionHardCompatBanner,
   filterVisibleCompatWarnings,
   isCompatWarningSnoozed,
   snoozeCompatWarnings7Days,
@@ -301,7 +300,7 @@ test('snooze helpers: session snooze, 7-day expiry, version-change invalidation,
   assert.equal(filterVisibleCompatWarnings(initial, now, brokenStorage, brokenStorage).visible.length, initial.length)
 })
 
-test('deriveSessionHardCompatBanner scopes strictly to virtual session serverId and never leaks across servers or local sessions', () => {
+test('deriveCompatWarningsFromRemoteStatus surfaces remote_dsh_unsupported at sidebar/mobile level while keeping session composer clean', () => {
   const view = parseRemoteStatusBody({
     state: 'online',
     versionMismatch: false,
@@ -316,13 +315,6 @@ test('deriveSessionHardCompatBanner scopes strictly to virtual session serverId 
         serverName: 'ServerA',
         bridgedPlugins: [],
         dshVersion: '0.2.0',
-        pluginBridge: [{
-          plugin: 'dsh-better-sidebar',
-          bridged: false,
-          reason: 'version-mismatch',
-          localVersion: '0.34.0',
-          serverVersion: '0.36.0',
-        }],
       },
       bbbb2222: {
         state: 'online',
@@ -330,27 +322,6 @@ test('deriveSessionHardCompatBanner scopes strictly to virtual session serverId 
         serverName: 'ServerB',
         bridgedPlugins: ['dsh-better-sidebar'],
         dshVersion: '0.2.3',
-        pluginBridge: [{
-          plugin: 'dsh-better-sidebar',
-          bridged: true,
-          localVersion: '0.34.0',
-          serverVersion: '0.35.1',
-          compatibility: 'backend-identical',
-        }],
-      },
-      cccc3333: {
-        state: 'online',
-        versionMismatch: false,
-        serverName: 'ServerC',
-        bridgedPlugins: [],
-        dshVersion: '0.3.0',
-        pluginBridge: [{
-          plugin: 'dsh-better-sidebar',
-          bridged: false,
-          reason: 'version-mismatch',
-          localVersion: '0.36.0',
-          serverVersion: '0.34.0',
-        }],
       },
       dddd4444: {
         state: 'offline',
@@ -362,30 +333,11 @@ test('deriveSessionHardCompatBanner scopes strictly to virtual session serverId 
     },
   }, 1_700_000_000_000)
 
-  const bannerA = deriveSessionHardCompatBanner(view, 'zr~aaaa1111~sess-1')
-  assert.equal(bannerA?.kind, 'remote_dsh_unsupported')
-  assert.equal(bannerA?.serverId, 'aaaa1111')
-
-  assert.equal(deriveSessionHardCompatBanner(view, 'zr~bbbb2222~sess-2'), undefined)
-
-  assert.equal(
-    deriveSessionHardCompatBanner(view, 'zr~cccc3333~sess-3'),
-    undefined,
-    'optional plugin_bridge_blocked must stay out of session composer hard banner',
-  )
-
-  assert.equal(deriveSessionHardCompatBanner(view, 'zr~dddd4444~sess-4'), undefined)
-
-  assert.equal(deriveSessionHardCompatBanner(view, 'local-sess-1'), undefined)
-  const legacyView = parseRemoteStatusBody({
-    state: 'online',
-    serverName: 'LegacyHost',
-    dshVersion: '0.2.0',
-    closed: {},
-    bridgedPlugins: [],
-  }, 1_700_000_000_000)
-  assert.equal(deriveSessionHardCompatBanner(legacyView, 'local-sess-1'), undefined)
-  assert.equal(deriveSessionHardCompatBanner(legacyView, 'zr~aaaa1111~sess-1')?.kind, 'remote_dsh_unsupported')
+  const warnings = deriveCompatWarningsFromRemoteStatus(view)
+  const hardRemote = warnings.filter((w) => w.kind === 'remote_dsh_unsupported')
+  assert.equal(hardRemote.length, 1)
+  assert.equal(hardRemote[0].serverId, 'aaaa1111')
+  assert.equal(hardRemote[0].severity, 'hard')
 })
 
 test('deriveDesktopOnboardingState enforces priority compat_hard > official_invite_migration > first_run_unconfigured > compat_soft and viaGateway rules', () => {
@@ -563,11 +515,8 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
     t,
     setComposerBlock,
   })
-  assert.ok(treeA)
-  assert.equal(treeA.props['data-compat-severity'], 'hard')
-  assert.match(textOf(treeA), /ServerA/)
-  assert.match(textOf(treeA), /v0\.2\.0/)
-  assert.deepEqual(blockCalls, [], 'hard compat banner must not disable composer input')
+  assert.equal(treeA, null, 'remote_dsh_unsupported stays in sidebar/mobile pill and must not intrude into conversation composer')
+  assert.deepEqual(blockCalls, [], 'compat warnings must never disable composer input')
 
   const treeB = runtime.render(mod.RemoteComposerBanner, {
     sessionId: 'zr~bbbb2222~s2',
@@ -584,7 +533,7 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
     setComposerBlock,
   })
   assert.ok(treeC)
-  assert.equal(treeC.props['data-compat-severity'], undefined)
+  assert.equal(treeC.props['data-banner-kind'], 'offline')
   assert.equal(blockCalls.length, 1)
   assert.equal(blockCalls[0], en.remoteBannerOffline)
 
@@ -1071,7 +1020,7 @@ test('HOME_CSS bounds compat-list internal scroll and anchors tablet-compat-wrap
 
   const hardPillMatch = /\[data-mobile-nav="compat-pill"\]\[data-severity="hard"\]\s*\{([^}]*)\}/.exec(sharedBlock)
   assert.ok(hardPillMatch)
-  assert.match(hardPillMatch[1], /--zr-n-danger-border/)
+  assert.match(hardPillMatch[1], /--zr-n-danger-bg/)
   assert.match(hardPillMatch[1], /--dsw-alias-state-error-primary/)
   assert.match(hardPillMatch[1], /--zr-danger/)
 
@@ -1105,14 +1054,17 @@ test('HOME_CSS bounds compat-list internal scroll and anchors tablet-compat-wrap
   const phoneBlock = HOME_CSS.slice(mobileCompatEnd, tabletStart)
   const phoneWrapMatch = /\[data-mobile-nav="compat-soft-wrap"\],\s*\[data-mobile-nav="compat-hard-wrap"\]\s*\{([^}]*)\}/.exec(phoneBlock)
   assert.ok(phoneWrapMatch)
-  assert.match(phoneWrapMatch[1], /align-items:\s*stretch;/)
+  assert.match(phoneWrapMatch[1], /position:\s*fixed;/)
+  assert.match(phoneWrapMatch[1], /align-items:\s*center;/)
+  assert.match(phoneWrapMatch[1], /pointer-events:\s*none;/)
   const phonePillMatch = /\[data-mobile-nav="compat-pill"\]\s*\{([^}]*)\}/.exec(phoneBlock)
   assert.ok(phonePillMatch)
-  assert.match(phonePillMatch[1], /width:\s*100%;/)
-  assert.match(phonePillMatch[1], /display:\s*flex;/)
+  assert.match(phonePillMatch[1], /width:\s*fit-content;/)
+  assert.match(phonePillMatch[1], /display:\s*inline-flex;/)
+  assert.match(phonePillMatch[1], /pointer-events:\s*auto;/)
   const phonePillTextMatch = /\[data-mobile-nav="compat-pill-text"\]\s*\{([^}]*)\}/.exec(phoneBlock)
   assert.ok(phonePillTextMatch)
-  assert.match(phonePillTextMatch[1], /flex:\s*1 1 auto;/)
+  assert.match(phonePillTextMatch[1], /flex:\s*0 1 auto;/)
 })
 
 test('SettingsSection renders local compat notice card and directional/drift/sunset BridgeDiagnosticRow copy', async (t) => {
@@ -1327,14 +1279,11 @@ test('custom compatPolicy dynamically changes verdicts, triggers, snooze fingerp
     },
   }, now)
   const remoteWarnings = deriveCompatWarningsFromRemoteStatus(remoteView)
-  assert.equal(remoteWarnings.some((w) => w.kind === 'remote_dsh_unsupported' && w.severity === 'hard'), true)
+  assert.equal(remoteWarnings.some((w) => w.kind === 'remote_dsh_unsupported' && w.severity === 'hard' && w.nextMinSupported === '0.3.0'), true)
   assert.equal(
     remoteWarnings.some((w) => w.kind === 'remote_plugin_deprecated' && w.nextMinTrigger === '0.6.5-rc'),
     true,
   )
-  const sessionBanner = deriveSessionHardCompatBanner(remoteView, 'zr~aaaa1111~sess-1')
-  assert.equal(sessionBanner?.kind, 'remote_dsh_unsupported')
-  assert.equal(sessionBanner?.nextMinSupported, '0.3.0')
 
   const savedDoc = globalThis.document
   const savedLocalStorage = globalThis.localStorage
@@ -1561,12 +1510,6 @@ test('MF-01..MF-04: remote adapter unsupported hard banner, MIN/SUNSET snooze re
   assert.match(zhCopy.detail, /v0\.34\.1/)
   assert.match(enCopy.title, /unsupported dsh-better-sidebar v0\.34\.0/)
   assert.match(enCopy.detail, /v0\.34\.1/)
-  const sessionBanner = deriveSessionHardCompatBanner(remoteUnsupportedView, 'zr~aaaa1111~sess1')
-  assert.equal(
-    sessionBanner,
-    undefined,
-    'session hard banner only surfaces remote_dsh_unsupported, keeping plugin warnings out of chat composer',
-  )
 
   // MF-02: changing only minSupported or only sunsetBefore resets snoozed soft warnings.
   const basePolicy = {

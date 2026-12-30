@@ -1078,8 +1078,8 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
   assert.equal(basePos.value, 'fixed', 'UPDATE_BANNER_CSS base rule must set position:fixed')
   assert.equal(
     baseTop.value,
-    'max(80px,calc(env(safe-area-inset-top) + 80px))',
-    'UPDATE_BANNER_CSS effective top must clear the 76px mobile conversation header and respect safe-area-inset-top',
+    'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px)',
+    'UPDATE_BANNER_CSS floats near the top edge and aligns with --mnav-sat / --mnav-vvt',
   )
   // Coexistence with session-conn-banner (84-122px) via both JS attribute and CSS :has().
   const avoidAttrTop = effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner[data-avoid-conn="1"]', 'top')
@@ -1089,15 +1089,26 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
     'body:has([data-mobile-nav="session-conn-banner"]:not([aria-hidden="true"])) #dsh-zen-update-banner',
     'top',
   )
-  assert.equal(avoidAttrTop.value, 'max(130px,calc(env(safe-area-inset-top) + 130px))', 'UPDATE_BANNER_CSS data-avoid-conn must shift below session-conn-banner')
-  assert.equal(avoidHasTop.value, 'max(130px,calc(env(safe-area-inset-top) + 130px))', 'UPDATE_BANNER_CSS :has(session-conn-banner) must shift below session-conn-banner')
+  assert.equal(
+    avoidAttrTop.value,
+    'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px)',
+    'UPDATE_BANNER_CSS stays cleanly floated above session-conn-banner at +12px',
+  )
+  assert.equal(
+    avoidHasTop.value,
+    'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px)',
+    'UPDATE_BANNER_CSS :has(session-conn-banner) keeps top floating placement',
+  )
   assert.ok(avoidAttrTop.lastOrder > baseTop.lastOrder, 'UPDATE_BANNER_CSS session-conn-banner avoidance rule must follow base rule')
-  // 768-1023px tablet/landscape clearance for [data-mobile-nav="fab"] (x=10-48px) and >=1024px desktop hide.
-  const tabletLeft = effectiveBannerDecl(bannerRules, '(min-width:768px) and (max-width:1023px)', '#dsh-zen-update-banner', 'left')
+  // Floating pill styling (borderless, pill radius, shadow on white update pill) + 768-1023.98px tablet max-width + >=1024px desktop hide.
+  assert.equal(effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner', 'border').value, 'none')
+  assert.equal(effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner', 'border-radius').value, '999px')
+  assert.ok(effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner', 'box-shadow').value, 'white update pill uses shadow for separation')
+  const tabletMaxWidth = effectiveBannerDecl(bannerRules, '(min-width:768px) and (max-width:1023.98px)', '#dsh-zen-update-banner', 'max-width')
   const desktopDisplay = effectiveBannerDecl(bannerRules, '(min-width:1024px)', '#dsh-zen-update-banner', 'display')
-  assert.equal(tabletLeft.value, 'max(58px,calc(env(safe-area-inset-left) + 58px))', 'UPDATE_BANNER_CSS 768-1023px rule must clear the 10-48px sidebar FAB')
+  assert.ok(tabletMaxWidth.value && tabletMaxWidth.value.includes('520px'), 'UPDATE_BANNER_CSS 768-1023.98px tablet pill caps max-width at 520px')
   assert.equal(desktopDisplay.value, 'none!important', 'UPDATE_BANNER_CSS >=1024px desktop rule must keep display:none!important')
-  assert.ok(desktopDisplay.lastOrder > tabletLeft.lastOrder, 'UPDATE_BANNER_CSS >=1024px hide rule must follow 768-1023px rule')
+  assert.ok(desktopDisplay.lastOrder > tabletMaxWidth.lastOrder, 'UPDATE_BANNER_CSS >=1024px hide rule must follow 768-1023.98px rule')
 
   // All 5 theme blocks: verify exact cascade order and non-empty effective background/color declarations
   // on banner, primary button, and secondary button[data-act="dismiss"].
@@ -1106,7 +1117,7 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
       label: 'default light',
       media: null,
       prefix: '',
-      bannerBg: 'rgba(255,255,255,.96)',
+      bannerBg: 'rgba(255,255,255,.94)',
       bannerColor: '#111318',
       primaryBg: '#3D5CFF',
       primaryColor: '#fff',
@@ -1117,7 +1128,7 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
       label: '@media (prefers-color-scheme:dark)',
       media: '(prefers-color-scheme:dark)',
       prefix: '',
-      bannerBg: 'rgba(28,31,38,.96)',
+      bannerBg: 'rgba(28,31,38,.94)',
       bannerColor: '#f4f5f7',
       primaryBg: '#8299ff',
       primaryColor: '#151517',
@@ -1128,7 +1139,7 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
       label: 'legacy body[data-ds-dark-theme]',
       media: null,
       prefix: 'body[data-ds-dark-theme] ',
-      bannerBg: 'rgba(28,31,38,.96)',
+      bannerBg: 'rgba(28,31,38,.94)',
       bannerColor: '#f4f5f7',
       primaryBg: '#8299ff',
       primaryColor: '#151517',
@@ -1139,7 +1150,7 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
       label: 'explicit html[data-ds-theme-source="light"]',
       media: null,
       prefix: 'html[data-ds-theme-source="light"] ',
-      bannerBg: 'rgba(255,255,255,.96)',
+      bannerBg: 'rgba(255,255,255,.94)',
       bannerColor: '#111318',
       primaryBg: '#3D5CFF',
       primaryColor: '#fff',
@@ -1150,7 +1161,7 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
       label: 'explicit html[data-ds-theme-source="dark"]',
       media: null,
       prefix: 'html[data-ds-theme-source="dark"] ',
-      bannerBg: 'rgba(28,31,38,.96)',
+      bannerBg: 'rgba(28,31,38,.94)',
       bannerColor: '#f4f5f7',
       primaryBg: '#8299ff',
       primaryColor: '#151517',
@@ -1181,6 +1192,66 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
     assert.ok(dColor.lastOrder > pColor.lastOrder, `UPDATE_BANNER_CSS ${spec.label} dismiss button color must follow primary button`)
     prevThemeLastOrder = dBg.lastOrder
   }
+
+  const quotaCssMatch = /var QUOTA_BANNER_CSS\s*=\s*([\s\S]*?)\n\s*var NOTIF_THEME_LIGHT\s*=/.exec(injectSrc)
+  assert.ok(quotaCssMatch, 'QUOTA_BANNER_CSS definition is missing in pwa/inject.js')
+  const quotaBannerCss = Array.from(quotaCssMatch[1].matchAll(/'([^']*)'/g), (m) => m[1]).join('')
+  assert.ok(quotaBannerCss.length > 0, 'QUOTA_BANNER_CSS must not be empty')
+  const quotaRules = parseBannerCssRules(quotaBannerCss)
+  const quotaBaseTop = effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner', 'top')
+  assert.equal(effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner', 'position').value, 'fixed')
+  assert.equal(
+    quotaBaseTop.value,
+    'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 12px)',
+    'quota floating capsule top floats at +12px and honors --mnav-sat and --mnav-vvt',
+  )
+  assert.equal(effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner', 'pointer-events').value, 'none')
+  assert.equal(
+    effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner[data-avoid-conn="1"]', 'top').value,
+    'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 130px)',
+  )
+  assert.equal(
+    effectiveBannerDecl(quotaRules, null, 'body:has([data-mobile-nav="session-conn-banner"]:not([aria-hidden="true"])) #dsh-zen-quota-banner', 'top').value,
+    'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + 130px)',
+  )
+  assert.equal(
+    effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner', 'z-index').value,
+    '2147482990',
+    'quota banner sits below the toast stack so toasts never paint underneath it',
+  )
+  assert.equal(
+    effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner[data-avoid-update="1"]', 'top').value,
+    null,
+    'quota banner update avoidance must be computed dynamically rather than hardcoded',
+  )
+  for (const sel of ['#dsh-zen-quota-banner a', '#dsh-zen-quota-banner button']) {
+    assert.equal(effectiveBannerDecl(quotaRules, null, sel, 'pointer-events').value, 'auto', `${sel} re-enables pointer events`)
+  }
+  assert.equal(effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner', 'border').value, 'none')
+  assert.equal(effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner', 'border-radius').value, '22px')
+  assert.equal(effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner[data-tone="caution"]', 'box-shadow').value, 'none')
+  assert.equal(effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner[data-tone="danger"]', 'box-shadow').value, 'none')
+  assert.equal(
+    effectiveBannerDecl(quotaRules, null, '#dsh-zen-quota-banner[data-tone="caution"]', 'background').value,
+    'rgba(255,245,222,.92)',
+  )
+  assert.equal(
+    effectiveBannerDecl(quotaRules, '(prefers-color-scheme:dark)', '#dsh-zen-quota-banner[data-tone="caution"]', 'background').value,
+    'rgba(56,42,16,.90)',
+  )
+  assert.equal(
+    effectiveBannerDecl(quotaRules, null, 'html[data-ds-theme-source="light"] #dsh-zen-quota-banner[data-tone="danger"]', 'background').value,
+    'rgba(255,236,236,.92)',
+  )
+  assert.equal(
+    effectiveBannerDecl(quotaRules, null, 'html[data-ds-theme-source="dark"] #dsh-zen-quota-banner[data-tone="danger"]', 'background').value,
+    'rgba(62,22,25,.90)',
+  )
+  const quotaTabletMaxWidth = effectiveBannerDecl(quotaRules, '(min-width:768px) and (max-width:1023.98px)', '#dsh-zen-quota-banner', 'max-width')
+  assert.ok(quotaTabletMaxWidth.value && quotaTabletMaxWidth.value.includes('520px'))
+  const quotaDesktopDisplay = effectiveBannerDecl(quotaRules, '(min-width:1024px)', '#dsh-zen-quota-banner', 'display')
+  assert.equal(quotaDesktopDisplay.value, 'none!important')
+  assert.ok(quotaDesktopDisplay.lastOrder > quotaBaseTop.lastOrder)
 
   const notifMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{')
   const notifLegacyIdx = injectSrc.indexOf('@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{')
@@ -1225,7 +1296,8 @@ test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles wi
   const phoneBlock = HOME_CSS.slice(phoneStart, tabletStart)
   for (const [label, block] of [['phone', phoneBlock], ['tablet', tabletBlock]]) {
     const session = ruleBody(block, '[data-mobile-nav="session-conn-banner"]', `HOME_CSS ${label} session-conn-banner`)
-    assert.match(session, /border:\s*1px solid var\(--zr-n-info-border\);/)
+    assert.match(session, /border:\s*none;/)
+    assert.match(session, /box-shadow:\s*none;/)
     assert.match(session, /background:\s*var\(--zr-n-info-bg\);/)
     assert.match(session, /color:\s*var\(--zr-n-info-fg\);/)
     assert.doesNotMatch(session, /background:\s*rgba\(/, `${label} floating banner must not use a translucent background`)
@@ -1233,8 +1305,8 @@ test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles wi
 
     const sessionState = /\[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*\[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(block)
     assert.ok(sessionState, `HOME_CSS ${label} session-conn-banner disconnected/offline rule is present`)
-    assert.match(sessionState[1], /border-color:\s*var\(--zr-n-caution-border\);/)
     assert.match(sessionState[1], /background:\s*var\(--zr-n-caution-bg\);/)
+    assert.match(sessionState[1], /color:\s*var\(--zr-n-caution-fg\);/)
     assert.doesNotMatch(sessionState[1], /background:\s*rgba\(/)
     assert.doesNotMatch(sessionState[1], /#d97706/i)
 
@@ -1245,19 +1317,21 @@ test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles wi
     assert.doesNotMatch(block, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, `HOME_CSS ${label} block must not duplicate dark-theme selectors`)
 
     const retry = ruleBody(block, '[data-mobile-nav="conn-banner-retry"]', `HOME_CSS ${label} conn-banner-retry`)
-    assert.match(retry, /min-height:\s*var\(--zr-target-min, 24px\);/)
+    assert.match(retry, /min-height:\s*(?:26px|var\(--zr-target-min, 24px\));/)
     assert.match(retry, /min-width:\s*var\(--zr-target-min, 24px\);/)
-    assert.match(retry, /color:\s*var\(--zr-n-caution-accent\);/)
+    assert.match(retry, /border:\s*none;/)
   }
 
   // Phone-only rules consume unified --zr-n-* tokens instead of hardcoded colors or scattered dark selectors.
   const connBanner = ruleBody(phoneBlock, '[data-mobile-nav="conn-banner"]', 'HOME_CSS phone conn-banner')
-  assert.match(connBanner, /border:\s*1px solid var\(--zr-n-info-border\);/)
+  assert.match(connBanner, /position:\s*fixed;/)
+  assert.match(connBanner, /border:\s*none;/)
+  assert.match(connBanner, /box-shadow:\s*none;/)
   assert.match(connBanner, /background:\s*var\(--zr-n-info-bg\);/)
   const connBannerWarn = /\[data-mobile-nav="conn-banner"\]\[data-state="disconnected"\],\s*\[data-mobile-nav="conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(phoneBlock)
   assert.ok(connBannerWarn, 'HOME_CSS phone conn-banner disconnected/offline rule is present')
-  assert.match(connBannerWarn[1], /border-color:\s*var\(--zr-n-caution-border\);/)
   assert.match(connBannerWarn[1], /background:\s*var\(--zr-n-caution-bg\);/)
+  assert.match(connBannerWarn[1], /color:\s*var\(--zr-n-caution-fg\);/)
   assert.doesNotMatch(connBanner, /#3D5CFF|#d97706/i)
   assert.doesNotMatch(connBannerWarn[1], /#3D5CFF|#d97706/i)
 
@@ -1628,13 +1702,13 @@ test('tablet coexistence compat-card preserves readable list body and actions un
   )
 
   // Extract the exact height budget constants from CSS:
-  // wrap max-height = vvh - overlayTop - sab - 62px; card padding = 12px * 2, border = 1px * 2.
+  // wrap max-height = vvh - overlayTop - sab - 62px; card padding = 12px * 2, borderless (0px).
   const wrapOffset = Number(/-\s*(\d+)px\);/.exec(coexistWrap)?.[1])
   const cardPadding = Number(/padding:\s*(\d+)px;/.exec(baseCard)?.[1])
-  const cardBorder = Number(/border:\s*(\d+)px\s+solid/.exec(baseCard)?.[1])
+  assert.match(baseCard, /border:\s*none;/)
+  const cardBorder = 0
   assert.equal(wrapOffset, 62)
   assert.equal(cardPadding, 12)
-  assert.equal(cardBorder, 1)
 
   // Base head and actions are non-shrinking (flex: 0 0 auto); compat-list MUST also be non-shrinking
   // with overflow-y: visible so compat-card owns a single scroll layer and never collapses the list to 0px.

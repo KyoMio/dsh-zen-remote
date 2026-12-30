@@ -140,6 +140,7 @@ function createClientRoutesHarness() {
       ...(overrides.getMaxServers !== undefined ? { getMaxServers: overrides.getMaxServers } : {}),
       ...(overrides.getPeerEngine !== undefined ? { getPeerEngine: overrides.getPeerEngine } : {}),
       ...(overrides.getPeerIdentityError !== undefined ? { getPeerIdentityError: overrides.getPeerIdentityError } : {}),
+      ...(overrides.getPeerNetwork !== undefined ? { getPeerNetwork: overrides.getPeerNetwork } : {}),
       ...(overrides.getPeerNetworkOrigin !== undefined ? { getPeerNetworkOrigin: overrides.getPeerNetworkOrigin } : {}),
     })
     const server = http.createServer((req, res) => { void handler(req, res) })

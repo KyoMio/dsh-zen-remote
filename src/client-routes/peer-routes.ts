@@ -6,7 +6,7 @@ import { buildKeylessInviteUri, isOfficialGatewayHost } from '../peer/crypto.js'
 import type { PeerEngine, PeerEngineStatus, PeerMemberPath, PeerMemberState } from '../peer/engine.js'
 import { PairingError } from '../peer/pairing-oauth.js'
 import type { PairingOAuthClient } from '../peer/pairing-oauth.js'
-import { sanitizeConsoleOrigin } from '../peer/version-sync.js'
+import { parseRelayQuotaState, sanitizeConsoleOrigin } from '../peer/version-sync.js'
 import type { RelayPool } from '../relay-pool.js'
 import type { TelemetryClient } from '../telemetry/client.js'
 import {
@@ -35,7 +35,7 @@ export interface PeerRoutesContext {
   readonly getMaxServers?: () => number
   readonly getPeerEngine?: () => PeerEngine | undefined
   readonly getPeerIdentityError?: () => string | undefined
-  readonly getPeerNetwork?: () => { gatewayHttpOrigin: string; joinKey?: string | undefined } | undefined
+  readonly getPeerNetwork?: () => { gatewayHttpOrigin: string; gatewayConsoleOrigin?: string | undefined; joinKey?: string | undefined } | undefined
   readonly getPeerNetworkOrigin?: () => string | undefined
   readonly officialPairingOrigin?: string | undefined
   readonly pairing: PairingOAuthClient
@@ -82,6 +82,55 @@ function peerSyncBodyOf(status: PeerEngineStatus, pool: RelayPool | undefined): 
   return { readyCount, mountedCandidateCount, candidateCount, ignoredCount, mismatchCount }
 }
 
+function sanitizeQuotaAllowedOrigins(origins: readonly (string | null | undefined)[]): string[] {
+  const out = new Set<string>()
+  for (const origin of origins) {
+    if (typeof origin !== 'string' || origin.trim() === '') continue
+    try {
+      const parsed = new URL(origin.trim())
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname !== '' && parsed.origin !== 'null') {
+        out.add(parsed.origin)
+      }
+    } catch {
+    }
+  }
+  return [...out]
+}
+
+export function configuredConsoleOriginOf(
+  status: PeerEngineStatus | undefined,
+  gatewayOrigin: string | undefined,
+  peerConsoleOrigin?: string | null,
+): string | null {
+  const candidates = [peerConsoleOrigin, status?.gatewayConsoleOrigin, gatewayOrigin]
+  for (const raw of candidates) {
+    if (typeof raw !== 'string' || raw.trim() === '') continue
+    const sanitized = sanitizeConsoleOrigin(raw)
+    if (sanitized !== null) return sanitized
+  }
+  return null
+}
+
+export function relayQuotaStatusFieldsOf(
+  status: PeerEngineStatus,
+  gatewayOrigin: string | undefined,
+  consoleOrigin: string | undefined,
+): Record<string, unknown> {
+  const allowedOrigins = sanitizeQuotaAllowedOrigins([
+    gatewayOrigin,
+    consoleOrigin,
+    sanitizeConsoleOrigin(gatewayOrigin ?? ''),
+  ])
+  const quota = parseRelayQuotaState(status.relayQuotaState, allowedOrigins)
+  return {
+    ...(status.relayQuotaExhausted === true ? { relayQuotaExhausted: true } : {}),
+    ...(quota !== null ? { relayQuotaState: quota } : {}),
+    ...(quota !== null && quota.actionUrl !== undefined && allowedOrigins.length > 0
+      ? { relayQuotaActionOrigins: allowedOrigins }
+      : {}),
+  }
+}
+
 function peerStatusBodyOf(engine: PeerEngine, ctx: PeerRoutesContext): Record<string, unknown> {
   const status = engine.status()
   const peers = status.peers.map((peer) => ({
@@ -106,13 +155,15 @@ function peerStatusBodyOf(engine: PeerEngine, ctx: PeerRoutesContext): Record<st
   const maxServers = effectiveMaxServers(ctx.pool, ctx.getMaxServers)
   const mountedCount = status.peers.filter((peer) => peer.mounted).length
   const sync = peerSyncBodyOf(status, ctx.pool)
+  const configuredConsoleUrl = configuredConsoleOriginOf(status, gatewayOrigin, peerNet?.gatewayConsoleOrigin)
   const versionSync =
     status.versionSync !== undefined
       ? {
           ...status.versionSync,
-          gatewayConsoleUrl: sanitizeConsoleOrigin(gatewayOrigin ?? ''),
+          gatewayConsoleUrl: configuredConsoleUrl,
         }
       : undefined
+  const relayQuotaFields = relayQuotaStatusFieldsOf(status, gatewayOrigin, configuredConsoleUrl ?? undefined)
   return {
     configured: status.networkId !== null,
     nodeId: status.nodeId,
@@ -120,7 +171,7 @@ function peerStatusBodyOf(engine: PeerEngine, ctx: PeerRoutesContext): Record<st
     ...(typeof status.deniedReason === 'string' && status.deniedReason !== '' ? { deniedReason: status.deniedReason } : {}),
     ...(status.clockSkew === true ? { clockSkew: true } : {}),
     ...(status.pauseReason === 'member' || status.pauseReason === 'quota' ? { pauseReason: status.pauseReason } : {}),
-    ...(status.relayQuotaExhausted === true ? { relayQuotaExhausted: true } : {}),
+    ...relayQuotaFields,
     ...(status.revokedNotice !== undefined && status.revokedNotice !== null ? { revokedNotice: status.revokedNotice } : {}),
     ...(status.networkId !== null ? { networkId: status.networkId } : {}),
     ...(gatewayOrigin !== undefined && status.networkId !== null ? { gatewayOrigin } : {}),
@@ -239,9 +290,15 @@ async function handlePeerPairingRoute(
       tls,
       networkId: body.networkId,
     })
-    const result = preferredRelayId === undefined
-      ? await engine.joinNetwork(invite, permit)
-      : await engine.joinNetwork(invite, permit, { preferredRelayId })
+    const officialOrigin = ctx.officialPairingOrigin ?? OFFICIAL_PAIRING_ORIGIN
+    const consoleOrigin = officialOrigin !== '' ? sanitizeConsoleOrigin(officialOrigin) : null
+    const joinOptions = {
+      ...(preferredRelayId !== undefined ? { preferredRelayId } : {}),
+      ...(consoleOrigin !== null ? { gatewayConsoleOrigin: consoleOrigin } : {}),
+    }
+    const result = Object.keys(joinOptions).length > 0
+      ? await engine.joinNetwork(invite, permit, joinOptions)
+      : await engine.joinNetwork(invite, permit)
     if (result.ok) ctx.telemetry?.notifyStateChanged()
     responseJson(res, result.ok ? 200 : 400, result)
   } else if (body.action === 'cancel') {

@@ -3,6 +3,7 @@ import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 import { computeBackoffDelay, createAttemptMetricGuard, createTimerSlot } from '../timer-primitives.js'
 import { WsClient } from './ws-client.js'
 import { classifyWsHandshakeError } from './ws-error.js'
+import { parseRelayQuotaState, sanitizeConsoleOrigin } from './version-sync.js'
 import type { PeerEngineOptions, PeerGatewayState } from './engine.js'
 
 export interface WsClientLike {
@@ -76,6 +77,33 @@ export interface PeerWsSession {
 }
 
 const CLOCK_SKEW_BACKOFF_MS = [60_000, 120_000, 300_000, 600_000] as const
+
+function normalizeControlQuotaFields(message: Record<string, unknown>, stateFile: string): Record<string, unknown> {
+  const type = message['type']
+  if (type !== 'welcome' && type !== 'auth-ok' && type !== 'relay-quota-status') return message
+  const net = readPeerNetwork(stateFile)
+  const gatewayOrigin = net?.gatewayHttpOrigin
+  const next: Record<string, unknown> = { ...message }
+  delete next['gatewayOrigin']
+  delete next['gatewayConsoleUrl']
+  delete next['gatewayConsoleOrigin']
+  delete next['relayQuotaActionOrigins']
+  const consoleSource = net?.gatewayConsoleOrigin ?? gatewayOrigin
+  const gatewayConsoleUrl = consoleSource !== undefined ? sanitizeConsoleOrigin(consoleSource) : null
+  if (gatewayOrigin !== undefined && gatewayOrigin !== '') next['gatewayOrigin'] = gatewayOrigin
+  if (gatewayConsoleUrl !== null) next['gatewayConsoleUrl'] = gatewayConsoleUrl
+  if (Object.prototype.hasOwnProperty.call(message, 'quotaState')) {
+    const allowedOrigins = [gatewayOrigin, net?.gatewayConsoleOrigin, gatewayConsoleUrl]
+      .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+    const parsed = parseRelayQuotaState(
+      message['quotaState'],
+      allowedOrigins.length > 0 ? allowedOrigins : undefined,
+    )
+    if (parsed === null) delete next['quotaState']
+    else next['quotaState'] = parsed
+  }
+  return next
+}
 
 export function createPeerWsSession(deps: PeerWsSessionDeps): PeerWsSession {
   const createClient = deps.createWsClient ?? ((url, headers, opts) => new WsClient(url, headers, opts))
@@ -202,7 +230,7 @@ export function createPeerWsSession(deps: PeerWsSessionDeps): PeerWsSession {
       } catch {
         return
       }
-      deps.onControlMessage(message)
+      deps.onControlMessage(normalizeControlQuotaFields(message, deps.stateFile))
     })
     client.on('close', (code, reason) => {
       deps.log(`peer engine: gateway ws closed (code=${code} reason=${reason || '—'} state=${deps.getGatewayState()})`)

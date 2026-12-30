@@ -7,7 +7,6 @@ import {
   type CompatPolicyBundle,
   type CompatWindowPolicy,
 } from '../compat-policy.ts'
-import { fromVirtual } from '../virtual-id.ts'
 import type {
   LocalPluginInfo,
   PluginBridgeCompatibility,
@@ -15,7 +14,7 @@ import type {
   PluginBridgeStatusView,
   PluginOlderSide,
 } from './plugin-bridge.ts'
-import { resolveServerStatusView, type RemoteStatusView } from './remote-status.ts'
+import type { RemoteStatusView } from './remote-status.ts'
 
 export type CompatWarningSeverity = 'hard' | 'soft'
 
@@ -492,28 +491,4 @@ export function filterVisibleCompatWarnings(
     else visibleSoft.push(item)
   }
   return { all: items, visible, visibleHard, visibleSoft }
-}
-
-export function deriveSessionHardCompatBanner(
-  view: RemoteStatusView | undefined | null,
-  sessionId: string,
-): CompatWarningItem | undefined {
-  if (view === undefined || view === null || sessionId === '') return undefined
-  const parts = fromVirtual(sessionId)
-  if (parts === undefined) return undefined
-  const server = resolveServerStatusView(view, sessionId)
-  if (server === undefined || server.state !== 'online') return undefined
-  const warnings = deriveCompatWarnings({
-    compatPolicy: view.compatPolicy,
-    servers: [{
-      serverId: parts.serverId,
-      serverName: server.serverName,
-      state: server.state,
-      dshVersion: server.dshVersion,
-      pluginBridge: server.pluginBridge,
-    }],
-  })
-  return warnings.find(
-    (item) => item.severity === 'hard' && item.kind === 'remote_dsh_unsupported',
-  )
 }

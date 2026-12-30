@@ -27,10 +27,11 @@ export const SETTINGS_CSS = `
 }
 [data-zen-remote="settings"] .zr-settings-notice {
   font-size: 13px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 8px;
-  padding: 8px 12px;
-  background: var(--dsw-alias-bg-module-platform);
+  border: none;
+  box-shadow: none;
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--zr-n-neutral-bg, var(--dsw-alias-bg-module-platform));
   color: var(--dsw-alias-label-secondary);
   margin: 0;
 }
@@ -39,14 +40,14 @@ export const SETTINGS_CSS = `
   flex-direction: column;
   gap: 8px;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 36%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
-  background: var(--dsw-alias-state-warn-tertiary, var(--zr-warn-bg, #fbf5e8));
+  border: none;
+  box-shadow: none;
+  background: var(--zr-n-caution-bg, var(--dsw-alias-state-warn-tertiary, var(--zr-warn-bg, #fbf5e8)));
   color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
   padding: 12px 14px;
 }
 [data-zen-remote="settings"] .zr-settings-compat[data-severity="hard"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 40%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 9%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
+  background: var(--zr-n-danger-bg, color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 9%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8))));
 }
 [data-zen-remote="settings"] .zr-settings-compat-head {
   display: flex;
@@ -329,16 +330,18 @@ export const SETTINGS_CSS = `
 [data-zen-remote="settings"] .zr-settings-badge[data-invalid="true"] {
   color: var(--zr-settings-error-text);
 }
-/* MS-7: the full-pool alert must be impossible to miss — red, bold, framed. */
+/* MS-7: the full-pool alert must be impossible to miss — red, bold, tinted surface without border. */
 [data-zen-remote="settings"] .zr-settings-limit-alert,
 [data-zen-remote="settings"] .zr-settings-limit-alert[data-invalid="true"] {
   font-size: 13px;
   font-weight: 700;
   line-height: 1.5;
   color: var(--zr-settings-error-text);
-  border: 1px solid var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
-  border-radius: 8px;
-  padding: 8px 12px;
+  border: none;
+  box-shadow: none;
+  background: var(--zr-n-danger-bg, color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 8%, transparent));
+  border-radius: 10px;
+  padding: 10px 12px;
   margin: 8px 0 4px;
 }
 [data-zen-remote="settings"] .zr-settings-footer {
@@ -354,24 +357,79 @@ export const SETTINGS_CSS = `
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: none;
+  box-shadow: none;
   font-size: 12.5px;
-  line-height: 1.4;
+  line-height: 1.45;
   color: var(--zr-settings-warning-text);
-  background: rgba(245, 158, 11, 0.1);
-  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: var(--zr-n-caution-bg, rgba(245, 158, 11, 0.1));
 }
 [data-zen-remote="settings"] .zr-settings-version-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 [data-zen-remote="settings"] .zr-settings-version-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: var(--zr-n-btn-primary-bg, #3D5CFF);
+  color: var(--zr-n-btn-primary-fg, #ffffff);
   font-size: 12px;
-  font-weight: 500;
-  color: inherit;
-  text-decoration: underline;
+  line-height: 1;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+[data-zen-remote="settings"] .zr-settings-version-link:hover {
+  opacity: 0.9;
+}
+[data-zen-remote="settings"] .zr-settings-quota-pill {
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  color: var(--zr-n-caution-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
+}
+[data-zen-remote="settings"] .zr-settings-quota-pill[data-tone="danger"] {
+  color: var(--zr-n-danger-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
+  background: var(--zr-n-danger-bg, color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 8%, transparent));
+}
+[data-zen-remote="settings"] .zr-settings-quota-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+}
+[data-zen-remote="settings"] .zr-settings-quota-title {
+  font-weight: 600;
+}
+[data-zen-remote="settings"] .zr-settings-quota-bar {
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.16));
+}
+[data-zen-remote="settings"] .zr-settings-quota-barFill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
+}
+[data-zen-remote="settings"] .zr-settings-quota-pill[data-tone="danger"] .zr-settings-quota-barFill {
+  background: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+}
+[data-zen-remote="settings"] .zr-settings-quota-meta {
+  font-size: 11.5px;
+  line-height: 1.45;
+  opacity: 0.9;
 }
 [data-zen-remote="settings"] .zr-settings-ticket {
   display: flex;
@@ -475,17 +533,18 @@ export const SETTINGS_CSS = `
   gap: 4px;
   margin: 0 0 8px;
   padding: 10px 12px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 10px;
-  background: var(--dsw-alias-bg-layer-2);
+  border: none;
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-2, var(--zr-surface-card, #ffffff));
+  box-shadow: var(--zr-n-card-shadow-sm, 0 2px 10px rgba(15, 17, 21, 0.08), 0 1px 3px rgba(15, 17, 21, 0.05));
   color: var(--dsw-alias-label-secondary);
 }
 [data-zen-remote="settings"] .zr-settings-push-status[data-tone="positive"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346)) 38%, transparent);
+  box-shadow: none;
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346)) 9%, transparent);
 }
 [data-zen-remote="settings"] .zr-settings-push-status[data-tone="warn"] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 42%, transparent);
+  box-shadow: none;
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)) 11%, transparent);
 }
 [data-zen-remote="settings"] .zr-settings-push-status-title {
@@ -508,19 +567,24 @@ export const SETTINGS_CSS = `
 }
 [data-zen-remote="settings"] .zr-settings-push-status-action {
   align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
   margin-top: 2px;
-  padding: 4px 10px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 8px;
-  background: var(--dsw-alias-bg-layer-3);
-  color: var(--dsw-alias-label-primary);
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: var(--zr-n-btn-secondary-bg, rgba(15, 17, 21, 0.08));
+  color: var(--zr-n-btn-secondary-fg, var(--dsw-alias-label-primary));
   font: inherit;
   font-size: 12px;
+  line-height: 1;
   font-weight: 500;
   cursor: pointer;
 }
 [data-zen-remote="settings"] .zr-settings-push-status-action:hover {
-  border-color: var(--dsw-alias-label-primary);
+  background: var(--zr-n-btn-secondary-hover, rgba(15, 17, 21, 0.13));
 }
 [data-zen-remote="settings"] .zr-settings-push-card .zr-settings-field {
   gap: 6px;

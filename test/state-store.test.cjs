@@ -510,6 +510,7 @@ test('writePeerNetwork / readPeerNetwork round-trip; undefined clears; every oth
     inviteUri: 'zr-net://gw.example.com:19393/9f4e2a1088c3b001#join-secret',
     gatewayWsUrl: 'wss://gw.example.com:19393',
     gatewayHttpOrigin: 'https://gw.example.com:19393',
+    gatewayConsoleOrigin: 'https://console.example.com',
     networkId: '9f4e2a1088c3b001',
     joinKey: 'join-secret',
     disabledNodes: ['deadbeef'],
@@ -529,6 +530,30 @@ test('writePeerNetwork / readPeerNetwork round-trip; undefined clears; every oth
   assert.equal(readPeerNetwork(file), undefined)
   assert.equal(readStateFile(file).peerNetwork, undefined, 'the field left the file')
   assert.equal(listLength(file), 1, 'the paired list survived the clear')
+})
+
+test('readPeerNetwork sanitizes gatewayConsoleOrigin and drops malformed values', (t) => {
+  const { writePeerNetwork, readPeerNetwork } = mod
+  const file = tempStateFile(t)
+  writePeerNetwork(file, {
+    gatewayWsUrl: 'wss://gw.example.com:19393',
+    gatewayHttpOrigin: 'https://gw.example.com:19393',
+    gatewayConsoleOrigin: 'https://console.example.com/path?x=1#fragment',
+    networkId: '9f4e2a1088c3b001',
+    joinedAt: 1,
+  })
+  assert.equal(readPeerNetwork(file).gatewayConsoleOrigin, 'https://console.example.com')
+  for (const junk of ['javascript:alert(1)', 'not-a-url', '', 'ftp://console.example.com']) {
+    writePeerNetwork(file, {
+      gatewayWsUrl: 'wss://gw.example.com:19393',
+      gatewayHttpOrigin: 'https://gw.example.com:19393',
+      gatewayConsoleOrigin: junk,
+      networkId: '9f4e2a1088c3b001',
+      joinedAt: 1,
+    })
+    assert.equal(readPeerNetwork(file).gatewayConsoleOrigin, undefined, `${JSON.stringify(junk)} is rejected`)
+    assert.equal(readPeerNetwork(file).gatewayHttpOrigin, 'https://gw.example.com:19393', 'the rest of the record survives')
+  }
 })
 
 /** listPairedServers shorthand (the destructured import above stays stable). */

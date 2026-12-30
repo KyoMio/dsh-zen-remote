@@ -486,7 +486,7 @@ test('T7 mountLegacyGatewayUpgradePrompt: host/via-gateway silent, 0.2.0+ silent
   assert.equal(createdButtons.length, 3)
   assert.equal(createdButtons[0].className, 'zr-lgw-primary')
   assert.equal(createdButtons[1].className, '')
-  assert.equal(createdButtons[2].className, '')
+  assert.equal(createdButtons[2].className, 'zr-lgw-subtle')
 
   // Verify copy failure displays error alert, selects <code> safely, and clears on successful retry.
   const copyBtn = createdButtons[0]

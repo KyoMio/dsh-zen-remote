@@ -2,7 +2,13 @@ import { hostname as osHostname } from 'node:os'
 
 import { computeJoinKeyProof, signGatewayChallenge } from './crypto.js'
 import type { PeerIdentityKeyPair } from './crypto.js'
-import { parseSemver, PEER_WIRE_COMPAT_LEVEL } from './version-sync.js'
+import {
+  classifyRelayQuotaState,
+  parseSemver,
+  PEER_WIRE_COMPAT_LEVEL,
+  parseRelayQuotaState,
+} from './version-sync.js'
+import type { RelayQuotaState } from './version-sync.js'
 import {
   readPeerNetwork,
   readPeerRevokedNotice,
@@ -42,6 +48,7 @@ export interface PeerControlDispatcherDeps {
   setPauseReason: (reason: 'member' | 'quota' | null) => void
   getRelayQuotaExhausted: () => boolean
   setRelayQuotaExhausted: (exhausted: boolean) => void
+  setRelayQuotaState?: (state: RelayQuotaState | null) => void
   getMaxPeers: () => number | null
   setMaxPeers: (maxPeers: number | null) => void
   getCapFromGateway: () => number | null
@@ -117,6 +124,56 @@ const TRANSIENT_DENIED_REASONS = new Set([
 ])
 
 export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): PeerControlDispatcher {
+  const clearRelayQuota = (): void => {
+    deps.setRelayQuotaExhausted(false)
+    deps.setRelayQuotaState?.(null)
+  }
+
+  const quotaAllowedOriginsFromMessage = (message: Record<string, unknown>): string[] | undefined => {
+    const origins: string[] = []
+    for (const key of ['gatewayOrigin', 'gatewayConsoleUrl']) {
+      const value = message[key]
+      if (typeof value === 'string' && value.trim() !== '') origins.push(value)
+    }
+    const list = message['relayQuotaActionOrigins']
+    if (Array.isArray(list)) {
+      for (const value of list) {
+        if (typeof value === 'string' && value.trim() !== '') origins.push(value)
+      }
+    }
+    return origins.length > 0 ? origins : undefined
+  }
+
+  const applyRelayQuotaMessage = (
+    message: Record<string, unknown>,
+    opts: { acceptExhausted: boolean; acceptRelayQuotaExhausted: boolean },
+  ): void => {
+    const parsedRaw = parseRelayQuotaState(
+      message['quotaState'],
+      quotaAllowedOriginsFromMessage(message),
+    )
+    const exhaustedFlag = (opts.acceptExhausted && message['exhausted'] === true)
+      || (opts.acceptRelayQuotaExhausted && message['relayQuotaExhausted'] === true)
+    const setExhaustedWithTelemetry = (nextExhausted: boolean): void => {
+      if (nextExhausted && !deps.getRelayQuotaExhausted()) {
+        try { deps.onTelemetryError?.({ subsystem: 'peer_relay', errorCode: 'quota_exceeded' }) } catch {}
+      }
+      deps.setRelayQuotaExhausted(nextExhausted)
+    }
+    if (parsedRaw === null) {
+      setExhaustedWithTelemetry(exhaustedFlag)
+      deps.setRelayQuotaState?.(null)
+      return
+    }
+    const classified = classifyRelayQuotaState(parsedRaw, exhaustedFlag)
+    if (classified.level === 'ok') {
+      clearRelayQuota()
+      return
+    }
+    setExhaustedWithTelemetry(classified.hardStop)
+    deps.setRelayQuotaState?.(classified.state)
+  }
+
   const handleChallenge = (message: Record<string, unknown>): void => {
     const net = readPeerNetwork(deps.stateFile)
     const challengeHex = message['challengeHex']
@@ -234,7 +291,7 @@ export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): Pe
     deps.emitConnectedMetric()
     deps.setDeniedReason(null)
     deps.setPauseReason(null)
-    deps.setRelayQuotaExhausted(message['relayQuotaExhausted'] === true)
+    applyRelayQuotaMessage(message, { acceptExhausted: true, acceptRelayQuotaExhausted: true })
     const forceRelay = message['forceRelay'] === true
     deps.setForceRelay(forceRelay)
     if (forceRelay) deps.switchAllPeersToRelay()
@@ -314,17 +371,26 @@ export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): Pe
     for (const existingId of [...deps.getMembers().keys()]) deps.memberGone(existingId)
     if (status === 'pending') {
       deps.setPauseReason(null)
-      deps.setRelayQuotaExhausted(false)
+      clearRelayQuota()
       deps.setGatewayState('pending-approval')
     } else if (status === 'mismatch') {
       deps.setPauseReason(null)
-      deps.setRelayQuotaExhausted(false)
+      clearRelayQuota()
       deps.setGatewayState('mismatch')
     } else {
       deps.setPauseReason(message['pauseReason'] === 'quota' ? 'quota' : 'member')
-      deps.setRelayQuotaExhausted(false)
+      clearRelayQuota()
       deps.setGatewayState('paused')
     }
+  }
+
+  const handleAuthOk = (message: Record<string, unknown>): void => {
+    if (deps.getGatewayState() !== 'authorized') return
+    const hasQuotaField = message['quotaState'] !== undefined
+      || message['relayQuotaExhausted'] !== undefined
+      || message['exhausted'] !== undefined
+    if (!hasQuotaField) return
+    applyRelayQuotaMessage(message, { acceptExhausted: true, acceptRelayQuotaExhausted: true })
   }
 
   const handleHostedPwaUpdated = (): void => {
@@ -368,7 +434,7 @@ export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): Pe
     if (reason.includes('paused')) {
       deps.setDeniedReason(reason !== '' ? reason : null)
       deps.setPauseReason(/quota|suspended|entitlement/i.test(reason) ? 'quota' : 'member')
-      deps.setRelayQuotaExhausted(false)
+      clearRelayQuota()
       deps.setWsReconnectable(false)
       deps.setGatewayState('paused')
       for (const existingId of [...deps.getMembers().keys()]) deps.memberGone(existingId)
@@ -416,7 +482,7 @@ export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): Pe
     writePeerNetwork(deps.stateFile, undefined)
     deps.setDeniedReason(reason !== '' ? reason : null)
     deps.setPauseReason(null)
-    deps.setRelayQuotaExhausted(false)
+    clearRelayQuota()
     deps.setGatewayState('revoked')
     deps.log(`peer engine: gateway denied (${reason || 'no reason'})`)
     try { deps.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_denied' }) } catch {}
@@ -427,7 +493,7 @@ export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): Pe
     deps.clearSelfContinuity()
     deps.stopAddressWatch()
     deps.resetEdgeRelay()
-    deps.setRelayQuotaExhausted(false)
+    clearRelayQuota()
     if (deps.getGatewayState() !== 'authorized') return
     deps.bumpConnEpoch()
     deps.cancelStunFlight()
@@ -442,11 +508,7 @@ export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): Pe
 
   const handleRelayQuotaStatus = (message: Record<string, unknown>): void => {
     if (deps.getGatewayState() !== 'authorized') return
-    const nextExhausted = message['exhausted'] === true
-    if (nextExhausted && !deps.getRelayQuotaExhausted()) {
-      try { deps.onTelemetryError?.({ subsystem: 'peer_relay', errorCode: 'quota_exceeded' }) } catch {}
-    }
-    deps.setRelayQuotaExhausted(nextExhausted)
+    applyRelayQuotaMessage(message, { acceptExhausted: true, acceptRelayQuotaExhausted: false })
   }
 
   const handlePeerJoined = (message: Record<string, unknown>): void => {
@@ -567,6 +629,7 @@ export function createPeerControlDispatcher(deps: PeerControlDispatcherDeps): Pe
   const handlers = new Map<string, (message: Record<string, unknown>) => void>([
     ['challenge', handleChallenge],
     ['welcome', handleWelcome],
+    ['auth-ok', handleAuthOk],
     ['hosted-pwa-updated', handleHostedPwaUpdated],
     ['relay-catalog', handleEdgeRelayControl],
     ['relay-ticket', handleEdgeRelayControl],

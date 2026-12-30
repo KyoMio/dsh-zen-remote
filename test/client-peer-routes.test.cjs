@@ -1563,6 +1563,97 @@ test('CLIENT_PEER_STATUS_ROUTE forwards pauseReason and relayQuotaExhausted when
   }
 })
 
+test('CLIENT_PEER_STATUS_ROUTE exposes sanitized relayQuotaState and drops disallowed action URLs', async () => {
+  const quotaState = {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8200,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 512,
+    softThrottled: false,
+    hardStopped: false,
+    actionUrl: 'https://gw.example.com/topup',
+    actionKind: 'topup',
+  }
+  const status = {
+    nodeId: 'abcd1234',
+    gatewayState: 'authorized',
+    networkId: '0123456789abcdef',
+    gatewayOrigin: 'https://gw.example.com',
+    relayQuotaState: quotaState,
+    maxPeers: 8,
+    natType: 'cone',
+    peers: [],
+  }
+  const { engine } = makePeerEngine({ status })
+  let peerNetwork = { gatewayHttpOrigin: 'https://gw.example.com' }
+  const { server, port } = await startClientServer(
+    makeRow(),
+    {
+      getPeerEngine: () => engine,
+      getPeerNetwork: () => peerNetwork,
+      getPeerNetworkOrigin: () => 'https://gw.example.com',
+    },
+  )
+  try {
+    const res = await request(port, { method: 'GET', path: PEER_STATUS_PATH })
+    assert.equal(res.status, 200)
+    const parsed = JSON.parse(res.body)
+    assert.equal(parsed.relayQuotaState.level, 'warning')
+    assert.equal(parsed.relayQuotaState.actionUrl, 'https://gw.example.com/topup')
+    assert.equal(parsed.relayQuotaState.actionKind, 'topup')
+    assert.deepEqual(parsed.relayQuotaActionOrigins, ['https://gw.example.com'])
+
+    peerNetwork = {
+      gatewayHttpOrigin: 'https://gw.example.com',
+      gatewayConsoleOrigin: 'https://console.example.com',
+    }
+    status.relayQuotaState = { ...quotaState, actionUrl: 'https://console.example.com/plans', actionKind: 'upgrade' }
+    const consoleRes = JSON.parse((await request(port, { method: 'GET', path: PEER_STATUS_PATH })).body)
+    assert.equal(consoleRes.relayQuotaState.actionUrl, 'https://console.example.com/plans', 'configured console origin is allowed')
+    assert.deepEqual(consoleRes.relayQuotaActionOrigins, ['https://gw.example.com', 'https://console.example.com'])
+
+    status.versionSync = { gatewayConsoleUrl: 'https://forged-status.example' }
+    status.relayQuotaState = { ...quotaState, actionUrl: 'https://forged-status.example/plans', actionKind: 'upgrade' }
+    const forgedRes = JSON.parse((await request(port, { method: 'GET', path: PEER_STATUS_PATH })).body)
+    assert.equal('actionUrl' in forgedRes.relayQuotaState, false, 'status.versionSync.gatewayConsoleUrl is not trusted as an action origin')
+    assert.equal(forgedRes.versionSync.gatewayConsoleUrl, 'https://console.example.com')
+    delete status.versionSync
+
+    // The engine status field is the fallback when getPeerNetwork omits it.
+    peerNetwork = { gatewayHttpOrigin: 'https://gw.example.com' }
+    status.gatewayConsoleOrigin = 'https://console-status.example'
+    status.relayQuotaState = { ...quotaState, actionUrl: 'https://console-status.example/plans', actionKind: 'upgrade' }
+    const statusOriginRes = JSON.parse((await request(port, { method: 'GET', path: PEER_STATUS_PATH })).body)
+    assert.equal(statusOriginRes.relayQuotaState.actionUrl, 'https://console-status.example/plans')
+    assert.deepEqual(statusOriginRes.relayQuotaActionOrigins, ['https://gw.example.com', 'https://console-status.example'])
+    delete status.gatewayConsoleOrigin
+    peerNetwork = {
+      gatewayHttpOrigin: 'https://gw.example.com',
+      gatewayConsoleOrigin: 'https://console.example.com',
+    }
+    status.relayQuotaState = { ...quotaState, actionUrl: 'https://console.example.com/plans', actionKind: 'upgrade' }
+
+    status.relayQuotaState = { ...quotaState, actionUrl: 'https://evil.example/topup' }
+    const rejected = JSON.parse((await request(port, { method: 'GET', path: PEER_STATUS_PATH })).body)
+    assert.equal(rejected.relayQuotaState.level, 'warning')
+    assert.equal('actionUrl' in rejected.relayQuotaState, false, 'third-party actionUrl is stripped')
+    assert.equal('relayQuotaActionOrigins' in rejected, false)
+
+    status.relayQuotaState = { ...quotaState, actionUrl: 'javascript:alert(1)' }
+    const script = JSON.parse((await request(port, { method: 'GET', path: PEER_STATUS_PATH })).body)
+    assert.equal('actionUrl' in script.relayQuotaState, false, 'javascript actionUrl is stripped')
+
+    delete status.relayQuotaState
+    status.relayQuotaExhausted = true
+    const legacy = JSON.parse((await request(port, { method: 'GET', path: PEER_STATUS_PATH })).body)
+    assert.equal(legacy.relayQuotaExhausted, true)
+    assert.equal(legacy.relayQuotaState, undefined)
+  } finally {
+    await closeServer(server)
+  }
+})
+
 function startDirectPeerClientServer(options) {
   const handler = routes.createClientHandler({
     admit: () => ({ peer: {} }),

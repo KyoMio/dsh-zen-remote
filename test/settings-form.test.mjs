@@ -26,7 +26,15 @@ import {
   debugExportFileName,
   deriveClientStatusView,
   derivePeerStatusView,
+  deriveRelayQuotaWarning,
+  dismissQuotaBanner,
+  dismissQuotaWarning,
+  formatQuotaBytes,
+  isQuotaBannerDismissed,
+  isQuotaWarningDismissed,
   isRttCapDemotion,
+  quotaBannerDismissKey,
+  relayQuotaCopyParts,
   isRoutableVapidSubject,
   deriveSettingsView,
   localOpsAllowed,
@@ -1665,4 +1673,191 @@ test('compat metadata: derivePluginBridgeStatuses, deriveClientStatusView, and d
     compatPolicy: customCompatPolicy,
   }, { now: NOW })
   assert.deepEqual(customSettingsView.compatPolicy, customCompatPolicy)
+})
+
+test('derivePeerStatusView parses relayQuotaState, sanitizes action URLs, and derives quota warnings with per-origin daily dismissal', () => {
+  const quotaState = {
+    level: 'critical',
+    pct: 96,
+    usedBytes: 9600,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 128,
+    softThrottled: false,
+    hardStopped: false,
+    actionUrl: 'https://gw.example.com/plans',
+    actionKind: 'upgrade',
+  }
+  const view = derivePeerStatusView({
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'authorized',
+    gatewayOrigin: 'https://gw.example.com',
+    relayQuotaState: quotaState,
+    versionSync: {
+      pluginVersion: '3.1.12',
+      gatewayVersion: '0.2.13',
+      recommendedGatewayVersion: '0.2.13',
+      wireCompatLevel: 1,
+      gatewayOutdated: false,
+      pluginOutdated: false,
+      newerPluginVersion: null,
+      inferredLegacyGateway: false,
+      gatewayConsoleUrl: 'https://console.example.com',
+    },
+    peers: [],
+  })
+  assert.equal(view.relayQuotaState.level, 'critical')
+  assert.equal(view.relayQuotaState.actionUrl, 'https://gw.example.com/plans')
+  const warning = deriveRelayQuotaWarning(view.relayQuotaState, view.relayQuotaExhausted, [
+    view.gatewayOrigin,
+    view.versionSync?.gatewayConsoleUrl,
+  ])
+  assert.equal(warning.tone, 'caution')
+  assert.equal(warning.level, 'critical')
+  assert.equal(warning.actionHref, 'https://gw.example.com/plans')
+  assert.equal(warning.actionKind, 'upgrade')
+  assert.equal(relayQuotaCopyParts(warning).titleKey, 'quota.pill.critical')
+
+  const hostile = derivePeerStatusView({
+    configured: true,
+    gatewayState: 'authorized',
+    gatewayOrigin: 'https://gw.example.com',
+    relayQuotaState: { ...quotaState, actionUrl: 'https://evil.example/topup' },
+    peers: [],
+  })
+  assert.equal('actionUrl' in hostile.relayQuotaState, false)
+
+  const soft = deriveRelayQuotaWarning({
+    ...quotaState,
+    level: 'exhausted',
+    pct: 100,
+    softThrottled: true,
+    hardStopped: false,
+    softThrottleRateKbps: 256,
+  }, false, ['https://gw.example.com'])
+  assert.equal(soft.tone, 'danger')
+  assert.equal(soft.softThrottled, true)
+  assert.equal(soft.hardStopped, false)
+  assert.equal(soft.softThrottleRateKbps, 256)
+  assert.equal(relayQuotaCopyParts(soft).detailKey, 'quota.meta.softThrottleUpgrade')
+  const softTopup = deriveRelayQuotaWarning({
+    ...quotaState,
+    level: 'exhausted',
+    pct: 100,
+    softThrottled: true,
+    hardStopped: false,
+    actionUrl: 'https://gw.example.com/topup',
+    actionKind: 'topup',
+  }, false, ['https://gw.example.com'])
+  assert.equal(relayQuotaCopyParts(softTopup).detailKey, 'quota.meta.softThrottle')
+  const softSelfHosted = deriveRelayQuotaWarning({
+    ...quotaState,
+    level: 'exhausted',
+    pct: 100,
+    softThrottled: true,
+    hardStopped: false,
+    actionUrl: undefined,
+  }, false, ['https://gw.example.com'])
+  assert.equal(relayQuotaCopyParts(softSelfHosted).detailKey, 'quota.meta.softThrottleNoRate')
+
+  const legacy = deriveRelayQuotaWarning(undefined, true)
+  assert.equal(legacy.tone, 'danger')
+  assert.equal(legacy.legacy, true)
+  assert.equal(legacy.actionHref, null)
+  assert.equal(relayQuotaCopyParts(legacy).detailKey, 'wizard.peer.relayQuotaExhaustedBanner')
+  assert.equal(deriveRelayQuotaWarning({ ...quotaState, level: 'ok' }, false), null)
+
+  const okWithExhausted = deriveRelayQuotaWarning({ ...quotaState, level: 'ok' }, true)
+  assert.equal(okWithExhausted.tone, 'danger')
+  assert.equal(okWithExhausted.level, 'exhausted')
+  assert.equal(okWithExhausted.hardStopped, true)
+  assert.equal(okWithExhausted.softThrottled, false)
+  const exhaustedNoSoft = deriveRelayQuotaWarning({
+    ...quotaState,
+    level: 'exhausted',
+    softThrottled: false,
+    hardStopped: false,
+  }, false, ['https://gw.example.com'])
+  assert.equal(exhaustedNoSoft.level, 'exhausted')
+  assert.equal(exhaustedNoSoft.hardStopped, true, 'exhausted level without soft throttle is a hard stop')
+  assert.equal(exhaustedNoSoft.softThrottled, false)
+  const hardFlagWins = deriveRelayQuotaWarning({
+    ...quotaState,
+    level: 'exhausted',
+    softThrottled: true,
+    hardStopped: true,
+  }, false, ['https://gw.example.com'])
+  assert.equal(hardFlagWins.hardStopped, true)
+  assert.equal(hardFlagWins.softThrottled, false)
+  const exhaustedFlagWins = deriveRelayQuotaWarning({
+    ...quotaState,
+    level: 'exhausted',
+    softThrottled: true,
+    hardStopped: false,
+  }, true, ['https://gw.example.com'])
+  assert.equal(exhaustedFlagWins.hardStopped, true, 'exhausted flag turns soft throttle into hard stop')
+  assert.equal(exhaustedFlagWins.softThrottled, false)
+  const warningHard = deriveRelayQuotaWarning({
+    ...quotaState,
+    level: 'warning',
+    hardStopped: true,
+  }, false, ['https://gw.example.com'])
+  assert.equal(warningHard.level, 'exhausted')
+  assert.equal(warningHard.tone, 'danger')
+  assert.equal(warningHard.hardStopped, true)
+
+  assert.equal(formatQuotaBytes(0), '0 B')
+  assert.equal(formatQuotaBytes(1024), '1.00 KB')
+  assert.equal(formatQuotaBytes(10 * 1024 * 1024), '10.0 MB')
+
+  const map = new Map()
+  const storage = {
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, value) => { map.set(key, value) },
+  }
+  const now = new Date(2026, 4, 12, 10, 0, 0).getTime()
+  const keyWarning = quotaBannerDismissKey('https://gw.example.com', 'warning', now)
+  assert.match(keyWarning, /dsh-zen-quota-banner-dismissed:https:\/\/gw\.example\.com:2026-05-12:warning$/)
+  assert.notEqual(keyWarning, quotaBannerDismissKey('https://gw.example.com', 'critical', now))
+  assert.equal(isQuotaBannerDismissed(storage, 'https://gw.example.com', 'warning', now), false)
+  dismissQuotaBanner(storage, 'https://gw.example.com', 'warning', now)
+  assert.equal(isQuotaBannerDismissed(storage, 'https://gw.example.com', 'warning', now), true)
+  assert.equal(isQuotaBannerDismissed(storage, 'https://gw.example.com', 'critical', now), false)
+  assert.equal(isQuotaBannerDismissed(storage, 'https://other.example.com', 'warning', now), false)
+  const tomorrow = new Date(2026, 4, 13, 10, 0, 0).getTime()
+  assert.equal(isQuotaBannerDismissed(storage, 'https://gw.example.com', 'warning', tomorrow), false)
+})
+
+test('isQuotaWarningDismissed reads memory first and survives localStorage.setItem QuotaExceededError', () => {
+  const savedWindow = globalThis.window
+  try {
+    let getCalls = 0
+    let setCalls = 0
+    const quotaError = new Error('quota exceeded')
+    quotaError.name = 'QuotaExceededError'
+    globalThis.window = {
+      localStorage: {
+        getItem: () => {
+          getCalls += 1
+          return null
+        },
+        setItem: () => {
+          setCalls += 1
+          throw quotaError
+        },
+      },
+    }
+    const origin = 'https://quota-write-fail.example'
+    const now = new Date(2031, 0, 5, 9, 0, 0).getTime()
+    assert.equal(isQuotaWarningDismissed(origin, 'warning', now), false)
+    assert.equal(getCalls, 1, 'storage remains readable during the initial miss')
+    assert.doesNotThrow(() => dismissQuotaWarning(origin, 'warning', now))
+    assert.equal(setCalls, 1, 'persistence was attempted')
+    assert.equal(isQuotaWarningDismissed(origin, 'warning', now), true, 'in-memory dismissal takes effect after a failed write')
+    assert.equal(getCalls, 1, 'memory hit short-circuits the storage read')
+    assert.equal(isQuotaWarningDismissed(origin, 'critical', now), false, 'levels stay isolated')
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+  }
 })

@@ -39,7 +39,8 @@ button.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] 
   margin: 0 auto 8px;
   padding: 8px 12px;
   border-radius: var(--dsw-radius-md, 12px);
-  border: 1px solid var(--zr-n-neutral-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  border: none;
+  box-shadow: none;
   background: var(--zr-n-neutral-bg, var(--dsw-alias-bg-module-platform, var(--zr-surface-bg, #f5f6f8)));
   color: var(--zr-n-neutral-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
   font-size: 12.5px;
@@ -47,32 +48,21 @@ button.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] 
 }
 
 .zr-remote-banner[data-zen-remote="remote-banner"][data-tone="info"] {
-  border-color: var(--zr-n-info-border);
   background: var(--zr-n-info-bg);
   color: var(--zr-n-info-fg);
 }
 .zr-remote-banner[data-zen-remote="remote-banner"][data-tone="caution"] {
-  border-color: var(--zr-n-caution-border);
   background: var(--zr-n-caution-bg);
   color: var(--zr-n-caution-fg);
 }
-.zr-remote-banner[data-zen-remote="remote-banner"][data-tone="danger"],
-.zr-remote-banner[data-zen-remote="remote-banner"][data-compat-severity="hard"] {
-  border-color: var(--zr-n-danger-border);
+.zr-remote-banner[data-zen-remote="remote-banner"][data-tone="danger"] {
   background: var(--zr-n-danger-bg);
   color: var(--zr-n-danger-fg);
-}
-.zr-remote-banner[data-zen-remote="remote-banner"][data-compat-severity="hard"] {
-  align-items: flex-start;
-  gap: 8px;
 }
 
 .zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerIcon {
   flex: none;
   color: var(--zr-n-neutral-icon);
-}
-.zr-remote-banner[data-zen-remote="remote-banner"][data-compat-severity="hard"] .zr-remote-bannerIcon {
-  margin-top: 2px;
 }
 .zr-remote-banner[data-zen-remote="remote-banner"][data-tone="info"] .zr-remote-bannerIcon {
   color: var(--zr-n-info-icon);
@@ -80,8 +70,7 @@ button.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] 
 .zr-remote-banner[data-zen-remote="remote-banner"][data-tone="caution"] .zr-remote-bannerIcon {
   color: var(--zr-n-caution-icon);
 }
-.zr-remote-banner[data-zen-remote="remote-banner"][data-tone="danger"] .zr-remote-bannerIcon,
-.zr-remote-banner[data-zen-remote="remote-banner"][data-compat-severity="hard"] .zr-remote-bannerIcon {
+.zr-remote-banner[data-zen-remote="remote-banner"][data-tone="danger"] .zr-remote-bannerIcon {
   color: var(--zr-n-danger-icon);
 }
 
@@ -92,21 +81,27 @@ button.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] 
 }
 .zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerAction {
   flex: none;
-  min-height: var(--zr-target-min, 24px);
-  padding: 3px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid var(--zr-n-caution-border, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3)));
-  background: color-mix(in srgb, var(--dsw-alias-bg-base, var(--zr-surface-card, #ffffff)) 70%, transparent);
-  color: var(--zr-n-caution-accent, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
+  border: none;
+  background: var(--zr-n-btn-secondary-bg, rgba(15, 17, 21, 0.08));
+  color: var(--zr-n-btn-secondary-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
   font: inherit;
   font-size: 12px;
-  font-weight: 600;
-  line-height: 18px;
+  font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
   cursor: pointer;
 }
+.zr-remote-banner[data-zen-remote="remote-banner"] a.zr-remote-bannerAction {
+  text-decoration: none;
+}
 .zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerAction:hover:not(:disabled) {
-  background: var(--dsw-alias-bg-base, var(--zr-surface-card, #ffffff));
+  background: var(--zr-n-btn-secondary-hover, rgba(15, 17, 21, 0.13));
 }
 .zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerAction:disabled {
   opacity: 0.6;
@@ -115,20 +110,6 @@ button.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] 
 .zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerAction:focus-visible {
   outline: 2px solid var(--zr-focus-ring, #2f55c6);
   outline-offset: 2px;
-}
-
-.zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerBody {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerTitle {
-  font-weight: 600;
-  color: var(--zr-n-danger-fg, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
-}
-.zr-remote-banner[data-zen-remote="remote-banner"] .zr-remote-bannerDetail {
-  color: var(--zr-n-danger-muted, var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664)));
 }
 
 @media (max-width: 767px) {

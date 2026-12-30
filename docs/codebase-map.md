@@ -128,6 +128,7 @@
 | `src/client-data/model-group-side.ts` | 模型菜单分组归属判定纯函数（区分本地/远程侧，供 `src/client/effects/model-group-side.ts` 消费） |
 | `src/client-data/new-session.ts` | 手机首页新建会话 FAB 决策纯函数（按已选/可用工作区决定直接新建或先弹工作区抽屉） |
 | `src/client-data/qr.ts` | 纯函数二维码编码器（字节模式 v1–v8、ECC L、固定掩码，返回模块矩阵或 null） |
+| `src/client-data/quota-sync.ts` | 同窗单调请求号配额真相源同步桥（`window.__DSH_ZEN_QUOTA_SYNC__` / `dsh-zen-quota-status-sync`），协调 `RemoteStatusStore`、`RemoteComposerBanner`、`DesktopOnboardingPill` 与 `pwa/inject.js` 的跨断点/跨轮询器配额状态与乱序丢弃 |
 | `src/client-data/remote-drop.ts` | 远程会话拖拽决策纯函数（识别虚拟会话并重包 File，去掉本机快路径路径避免远端坏附件） |
 | `src/client-data/remote-path.ts` | 零 Node 依赖跨平台路径纯函数（host 与 client 共用）：`isFullyQualifiedPath`（POSIX 与 Win32 盘符/UNC，拒设备命名空间与相对路径）、`isValidWorkspaceRootSyntax`（护栏 ⑭ 单源，供 `src/config.ts` 与 `src/client-data/settings-form.ts` 复用）、`validateDirectorySegment`（控制符/UTF-8 255B/Win32 保留名与尾点空格）、`isPathContained`（严格段边界与大小写折叠）、`abbreviateRemotePath` 与 `buildPathCrumbs` |
 | `src/client-data/remote-path-guard.ts` | 零 Node/DOM 依赖的远端路径归属与 Evil-Twin 同名路径判定纯函数（host 与 client 共用）：`collectWorkspaceDirectoryPaths`、`isPathInAnyRoot`、`isDisjointRemotePath` 与 `partitionRemoteCheckResources` |

@@ -49,6 +49,8 @@ import {
   type CompatPolicyBundle,
 } from '../compat-policy.ts'
 import { zh } from '../client/locales.ts'
+import { parseRelayQuotaState, type RelayQuotaState } from '../peer/version-sync.ts'
+import { beginQuotaSyncRequest, publishQuotaSyncPayload } from './quota-sync.ts'
 
 export type { LocalPluginInfo }
 
@@ -110,6 +112,12 @@ export interface RemoteStatusView {
   hasServersMap: boolean
   /** Whether this view comes from a peer-mode node. */
   peerMode?: boolean
+  /** Legacy gateway relay-quota exhaustion flag. */
+  relayQuotaExhausted?: boolean
+  /** Parsed relay quota snapshot; absent when the gateway has no quota data or the payload was invalid. */
+  relayQuotaState?: RelayQuotaState
+  /** Sanitized origins the quota action link was validated against. */
+  relayQuotaActionOrigins?: readonly string[]
   /** When this view was parsed off a GET body. */
   asOf: number
 }
@@ -183,6 +191,27 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
   }
   const localDshVersion = typeof record.localDshVersion === 'string' && record.localDshVersion !== '' ? record.localDshVersion : undefined
   const localPlugins = parseLocalPlugins(record.localPlugins)
+  const quotaOrigins: string[] = []
+  const addQuotaOrigin = (value: unknown): void => {
+    if (typeof value !== 'string' || value.trim() === '') return
+    try {
+      const parsed = new URL(value.trim())
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname !== '' && parsed.origin !== 'null' && !quotaOrigins.includes(parsed.origin)) {
+        quotaOrigins.push(parsed.origin)
+      }
+    } catch {
+    }
+  }
+  if (Array.isArray(record.relayQuotaActionOrigins)) {
+    for (const origin of record.relayQuotaActionOrigins) addQuotaOrigin(origin)
+  }
+  addQuotaOrigin(record.gatewayOrigin)
+  addQuotaOrigin(record.gatewayConsoleUrl)
+  const relayQuotaState = parseRelayQuotaState(
+    record.relayQuotaState,
+    quotaOrigins,
+  ) ?? undefined
+  const relayQuotaExhausted = record.relayQuotaExhausted === true
   return {
     ...parseServerStatusEntry(record, adapterPolicies),
     closed,
@@ -193,6 +222,9 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
     ...(compatPolicy !== undefined ? { compatPolicy } : {}),
     ...(typeof record.workspaceManage === 'boolean' ? { workspaceManage: record.workspaceManage } : {}),
     ...(record.peerMode === true ? { peerMode: true } : {}),
+    ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
+    ...(relayQuotaState !== undefined ? { relayQuotaState } : {}),
+    ...(quotaOrigins.length > 0 ? { relayQuotaActionOrigins: quotaOrigins } : {}),
     asOf: now,
   }
 }
@@ -518,6 +550,28 @@ function serverStatusViewEquals(a: RemoteServerStatusView, b: RemoteServerStatus
     && stringArrayEquals(a.capabilities, b.capabilities)
 }
 
+function relayQuotaStateEquals(a: RelayQuotaState | undefined, b: RelayQuotaState | undefined): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  return a.level === b.level
+    && a.pct === b.pct
+    && a.usedBytes === b.usedBytes
+    && a.baseQuotaBytes === b.baseQuotaBytes
+    && a.packRemainingBytes === b.packRemainingBytes
+    && a.softThrottled === b.softThrottled
+    && a.hardStopped === b.hardStopped
+    && a.softThrottleRateKbps === b.softThrottleRateKbps
+    && a.actionUrl === b.actionUrl
+    && a.actionKind === b.actionKind
+}
+
+function stringListEquals(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  if (a.length !== b.length) return false
+  return a.every((value, index) => value === b[index])
+}
+
 function closedMapEquals(
   a: Readonly<Record<string, RemoteClosedReason>>,
   b: Readonly<Record<string, RemoteClosedReason>>,
@@ -539,6 +593,9 @@ function remoteStatusViewEquals(a: RemoteStatusView, b: RemoteStatusView): boole
   if (!compatPolicyEquals(a.compatPolicy, b.compatPolicy)) return false
   if (a.workspaceManage !== b.workspaceManage) return false
   if (a.peerMode !== b.peerMode) return false
+  if (a.relayQuotaExhausted !== b.relayQuotaExhausted) return false
+  if (!relayQuotaStateEquals(a.relayQuotaState, b.relayQuotaState)) return false
+  if (!stringListEquals(a.relayQuotaActionOrigins, b.relayQuotaActionOrigins)) return false
   if (a.hasServersMap !== b.hasServersMap) return false
   if (!closedMapEquals(a.closed, b.closed)) return false
   const aServerKeys = Object.keys(a.servers)
@@ -647,18 +704,29 @@ export function createRemoteStatusStore(
     publish()
   }
 
-  const applyBody = (body: unknown): void => {
+  const applyBody = (body: unknown, syncReqId: number): void => {
     verifiedSeq += 1
     const nextView = parseRemoteStatusBody(body, Date.now())
+    const frozenView = Object.freeze(nextView)
+    publishQuotaSyncPayload(
+      syncReqId,
+      {
+        relayQuotaState: frozenView.relayQuotaState,
+        relayQuotaExhausted: frozenView.relayQuotaExhausted === true,
+        relayQuotaActionOrigins: frozenView.relayQuotaActionOrigins ?? [],
+      },
+      'store',
+      frozenView,
+    )
     if (
       snapshot.ready
       && snapshot.stale !== true
       && snapshot.view !== undefined
-      && remoteStatusViewEquals(snapshot.view, nextView)
+      && remoteStatusViewEquals(snapshot.view, frozenView)
     ) {
       return
     }
-    snapshot = Object.freeze({ ready: true, view: Object.freeze(nextView) })
+    snapshot = Object.freeze({ ready: true, view: frozenView })
     publish()
   }
 
@@ -668,6 +736,7 @@ export function createRemoteStatusStore(
       activeTimer = undefined
     }
     const attempt = gate.begin()
+    const syncReqId = beginQuotaSyncRequest()
     inFlightToken = attempt.token
     const promise = new Promise<boolean>((resolve) => {
       pendingWaiters.push({ token: attempt.token, resolve })
@@ -707,7 +776,7 @@ export function createRemoteStatusStore(
           return
         }
         clearActiveFlight(attempt.token)
-        applyBody(body)
+        applyBody(body, syncReqId)
         settleUpTo(attempt.token, true)
       } catch {
         if (!attempt.isCurrent()) return
