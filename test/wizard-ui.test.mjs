@@ -5310,8 +5310,11 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
             configured: true,
             nodeId: 'a5aeedfd',
             networkId: '0123456789abcdef',
-            networkName: 'Home Mesh',
             gatewayState: 'authorized',
+            maxPeers: 8,
+            maxServers: 8,
+            mountedCount: 1,
+            limitReached: false,
             peers: [{ nodeId: 'bb22cc33', name: 'studio', mounted: true, path: 'p2p', rttMs: 12 }],
           }), { status: 200 })
         }
@@ -5361,7 +5364,9 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
       'healthy peer overview renders zero green pass dots',
     )
     const overviewValues = p1.collectNodes(p1.getTree(), (n) => n.props?.className === 'zr-wizard-overviewValue').map((n) => p1.textOf(n))
-    assert.ok(overviewValues.some((v) => v.includes('Home Mesh')), 'human-readable networkName is primary headline')
+    assert.ok(overviewValues.some((v) => v.includes(zh['wizard.light.pass'])), 'real /client/peer/status falls back to authorized status text when networkName is absent')
+    const monoIds = p1.collectNodes(p1.getTree(), (n) => n.props?.className === 'zr-wizard-monoId').map((n) => p1.textOf(n))
+    assert.ok(monoIds.includes('0123456789abcdef'), 'real /client/peer/status renders networkId in mono subtitle')
     assert.equal(healthyText.includes(' · '), false, 'overview omits middot metadata concatenation')
     const leaveBtn = p1.collectNodes(p1.getTree(), (n) => n.type === 'button' && p1.textOf(n) === zh['wizard.peer.leave'])[0]
     assert.ok(String(leaveBtn?.props?.className ?? '').includes('zr-wizard-btnDanger'), 'leave button carries danger styling')
@@ -5373,7 +5378,7 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
     const banners = p1.collectNodes(p1.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner')
     assert.equal(banners.length, 1, 'shows exactly one aggregated OverviewDegradedBanner')
     const degradedText = p1.textOf(p1.getTree())
-    assert.ok(degradedText.includes('Home Mesh'), 'preserves last-known networkName while degraded')
+    assert.ok(degradedText.includes('0123456789abcdef') && degradedText.includes(zh['wizard.light.pass']), 'preserves last-known peer state and networkId while degraded')
     assert.equal(degradedText.includes(zh['wizard.peer.pwaAwaitingGateway']), false, 'does not falsely claim not joined in PWA section')
 
     peerOk = true
@@ -5384,6 +5389,55 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
     assert.ok(peerAttempts > beforeRetry, 'inline retry triggers fresh status fetch')
     assert.equal(p1.collectNodes(p1.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner').length, 0)
     p1.dispose()
+
+    const pRemote = createComponentHarness(t, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const u = String(url)
+        if (u.endsWith('/admin/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            gatewayReachable: true,
+            viaGateway: true,
+            peerOverview: {
+              gatewayState: 'authorized',
+              peerCount: 1,
+              directCount: 1,
+              relayCount: 0,
+              mountedCount: 1,
+            },
+            gateway: { port: 3088, devices: [] },
+            config: { values: { role: 'peer', serverName: 'mac-mini' } },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ error: { code: 'via-gateway' } }), { status: 403 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k, p) => {
+          let s = zh[k] ?? k
+          if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+          return s
+        },
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+          savedRoleIsClient: () => false,
+          savedRoleIsPeer: () => true,
+          rowRoleKnown: () => true,
+          rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+        },
+        saveRowFields: async () => true,
+      }),
+    })
+    await pRemote.settle()
+    const remoteText = pRemote.textOf(pRemote.getTree())
+    assert.ok(remoteText.includes(zh['wizard.peer.pairing.online']), 'viaGateway peer overview falls back to online status copy')
+    assert.equal(
+      pRemote.collectNodes(pRemote.getTree(), (n) => n.props?.className === 'zr-wizard-monoId').length,
+      0,
+      'viaGateway peer overview redacts local nodeId and networkId',
+    )
+    pRemote.dispose()
   }
 })
 
@@ -10887,6 +10941,513 @@ test('P5: unified in-app ConfirmDialog, right-aligned modal footers, and setting
   assert.ok(String(rightBtns[rightBtns.length - 1].props.className).includes('zr-wizard-btnPrimary'))
 
   hPeer.dispose()
+})
+
+test('PeerOAuthPairing aborts slow auto-resume on manual auth and never reverts selected network B to A', async (t) => {
+  let resolveAutoStatus
+  let autoStatusSignal = null
+  let statusCalls = 0
+  let networksCalls = 0
+  const actionsRef = { current: null }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (!target.endsWith('/client/peer/pairing')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') {
+        statusCalls += 1
+        if (statusCalls === 1) {
+          autoStatusSignal = init?.signal ?? null
+          return await new Promise((resolve) => {
+            resolveAutoStatus = () => resolve(new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 }))
+          })
+        }
+        return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+      }
+      if (body.action === 'networks') {
+        networksCalls += 1
+        if (networksCalls === 1) {
+          return new Response(JSON.stringify({
+            ok: true,
+            networks: [
+              { id: 'net-a', name: 'Network A', admissionMode: 'both' },
+              { id: 'net-b', name: 'Network B', admissionMode: 'both' },
+            ],
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          networks: [
+            { id: 'net-a', name: 'Stale Auto A', admissionMode: 'both' },
+          ],
+        }), { status: 200 })
+      }
+      if (body.action === 'profile') {
+        return new Response(JSON.stringify({ ok: true, email: 'alice@example.com' }), { status: 200 })
+      }
+      if (body.action === 'relays') {
+        return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      t: (k) => en[k] ?? k,
+      active: true,
+      selectedRole: true,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      actionsRef,
+    }),
+  })
+
+  await h.settle()
+  assert.equal(statusCalls, 1, 'auto-resume starts initial status probe')
+  assert.ok(autoStatusSignal && !autoStatusSignal.aborted, 'auto-resume signal is live before manual start')
+
+  actionsRef.current.startBrowser()
+  await h.settle()
+  assert.equal(autoStatusSignal.aborted, true, 'manual start aborts in-flight auto-resume controller')
+
+  const radios = () => h.collectNodes(h.getTree(), (n) => n.type === 'input' && n.props?.type === 'radio' && n.props?.name === 'zr-oauth-network')
+  assert.equal(radios().length, 2, 'manual auth populated both networks')
+  assert.equal(radios()[0].props.checked, true)
+  radios()[1].props.onChange()
+  await h.settle()
+  assert.equal(radios()[1].props.checked, true, 'user selected network B')
+
+  resolveAutoStatus()
+  await h.settle()
+
+  const afterRadios = radios()
+  assert.equal(afterRadios.length, 2, 'late auto-resume does not overwrite networks list')
+  assert.equal(afterRadios[1].props.checked, true, 'late auto-resume does not revert selected network B back to A')
+  assert.equal(h.textOf(h.getTree()).includes('Stale Auto A'), false)
+  h.dispose()
+})
+
+test('GatewayWizard and SettingsSection guard ConfirmDialog peer leave against network switch and 409 network-changed', async (t) => {
+  let currentNetworkId = 'net-a'
+  let leaveStatus = 200
+  const leavePayloads = []
+  let peerStatusCount = 0
+
+  const hWiz = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        peerStatusCount += 1
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          networkId: currentNetworkId,
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        leavePayloads.push(JSON.parse(String(init?.body ?? '{}')))
+        if (leaveStatus === 409) {
+          return new Response(JSON.stringify({
+            ok: false,
+            error: { code: 'network-changed', currentNetworkId: 'net-b' },
+          }), { status: 409 })
+        }
+        return new Response(JSON.stringify({ ok: true, gatewaySynced: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { port: 3088, devices: [] },
+          config: { values: { role: 'peer', serverName: 'mac-mini' }, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => zh[k] ?? k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+      },
+      saveRowFields: async () => true,
+    }),
+  })
+  await hWiz.settle()
+
+  const overviewLeaveBtn = () => hWiz.collectNodes(hWiz.getTree(), (n) => n.type === 'button' && hWiz.textOf(n) === zh['wizard.peer.leave'])[0]
+  overviewLeaveBtn().props.onClick()
+  await hWiz.settle()
+  assert.ok(hWiz.getConfirmTree(), 'overview leave opens ConfirmDialog')
+
+  currentNetworkId = 'net-b'
+  hWiz.runIntervals()
+  await hWiz.settle()
+
+  const statusBeforeConfirm = peerStatusCount
+  await hWiz.acceptConfirm()
+  assert.deepEqual(leavePayloads, [], 'aborts leave without POST when networkId changed during ConfirmDialog')
+  assert.ok(peerStatusCount > statusBeforeConfirm, 'refreshes peer status after target-change abort')
+  assert.ok(hWiz.textOf(hWiz.getTree()).includes(zh['wizard.peer.actionFailed']), 'surfaces peerActionFailed on target-change abort')
+
+  overviewLeaveBtn().props.onClick()
+  await hWiz.settle()
+  leaveStatus = 409
+  await hWiz.acceptConfirm()
+  assert.deepEqual(leavePayloads, [{ expectedNetworkId: 'net-b' }], 'POSTs captured expectedNetworkId')
+  assert.ok(hWiz.textOf(hWiz.getTree()).includes(zh['wizard.peer.actionFailed']), 'surfaces peerActionFailed on 409 network-changed')
+  hWiz.dispose()
+
+  let modalLeaveStatus = 409
+  const modalLeavePayloads = []
+  let peerGatewayState = 'pending-approval'
+  const hModal = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          networkId: 'net-modal',
+          gatewayOrigin: 'http://10.0.0.1:4088',
+          gatewayState: peerGatewayState,
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/join')) {
+        return new Response(JSON.stringify({ ok: true, networkId: 'net-modal', manualApproval: true }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        modalLeavePayloads.push(JSON.parse(String(init?.body ?? '{}')))
+        if (modalLeaveStatus === 409) {
+          return new Response(JSON.stringify({ ok: false, error: { code: 'network-changed', currentNetworkId: 'net-other' } }), { status: 409 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { port: 3088, devices: [] },
+          config: { values: { role: 'peer', serverName: 'mac-mini' }, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => zh[k] ?? k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+      },
+      saveRowFields: async () => true,
+    }),
+  })
+  await hModal.settle()
+  const rejoinBtn = hModal.collectNodes(hModal.getTree(), (n) => n.type === 'button' && hModal.textOf(n) === zh['wizard.peer.rejoin'])[0]
+  assert.ok(rejoinBtn)
+  rejoinBtn.props.onClick()
+  await hModal.settle()
+  const advJoin = hModal.collectNodes(hModal.getTree(), (n) => typeof n.type === 'function' && n.type.name === 'PeerAdvancedJoin')[0]
+  assert.ok(advJoin, 'expected PeerAdvancedJoin in modal')
+  advJoin.props.onChange({ mode: 'invite', inviteUri: 'zr-net://10.0.0.1:4088/0123456789abcdef' })
+  await hModal.settle()
+  hModal.collectNodes(hModal.getTree(), (n) => typeof n.type === 'function' && n.type.name === 'PeerAdvancedJoin')[0].props.onJoin()
+  await hModal.settle()
+
+  const wizardModal = () => hModal.collectNodes(hModal.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-modal')[0]
+  assert.ok(wizardModal(), 'wizard modal is open on verify step')
+  const modalLeaveBtn = () => hModal.collectNodes(wizardModal(), (n) => n.type === 'button' && hModal.textOf(n) === zh['wizard.peer.leave'])[0]
+  assert.ok(modalLeaveBtn(), 'verify modal renders leave button while pending approval')
+
+  modalLeaveBtn().props.onClick()
+  await hModal.settle()
+  await hModal.acceptConfirm()
+  assert.deepEqual(modalLeavePayloads, [{ expectedNetworkId: 'net-modal' }])
+  assert.ok(wizardModal(), 'verify modal stays open when runPeerLeave fails with 409')
+  assert.ok(hModal.textOf(wizardModal()).includes(zh['wizard.peer.actionFailed']))
+
+  modalLeaveStatus = 200
+  modalLeaveBtn().props.onClick()
+  await hModal.settle()
+  await hModal.acceptConfirm()
+  assert.equal(wizardModal(), undefined, 'verify modal closes once runPeerLeave succeeds')
+  hModal.dispose()
+
+  let settingsNetId = 'net-s1'
+  const settingsLeavePayloads = []
+  const rowValue = { role: 'peer', serverName: 'mac-mini' }
+  const scope = {
+    getSnapshot: () => ({ status: 'ready', value: rowValue, base: {}, user: rowValue, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  }
+  const form = new ZenRemoteSettingsForm(scope)
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'peer', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const hSettings = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'cc33dd44',
+          networkId: settingsNetId,
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        settingsLeavePayloads.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { devices: [] },
+          config: { values: rowValue, sources: {} },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => zh[k] ?? k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hSettings.settle()
+  const settingsLeaveBtn = () => hSettings.collectNodes(
+    hSettings.getTree(),
+    (n) => typeof n.props?.onClick === 'function' && hSettings.textOf(n) === zh['wizard.peer.leave'],
+  )[0]
+  assert.ok(settingsLeaveBtn(), 'SettingsSection renders peer leave button')
+
+  settingsLeaveBtn().props.onClick()
+  await hSettings.settle()
+  settingsNetId = 'net-s2'
+  hSettings.runIntervals()
+  await hSettings.settle()
+  await hSettings.acceptConfirm()
+  assert.deepEqual(settingsLeavePayloads, [], 'SettingsSection aborts leave without POST when networkId changed')
+  assert.ok(hSettings.textOf(hSettings.getTree()).includes(zh['wizard.peer.actionFailed']))
+
+  settingsLeaveBtn().props.onClick()
+  await hSettings.settle()
+  await hSettings.acceptConfirm()
+  assert.deepEqual(settingsLeavePayloads, [{ expectedNetworkId: 'net-s2' }], 'SettingsSection POSTs expectedNetworkId on matching leave')
+  hSettings.dispose()
+})
+
+test('GatewayWizard local peer overview shows degraded banner and stale PWA hint when /admin/status fails initially or after success', async (t) => {
+  let adminOk = false
+  let adminAttempts = 0
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'a5aeedfd',
+          networkId: '0123456789abcdef',
+          gatewayState: 'authorized',
+          maxPeers: 8,
+          maxServers: 8,
+          mountedCount: 0,
+          limitReached: false,
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        adminAttempts += 1
+        if (!adminOk) return new Response('service unavailable', { status: 503 })
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            port: 3088,
+            devices: [],
+            hosted: { enabled: true, ready: true, networkId: '0123456789abcdef', routeId: 'r1', fqdn: 'dev.example.test' },
+          },
+          config: { values: { role: 'peer', serverName: 'mac-mini' } },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k, p) => {
+        let s = zh[k] ?? k
+        if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+        return s
+      },
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+      },
+      saveRowFields: async () => true,
+    }),
+  })
+
+  await h.settle()
+  const initialBanners = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner')
+  assert.equal(initialBanners.length, 1, 'initial /admin/status 503 surfaces overview degraded banner')
+  assert.ok(h.textOf(initialBanners[0]).includes(zh['settings.refreshFailed']))
+  const initialPhone = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-phone')[0]
+  assert.ok(h.textOf(initialPhone).includes(zh['wizard.overview.degradedPwaNote']))
+  assert.equal(h.textOf(initialPhone).includes(zh['wizard.peer.pwaAwaitingGateway']), false)
+
+  adminOk = true
+  const beforeRecovery = adminAttempts
+  h.collectNodes(initialBanners[0], (n) => n.type === 'button')[0].props.onClick()
+  await h.settle()
+  assert.ok(adminAttempts > beforeRecovery)
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner').length, 0)
+  const readyPhone = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-phone')[0]
+  assert.ok(h.textOf(readyPhone).includes('https://dev.example.test/'))
+  assert.equal(h.collectNodes(readyPhone, (n) => n.props?.['data-zen-remote'] === 'wizard-phone-degraded-note').length, 0)
+
+  adminOk = false
+  const refreshBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['settings.client.statusRefresh'])[0]
+  refreshBtn.props.onClick()
+  await h.settle()
+  const staleBanners = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner')
+  assert.equal(staleBanners.length, 1, 'subsequent /admin/status 503 surfaces degraded banner')
+  assert.ok(h.textOf(staleBanners[0]).includes(zh['settings.refreshFailed']))
+  const stalePhone = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-phone')[0]
+  assert.ok(h.textOf(stalePhone).includes('https://dev.example.test/'), 'preserves last-known hosted URL')
+  const staleNotes = h.collectNodes(stalePhone, (n) => n.props?.['data-zen-remote'] === 'wizard-phone-degraded-note')
+  assert.equal(staleNotes.length, 1, 'displays degradedPwaNote alongside cached URL when /admin/status fails')
+  assert.ok(h.textOf(staleNotes[0]).includes(zh['wizard.overview.degradedPwaNote']))
+
+  adminOk = true
+  h.collectNodes(staleBanners[0], (n) => n.type === 'button')[0].props.onClick()
+  await h.settle()
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner').length, 0)
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-phone-degraded-note').length, 0)
+  h.dispose()
+})
+
+test('ConfirmDialogHost promotes backdrop into Top Layer via manual popover to escape shell.overlay without react-dom', async () => {
+  const { loadClientModule } = await import('./helpers/client-bundle-harness.mjs')
+
+  let idSeq = 0
+  const refs = []
+  let refIdx = 0
+  const mod = loadClientModule('client/ConfirmDialog.js', {
+    react: {
+      useId: () => `cd-${idSeq++}`,
+      useRef: (init) => {
+        const i = refIdx++
+        if (!(i in refs)) refs[i] = { current: init }
+        return refs[i]
+      },
+      useCallback: (fn) => fn,
+      useSyncExternalStore: (_sub, getSnapshot) => getSnapshot(),
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: Symbol('Fragment'),
+    },
+  })
+
+  assert.match(mod.CONFIRM_DIALOG_CSS, /z-index:\s*2000;/, 'ConfirmDialog layers above GatewayWizard (z-index: 950)')
+  assert.match(mod.CONFIRM_DIALOG_CSS, /width:\s*100%;[\s\S]*height:\s*100%;[\s\S]*margin:\s*0;[\s\S]*border:\s*0;/, 'resets UA [popover] box sizing and borders')
+  const wizardZ = Number(WIZARD_CSS.match(/\[data-zen-remote="wizard-modal"\]\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? 0)
+  assert.ok(wizardZ > 0 && 2000 > wizardZ, `ConfirmDialog z-index 2000 must exceed wizard-modal (${wizardZ})`)
+
+  const pending = mod.confirmDialog({
+    title: 'Leave',
+    body: 'Confirm leave?',
+    confirmLabel: 'Leave',
+    cancelLabel: 'Cancel',
+    tone: 'danger',
+  })
+
+  refIdx = 0
+  const el = mod.ConfirmDialogHost()
+  assert.equal(el.props.backdropProps['data-zen-remote'], 'confirm-dialog')
+  assert.equal(typeof el.props.backdropRef, 'function')
+
+  const ops = []
+  const attrs = new Map()
+  const topLayerEl = {
+    getAttribute: (k) => attrs.get(k) ?? null,
+    setAttribute: (k, v) => { attrs.set(k, v); ops.push(`set:${k}=${v}`) },
+    removeAttribute: (k) => { attrs.delete(k); ops.push(`rm:${k}`) },
+    showPopover: () => { ops.push('show') },
+    hidePopover: () => { ops.push('hide') },
+  }
+  el.props.backdropRef(topLayerEl)
+  assert.deepEqual(ops, ['set:popover=manual', 'hide', 'show'], 'promotes dialog into Top Layer via manual popover')
+  assert.equal(attrs.get('popover'), 'manual')
+
+  el.props.backdropRef(null)
+  assert.deepEqual(ops, ['set:popover=manual', 'hide', 'show', 'hide'], 'hides popover cleanly on unmount')
+
+  const failingAttrs = new Map()
+  const failingEl = {
+    getAttribute: (k) => failingAttrs.get(k) ?? null,
+    setAttribute: (k, v) => { failingAttrs.set(k, v) },
+    removeAttribute: (k) => { failingAttrs.delete(k) },
+    showPopover: () => { throw new Error('InvalidStateError') },
+  }
+  el.props.backdropRef(failingEl)
+  assert.equal(failingAttrs.has('popover'), false, 'removes popover attribute if showPopover rejects so fixed fallback stays visible')
+
+  const plainEl = {
+    getAttribute: () => null,
+    setAttribute: () => { throw new Error('should not set popover without showPopover') },
+    removeAttribute: () => {},
+  }
+  el.props.backdropRef(plainEl)
+
+  el.props.onClose()
+  assert.equal(await pending, false)
 })
 
 

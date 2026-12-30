@@ -499,6 +499,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [adoptTunnelId, setAdoptTunnelId] = useState<string | undefined>()
   const [probedRole, setProbedRole] = useState<'host' | 'client' | 'peer' | null>(null)
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
+  const peerViewRef = useRef<PeerStatusView | undefined>(peerView)
+  peerViewRef.current = peerView
   const [peerStatusFailed, setPeerStatusFailed] = useState(false)
   const [peerRefreshing, setPeerRefreshing] = useState(false)
   const [clientStatusFailed, setClientStatusFailed] = useState(false)
@@ -998,13 +1000,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
-  const runPeerLeave = async (): Promise<void> => {
+  const runPeerLeave = async (expectedNetworkId?: string): Promise<boolean> => {
     setPeerActionFailed(false)
     try {
+      const normalizedExpected = typeof expectedNetworkId === 'string' && expectedNetworkId.trim() !== ''
+        ? expectedNetworkId.trim()
+        : undefined
       const response = await fetch(CLIENT_PEER_LEAVE_ROUTE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: '{}',
+        body: JSON.stringify(normalizedExpected !== undefined ? { expectedNetworkId: normalizedExpected } : {}),
       })
       const body = (await response.json().catch(() => ({}))) as { ok?: boolean; gatewaySynced?: boolean }
       const ok = response.ok && body.ok === true
@@ -1013,9 +1018,35 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setPeerLeaveNote(body.gatewaySynced === false ? t('wizard.peer.leaveOfflineNote') : undefined)
       }
       await loadPeerStatus()
+      return ok
     } catch {
       setPeerActionFailed(true)
+      return false
     }
+  }
+
+  const confirmPeerLeave = (options?: { closeModalOnSuccess?: boolean }): void => {
+    const targetNetworkId = peerViewRef.current?.networkId?.trim() || undefined
+    void confirmDialog({
+      title: t('wizard.peer.leave'),
+      body: t('wizard.peer.leaveConfirm'),
+      confirmLabel: t('wizard.peer.leave'),
+      cancelLabel: t('confirmDialog.cancel'),
+      tone: 'danger',
+    }).then((confirmed) => {
+      if (!confirmed) return
+      const currentNetworkId = peerViewRef.current?.networkId?.trim() || undefined
+      if (peerViewRef.current?.configured !== true || currentNetworkId !== targetNetworkId) {
+        setPeerActionFailed(true)
+        void loadPeerStatus()
+        return
+      }
+      void runPeerLeave(targetNetworkId).then((ok) => {
+        if (ok && options?.closeModalOnSuccess === true) {
+          setModalOpen(false)
+        }
+      })
+    })
   }
 
   const dismissPeerRevoked = async (): Promise<void> => {
@@ -2617,10 +2648,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           onRetry: () => { void refreshPeerOverview() },
         }
       }
-      if (!viaGateway && peerStatusFailed) {
+      if (!viaGateway && (peerStatusFailed || statusFailed)) {
         return {
           kind: 'degraded',
-          reason: t('wizard.overview.degradedReason'),
+          reason: peerStatusFailed ? t('wizard.overview.degradedReason') : t('settings.refreshFailed'),
           retrying: peerRefreshing,
           onRetry: () => { void refreshPeerOverview() },
         }
@@ -3685,22 +3716,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   type="button"
                   className="zr-wizard-btn zr-wizard-btnDanger"
                   disabled={disabled || peerView?.configured !== true}
-                  onClick={() => {
-                    void confirmDialog({
-                      title: t('wizard.peer.leave'),
-                      body: t('wizard.peer.leaveConfirm'),
-                      confirmLabel: t('wizard.peer.leave'),
-                      cancelLabel: t('confirmDialog.cancel'),
-                      tone: 'danger',
-                    }).then((confirmed) => {
-                      if (confirmed) void runPeerLeave()
-                    })
-                  }}
+                  onClick={() => { confirmPeerLeave() }}
                 >
                   {t('wizard.peer.leave')}
                 </button>
               </div>
             </div>
+            <FormError className="zr-wizard-notice" data-tone="error" style={{ marginTop: 8 }}>
+              {peerActionFailed ? t('wizard.peer.actionFailed') : null}
+            </FormError>
 
             {/* The peer page's LOWER section — phone / browser
                 (PWA) access. This machine still runs the gateway half, so
@@ -3765,6 +3789,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       {hostedUrlCopy.copied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                     </button>
                   </div>
+                  {!viaGateway && statusFailed ? (
+                    <p className="zr-wizard-hint" data-zen-remote="wizard-phone-degraded-note" role="status">
+                      {t('wizard.overview.degradedPwaNote')}
+                    </p>
+                  ) : null}
                   {hostedUrlCopy.failed ? (
                     <p className="zr-wizard-notice" data-tone="error" role="alert">
                       {t('wizard.card.copyFailed')}
@@ -3861,6 +3890,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         </span>
                       </div>
                       <p className="zr-wizard-hint" style={{ margin: 0 }}>{t(hostedPresentation.guidanceReasonKey)}</p>
+                      {!viaGateway && statusFailed ? (
+                        <p className="zr-wizard-hint" data-zen-remote="wizard-phone-degraded-note" role="status">
+                          {t('wizard.overview.degradedPwaNote')}
+                        </p>
+                      ) : null}
                       <div className="zr-wizard-row">
                         <a
                           className="zr-wizard-btn zr-wizard-btnPrimary"
@@ -4976,17 +5010,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             type="button"
                             className="zr-wizard-btn"
                             disabled={peerBusyNode !== null}
-                            onClick={() => {
-                              void confirmDialog({
-                                title: t('wizard.peer.leave'),
-                                body: t('wizard.peer.leaveConfirm'),
-                                confirmLabel: t('wizard.peer.leave'),
-                                cancelLabel: t('confirmDialog.cancel'),
-                                tone: 'danger',
-                              }).then((confirmed) => {
-                                if (confirmed) void runPeerLeave().then(() => setModalOpen(false))
-                              })
-                            }}
+                            onClick={() => { confirmPeerLeave({ closeModalOnSuccess: true }) }}
                           >{t('wizard.peer.leave')}</button>}
                         </div>
                         <FormError className="zr-wizard-notice" data-tone="error">

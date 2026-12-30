@@ -1,4 +1,4 @@
-import { useId, useSyncExternalStore } from 'react'
+import { useCallback, useId, useRef, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { ModalDialog } from './a11y/ModalDialog.tsx'
 
@@ -68,6 +68,27 @@ export function ConfirmDialogHost(): ReactNode {
   const titleId = useId()
   const bodyId = useId()
   const entry = useSyncExternalStore(subscribe, getSnapshot)
+  const layerRef = useRef<HTMLDivElement | null>(null)
+
+  const setLayerRef = useCallback((el: HTMLDivElement | null): void => {
+    const prev = layerRef.current
+    if (prev !== null && prev !== el && typeof prev.hidePopover === 'function') {
+      try { prev.hidePopover() } catch {}
+    }
+    layerRef.current = el
+    if (el === null || typeof el.showPopover !== 'function') return
+    if (el.getAttribute('popover') !== 'manual') {
+      el.setAttribute('popover', 'manual')
+    }
+    if (typeof el.hidePopover === 'function') {
+      try { el.hidePopover() } catch {}
+    }
+    try {
+      el.showPopover()
+    } catch {
+      el.removeAttribute('popover')
+    }
+  }, [])
 
   if (entry === null) return null
 
@@ -76,8 +97,10 @@ export function ConfirmDialogHost(): ReactNode {
 
   return (
     <ModalDialog
+      key={entry.id}
       aria-labelledby={titleId}
       onClose={() => settleEntry(entry.id, false)}
+      backdropRef={setLayerRef}
       backdropProps={{ 'data-zen-remote': 'confirm-dialog' }}
       dialogClassName="zr-confirm-dialog"
       dialogProps={{
@@ -120,6 +143,14 @@ export const CONFIRM_DIALOG_CSS = `
   position: fixed;
   inset: 0;
   z-index: 2000;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  overflow: visible;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -127,6 +158,10 @@ export const CONFIRM_DIALOG_CSS = `
   background: rgba(0, 0, 0, 0.5);
   backdrop-filter: blur(2px);
   pointer-events: auto;
+}
+[data-zen-remote="confirm-dialog"]::backdrop {
+  background: transparent;
+  pointer-events: none;
 }
 [data-zen-remote="confirm-dialog"] .zr-confirm-dialog {
   width: min(420px, calc(100vw - 32px));

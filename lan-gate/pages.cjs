@@ -12,6 +12,7 @@ const COPY = {
     pairLoadHint: '首次加载需耐心等待，后续加载将会更快',
     errRate: '尝试次数过多，请 15 分钟后再试',
     errCode: '配对码不正确或已过期',
+    errCodeLen: '请输入完整的 8 位配对码',
     errRoleDesktop: '该配对码仅适用于桌面应用端，请在服务端重新生成 Web 应用端配对码。',
     errRoleWeb: '该配对码仅适用于 Web 应用端，请在服务端重新生成桌面应用端配对码。',
     errNet: '网络错误，请重试',
@@ -48,6 +49,7 @@ const COPY = {
     pairLoadHint: 'First load may take a moment. Subsequent visits will be much faster.',
     errRate: 'Too many attempts, please try again in 15 minutes',
     errCode: 'Incorrect or expired pairing code',
+    errCodeLen: 'Please enter the full 8-character pairing code',
     errRoleDesktop: 'This pairing code is reserved for desktop clients. Please generate a new web pairing code on the server.',
     errRoleWeb: 'This pairing code is reserved for the web app. Please generate a new desktop-client pairing code on the server.',
     errNet: 'Network error, please retry',
@@ -227,7 +229,7 @@ function createPages(ctx) {
       '<div class="field"><label for="code">' + C.pairCodeLabel + '</label><input id="code" maxlength="8" autocomplete="one-time-code" inputmode="text" autocapitalize="characters" spellcheck="false" placeholder="' + C.pairCode + '"></div>' +
       '<div class="field"><label for="name">' + C.pairNameLabel + '</label><input id="name" maxlength="40" placeholder="' + C.pairName + '"></div>' +
       '<button class="btn" id="go">' + C.pairGo + '</button><p class="bad" id="err"></p>' +
-      '<script>' + copyScript(lang) + 'var ci=document.getElementById("code");ci.addEventListener("input",function(){var v=this.value.toUpperCase().replace(/[^ABCDEFGHJKMNPQRSTUVWXYZ23456789]/g,"").slice(0,8);if(this.value!==v)this.value=v;});document.getElementById("go").addEventListener("click",function(){var b=this;b.disabled=true;fetch("/lan-gate/pair/claim",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.getElementById("code").value,name:document.getElementById("name").value})}).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.ok){location.replace("/");return}b.disabled=false;var e=document.getElementById("err");e.textContent=r.s===429?C.errRate:((r.j&&r.j.reason==="role-mismatch"&&r.j.message)?r.j.message:C.errCode)}).catch(function(){b.disabled=false;document.getElementById("err").textContent=C.errNet})});</script>')
+      '<script>' + copyScript(lang) + 'var ci=document.getElementById("code"),err=document.getElementById("err");function norm(s){return String(s||"").toUpperCase().replace(/[^ABCDEFGHJKMNPQRSTUVWXYZ23456789]/g,"").slice(0,8)}ci.addEventListener("input",function(){var v=norm(this.value);if(this.value!==v)this.value=v;if(err.textContent)err.textContent=""});document.getElementById("go").addEventListener("click",function(){var v=norm(ci.value);if(ci.value!==v)ci.value=v;if(v.length!==8){err.textContent=C.errCodeLen;try{ci.focus()}catch(e){}return}err.textContent="";var b=this;b.disabled=true;fetch("/lan-gate/pair/claim",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:v,name:document.getElementById("name").value})}).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.ok){location.replace("/");return}b.disabled=false;err.textContent=r.s===429?C.errRate:((r.j&&r.j.reason==="role-mismatch"&&r.j.message)?r.j.message:C.errCode)}).catch(function(){b.disabled=false;err.textContent=C.errNet})});</script>')
   }
 
   function rateLimitPage(lang) {

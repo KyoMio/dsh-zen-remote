@@ -680,6 +680,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   })
 
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
+  const peerViewRef = useRef<PeerStatusView | undefined>(peerView)
+  peerViewRef.current = peerView
   const [peerBusyNode, setPeerBusyNode] = useState<string | null>(null)
   const [peerActionFailed, setPeerActionFailed] = useState(false)
   const [peerJoinMode, setPeerJoinMode] = useState<'invite' | 'gateway'>('invite')
@@ -2104,6 +2106,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     size="sm"
                     disabled={peerBusyNode !== null}
                     onClick={() => {
+                      const targetNetworkId = peerViewRef.current?.networkId?.trim() || undefined
                       void confirmDialog({
                         title: t('wizard.peer.leave'),
                         body: t('wizard.peer.leaveConfirm'),
@@ -2111,7 +2114,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         cancelLabel: t('confirmDialog.cancel'),
                         tone: 'danger',
                       }).then((confirmed) => {
-                        if (confirmed) void runPeerNodeAction(CLIENT_PEER_LEAVE_ROUTE, 'leave', {})
+                        if (!confirmed) return
+                        const currentNetworkId = peerViewRef.current?.networkId?.trim() || undefined
+                        if (peerViewRef.current?.configured !== true || currentNetworkId !== targetNetworkId) {
+                          setPeerActionFailed(true)
+                          void loadPeerStatus()
+                          return
+                        }
+                        const payload = targetNetworkId !== undefined ? { expectedNetworkId: targetNetworkId } : {}
+                        void runPeerNodeAction(CLIENT_PEER_LEAVE_ROUTE, 'leave', payload)
                       })
                     }}
                   >
