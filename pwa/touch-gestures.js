@@ -15,16 +15,11 @@
   let pinchStartScale = baseScale
   document.addEventListener('touchstart', (e) => {
     if (e.touches.length === 2) {
-      const dist = Math.hypot(
+      pinchStartDist = Math.hypot(
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY
       )
-      if (dist > 0) {
-        pinchStartDist = dist
-        pinchStartScale = baseScale
-      } else {
-        pinchStartDist = null
-      }
+      pinchStartScale = baseScale
     }
   }, { passive: true })
 

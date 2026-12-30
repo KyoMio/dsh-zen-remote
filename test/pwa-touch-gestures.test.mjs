@@ -286,7 +286,7 @@ test('when document.body is initially null, DOMContentLoaded listener is dedupli
   assert.equal(envReturnedToDefault.getResetButtons().length, 0, 'button is not mounted when scale returned to 1.0 before DOMContentLoaded')
 })
 
-test('zero-distance two-finger touchstart is ignored without producing NaN or Infinity', () => {
+test('zero-distance two-finger touchstart still prevents native zoom without producing NaN or Infinity', () => {
   const env = createTouchGesturesEnv({ initialScale: null })
 
   env.emitDoc('touchstart', {
@@ -307,8 +307,21 @@ test('zero-distance two-finger touchstart is ignored without producing NaN or In
     },
   })
 
-  assert.equal(prevented, 0)
+  assert.equal(prevented, 1, 'zero-distance pinch still prevents native pinch-zoom')
   assert.equal(env.getFontScale(), '1')
   assert.equal(env.getStoredScale(), null)
   assert.equal(env.getResetButtons().length, 0)
+
+  env.emitDoc('touchcancel', {})
+  env.emitDoc('touchmove', {
+    touches: [
+      { clientX: 50, clientY: 50 },
+      { clientX: 220, clientY: 50 },
+    ],
+    preventDefault() {
+      prevented += 1
+    },
+  })
+
+  assert.equal(prevented, 1, 'cancelled zero-distance pinch ignores subsequent touchmove')
 })
