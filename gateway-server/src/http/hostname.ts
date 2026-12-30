@@ -50,8 +50,11 @@ function parseIpv6Hextets(addr: string): number[] | null {
   return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
-export function isLoopbackOrPrivateHostname(hostname: string): boolean {
-  const h = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1).toLowerCase() : hostname.toLowerCase();
+function normalizeHostname(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1).toLowerCase() : hostname.toLowerCase();
+}
+
+function classifyNonIpv6PrivateHostname(h: string): boolean | null {
   if (h === 'localhost') return true;
   if (h.endsWith('.local') || h.endsWith('.lan')) return true; // mDNS 名 / 家用路由后缀（与 src/peer/invite.ts 对齐）
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
@@ -66,6 +69,13 @@ export function isLoopbackOrPrivateHostname(hostname: string): boolean {
     if (a === 100 && b >= 64 && b <= 127) return true;
     return false;
   }
+  return null;
+}
+
+export function isLoopbackOrPrivateHostname(hostname: string): boolean {
+  const h = normalizeHostname(hostname);
+  const nonV6 = classifyNonIpv6PrivateHostname(h);
+  if (nonV6 !== null) return nonV6;
   const v6 = parseIpv6Hextets(h);
   if (v6 !== null) {
     if (v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1) {
@@ -76,4 +86,26 @@ export function isLoopbackOrPrivateHostname(hostname: string): boolean {
     if (first !== undefined && (first & 0xffc0) === 0xfe80) return true; // IPv6 link-local fe80::/10
   }
   return false;
+}
+
+/**
+ * 旧版（gateway-v0.2.13 / 插件 v3.1.12 及之前）私网主机判定，仅用于邀请链接 `?tls=0|1`
+ * 的跨版本兼容判定：网关与插件独立发版，新旧版本对同一主机的默认 TLS 推断不同时
+ * （如 `fc`/`fd`/`fe80` 开头公网域名、`fc::1`、展开写法的 IPv6 回环或 `fe81::/10`..`febf::/10`），
+ * 生成邀请必须显式携带 `?tls=1` 或 `?tls=0`，避免旧插件误选明文 `ws://` 或误选 `wss://`。
+ */
+function isLegacyLoopbackOrPrivateHostname(hostname: string): boolean {
+  const h = normalizeHostname(hostname);
+  const nonV6 = classifyNonIpv6PrivateHostname(h);
+  if (nonV6 !== null) return nonV6;
+  return h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80');
+}
+
+export function formatInviteTlsQuery(hostname: string, isTls: boolean): '' | '?tls=0' | '?tls=1' {
+  const inferredTls = !isLoopbackOrPrivateHostname(hostname);
+  const legacyInferredTls = !isLegacyLoopbackOrPrivateHostname(hostname);
+  if (isTls === inferredTls && isTls === legacyInferredTls) {
+    return '';
+  }
+  return isTls ? '?tls=1' : '?tls=0';
 }
