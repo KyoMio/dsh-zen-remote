@@ -3069,17 +3069,24 @@ function isClearTimeoutCall(call) {
   return false
 }
 
-function collectClearedTimerNames(root) {
-  const cleared = new Set()
+function collectClearTimeoutCalls(root) {
+  const callsByName = new Map()
   const visit = (child) => {
     if (ts.isCallExpression(child) && isClearTimeoutCall(child) && child.arguments.length >= 1) {
       const arg = unwrapParens(child.arguments[0])
-      if (arg !== undefined && ts.isIdentifier(arg)) cleared.add(arg.text)
+      if (arg !== undefined && ts.isIdentifier(arg)) {
+        let list = callsByName.get(arg.text)
+        if (list === undefined) {
+          list = []
+          callsByName.set(arg.text, list)
+        }
+        list.push(child)
+      }
     }
     ts.forEachChild(child, visit)
   }
   visit(root)
-  return cleared
+  return callsByName
 }
 
 function assignedTimerName(call) {
@@ -3116,15 +3123,220 @@ function isNewPromiseExpression(node) {
   return expr !== undefined && ts.isIdentifier(expr) && expr.text === 'Promise'
 }
 
-function isCloseRelatedCallee(expr) {
+function isConsoleCallee(expr) {
+  const cur = unwrapParens(expr)
+  return cur !== undefined
+    && ts.isPropertyAccessExpression(cur)
+    && ts.isIdentifier(cur.expression)
+    && cur.expression.text === 'console'
+}
+
+function findDestructuredCloseBinding(name, useNode) {
+  let cur = useNode
+  while (cur !== undefined) {
+    const statements = scopeStatements(cur)
+    if (statements !== null) {
+      for (const stmt of statements) {
+        if (!ts.isVariableStatement(stmt)) continue
+        for (const decl of stmt.declarationList.declarations) {
+          if (!ts.isObjectBindingPattern(decl.name)) continue
+          for (const el of decl.name.elements) {
+            if (!ts.isIdentifier(el.name) || el.name.text !== name) continue
+            const propName = el.propertyName !== undefined ? getPropertyNameText(el.propertyName) : el.name.text
+            return propName === 'close'
+          }
+        }
+      }
+    }
+    cur = cur.parent
+  }
+  return false
+}
+
+function findAssignedExprInScope(decl, name) {
+  let scope = decl.parent
+  while (scope !== undefined && scopeStatements(scope) === null) scope = scope.parent
+  if (scope === undefined) return null
+  let found = null
+  const visit = (node) => {
+    if (found !== null) return
+    if (
+      ts.isBinaryExpression(node)
+      && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const lhs = unwrapParens(node.left)
+      if (lhs !== undefined && ts.isIdentifier(lhs) && lhs.text === name) {
+        found = node.right
+        return
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(scope)
+  return found
+}
+
+function isCloseTargetExpr(expr, seen = new Set()) {
   const cur = unwrapParens(expr)
   if (cur === undefined) return false
-  if (ts.isIdentifier(cur)) return /close/i.test(cur.text)
-  if (ts.isPropertyAccessExpression(cur)) {
-    if (/close/i.test(cur.name.text)) return true
-    if ((cur.name.text === 'call' || cur.name.text === 'apply' || cur.name.text === 'bind') && isCloseRelatedCallee(cur.expression)) {
+  if (isCloseHookTarget(cur)) return true
+  if (ts.isPropertyAccessExpression(cur) && ts.isIdentifier(cur.name)) {
+    if (cur.name.text === 'call' || cur.name.text === 'apply' || cur.name.text === 'bind') {
+      return isCloseTargetExpr(cur.expression, seen)
+    }
+    return false
+  }
+  if (ts.isCallExpression(cur)) {
+    const callee = unwrapParens(cur.expression)
+    if (
+      callee !== undefined
+      && ts.isPropertyAccessExpression(callee)
+      && ts.isIdentifier(callee.name)
+      && callee.name.text === 'bind'
+      && isCloseTargetExpr(callee.expression, seen)
+    ) {
       return true
     }
+    return false
+  }
+  if (ts.isIdentifier(cur)) {
+    const decl = findLexicalBinding(cur.text, cur)
+    if (decl !== null) {
+      if (seen.has(decl)) return false
+      seen.add(decl)
+      if (ts.isVariableDeclaration(decl)) {
+        if (decl.initializer !== undefined) {
+          return isCloseTargetExpr(decl.initializer, seen)
+        }
+        const assigned = findAssignedExprInScope(decl, cur.text)
+        if (assigned !== null) return isCloseTargetExpr(assigned, seen)
+      }
+      return false
+    }
+    return findDestructuredCloseBinding(cur.text, cur)
+  }
+  return false
+}
+
+function collectParamNames(fnNode) {
+  const names = new Set()
+  for (const param of fnNode.parameters) {
+    if (ts.isIdentifier(param.name)) names.add(param.name.text)
+  }
+  return names
+}
+
+function exprReferencesAnyIdentifier(expr, activeNames) {
+  if (expr === undefined || activeNames.size === 0) return false
+  let found = false
+  const visit = (node, names) => {
+    if (found || names.size === 0) return
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) {
+      const next = new Set(names)
+      for (const p of collectParamNames(node)) next.delete(p)
+      if (node.body !== undefined) visit(node.body, next)
+      return
+    }
+    if (ts.isIdentifier(node)) {
+      const parent = node.parent
+      const isPropertyName = parent !== undefined
+        && (
+          (ts.isPropertyAccessExpression(parent) && parent.name === node)
+          || ((ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent) || ts.isPropertySignature(parent)) && parent.name === node)
+        )
+      if (!isPropertyName && names.has(node.text)) {
+        found = true
+        return
+      }
+    }
+    ts.forEachChild(node, (child) => visit(child, names))
+  }
+  visit(expr, activeNames)
+  return found
+}
+
+function callbackCallsAnyName(cbNode, names) {
+  if (names.size === 0) return false
+  const cb = unwrapParens(cbNode)
+  if (cb === undefined) return false
+  if (ts.isIdentifier(cb)) return names.has(cb.text)
+  if (!(ts.isArrowFunction(cb) || ts.isFunctionExpression(cb) || ts.isFunctionDeclaration(cb)) || cb.body === undefined) return false
+  const active = new Set(names)
+  for (const p of collectParamNames(cb)) active.delete(p)
+  if (active.size === 0) return false
+  let called = false
+  const visit = (node, curNames) => {
+    if (called || curNames.size === 0) return
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) {
+      const next = new Set(curNames)
+      for (const p of collectParamNames(node)) next.delete(p)
+      if (node.body !== undefined) visit(node.body, next)
+      return
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (callee !== undefined) {
+        if (ts.isIdentifier(callee) && curNames.has(callee.text)) {
+          called = true
+          return
+        }
+        if (
+          ts.isPropertyAccessExpression(callee)
+          && (callee.name.text === 'call' || callee.name.text === 'apply')
+          && ts.isIdentifier(callee.expression)
+          && curNames.has(callee.expression.text)
+        ) {
+          called = true
+          return
+        }
+      }
+    }
+    ts.forEachChild(node, (child) => visit(child, curNames))
+  }
+  visit(cb.body, active)
+  return called
+}
+
+function nodeCallsAnyNameOutside(root, excludedNode, names) {
+  if (names.size === 0) return false
+  let called = false
+  const visit = (node) => {
+    if (called || node === excludedNode) return
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (callee !== undefined) {
+        if (ts.isIdentifier(callee) && names.has(callee.text)) {
+          called = true
+          return
+        }
+        if (
+          ts.isPropertyAccessExpression(callee)
+          && (callee.name.text === 'call' || callee.name.text === 'apply')
+          && ts.isIdentifier(callee.expression)
+          && names.has(callee.expression.text)
+        ) {
+          called = true
+          return
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(root)
+  return called
+}
+
+function isConcurrentlyClearedTimer(timerCall, timerVar, cb, ctx) {
+  const clearCalls = ctx.clearTimeoutCalls.get(timerVar)
+  if (clearCalls === undefined || clearCalls.length === 0) return false
+  const solePromiseResolver = ctx.activePromiseExpr !== null
+    && ctx.currentPromiseResolveNames.size > 0
+    && callbackCallsAnyName(cb, ctx.currentPromiseResolveNames)
+    && !nodeCallsAnyNameOutside(ctx.activePromiseExpr, timerCall, ctx.currentPromiseResolveNames)
+  for (const clearCall of clearCalls) {
+    if (nodeWithin(clearCall, timerCall)) continue
+    if (solePromiseResolver && !nodeWithin(clearCall, ctx.activePromiseExpr)) continue
+    return true
   }
   return false
 }
@@ -3133,21 +3345,29 @@ function callbackDelaysClose(cbNode, paramNames, resolveNames) {
   const cb = unwrapParens(cbNode)
   if (cb === undefined) return false
   if (ts.isIdentifier(cb)) {
-    return paramNames.has(cb.text) || resolveNames.has(cb.text) || /close/i.test(cb.text)
+    return paramNames.has(cb.text) || resolveNames.has(cb.text) || isCloseTargetExpr(cb)
   }
-  if (isCloseRelatedCallee(cb)) return true
-  if (!(ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) || cb.body === undefined) return false
+  if (isCloseTargetExpr(cb)) return true
+  if (!(ts.isArrowFunction(cb) || ts.isFunctionExpression(cb) || ts.isFunctionDeclaration(cb)) || cb.body === undefined) return false
+  const initialNames = new Set([...paramNames, ...resolveNames])
+  for (const p of collectParamNames(cb)) initialNames.delete(p)
   let delays = false
-  const visit = (node) => {
+  const visit = (node, activeNames) => {
     if (delays) return
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) {
+      const next = new Set(activeNames)
+      for (const p of collectParamNames(node)) next.delete(p)
+      if (node.body !== undefined) visit(node.body, next)
+      return
+    }
     if (ts.isCallExpression(node)) {
       const callee = unwrapParens(node.expression)
       if (callee !== undefined) {
-        if (ts.isIdentifier(callee) && (paramNames.has(callee.text) || resolveNames.has(callee.text))) {
+        if (ts.isIdentifier(callee) && activeNames.has(callee.text)) {
           delays = true
           return
         }
-        if (isCloseRelatedCallee(callee)) {
+        if (isCloseTargetExpr(callee)) {
           delays = true
           return
         }
@@ -3155,55 +3375,146 @@ function callbackDelaysClose(cbNode, paramNames, resolveNames) {
           ts.isPropertyAccessExpression(callee)
           && (callee.name.text === 'call' || callee.name.text === 'apply')
           && ts.isIdentifier(callee.expression)
-          && (paramNames.has(callee.expression.text) || resolveNames.has(callee.expression.text))
+          && activeNames.has(callee.expression.text)
         ) {
+          delays = true
+          return
+        }
+        if (!isConsoleCallee(callee) && node.arguments.some((arg) => exprReferencesAnyIdentifier(arg, activeNames))) {
           delays = true
           return
         }
       }
     }
-    ts.forEachChild(node, visit)
+    ts.forEachChild(node, (child) => visit(child, activeNames))
   }
-  visit(cb.body)
+  visit(cb.body, initialNames)
   return delays
+}
+
+function evalParticipatingFnBody(fnNode, ctx, bodyPromiseParticipates) {
+  if (fnNode.body === undefined) return 0
+  const nextParamNames = new Set(ctx.paramNames)
+  const nextResolveNames = new Set(ctx.resolveNames)
+  for (const p of collectParamNames(fnNode)) {
+    nextParamNames.delete(p)
+    nextResolveNames.delete(p)
+  }
+  return delayInCloseHookNode(fnNode.body, {
+    ...ctx,
+    paramNames: nextParamNames,
+    resolveNames: nextResolveNames,
+    promiseParticipates: !ts.isBlock(fnNode.body) && bodyPromiseParticipates,
+  })
 }
 
 function delayInCloseHookNode(node, ctx) {
   if (node === undefined) return 0
-  if (ts.isFunctionDeclaration(node)) return 0
+  if (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return 0
+  if (ts.isParenthesizedExpression(node)) return delayInCloseHookNode(node.expression, ctx)
+  if (ts.isVoidExpression(node)) {
+    return delayInCloseHookNode(node.expression, { ...ctx, promiseParticipates: false })
+  }
+  if (ts.isAwaitExpression(node)) {
+    return delayInCloseHookNode(node.expression, { ...ctx, promiseParticipates: true })
+  }
+  if (ts.isReturnStatement(node)) {
+    return node.expression !== undefined
+      ? delayInCloseHookNode(node.expression, { ...ctx, promiseParticipates: true })
+      : 0
+  }
   if (ts.isBlock(node)) {
     let sum = 0
-    for (const stmt of node.statements) sum += delayInCloseHookNode(stmt, ctx)
+    const stmtCtx = ctx.promiseParticipates ? { ...ctx, promiseParticipates: false } : ctx
+    for (const stmt of node.statements) sum += delayInCloseHookNode(stmt, stmtCtx)
     return sum
   }
   if (ts.isIfStatement(node)) {
-    const thenDelay = delayInCloseHookNode(node.thenStatement, ctx)
-    const elseDelay = node.elseStatement !== undefined ? delayInCloseHookNode(node.elseStatement, ctx) : 0
+    const branchCtx = ctx.promiseParticipates ? { ...ctx, promiseParticipates: false } : ctx
+    const thenDelay = delayInCloseHookNode(node.thenStatement, branchCtx)
+    const elseDelay = node.elseStatement !== undefined ? delayInCloseHookNode(node.elseStatement, branchCtx) : 0
     return Math.max(thenDelay, elseDelay)
   }
   if (ts.isConditionalExpression(node)) {
     return Math.max(delayInCloseHookNode(node.whenTrue, ctx), delayInCloseHookNode(node.whenFalse, ctx))
   }
+  if (ts.isIdentifier(node)) {
+    if (!ctx.promiseParticipates) return 0
+    const decl = findLexicalBinding(node.text, node)
+    if (
+      decl !== null
+      && ts.isVariableDeclaration(decl)
+      && decl.initializer !== undefined
+      && nodeWithin(decl, ctx.hookRoot)
+      && !ctx.evaluatedPromiseDecls.has(decl)
+    ) {
+      ctx.evaluatedPromiseDecls.add(decl)
+      return delayInCloseHookNode(decl.initializer, ctx)
+    }
+    return 0
+  }
   if (ts.isCallExpression(node)) {
     if (isPromiseStaticCall(node, 'race')) return 0
     if (isPromiseStaticCall(node, 'all') || isPromiseStaticCall(node, 'allSettled')) {
+      if (!ctx.promiseParticipates) return 0
       const firstArg = node.arguments.length > 0 ? unwrapParens(node.arguments[0]) : undefined
       if (firstArg !== undefined && ts.isArrayLiteralExpression(firstArg)) {
         let maxParallel = 0
         for (const el of firstArg.elements) {
-          const d = delayInCloseHookNode(el, ctx)
+          const d = delayInCloseHookNode(el, { ...ctx, promiseParticipates: true })
           if (d > maxParallel) maxParallel = d
         }
         return maxParallel
       }
+      return 0
+    }
+    const callee = unwrapParens(node.expression)
+    if (
+      callee !== undefined
+      && ts.isPropertyAccessExpression(callee)
+      && ts.isIdentifier(callee.name)
+      && (callee.name.text === 'then' || callee.name.text === 'finally' || callee.name.text === 'catch')
+    ) {
+      const chainDelaysClose = ctx.promiseParticipates
+        || node.arguments.some((arg) => callbackDelaysClose(arg, ctx.paramNames, ctx.resolveNames))
+      if (!chainDelaysClose) return 0
+      let sum = delayInCloseHookNode(callee.expression, { ...ctx, promiseParticipates: true })
+      for (const arg of node.arguments) {
+        const fn = unwrapParens(arg)
+        if (fn !== undefined && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
+          sum += evalParticipatingFnBody(fn, ctx, true)
+        }
+      }
+      return sum
+    }
+    if (callee !== undefined && (ts.isArrowFunction(callee) || ts.isFunctionExpression(callee))) {
+      const iifeParticipates = ctx.promiseParticipates || callbackDelaysClose(callee, ctx.paramNames, ctx.resolveNames)
+      if (!iifeParticipates) return 0
+      return evalParticipatingFnBody(callee, ctx, ctx.promiseParticipates)
+    }
+    if (callee !== undefined && ts.isIdentifier(callee)) {
+      const decl = findLexicalBinding(callee.text, callee)
+      if (decl !== null && nodeWithin(decl, ctx.hookRoot) && !ctx.evaluatedFnDecls.has(decl)) {
+        const fnNode = ts.isFunctionDeclaration(decl)
+          ? decl
+          : (ts.isVariableDeclaration(decl) && decl.initializer !== undefined ? unwrapParens(decl.initializer) : undefined)
+        if (fnNode !== undefined && (ts.isArrowFunction(fnNode) || ts.isFunctionExpression(fnNode) || ts.isFunctionDeclaration(fnNode))) {
+          const callParticipates = ctx.promiseParticipates || callbackDelaysClose(fnNode, ctx.paramNames, ctx.resolveNames)
+          if (callParticipates) {
+            ctx.evaluatedFnDecls.add(decl)
+            return evalParticipatingFnBody(fnNode, ctx, ctx.promiseParticipates)
+          }
+          return 0
+        }
+      }
     }
     if (isSetTimeoutCall(node) && node.arguments.length >= 2) {
-      const timerVar = assignedTimerName(node)
-      if (timerVar !== null && ctx.clearedTimers.has(timerVar)) return 0
-      const delay = resolveNumericConstant(node.arguments[1], node.arguments[1])
       const cb = unwrapParens(node.arguments[0])
+      const timerVar = assignedTimerName(node)
+      if (timerVar !== null && isConcurrentlyClearedTimer(node, timerVar, cb, ctx)) return 0
+      const delay = resolveNumericConstant(node.arguments[1], node.arguments[1])
       const nestedDelay = cb !== undefined && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && cb.body !== undefined
-        ? delayInCloseHookNode(cb.body, ctx)
+        ? evalParticipatingFnBody(cb, { ...ctx, promiseParticipates: false }, false)
         : 0
       if (nestedDelay > 0 || callbackDelaysClose(cb, ctx.paramNames, ctx.resolveNames)) {
         return (delay !== null && delay > 0 ? delay : 0) + nestedDelay
@@ -3212,36 +3523,51 @@ function delayInCloseHookNode(node, ctx) {
     }
   }
   if (isNewPromiseExpression(node) && node.arguments !== undefined && node.arguments.length >= 1) {
+    if (!ctx.promiseParticipates) return 0
     const exec = unwrapParens(node.arguments[0])
     if (exec !== undefined && (ts.isArrowFunction(exec) || ts.isFunctionExpression(exec)) && exec.body !== undefined) {
+      const currentPromiseResolveNames = new Set()
       const nextResolveNames = new Set(ctx.resolveNames)
       if (exec.parameters.length >= 1 && ts.isIdentifier(exec.parameters[0].name)) {
+        currentPromiseResolveNames.add(exec.parameters[0].name.text)
         nextResolveNames.add(exec.parameters[0].name.text)
+      }
+      if (exec.parameters.length >= 2 && ts.isIdentifier(exec.parameters[1].name)) {
+        currentPromiseResolveNames.add(exec.parameters[1].name.text)
+        nextResolveNames.add(exec.parameters[1].name.text)
       }
       return delayInCloseHookNode(exec.body, {
         ...ctx,
         resolveNames: nextResolveNames,
+        activePromiseExpr: node,
+        currentPromiseResolveNames,
+        promiseParticipates: false,
       })
     }
+    return 0
   }
   let sum = 0
+  const childCtx = ctx.promiseParticipates ? { ...ctx, promiseParticipates: false } : ctx
   ts.forEachChild(node, (child) => {
-    sum += delayInCloseHookNode(child, ctx)
+    sum += delayInCloseHookNode(child, childCtx)
   })
   return sum
 }
 
 function injectedDelayInCloseHook(fnNode) {
   if (fnNode.body === undefined) return 0
-  const paramNames = new Set()
-  for (const param of fnNode.parameters) {
-    if (ts.isIdentifier(param.name)) paramNames.add(param.name.text)
-  }
-  const clearedTimers = collectClearedTimerNames(fnNode.body)
+  const paramNames = collectParamNames(fnNode)
+  const clearTimeoutCalls = collectClearTimeoutCalls(fnNode.body)
   return delayInCloseHookNode(fnNode.body, {
+    hookRoot: fnNode.body,
     paramNames,
     resolveNames: new Set(),
-    clearedTimers,
+    clearTimeoutCalls,
+    activePromiseExpr: null,
+    currentPromiseResolveNames: new Set(),
+    promiseParticipates: !ts.isBlock(fnNode.body),
+    evaluatedPromiseDecls: new Set(),
+    evaluatedFnDecls: new Set(),
   })
 }
 
@@ -4514,6 +4840,89 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   assert.equal(serialAndBoundaryViolations.length, 3, 'serial delays and 499ms net headroom must be caught: ' + JSON.stringify(serialAndBoundaryViolations))
   assert.ok(serialAndBoundaryViolations[0].includes('400ms'), 'serial await error must report summed 400ms delay: ' + serialAndBoundaryViolations[0])
   assert.ok(serialAndBoundaryViolations[2].includes('499ms'), '499ms boundary error must report 499ms net headroom: ' + serialAndBoundaryViolations[2])
+
+  const renamedAndClearedViolations = scanNarrowCloseBudgets([
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('renamed original close binding with cb fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => { setTimeout(() => original(cb), 200); };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('renamed original close binding without cb fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = () => { setTimeout(() => original(), 200); };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('destructured original close binding fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const { close: original } = gw.hub.wss;\n  gw.hub.wss.close = () => { setTimeout(() => original.call(gw.hub.wss), 200); };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('awaited promise delay with finally clearTimeout still fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async (cb) => {\n    let timer;\n    try {\n      await new Promise((resolve) => { timer = setTimeout(resolve, 200); });\n    } finally {\n      clearTimeout(timer);\n    }\n    return original(cb);\n  };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('self-cleared callback timer still fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => {\n    const timer = setTimeout(() => { clearTimeout(timer); original(cb); }, 200);\n  };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('awaited promise variable with finally clearTimeout fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async (cb) => {\n    let timer;\n    const wait = new Promise((resolve) => { timer = setTimeout(resolve, 200); });\n    try {\n      await wait;\n    } finally {\n      clearTimeout(timer);\n    }\n    return original(cb);\n  };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('promise chained to original close fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => {\n    new Promise((resolve) => setTimeout(resolve, 200)).then(() => original(cb));\n  };\n});\n",
+    },
+  ])
+  assert.equal(
+    renamedAndClearedViolations.length,
+    7,
+    'renamed original close bindings, post-completion clearTimeout waits, and close-chained promises must be caught: ' + JSON.stringify(renamedAndClearedViolations),
+  )
+  assert.ok(
+    renamedAndClearedViolations.every((line) => line.includes('499ms')),
+    'all 699ms - 200ms regressions must report 499ms net headroom: ' + JSON.stringify(renamedAndClearedViolations),
+  )
+
+  assert.deepEqual(
+    scanNarrowCloseBudgets([
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('renamed original close binding passes at exact 500ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 700 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => { setTimeout(() => original(cb), 200); };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('independent monitoring function named warnSlowClose passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => {\n    setTimeout(() => warnSlowClose(), 3000);\n    original(cb);\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('independent monitoring method named logger.warnSlowClose passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => {\n    setTimeout(() => logger.warnSlowClose(), 3000);\n    original(cb);\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('unawaited void promise monitor passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async (cb) => {\n    void new Promise((resolve) => { setTimeout(() => { warnSlowClose(); resolve(); }, 3000); });\n    return original(cb);\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('unawaited promise chain monitor passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => {\n    new Promise((resolve) => setTimeout(resolve, 3000)).then(() => warnSlowClose());\n    original(cb);\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('unawaited promise variable monitor passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async (cb) => {\n    const monitor = new Promise((resolve) => setTimeout(resolve, 3000));\n    monitor.then(() => warnSlowClose());\n    return original(cb);\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('fire-and-forget async IIFE monitor passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => {\n    (async () => {\n      await new Promise((resolve) => setTimeout(resolve, 3000));\n      warnSlowClose();\n    })();\n    original(cb);\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('concurrent watchdog cleared in original callback passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = (cb) => {\n    const watchdog = setTimeout(() => cb(new Error('timeout')), 3000);\n    original((err) => { clearTimeout(watchdog); cb?.(err); });\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('concurrent watchdog inside promise executor passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async () => {\n    await new Promise((resolve) => {\n      const watchdog = setTimeout(() => resolve(), 3000);\n      original(() => { clearTimeout(watchdog); resolve(); });\n    });\n  };\n});\n",
+      },
+    ]),
+    [],
+    'independent warnSlowClose timers, unawaited promise monitors, and concurrent watchdogs must pass',
+  )
 
   const detectedModes = scanBarePosixModeAssertions([
     { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('key mode', () => {\n  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
