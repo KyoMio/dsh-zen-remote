@@ -3,6 +3,62 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 3.1.12（2026-12-30）
+
+### English
+
+#### Compatibility
+
+- **DeepSeek Harness `0.4.0-rc.2` & `0.4.1-alpha.1` support.** Added `peerDependencies` coverage for `0.4.1-alpha.1`, adapted browser file downloads and Web Share to `Blob` responses without extra full-file copies, synced unavailable remote agent presets with the updated built-in mode names (`Agent Mode` / `Legacy mode`), and kept the tablet narrow-header mode badge aligned with the new icon layout.
+
+#### Added
+
+- **Mobile workspace Manage mode.** Added a dedicated Manage mode on mobile home for organizing workspaces, alongside cleaner session timestamps and less status clutter.
+- **End-to-end direct request cancellation.** Canceling or leaving an active request over a direct connection now propagates cancellation to the host cleanly instead of leaving work running in the background.
+
+#### Improved
+
+- **Refined setup, pairing, and modal experience.** Polished the plugin overview card, degraded-status banner, pairing wizard stepper, LAN pairing page, and PWA install guide (now dismissible with `Escape`), and unified destructive confirmations behind a shared confirmation dialog.
+- **Fresher remote model selection.** Model catalog changes on paired hosts now propagate automatically, and per-peer sequence tracking prevents stale default model selections after reconnects or offline snapshots.
+- **Self-hosted gateway console polish.** Improved device rows, admin tables, unified date formatting, and action labels in the self-hosted gateway web interface.
+- **Steadier connections and faster local gateway loading.** Reduced background retry noise during direct/WebRTC handoffs and added bounded caching for batched plugin assets in the local gateway.
+
+#### Fixed
+
+- **Windows plugin updates.** Released the plugin working directory on Windows once the local gateway starts listening so plugin updates can rename or replace files without directory lock errors.
+- **Safer multi-chunk file downloads and sharing.** Detected mid-read file replacements, truncations, and final-chunk races during remote file transfers, aborting cleanly instead of saving corrupted or mixed-version files.
+- **Reliable copy feedback everywhere.** Added clear failure feedback and manual selection fallback across all 13 copy buttons in desktop, mobile, and self-hosted gateway views.
+- **Mobile toast and banner positioning.** Aligned mobile toasts and session connection banners with the visual viewport, safe-area insets, and tablet compatibility notices.
+- **Pairing flow and self-hosted gateway edge fixes.** Fixed peer OAuth join cancellation / `409` races and recovery when leaving a network fails, prevented stale TLS certificates from reloading after an FQDN change, and preserved permanent (no-expiry) user settings when saving in the self-hosted gateway console.
+
+---
+
+### 中文
+
+#### 兼容
+
+- **支持 DeepSeek Harness `0.4.0-rc.2` 与 `0.4.1-alpha.1`。** 补齐 `0.4.1-alpha.1` `peerDependencies` 声明，适配浏览器端 `Blob` 零拷贝文件下载与 Web Share，同步合并远端 `unavailable` 会话预设并更新内置模式名（智能体模式 / 传统模式），同时修正平板窄顶栏下新版模式图标徽章的排版。
+
+#### 新增
+
+- **手机端工作区管理模式。** 手机首页新增工作区「管理」模式，并优化会话卡片时间戳对齐、移除多余的在线绿点干扰。
+- **直连全生命周期请求取消。** 直连通道下中断或离开进行中的请求时，可将取消信号透传至宿主及时收尾，避免后台空跑。
+
+#### 优化
+
+- **向导、配对与弹窗体验打磨。** 优化插件概览卡、降级提示横幅、配对向导步骤条、局域网配对页与 PWA 安装引导（支持 `Escape` 关闭），并统一危险操作的确认弹窗样式与页脚对齐。
+- **远程模型目录实时同步。** 配对主机模型目录变更会自动触发失效刷新，并按 peer 序列号单调决议默认模型，避免重连或离线快照回退到旧模型选择。
+- **自建网关控制台优化。** 改进设备列表行、管理表格、统一日期格式与操作按钮文案。
+- **连接更稳、本地网关加载更快。** 降低直连与 WebRTC 切换过程中的无效重试噪声，并在本地网关侧引入有界插件合包缓存。
+
+#### 修复
+
+- **Windows 插件更新占用修复。** 本地网关在 Windows 上监听成功后自动释放插件工作目录，避免更新插件时因目录被占用而失败。
+- **分块文件下载与分享完整性保护。** 远程分块读取文件期间如远端文件发生替换、截断或末块竞态变更，现会明确中止而不再静默保存混合或损坏的文件。
+- **全站复制失败回退。** 桌面端、手机端与自建网关共 13 处复制入口补齐失败提示与手动选中复制回退。
+- **手机端提示与横幅定位修复。** 修正手机端 Toast 与会话连接横幅在可视视口、安全区及平板兼容提示共存时的定位与遮挡问题。
+- **配对竞态与自建网关细节修复。** 修复 OAuth 加入取消 / `409` 竞态及离开网络失败后的状态恢复、FQDN 变更后误重载旧证书，以及自建网关保存用户资料时误清永久有效期的问题。
+
 ## 3.1.11（2026-12-28）
 
 ### English
