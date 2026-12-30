@@ -2049,7 +2049,7 @@ html[data-theme='dark'] dialog.modal::backdrop {
   margin: 0 0 12px;
 }
 
-/* ---------- 管理数据表（@container ≤680px 折成 data-label 卡片堆叠） ---------- */
+/* ---------- 管理数据表（@container >1168px 桌面表格；681px–1168px 多列卡片网格；≤680px 单列卡片） ---------- */
 
 .table-wrapper {
   container-type: inline-size;
@@ -2182,8 +2182,8 @@ html[data-theme='dark'] dialog.modal::backdrop {
   }
 }
 
-/* 容器查询：表格自身宽度 ≤680px 时折成卡片（不依赖视口断点，侧栏/分栏同样成立） */
-@container (max-width: 680px) {
+/* 容器查询：表格自身宽度 ≤1168px 时折成多列卡片网格（高于英文表最小宽度 1163px，低于 1280px 视口容器宽 1174px），≤680px 收敛为单列卡片（不依赖视口断点，侧栏/分栏同样成立） */
+@container (max-width: 1168px) {
   .table-wrapper table {
     position: relative;
   }
@@ -2210,8 +2210,10 @@ html[data-theme='dark'] dialog.modal::backdrop {
   }
 
   .table-wrapper tr {
-    display: block;
-    padding: 12px 2px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px 16px;
+    padding: 14px 2px;
     border-bottom: 1px solid var(--line);
   }
 
@@ -2221,25 +2223,37 @@ html[data-theme='dark'] dialog.modal::backdrop {
 
   .table-wrapper td {
     display: block;
-    padding: 3px 0;
+    min-width: 0;
+    padding: 2px 0;
     border-bottom: none;
+    overflow-wrap: break-word;
+  }
+
+  .table-wrapper td:first-child,
+  .table-wrapper td.admin-actions-cell {
+    grid-column: 1 / -1;
   }
 
   .table-wrapper td::before {
     content: attr(data-label);
     content: attr(data-label) / "";
     display: block;
-    margin-bottom: 1px;
+    margin-bottom: 2px;
     font-size: 12px;
     color: var(--ink-3);
   }
 
   .table-wrapper td.num-col {
     text-align: left;
+    white-space: normal;
   }
 
   .table-wrapper td.num-col .quota-bar {
     margin-left: 0;
+  }
+
+  .table-wrapper .nowrap-col {
+    white-space: normal;
   }
 
   .table-wrapper .user-email {
@@ -2249,13 +2263,45 @@ html[data-theme='dark'] dialog.modal::backdrop {
     overflow-wrap: anywhere;
   }
 
+  .table-wrapper .skeleton-bar {
+    max-width: 100%;
+  }
+
+  .table-wrapper td.admin-actions-cell {
+    white-space: normal;
+  }
+
   .table-wrapper .admin-actions-row {
+    display: flex;
     flex-wrap: wrap;
     margin-top: 4px;
   }
 
   .table-wrapper td.admin-actions-cell .btn {
     margin: 0;
+  }
+}
+
+/* 容器查询：681px–820px 中窄容器收敛为 3 列网格，保证中英文单元格与过期说明有充足宽度 */
+@container (max-width: 820px) {
+  .table-wrapper tr {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* 容器查询：窄屏（≤680px）保持单列纵向卡片布局 */
+@container (max-width: 680px) {
+  .table-wrapper tr {
+    display: block;
+    padding: 12px 2px;
+  }
+
+  .table-wrapper td {
+    padding: 3px 0;
+  }
+
+  .table-wrapper td::before {
+    margin-bottom: 1px;
   }
 }
 

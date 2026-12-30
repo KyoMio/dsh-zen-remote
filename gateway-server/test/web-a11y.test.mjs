@@ -988,6 +988,25 @@ describe('gateway web console accessibility semantics', () => {
     // Admin cards keep the card label plus the empty alternative text for screen readers.
     assert.match(css, /\.table-wrapper\s+td::before\s*\{[^}]*content:\s*attr\(data-label\)\s*\/[^}]*""/);
 
+    // Admin user table card-fold container query must cover the English table minimum width (>=1160px),
+    // lay out medium-width cards as a multi-column grid with full-width account/actions rows,
+    // allow .admin-actions-row to wrap, and preserve visually hidden thead clip rules.
+    const tableFoldMatch = css.match(
+      /@container\s*\(\s*max-width:\s*(\d+)px\s*\)\s*\{([\s\S]*?\.table-wrapper\s+thead\s*\{[\s\S]*?\.table-wrapper\s+\.admin-actions-row\s*\{[^}]*\}[\s\S]*?)\n\}/,
+    );
+    assert.ok(tableFoldMatch, 'expected @container (max-width: ...px) card-fold block for .table-wrapper');
+    const tableFoldBreakpoint = Number(tableFoldMatch[1]);
+    const tableFoldBody = tableFoldMatch[2];
+    assert.ok(
+      tableFoldBreakpoint >= 1160,
+      `expected .table-wrapper card-fold breakpoint >= 1160px to cover EN table min-width, got ${tableFoldBreakpoint}px`,
+    );
+    assert.match(tableFoldBody, /\.table-wrapper\s+tr\s*\{[^}]*display:\s*grid\s*;/);
+    assert.match(tableFoldBody, /\.table-wrapper\s+td:first-child\s*,\s*\.table-wrapper\s+td\.admin-actions-cell\s*\{[^}]*grid-column:\s*1\s*\/\s*-1\s*;/);
+    assert.match(tableFoldBody, /\.table-wrapper\s+\.admin-actions-row\s*\{[^}]*flex-wrap:\s*wrap\s*;/);
+    assert.match(tableFoldBody, /\.table-wrapper\s+thead\s*\{[^}]*clip:\s*rect\(0,\s*0,\s*0,\s*0\)\s*;/);
+    assert.match(tableFoldBody, /\.table-wrapper\s+td::before\s*\{[^}]*content:\s*attr\(data-label\)\s*\/[^}]*""/);
+
     // Promoted h1 resets default margins.
     assert.match(css, /\.login-brand-title\s*\{[^}]*margin:\s*0\s*;/);
   });
