@@ -3226,11 +3226,11 @@ function collectParamNames(fnNode) {
   return names
 }
 
-function exprReferencesAnyIdentifier(expr, activeNames) {
+function exprReferencesAnyIdentifier(expr, activeNames, excludedNode = null) {
   if (expr === undefined || activeNames.size === 0) return false
   let found = false
   const visit = (node, names) => {
-    if (found || names.size === 0) return
+    if (found || names.size === 0 || node === excludedNode) return
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) {
       const next = new Set(names)
       for (const p of collectParamNames(node)) next.delete(p)
@@ -3255,7 +3255,8 @@ function exprReferencesAnyIdentifier(expr, activeNames) {
   return found
 }
 
-function callInvokesOrForwardsAnyName(callNode, activeNames) {
+function callInvokesOrForwardsAnyName(callNode, activeNames, excludedNode = null) {
+  if (callNode === excludedNode) return false
   const callee = unwrapParens(callNode.expression)
   if (callee === undefined) return false
   if (ts.isIdentifier(callee) && activeNames.has(callee.text)) return true
@@ -3267,7 +3268,7 @@ function callInvokesOrForwardsAnyName(callNode, activeNames) {
   ) {
     return true
   }
-  if (!isConsoleCallee(callee) && callNode.arguments.some((arg) => exprReferencesAnyIdentifier(arg, activeNames))) {
+  if (!isConsoleCallee(callee) && callNode.arguments.some((arg) => exprReferencesAnyIdentifier(arg, activeNames, excludedNode))) {
     return true
   }
   return false
@@ -3313,7 +3314,7 @@ function nodeCallsAnyNameOutside(root, excludedNode, names) {
       if (node.body !== undefined) visit(node.body, next)
       return
     }
-    if (ts.isCallExpression(node) && callInvokesOrForwardsAnyName(node, curNames)) {
+    if (ts.isCallExpression(node) && callInvokesOrForwardsAnyName(node, curNames, excludedNode)) {
       called = true
       return
     }
@@ -4985,11 +4986,19 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
       file: 'gateway-server/test/full-server.test.mjs',
       text: "test('awaited local closing promise chain with trailing catch counts once at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async (cb) => {\n    const closing = new Promise((r) => setTimeout(r, 200)).then(() => original(cb)).catch(console.error);\n    await closing;\n  };\n});\n",
     },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('serial then setTimeout(resolve, 200) with outer finally clearTimeout fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.close.bind(gw.hub);\n  gw.hub.close = async (opts) => {\n    let timer;\n    try {\n      await new Promise((resolve) => {\n        original(opts).then(() => {\n          timer = setTimeout(resolve, 200);\n        });\n      });\n    } finally {\n      clearTimeout(timer);\n    }\n  };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('serial wss completion callback setTimeout(resolve, 200) with outer finally clearTimeout fails at 499ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async () => {\n    let timer;\n    try {\n      await new Promise((resolve) => {\n        original(() => {\n          timer = setTimeout(resolve, 200);\n        });\n      });\n    } finally {\n      clearTimeout(timer);\n    }\n  };\n});\n",
+    },
   ])
   assert.equal(
     callbackAndChainViolations.length,
-    6,
-    'delayed original completion callbacks, forwarded resolve waits, trailing catch chains, and awaited local closing chains must be caught: ' + JSON.stringify(callbackAndChainViolations),
+    8,
+    'delayed original completion callbacks, forwarded resolve waits, trailing catch chains, awaited local closing chains, and serial nested timer waits with finally clearTimeout must be caught: ' + JSON.stringify(callbackAndChainViolations),
   )
   assert.ok(
     callbackAndChainViolations.every((line) => line.includes('200ms') && line.includes('499ms')),
@@ -5030,9 +5039,21 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
         file: 'gateway-server/test/full-server.test.mjs',
         text: "test('awaited local closing promise chain with trailing catch passes at 500ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 700 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async (cb) => {\n    const closing = new Promise((r) => setTimeout(r, 200)).then(() => original(cb)).catch(console.error);\n    await closing;\n  };\n});\n",
       },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('serial then setTimeout(resolve, 200) with outer finally clearTimeout passes at 500ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 700 });\n  const original = gw.hub.close.bind(gw.hub);\n  gw.hub.close = async (opts) => {\n    let timer;\n    try {\n      await new Promise((resolve) => {\n        original(opts).then(() => {\n          timer = setTimeout(resolve, 200);\n        });\n      });\n    } finally {\n      clearTimeout(timer);\n    }\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('serial wss completion callback setTimeout(resolve, 200) with outer finally clearTimeout passes at 500ms', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 700 });\n  const original = gw.hub.wss.close.bind(gw.hub.wss);\n  gw.hub.wss.close = async () => {\n    let timer;\n    try {\n      await new Promise((resolve) => {\n        original(() => {\n          timer = setTimeout(resolve, 200);\n        });\n      });\n    } finally {\n      clearTimeout(timer);\n    }\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('concurrent watchdog with original(opts).then(resolve) and finally clearTimeout passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  const original = gw.hub.close.bind(gw.hub);\n  gw.hub.close = async (opts) => {\n    let timer;\n    try {\n      await new Promise((resolve) => {\n        timer = setTimeout(resolve, 3000);\n        original(opts).then(resolve);\n      });\n    } finally {\n      clearTimeout(timer);\n    }\n  };\n});\n",
+      },
     ]),
     [],
-    'exact 500ms completion callbacks, concurrent original(resolve) watchdogs, trailing catch monitors, and single-counted local closing chains must pass',
+    'exact 500ms completion callbacks, serial nested timer waits at 500ms, concurrent original(resolve)/then(resolve) watchdogs, trailing catch monitors, and single-counted local closing chains must pass',
   )
 
   const detectedModes = scanBarePosixModeAssertions([
