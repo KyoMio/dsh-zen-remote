@@ -2170,7 +2170,7 @@ test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-d
 
 // ---------------------------------------------------------------------------
 // ⑭ 共享判定函数单一来源：isPlainObject / isRecord / isLoopbackOrPrivateHostname
-// / isPwaAuthLost / isIosUserAgent 只能在各自的共享模块里定义，别处再定义
+// / isPwaAuthLost / isIosUserAgent / isValidWorkspaceRootSyntax 只能在各自的共享模块里定义，别处再定义
 // （含同名 const 箭头函数）即失败。
 // 此前 isPlainObject / isRecord 在 src/ 与 gateway-server/ 下有二十来份副本，
 // 其中两份不排除数组；isLoopbackOrPrivateHostname 的 invite.ts 副本漏了
@@ -2198,6 +2198,10 @@ const SHARED_HELPER_HOMES = {
   isIosUserAgent: {
     homes: ['src/client/ios-user-agent.ts'],
     hint: '请从 src/client/ios-user-agent.ts 导入 isIosUserAgent（忽略大小写）。phone-chrome 的 isIosDevice 与 pwa/inject.js 的 isIOS 有意保持区分大小写，不要强行合并',
+  },
+  isValidWorkspaceRootSyntax: {
+    homes: ['src/client-data/remote-path.ts'],
+    hint: '请从 src/client-data/remote-path.ts 导入 isValidWorkspaceRootSyntax',
   },
 }
 // src/intercept.ts 的 isPlainObject 副本暂留：该文件的 summarySync 队列正在观察期，本次整改约定不改它。
@@ -2235,7 +2239,7 @@ function sharedHelperScanInputs() {
   return [...srcFiles, ...gatewayFiles].map((file) => ({ file, text: read(file) }))
 }
 
-test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost / isIosUserAgent are defined only in their shared modules', () => {
+test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost / isIosUserAgent / isValidWorkspaceRootSyntax are defined only in their shared modules', () => {
   // Negative proof: the pre-refactor copies (function and const-arrow forms) must be caught.
   const pastCopies = [
     { file: 'src/relay-filter.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value)\n}\n" },
@@ -2248,6 +2252,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
     { file: 'src/client/MobileHome.tsx', text: "function isPwaAuthLost(): boolean {\n  if (authLostObserved) return true\n  return false\n}\n" },
     { file: 'src/client/index.tsx', text: "function isPwaAuthLost(): boolean {\n  return false\n}\n" },
     { file: 'src/client/pwa-install-guide.ts', text: "export function isIosUserAgent(ua, maxTouchPoints = 0) {\n  return /iPhone/i.test(ua)\n}\n" },
+    { file: 'src/config.ts', text: "function isValidWorkspaceRootSyntax(entry) {\n  return false\n}\n" },
+    { file: 'src/client-data/settings-form.ts', text: "function isValidWorkspaceRootSyntax(entry) {\n  return false\n}\n" },
   ]
   const detected = scanSharedHelperDefinitions(pastCopies)
   assert.strictEqual(detected.length, pastCopies.length, 'expected scanner to catch every past copy, got: ' + JSON.stringify(detected))
@@ -2261,6 +2267,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
       { file: 'src/client/MobileHome.tsx', text: "import { isPwaAuthLost } from './pwa-auth-lost.ts'\n" },
       { file: 'src/client/ios-user-agent.ts', text: 'export function isIosUserAgent(ua) { return false }\n' },
       { file: 'src/client/pwa-install-guide.ts', text: "export { isIosUserAgent } from './ios-user-agent.ts'\n" },
+      { file: 'src/client-data/remote-path.ts', text: 'export function isValidWorkspaceRootSyntax(entry) { return false }\n' },
+      { file: 'src/config.ts', text: "import { isValidWorkspaceRootSyntax } from './client-data/remote-path.js'\n" },
     ]),
     [],
     'imports and the shared modules themselves must not be flagged',
