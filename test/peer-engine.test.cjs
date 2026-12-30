@@ -5353,7 +5353,7 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
     serverName: () => 'node-A',
     udpSocket: engineGate,
     clock,
-    stunProbeTimeoutMs: 120,
+    stunProbeTimeoutMs: 500,
     directMaxRttMs: () => 0,
     punch: {
       punchIntervalMs: 10,
@@ -5406,9 +5406,14 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
     () => engine.status().peers.filter((peer) => peer.path === 'lan').length === PEER_COUNT,
     'all 12 peers direct',
   )
+  const stunProbeLogs = () => logs.filter((line) => line.startsWith('peer engine: STUN probe →'))
   await waitFor(() => stunListener.packets.length >= 1, 'initial STUN probe')
   stunListener.replyNonce(stunListener.packets[0].parsed.nonce)
-  await waitFor(() => engineSocket.listenerCount('message') === 1, 'initial STUN probe settled')
+  await waitFor(
+    () => engineSocket.listenerCount('message') === 1
+      && (stunProbeLogs().length >= 1 || engine.status().stunProbeStatus === 'error'),
+    'initial STUN probe settled',
+  )
   const baselineMessages = engineSocket.listenerCount('message')
   const directPeers = new Set()
   const syncDirectPeersFromLogs = () => {
@@ -5479,12 +5484,21 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   setOutage(true)
   await drainOutageQueues()
   const stunBeforeLoss = stunListener.packets.length
+  const stunLogsBeforeLoss = stunProbeLogs().length
+  const stunFailuresBeforeLoss = engine.status().punchCounters.stunFailures
   clock.advance(keepAliveMs)
   assert.equal(directLostCount(), PEER_COUNT, 'all 12 peers reported direct loss in one tick')
   assert.equal(engineSocket.listenerCount('message'), baselineMessages + 1, 'exactly one STUN probe listener attached')
   await waitFor(() => stunListener.packets.length === stunBeforeLoss + 1, 'coalesced loss STUN probe')
   stunListener.replyNonce(stunListener.packets.at(-1).parsed.nonce)
-  await waitFor(() => engineSocket.listenerCount('message') === baselineMessages, 'loss STUN probe settled')
+  await waitFor(
+    () => engineSocket.listenerCount('message') === baselineMessages
+      && (stunProbeLogs().length === stunLogsBeforeLoss + 1 || engine.status().stunProbeStatus === 'error'),
+    'loss STUN probe settled',
+  )
+  assert.equal(engine.status().stunProbeStatus, 'ok', 'loss STUN probe reply passed through engineGate')
+  assert.equal(engine.status().punchCounters.stunFailures, stunFailuresBeforeLoss, 'loss STUN probe recorded no failures during outage')
+  assert.match(stunProbeLogs().at(-1) ?? '', /reflexive=yes, status=ok/, 'loss STUN probe log confirmed reply during outage')
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(
     warnings.filter((warning) => warning.name === 'MaxListenersExceededWarning').length,
@@ -5517,12 +5531,21 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   await drainOutageQueues()
   const lostBeforeThird = directLostCount()
   const stunBeforeThirdLoss = stunListener.packets.length
+  const stunLogsBeforeThirdLoss = stunProbeLogs().length
+  const stunFailuresBeforeThirdLoss = engine.status().punchCounters.stunFailures
   clock.advance(keepAliveMs)
   assert.ok(directLostCount() >= lostBeforeThird + PEER_COUNT, 'all 12 peers lost direct after cooldown')
   assert.equal(engineSocket.listenerCount('message'), baselineMessages + 1, 'post-cooldown loss sends one STUN probe')
   await waitFor(() => stunListener.packets.length === stunBeforeThirdLoss + 1, 'STUN probe resumes after cooldown expires')
   stunListener.replyNonce(stunListener.packets.at(-1).parsed.nonce)
-  await waitFor(() => engineSocket.listenerCount('message') === baselineMessages, 'post-cooldown STUN probe settled')
+  await waitFor(
+    () => engineSocket.listenerCount('message') === baselineMessages
+      && (stunProbeLogs().length === stunLogsBeforeThirdLoss + 1 || engine.status().stunProbeStatus === 'error'),
+    'post-cooldown STUN probe settled',
+  )
+  assert.equal(engine.status().stunProbeStatus, 'ok', 'post-cooldown STUN probe reply passed through engineGate')
+  assert.equal(engine.status().punchCounters.stunFailures, stunFailuresBeforeThirdLoss, 'post-cooldown STUN probe recorded no failures during outage')
+  assert.match(stunProbeLogs().at(-1) ?? '', /reflexive=yes, status=ok/, 'post-cooldown STUN probe log confirmed reply during outage')
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(
     warnings.filter((warning) => warning.name === 'MaxListenersExceededWarning').length,
