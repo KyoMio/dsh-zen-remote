@@ -121,6 +121,16 @@ function parseRuleList(body) {
   const rules = [];
   let i = 0;
   while (i < body.length) {
+    while (i < body.length && /\s/.test(body[i])) i += 1;
+    if (i >= body.length) break;
+    if (body[i] === '@') {
+      const nextSemi = body.indexOf(';', i);
+      const nextBrace = body.indexOf('{', i);
+      if (nextSemi !== -1 && (nextBrace === -1 || nextSemi < nextBrace)) {
+        i = nextSemi + 1;
+        continue;
+      }
+    }
     const openIdx = body.indexOf('{', i);
     if (openIdx === -1) break;
     const closeIdx = findMatchingBrace(body, openIdx);
@@ -194,19 +204,80 @@ function parseContainerBlocks(css) {
   return blocks;
 }
 
-function matchesContainerWidth(condition, widthPx) {
-  const clauses = [...condition.matchAll(/\(\s*(min|max)-width\s*:\s*(\d+)px\s*\)/g)];
-  if (clauses.length === 0) return false;
-  return clauses.every(([, bound, px]) => {
-    const limit = Number(px);
-    return bound === 'max' ? widthPx <= limit : widthPx >= limit;
-  });
+function resolveTableWrapperContainer(css) {
+  const clean = stripCssComments(css);
+  const rules = parseRuleList(clean);
+  let type = null;
+  let names = new Set();
+  for (const rule of rules) {
+    if (!rule.selectors.includes('.table-wrapper')) continue;
+    for (const [prop, rawVal] of rule.declarations) {
+      const val = rawVal.replace(/\s*!important\s*$/i, '').trim();
+      if (prop === 'container') {
+        const slashIdx = val.indexOf('/');
+        const namePart = (slashIdx === -1 ? val : val.slice(0, slashIdx)).trim();
+        const typePart = slashIdx === -1 ? 'normal' : val.slice(slashIdx + 1).trim().toLowerCase();
+        names =
+          !namePart || namePart.toLowerCase() === 'none'
+            ? new Set()
+            : new Set(namePart.split(/\s+/).filter(Boolean));
+        type = typePart || null;
+      } else if (prop === 'container-type') {
+        type = val.toLowerCase();
+      } else if (prop === 'container-name') {
+        names =
+          !val || val.toLowerCase() === 'none'
+            ? new Set()
+            : new Set(val.split(/\s+/).filter(Boolean));
+      }
+    }
+  }
+  return { type, names };
 }
 
-function resolveContainerStylesAtWidth(blocks, widthPx) {
+function parseContainerCondition(condition) {
+  const trimmed = condition.trim();
+  if (!trimmed) return null;
+  let rest = trimmed;
+  let containerName = null;
+  const nameMatch = rest.match(/^([a-zA-Z_-][a-zA-Z0-9_-]*)\s+(?=\()/);
+  if (nameMatch) {
+    const candidate = nameMatch[1];
+    if (/^(?:not|and|or|none)$/i.test(candidate)) return null;
+    containerName = candidate;
+    rest = rest.slice(nameMatch[0].length).trim();
+  }
+  const parts = rest.split(/\s+and\s+/i);
+  const clauses = [];
+  for (const part of parts) {
+    const m = part.trim().match(/^\(\s*(min|max)-width\s*:\s*(\d+(?:\.\d+)?)px\s*\)$/);
+    if (!m) return null;
+    clauses.push({ bound: m[1].toLowerCase(), limit: Number(m[2]) });
+  }
+  if (clauses.length === 0) return null;
+  return { containerName, clauses };
+}
+
+function containerMatchesTarget(parsed, containerInfo) {
+  if (!parsed) return false;
+  if (parsed.containerName !== null && !containerInfo.names.has(parsed.containerName)) {
+    return false;
+  }
+  return true;
+}
+
+function matchesContainerWidth(condition, widthPx, containerInfo) {
+  const parsed = parseContainerCondition(condition);
+  if (!containerMatchesTarget(parsed, containerInfo)) return false;
+  return parsed.clauses.every(({ bound, limit }) =>
+    bound === 'max' ? widthPx <= limit : widthPx >= limit,
+  );
+}
+
+function resolveContainerStylesAtWidth(blocks, widthPx, containerInfo) {
   const styles = new Map();
   for (const block of blocks) {
-    if (!matchesContainerWidth(block.condition, widthPx)) continue;
+    if (!matchesContainerWidth(block.condition, widthPx, containerInfo)) continue;
     for (const rule of block.rules) {
       for (const selector of rule.selectors) {
         let decls = styles.get(selector);
@@ -223,38 +294,138 @@ function resolveContainerStylesAtWidth(blocks, widthPx) {
   return styles;
 }
 
-function countGridColumns(templateValue) {
-  if (!templateValue) return 0;
-  const repeatMatch = templateValue.match(/^repeat\(\s*(\d+)\s*,/);
-  if (repeatMatch) return Number(repeatMatch[1]);
-  const tracks = [];
+const SINGLE_GRID_TRACK_LENGTH_RE =
+  /^(?:auto|min-content|max-content|0|\d*\.?\d+(?:fr|px|em|rem|%|vw|vh|vi|vb|vmin|vmax|ch|ex|cqw|cqh|cqi|cqb|cqmin|cqmax))$/i;
+
+function splitTopLevelGridTokens(value) {
+  const tokens = [];
   let token = '';
-  let depth = 0;
-  for (const ch of templateValue.trim()) {
-    if (ch === '(') depth += 1;
-    else if (ch === ')') depth = Math.max(0, depth - 1);
-    if (/\s/.test(ch) && depth === 0) {
+  let parenDepth = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (parenDepth === 0 && ch === '[') {
       if (token) {
-        tracks.push(token);
+        tokens.push(token);
         token = '';
       }
-    } else {
+      const closeBracket = value.indexOf(']', i + 1);
+      if (closeBracket === -1) return null;
+      i = closeBracket;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
       token += ch;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth === 0) return null;
+      parenDepth -= 1;
+      token += ch;
+      continue;
+    }
+    if (/\s/.test(ch) && parenDepth === 0) {
+      if (token) {
+        tokens.push(token);
+        token = '';
+      }
+      continue;
+    }
+    token += ch;
+  }
+  if (parenDepth !== 0) return null;
+  if (token) tokens.push(token);
+  return tokens;
+}
+
+function splitFirstTopLevelComma(inner) {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')') {
+      if (parenDepth === 0) return null;
+      parenDepth -= 1;
+    } else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']') {
+      if (bracketDepth === 0) return null;
+      bracketDepth -= 1;
+    } else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+      return [inner.slice(0, i).trim(), inner.slice(i + 1).trim()];
     }
   }
-  if (token) tracks.push(token);
-  return tracks.length;
+  return null;
+}
+
+function isValidSingleGridTrack(token) {
+  if (SINGLE_GRID_TRACK_LENGTH_RE.test(token)) return true;
+  const fnMatch = token.match(/^([a-z-]+)\(([\s\S]*)\)$/i);
+  if (!fnMatch) return false;
+  const fnName = fnMatch[1].toLowerCase();
+  const inner = fnMatch[2].trim();
+  if (!inner || /\bvar\s*\(/i.test(inner)) return false;
+  if (fnName === 'minmax') {
+    const parts = splitFirstTopLevelComma(inner);
+    if (!parts) return false;
+    const [minTrack, maxTrack] = parts;
+    if (!minTrack || !maxTrack) return false;
+    if (splitFirstTopLevelComma(maxTrack) !== null) return false;
+    return isValidSingleGridTrack(minTrack) && isValidSingleGridTrack(maxTrack);
+  }
+  if (fnName === 'fit-content') {
+    return isValidSingleGridTrack(inner);
+  }
+  if (fnName === 'calc' || fnName === 'min' || fnName === 'max' || fnName === 'clamp') {
+    return true;
+  }
+  return false;
+}
+
+function countGridColumns(templateValue, allowRepeat = true) {
+  if (typeof templateValue !== 'string') return null;
+  const trimmed = templateValue.replace(/\s*!important\s*$/i, '').trim();
+  if (!trimmed) return null;
+  const tokens = splitTopLevelGridTokens(trimmed);
+  if (!tokens || tokens.length === 0) return null;
+
+  let total = 0;
+  for (const token of tokens) {
+    const repeatMatch = token.match(/^repeat\(([\s\S]*)\)$/i);
+    if (repeatMatch) {
+      if (!allowRepeat) return null;
+      const parts = splitFirstTopLevelComma(repeatMatch[1].trim());
+      if (!parts) return null;
+      const [countToken, trackList] = parts;
+      if (!/^[1-9]\d*$/.test(countToken)) return null;
+      const repeatedCount = countGridColumns(trackList, false);
+      if (repeatedCount === null) return null;
+      total += Number(countToken) * repeatedCount;
+      continue;
+    }
+    if (!isValidSingleGridTrack(token)) return null;
+    total += 1;
+  }
+  return total > 0 ? total : null;
 }
 
 function assertAdminTableContainerLayout(css) {
+  const containerInfo = resolveTableWrapperContainer(css);
+  assert.ok(
+    containerInfo.type === 'inline-size' || containerInfo.type === 'size',
+    `.table-wrapper must declare container-type: inline-size or size (got ${JSON.stringify(containerInfo.type)})`,
+  );
+
   const blocks = parseContainerBlocks(css);
-  const tableBlocks = blocks.filter((block) =>
-    block.rules.some((rule) => rule.selectors.some((sel) => sel.startsWith('.table-wrapper'))),
+  const tableBlocks = blocks.filter(
+    (block) =>
+      containerMatchesTarget(parseContainerCondition(block.condition), containerInfo) &&
+      block.rules.some((rule) => rule.selectors.some((sel) => sel.startsWith('.table-wrapper'))),
   );
   assert.ok(tableBlocks.length >= 3, 'expected dedicated @container scopes for .table-wrapper at 1168px, 820px, and 680px');
 
   // 1169px: desktop 9-column table must NOT fold into cards.
-  const at1169 = resolveContainerStylesAtWidth(blocks, 1169);
+  const at1169 = resolveContainerStylesAtWidth(blocks, 1169, containerInfo);
   assert.equal(at1169.get('.table-wrapper tr')?.get('display'), undefined, '1169px must stay in desktop table layout');
   assert.equal(at1169.get('.table-wrapper table')?.get('display'), undefined, '1169px must not fold .table-wrapper table');
   assert.equal(at1169.get('.table-wrapper tbody')?.get('display'), undefined, '1169px must not fold .table-wrapper tbody');
@@ -288,7 +459,7 @@ function assertAdminTableContainerLayout(css) {
 
   // 1168px and 821px: 4-column card grid with full-width account and actions rows.
   for (const widthPx of [1168, 821]) {
-    const styles = resolveContainerStylesAtWidth(blocks, widthPx);
+    const styles = resolveContainerStylesAtWidth(blocks, widthPx, containerInfo);
     assertFoldedCardInvariants(styles, widthPx);
     assert.equal(styles.get('.table-wrapper tr')?.get('display'), 'grid', `${widthPx}px must render card grid`);
     assert.equal(
@@ -302,7 +473,7 @@ function assertAdminTableContainerLayout(css) {
 
   // 820px and 681px: 3-column card grid with full-width account and actions rows.
   for (const widthPx of [820, 681]) {
-    const styles = resolveContainerStylesAtWidth(blocks, widthPx);
+    const styles = resolveContainerStylesAtWidth(blocks, widthPx, containerInfo);
     assertFoldedCardInvariants(styles, widthPx);
     assert.equal(styles.get('.table-wrapper tr')?.get('display'), 'grid', `${widthPx}px must render card grid`);
     assert.equal(
@@ -315,7 +486,7 @@ function assertAdminTableContainerLayout(css) {
   }
 
   // 680px: single-column vertical card layout.
-  const at680 = resolveContainerStylesAtWidth(blocks, 680);
+  const at680 = resolveContainerStylesAtWidth(blocks, 680, containerInfo);
   assertFoldedCardInvariants(at680, 680);
   assert.equal(at680.get('.table-wrapper tr')?.get('display'), 'block', '680px must collapse to single-column block cards');
 }
@@ -1257,7 +1428,7 @@ describe('gateway web console accessibility semantics', () => {
     assert.match(css, /\.login-brand-title\s*\{[^}]*margin:\s*0\s*;/);
   });
 
-  test('admin table @container layout assertion catches breakpoint, column-count, override, and cross-block regressions', () => {
+  test('admin table @container layout assertion catches breakpoint, column-count, override, container-query, and cross-block regressions', () => {
     const css = fs.readFileSync(GLOBAL_CSS_PATH, 'utf8');
     const mutate = (pattern, replacement) => {
       const next = css.replace(pattern, replacement);
@@ -1266,46 +1437,46 @@ describe('gateway web console accessibility semantics', () => {
     };
 
     // 1. Lowering the primary fold breakpoint to 1160px leaves 1168px unfolded (EN overflow).
+    const loweredBreakpoint = mutate('@container (max-width: 1168px)', '@container (max-width: 1160px)');
     assert.throws(() => {
-      assertAdminTableContainerLayout(mutate('@container (max-width: 1168px)', '@container (max-width: 1160px)'));
+      assertAdminTableContainerLayout(loweredBreakpoint);
     }, /1168px/);
 
     // 2. Raising the primary fold breakpoint to 2000px folds the desktop table at 1169px.
+    const raisedBreakpoint = mutate('@container (max-width: 1168px)', '@container (max-width: 2000px)');
     assert.throws(() => {
-      assertAdminTableContainerLayout(mutate('@container (max-width: 1168px)', '@container (max-width: 2000px)'));
+      assertAdminTableContainerLayout(raisedBreakpoint);
     }, /1169px/);
 
     // 3. Degrading the 4-column card grid to single-column (1fr or display: block).
+    const singleTrack4Col = mutate(
+      /(\.table-wrapper\s+tr\s*\{\s*display:\s*grid;\s*)grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
+      '$1grid-template-columns: 1fr;',
+    );
     assert.throws(() => {
-      assertAdminTableContainerLayout(
-        mutate(
-          /(\.table-wrapper\s+tr\s*\{\s*display:\s*grid;\s*)grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
-          '$1grid-template-columns: 1fr;',
-        ),
-      );
+      assertAdminTableContainerLayout(singleTrack4Col);
     }, /4-column/);
+    const block4Col = mutate(
+      /(\.table-wrapper\s+tr\s*\{\s*)display:\s*grid;\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
+      '$1display: block;',
+    );
     assert.throws(() => {
-      assertAdminTableContainerLayout(
-        mutate(
-          /(\.table-wrapper\s+tr\s*\{\s*)display:\s*grid;\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
-          '$1display: block;',
-        ),
-      );
+      assertAdminTableContainerLayout(block4Col);
     }, /card grid/);
 
     // 4. Removing the 820px (3-column) or 680px (single-column) container query overrides.
+    const without820 = mutate(/@container\s*\(max-width:\s*820px\)\s*\{[\s\S]*?\n\}/, '');
     assert.throws(() => {
-      assertAdminTableContainerLayout(mutate(/@container\s*\(max-width:\s*820px\)\s*\{[\s\S]*?\n\}/, ''));
+      assertAdminTableContainerLayout(without820);
     }, /820px|@container scopes/);
+    const without680 = mutate(/@container\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\n\}/, '');
     assert.throws(() => {
-      assertAdminTableContainerLayout(mutate(/@container\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\n\}/, ''));
+      assertAdminTableContainerLayout(without680);
     }, /680px|@container scopes/);
+    const without820And680 = without820.replace(/@container\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\n\}/, '');
+    assert.notEqual(without820And680, without820, 'expected 680px @container block to be removed');
     assert.throws(() => {
-      const noOverrides = css
-        .replace(/@container\s*\(max-width:\s*820px\)\s*\{[\s\S]*?\n\}/, '')
-        .replace(/@container\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\n\}/, '');
-      assert.notEqual(noOverrides, css);
-      assertAdminTableContainerLayout(noOverrides);
+      assertAdminTableContainerLayout(without820And680);
     }, /820px|680px|@container scopes/);
 
     // 5. Inserting an unrelated 1168px @container block while reverting the real table fold to 680px.
@@ -1316,6 +1487,45 @@ describe('gateway web console accessibility semantics', () => {
     assert.throws(() => {
       assertAdminTableContainerLayout(spoofed);
     }, /1168px/);
+
+    // 6. Valid CSS track lists whose actual column count differs from 3 (extra track, multi-track repeat, or undetermined repeat).
+    const repeatWithExtraTrack = mutate(
+      'grid-template-columns: repeat(3, minmax(0, 1fr));',
+      'grid-template-columns: repeat(3, minmax(0, 1fr)) 1fr;',
+    );
+    assert.throws(() => {
+      assertAdminTableContainerLayout(repeatWithExtraTrack);
+    }, /3-column/);
+    const repeatMultiTrack = mutate(
+      'grid-template-columns: repeat(3, minmax(0, 1fr));',
+      'grid-template-columns: repeat(3, 1fr 1fr);',
+    );
+    assert.throws(() => {
+      assertAdminTableContainerLayout(repeatMultiTrack);
+    }, /3-column/);
+    const repeatAutoFill = mutate(
+      'grid-template-columns: repeat(3, minmax(0, 1fr));',
+      'grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));',
+    );
+    assert.throws(() => {
+      assertAdminTableContainerLayout(repeatAutoFill);
+    }, /3-column/);
+
+    // 7. Disabling size container queries on .table-wrapper or targeting an unmatched container name.
+    const withoutContainerType = mutate(
+      /(\.table-wrapper\s*\{[^}]*?)container-type:\s*inline-size;\s*/,
+      '$1',
+    );
+    assert.throws(() => {
+      assertAdminTableContainerLayout(withoutContainerType);
+    }, /container-type/);
+    const unmatchedNamedQuery = mutate(
+      '@container (max-width: 820px)',
+      '@container admin (max-width: 820px)',
+    );
+    assert.throws(() => {
+      assertAdminTableContainerLayout(unmatchedNamedQuery);
+    }, /@container scopes|3-column/);
   });
 
   test('rendered NetworkView and DeviceDetail .device-table markup matches mobile grid-shrink and wrap CSS rules', async () => {
