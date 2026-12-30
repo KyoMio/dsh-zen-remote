@@ -1859,6 +1859,247 @@ test('MF-6 auth-lost cancels buffered notification open and blocks later MobileH
   }
 })
 
+test('MF-6 delayed uiWorkspace readiness preserves deep-link session across inject.js reload and 12s manual retry, then clears on open, auth-lost, or cancel', () => {
+  const injectSrc = readFileSync(new URL('../pwa/inject.js', import.meta.url), 'utf8')
+
+  const makeDelayedFixture = (search = '?session=deep-link') => {
+    const pwa = {}
+    let uiReady = false
+    const lateUi = { openSession(id) { h.opened.push(id) }, startSession() {}, archiveSession: async () => {} }
+    const h = createRoutingHarness({
+      phone: true,
+      pwa,
+      search,
+      getUi: () => (uiReady ? lateUi : undefined),
+      injectImpl: (services) => {
+        if (!services.includes('uiWorkspace')) return undefined
+        return { dispose() { h.injects.disposed += 1 } }
+      },
+    })
+    h.injects.disposed = 0
+    const swListeners = {}
+    const docListeners = {}
+    const replacedUrls = []
+    const timers = []
+    let nowMs = 1_000_000
+    class FakeDate extends Date {
+      constructor(...args) {
+        if (args.length === 0) super(nowMs)
+        else super(...args)
+      }
+      static now() { return nowMs }
+    }
+    const makeEl = (tag) => {
+      const attrs = new Map()
+      const el = {
+        tagName: String(tag || 'div').toUpperCase(),
+        id: '',
+        textContent: '',
+        hidden: false,
+        disabled: false,
+        style: {},
+        children: [],
+        parentNode: null,
+        listeners: {},
+        get childElementCount() { return el.children.length },
+        get firstElementChild() { return el.children[0] || null },
+        setAttribute(k, v) { attrs.set(String(k), String(v)) },
+        getAttribute(k) { return attrs.has(String(k)) ? attrs.get(String(k)) : null },
+        hasAttribute(k) { return attrs.has(String(k)) },
+        addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn) },
+        removeEventListener(ev, fn) {
+          if (!el.listeners[ev]) return
+          el.listeners[ev] = el.listeners[ev].filter((f) => f !== fn)
+        },
+        appendChild(c) { c.parentNode = el; el.children.push(c); return c },
+        remove() {
+          if (el.parentNode) {
+            el.parentNode.children = el.parentNode.children.filter((c) => c !== el)
+            el.parentNode = null
+          }
+        },
+        querySelector(sel) {
+          if (sel === '.zb-msg' || sel === '#dsh-zen-boot-msg') return msgEl
+          if (sel === '[data-act="retry"]') return retryEl
+          return null
+        },
+      }
+      return el
+    }
+    const rootEl = makeEl('div')
+    rootEl.id = 'root'
+    const bootEl = makeEl('div')
+    bootEl.id = 'dsh-zen-boot'
+    const msgEl = makeEl('p')
+    const retryEl = makeEl('button')
+    retryEl.hidden = true
+    bootEl.appendChild(msgEl)
+    bootEl.appendChild(retryEl)
+    const bodyEl = makeEl('body')
+    bodyEl.appendChild(rootEl)
+    bodyEl.appendChild(bootEl)
+    const headEl = makeEl('head')
+
+    // Share location state between routing harness (removeSessionQueryParam) and inject.js.
+    const sharedLocation = h.windowStub.location
+    sharedLocation.replace = (target) => replacedUrls.push(target)
+    h.windowStub.history.replaceState = (state, _title, url) => {
+      h.windowStub.history.replaced = { state, url }
+      if (typeof url === 'string') {
+        const parsed = new URL(url, sharedLocation.origin)
+        sharedLocation.pathname = parsed.pathname
+        sharedLocation.search = parsed.search
+        sharedLocation.hash = parsed.hash
+        sharedLocation.href = parsed.href
+      }
+    }
+
+    const win = {
+      location: sharedLocation,
+      matchMedia: (q) => ({
+        matches: q === '(max-width: 767px)',
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => '{}' }),
+      navigator: {
+        language: 'en',
+        userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+        onLine: true,
+        serviceWorker: {
+          addEventListener: (ev, fn) => { (swListeners[ev] ||= []).push(fn) },
+          register: async () => ({}),
+          ready: Promise.resolve({}),
+        },
+      },
+      document: {
+        readyState: 'loading',
+        visibilityState: 'visible',
+        documentElement: { getAttribute: () => null },
+        head: headEl,
+        body: bodyEl,
+        getElementById: (id) => (id === 'root' ? rootEl : id === 'dsh-zen-boot' ? bootEl : null),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: (tag) => makeEl(tag),
+        addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn) },
+      },
+      addEventListener() {},
+      dispatchEvent: (ev) => h.windowStub.dispatchEvent(ev),
+      __DSH_PWA__: pwa,
+    }
+    vmMod.runInNewContext(injectSrc, {
+      window: win,
+      self: win,
+      location: sharedLocation,
+      document: win.document,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      MutationObserver: class { observe() {} disconnect() {} },
+      Response,
+      URL,
+      URLSearchParams,
+      Date: FakeDate,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      fetch: (...a) => win.fetch(...a),
+      setTimeout: (fn, ms) => {
+        const entry = { fn, ms, cleared: false }
+        timers.push(entry)
+        return timers.length
+      },
+      clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      console,
+    }, { filename: 'inject.js' })
+    win.document.readyState = 'interactive'
+    for (const fn of [...(docListeners.readystatechange || [])]) fn()
+    return {
+      h, pwa, lateUi, swListeners, replacedUrls, timers, retryEl,
+      setUiReady: (v) => { uiReady = v },
+      advanceClock: (ms) => { nowMs += ms },
+    }
+  }
+
+  // 1. Shell-updated reload while uiWorkspace is still unavailable preserves deep-link session
+  const fxReload = makeDelayedFixture('?session=deep-link')
+  try {
+    fxReload.h.applyIndex()
+    assert.deepEqual(fxReload.h.opened, [], 'deep-link waits for uiWorkspace')
+    assert.equal(fxReload.h.windowStub.location.search, '', 'applyIndex stripped ?session from URL')
+    assert.equal(fxReload.pwa.pendingNotificationSession, null, 'bridge buffer cleared on applyIndex')
+    assert.equal(fxReload.pwa.pendingRouteSession, 'deep-link', 'temporary pendingRouteSession retained until takeover')
+    for (const fn of [...(fxReload.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"delayed-1"' } })
+    }
+    assert.deepEqual(fxReload.replacedUrls, ['/?session=deep-link&__dsh_pwa_retry=1'])
+  } finally {
+    fxReload.h.cleanup()
+  }
+
+  // 2. Manual retry after 12s slow timer while uiWorkspace is still unavailable preserves deep-link session,
+  //    and once uiWorkspace opens the session, pendingRouteSession is cleared
+  const fxManual = makeDelayedFixture('?session=deep-link')
+  try {
+    fxManual.h.applyIndex()
+    const slowTimer = fxManual.timers.find((t) => t.ms === 12000 && !t.cleared)
+    assert.ok(slowTimer, '12s slow timer is armed')
+    fxManual.advanceClock(12_000)
+    slowTimer.fn()
+    assert.equal(fxManual.retryEl.hidden, false, 'Retry button is visible after 12s')
+    assert.equal(fxManual.retryEl.disabled, false, 'Retry button is enabled after 12s')
+    fxManual.retryEl.listeners.click[0]()
+    assert.deepEqual(fxManual.replacedUrls, ['/?session=deep-link&__dsh_pwa_retry=1'])
+
+    const waiting = fxManual.h.injects.find((entry) => entry.services.includes('uiWorkspace'))
+    assert.ok(waiting, 'delayed uiWorkspace callback registered')
+    fxManual.setUiReady(true)
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? fxManual.lateUi : undefined) })
+    assert.deepEqual(fxManual.h.opened, ['deep-link'], 'session opened once uiWorkspace becomes ready')
+    assert.equal(fxManual.pwa.pendingRouteSession, null, 'pendingRouteSession cleared immediately after takeover')
+  } finally {
+    fxManual.h.cleanup()
+  }
+
+  // 3. Explicit cancellation (viewport switch to desktop) clears pendingRouteSession so retry drops it
+  const fxCancel = makeDelayedFixture('?session=deep-link')
+  try {
+    fxCancel.h.applyIndex()
+    assert.equal(fxCancel.pwa.pendingRouteSession, 'deep-link')
+    fxCancel.h.windowStub.phoneQuery.dispatch(false)
+    assert.equal(fxCancel.pwa.pendingRouteSession, null, 'disable() clears pendingRouteSession')
+    for (const fn of [...(fxCancel.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"delayed-cancel"' } })
+    }
+    assert.deepEqual(fxCancel.replacedUrls, ['/?__dsh_pwa_retry=1'])
+  } finally {
+    fxCancel.h.cleanup()
+  }
+
+  // 4. Auth-lost clears pendingRouteSession and prevents carrying session on retry
+  const fxAuthLost = makeDelayedFixture('?session=deep-link')
+  try {
+    fxAuthLost.h.applyIndex()
+    assert.equal(fxAuthLost.pwa.pendingRouteSession, 'deep-link')
+    fxAuthLost.pwa.authLost = true
+    fxAuthLost.h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+    assert.equal(fxAuthLost.pwa.pendingRouteSession, null, 'auth-lost clears pendingRouteSession')
+    for (const fn of [...(fxAuthLost.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"delayed-auth-lost"' } })
+    }
+    assert.deepEqual(fxAuthLost.replacedUrls, ['/?__dsh_pwa_retry=1'])
+  } finally {
+    fxAuthLost.h.cleanup()
+  }
+})
+
 test('MobileHome online event triggers reconnectHost with cooldown on phone/tablet and stays no-op on desktop', (t) => {
   const realDateNow = Date.now
   let fakeNow = 10_000

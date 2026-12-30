@@ -194,6 +194,30 @@ function takeInjectedPendingNotificationSession(): string {
   }
 }
 
+function setInjectedPendingRouteSession(sessionId: string | null): void {
+  try {
+    if (typeof window === 'undefined') return
+    const pwa = (window as { __DSH_PWA__?: { pendingRouteSession?: string | null } }).__DSH_PWA__
+    if (pwa === null || typeof pwa !== 'object') return
+    pwa.pendingRouteSession = typeof sessionId === 'string' && sessionId.trim() !== ''
+      ? sessionId.trim()
+      : null
+  } catch {
+  }
+}
+
+function clearInjectedPendingRouteSessionIf(sessionId: string): void {
+  try {
+    if (typeof window === 'undefined') return
+    const pwa = (window as { __DSH_PWA__?: { pendingRouteSession?: string | null } }).__DSH_PWA__
+    if (pwa === null || typeof pwa !== 'object') return
+    if (pwa.pendingRouteSession === sessionId) {
+      pwa.pendingRouteSession = null
+    }
+  } catch {
+  }
+}
+
 function removeSessionQueryParam(): void {
   try {
     if (typeof window === 'undefined' || !window.location || !window.history || typeof window.history.replaceState !== 'function') return
@@ -348,6 +372,7 @@ function openSessionFromRoute(ctx: ClientContext, sessionId: SessionId): () => v
   let fiber: { dispose?: () => unknown } | undefined
   let disposeRequested = false
   let fiberDisposed = false
+  const routeSessionId = String(sessionId).trim()
   const disposeFiber = (): void => {
     if (fiber === undefined) {
       disposeRequested = true
@@ -362,32 +387,55 @@ function openSessionFromRoute(ctx: ClientContext, sessionId: SessionId): () => v
   const cancel = (): void => {
     cancelled = true
     disposeFiber()
+    clearInjectedPendingRouteSessionIf(routeSessionId)
   }
   const tryOpen = (live: UiWorkspaceLike | undefined): boolean => {
     if (consumed || cancelled || live === undefined) return false
     if (isPwaAuthLost()) {
       cancelled = true
       disposeFiber()
+      clearInjectedPendingRouteSessionIf(routeSessionId)
       return false
     }
     if (!isPhoneViewport()) return false
     consumed = true
     live.openSession(sessionId)
+    clearInjectedPendingRouteSessionIf(routeSessionId)
     return true
   }
-  if (tryOpen(ctx.get('uiWorkspace') as UiWorkspaceLike | undefined)) return cancel
+  if (tryOpen(ctx.get('uiWorkspace') as UiWorkspaceLike | undefined)) {
+    setInjectedPendingRouteSession(null)
+    return cancel
+  }
   try {
     if (typeof ctx.inject === 'function') {
+      if (!isPwaAuthLost() && isPhoneViewport()) {
+        setInjectedPendingRouteSession(routeSessionId)
+      }
       fiber = ctx.inject(['uiWorkspace'], (scoped) => {
-        if (consumed || cancelled) { disposeFiber(); return }
-        if (isPwaAuthLost()) { cancelled = true; disposeFiber(); return }
-        if (!isPhoneViewport()) { disposeFiber(); return }
+        if (consumed || cancelled) {
+          disposeFiber()
+          clearInjectedPendingRouteSessionIf(routeSessionId)
+          return
+        }
+        if (isPwaAuthLost()) {
+          cancelled = true
+          disposeFiber()
+          clearInjectedPendingRouteSessionIf(routeSessionId)
+          return
+        }
+        if (!isPhoneViewport()) {
+          disposeFiber()
+          clearInjectedPendingRouteSessionIf(routeSessionId)
+          return
+        }
         if (!tryOpen(scoped.get('uiWorkspace') as UiWorkspaceLike | undefined)) return
         disposeFiber()
       }) as unknown as { dispose?: () => unknown } | undefined
       if (fiber !== undefined && (consumed || cancelled || disposeRequested)) disposeFiber()
     }
   } catch {
+    clearInjectedPendingRouteSessionIf(routeSessionId)
     // A host without uiWorkspace cannot route to a session.
   }
   return cancel
@@ -1012,12 +1060,14 @@ export function apply(ctx: ClientContext): void {
       }
       cancelPending()
       setPendingNotificationSession(null)
+      setInjectedPendingRouteSession(null)
     }
     const onAuthLost = (): void => {
       authLostReached = true
       markPwaAuthLost()
       cancelPending()
       setPendingNotificationSession(null)
+      setInjectedPendingRouteSession(null)
     }
     const onChange = (event: MediaQueryListEvent): void => {
       if (event.matches) enable()

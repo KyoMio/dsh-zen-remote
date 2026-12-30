@@ -300,6 +300,7 @@
           sessionListPrefetch = null
           if (window.__DSH_PWA__) {
             window.__DSH_PWA__.pendingNotificationSession = null
+            window.__DSH_PWA__.pendingRouteSession = null
             window.__DSH_PWA__.authLost = true
           }
           reportPwaDiag('sw-auth-lost', '')
@@ -949,18 +950,33 @@
     return extractSessionFromSearch(clean.slice(qIdx))
   }
 
+  function extractPendingNotificationSession() {
+    var pending = window.__DSH_PWA__ && window.__DSH_PWA__.pendingNotificationSession
+    if (!pending || typeof pending !== 'object') return ''
+    if (typeof pending.sessionId === 'string' && pending.sessionId.trim() !== '') {
+      return pending.sessionId.trim()
+    }
+    if (typeof pending.url === 'string') {
+      return extractSessionFromUrl(pending.url)
+    }
+    return ''
+  }
+
+  function extractPendingRouteSession() {
+    var pending = window.__DSH_PWA__ && window.__DSH_PWA__.pendingRouteSession
+    return typeof pending === 'string' && pending.trim() !== '' ? pending.trim() : ''
+  }
+
   function buildRetryTarget(search) {
     var nextSearch = typeof search === 'string' && search ? search : retrySearch
+    if (isAuthLost()) return '/' + nextSearch
     var session = ''
     if (window.location && window.location.pathname === '/') {
-      session = extractSessionFromSearch(window.location.search)
-      if (!session && !authLost && !isRealUiMounted() && window.__DSH_PWA__ && window.__DSH_PWA__.pendingNotificationSession) {
-        var pending = window.__DSH_PWA__.pendingNotificationSession
-        if (typeof pending.sessionId === 'string' && pending.sessionId.trim() !== '') {
-          session = pending.sessionId
-        } else if (typeof pending.url === 'string') {
-          session = extractSessionFromUrl(pending.url)
-        }
+      if (!isRealUiMounted()) {
+        session = extractPendingNotificationSession() || extractPendingRouteSession()
+      }
+      if (!session) {
+        session = extractSessionFromSearch(window.location.search)
       }
     }
     if (!session) return '/' + nextSearch

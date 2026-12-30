@@ -1776,7 +1776,7 @@ test('sw: inject.js entry script failure preserves root session and pendingNotif
     activeIntervals.clear()
   })
 
-  const runEntryFail = ({ search = '', notification = null }) => {
+  const runEntryFail = ({ search = '', notification = null, urlApiMode = 'all', directAuthLost = false }) => {
     const winListeners = {}
     const docListeners = {}
     const swListeners = {}
@@ -1817,6 +1817,7 @@ test('sw: inject.js entry script failure preserves root session and pendingNotif
       fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
       Response,
       URL,
+      URLSearchParams,
       localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
       sessionStorage: { getItem: () => null, setItem: () => {} },
       Notification: { permission: 'default' },
@@ -1842,6 +1843,7 @@ test('sw: inject.js entry script failure preserves root session and pendingNotif
       MutationObserver: function (cb) { this.cb = cb; this.observe = () => {}; this.disconnect = () => {} },
       Response,
       URL,
+      URLSearchParams,
       Date,
       Math,
       Object,
@@ -1872,11 +1874,23 @@ test('sw: inject.js entry script failure preserves root session and pendingNotif
       },
       console
     }
+    if (urlApiMode === 'url-only') {
+      delete sandbox.URLSearchParams
+      delete win.URLSearchParams
+    } else if (urlApiMode === 'none') {
+      delete sandbox.URLSearchParams
+      delete win.URLSearchParams
+      delete sandbox.URL
+      delete win.URL
+    }
     vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
     doc.readyState = 'interactive'
     for (const fn of docListeners.readystatechange || []) fn()
     if (notification) {
       for (const fn of swListeners.message || []) fn({ data: notification })
+    }
+    if (directAuthLost) {
+      win.__DSH_PWA__.authLost = true
     }
     for (const fn of winListeners.error || []) fn({ target: scriptEl })
     return navigations
@@ -1885,13 +1899,15 @@ test('sw: inject.js entry script failure preserves root session and pendingNotif
   assert.deepStrictEqual(
     runEntryFail({ search: '?session=sess-42' }),
     ['/?session=sess-42&__dsh_pwa_retry=2'],
-    'entry script failure preserves normal session parameter'
+    'entry script failure preserves normal session parameter via URLSearchParams'
   )
-  assert.deepStrictEqual(
-    runEntryFail({ search: '?session=' + encodeURIComponent('a/b&c=d') }),
-    ['/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=2'],
-    'entry script failure percent-encodes special characters in session parameter'
-  )
+  for (const urlApiMode of ['all', 'url-only', 'none']) {
+    assert.deepStrictEqual(
+      runEntryFail({ search: '?session=' + encodeURIComponent('a/b&c=d'), urlApiMode }),
+      ['/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=2'],
+      `entry script failure percent-encodes special characters (urlApiMode=${urlApiMode})`
+    )
+  }
   assert.deepStrictEqual(
     runEntryFail({ search: '?session=' }),
     ['/?__dsh_pwa_retry=2'],
@@ -1904,6 +1920,31 @@ test('sw: inject.js entry script failure preserves root session and pendingNotif
     }),
     ['/?session=notif-2&__dsh_pwa_retry=2'],
     'entry script failure falls back to pendingNotificationSession when URL lacks session'
+  )
+  assert.deepStrictEqual(
+    runEntryFail({
+      search: '?session=prev-1',
+      notification: { type: 'dsh-pwa-notification-click', sessionId: 'sess-77', url: '/?session=sess-77' }
+    }),
+    ['/?session=sess-77&__dsh_pwa_retry=2'],
+    'newer pre-mount notification click overrides older URL session on entry failure'
+  )
+  assert.deepStrictEqual(
+    runEntryFail({
+      search: '?session=prev-1',
+      notification: { type: 'dsh-pwa-notification-click', sessionId: null, url: '/' }
+    }),
+    ['/?session=prev-1&__dsh_pwa_retry=2'],
+    'empty notification click keeps original URL session on entry failure'
+  )
+  assert.deepStrictEqual(
+    runEntryFail({
+      search: '?session=B',
+      notification: { type: 'dsh-pwa-notification-click', sessionId: 'B', url: '/?session=B' },
+      directAuthLost: true
+    }),
+    ['/?__dsh_pwa_retry=2'],
+    'direct-client authLost strips session from URL and notification buffer on entry failure'
   )
 })
 
