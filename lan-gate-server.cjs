@@ -73,6 +73,8 @@ const pwaAssetsMod = loadLanGateModule('pwa-assets.cjs')
 const pairingMod = loadLanGateModule('pairing.cjs')
 const webPushMod = loadLanGateModule('web-push.cjs')
 const pluginPartsMod = loadLanGateModule('plugin-parts.cjs')
+// Plugin manifest helpers live in lan-gate/plugin-parts.cjs; the gateway uses that copy.
+const { normalizeRouteKey, parseBootManifestFromGraph } = pluginPartsMod
 const iceUrlUtils = (function () {
   var localPath = path.join(__dirname, 'pwa', 'ice-url-utils.cjs')
   if (fs.existsSync(localPath)) return require(localPath)
@@ -2588,72 +2590,6 @@ var bootManifest = null
 const PLUGIN_CHUNK_PATH_RE = /^\/plugins\/(@[^/]+\/[^/]+|[^@/][^/]*)\/(client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js)$/
 const PLUGIN_QUERY_REV_RE = /[?&]rev=([0-9a-f]{8,})(?:&|$)/i
 
-function isSafePluginId(id) {
-  if (typeof id !== 'string' || id.length < 1 || id.length > 200) return false
-  if (!/^[A-Za-z0-9@][A-Za-z0-9@._\/-]*$/.test(id)) return false
-  return id.indexOf('..') === -1 && id.indexOf('//') === -1 && id.charAt(id.length - 1) !== '/'
-}
-function isSafePluginRev(rev) {
-  return typeof rev === 'string' && /^[0-9a-f]{8,}$/i.test(rev)
-}
-function dedupePluginEntries(entries) {
-  var out = []
-  var seen = {}
-  for (var i = 0; i < entries.length; i++) {
-    var entry = entries[i]
-    if (!entry || !isSafePluginId(entry.id) || !isSafePluginRev(entry.rev)) continue
-    var key = entry.id + '\u0000' + entry.rev
-    if (seen[key]) continue
-    seen[key] = true
-    out.push({ id: entry.id, rev: entry.rev })
-  }
-  return out
-}
-function normalizeRouteKey(rawUrl) {
-  try {
-    var parsed = new URL(String(rawUrl || ''), 'http://gateway.invalid/')
-    return parsed.pathname + parsed.search
-  } catch (e) { return '' }
-}
-function parseBootManifestFromGraph(graph) {
-  if (!graph) return null
-  var entries = new Map()
-  for (var i = 0; i < graph.entries.length; i++) {
-    var row = graph.entries[i]
-    if (!row || typeof row.id !== 'string' || typeof row.rev !== 'string') continue
-    if (!isSafePluginId(row.id) || !isSafePluginRev(row.rev)) continue
-    entries.set(row.id, { id: row.id, rev: row.rev, url: typeof row.url === 'string' ? row.url : '' })
-  }
-  if (!entries.size) return null
-  var batches = new Map()
-  for (var j = 0; j < graph.batches.length; j++) {
-    var batch = graph.batches[j]
-    if (!batch || typeof batch.url !== 'string' || typeof batch.rev !== 'string' || !Array.isArray(batch.entries)) continue
-    if (!isSafePluginRev(batch.rev)) continue
-    var ids = []
-    var valid = true
-    for (var k = 0; k < batch.entries.length; k++) {
-      var id = batch.entries[k]
-      if (typeof id !== 'string' || !entries.has(id)) { valid = false; break }
-      if (ids.indexOf(id) === -1) ids.push(id)
-    }
-    if (!valid || !ids.length) continue
-    var constructedKey = normalizeRouteKey('/plugins/??' + ids.map(function (item) { return item + '/client.js' }).join(',') + '&rev=' + batch.rev)
-    if (!constructedKey || constructedKey !== normalizeRouteKey(batch.url)) continue
-    batches.set(constructedKey, { rev: batch.rev, entries: ids })
-  }
-  var singles = new Map()
-  entries.forEach(function (entry) {
-    var constructedKey = normalizeRouteKey('/plugins/??' + entry.id + '/client.js&rev=' + entry.rev)
-    if (!constructedKey) return
-    if (entry.url && normalizeRouteKey(entry.url) !== constructedKey) return
-    singles.set(constructedKey, [entry.id])
-  })
-  return { rev: typeof graph.rev === 'string' ? graph.rev : '', entries: entries, batches: batches, singles: singles }
-}
-function parseBootManifestFromHtml(html) {
-  return parseBootManifestFromGraph(extractBootGraphFromHtml(html))
-}
 function syncBootManifest(next) {
   bootManifest = next || null
   if (typeof pluginParts !== 'undefined' && pluginParts) {
@@ -2661,7 +2597,7 @@ function syncBootManifest(next) {
   }
 }
 function rememberBootManifestFromHtml(html) {
-  var parsed = parseBootManifestFromHtml(html)
+  var parsed = pluginParts.parseBootManifestFromHtml(html)
   if (parsed) syncBootManifest(parsed)
   else if (SPA_ROOT_RE.test(String(html || ''))) syncBootManifest(null)
   return parsed

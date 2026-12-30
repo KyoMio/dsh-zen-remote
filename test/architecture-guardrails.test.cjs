@@ -2274,6 +2274,85 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
   )
 })
 
+// ---------------------------------------------------------------------------
+// ⑭b 插件清单逻辑单一来源：#287 把插件清单解析抽到 lan-gate/plugin-parts.cjs，
+// 但 lan-gate-server.cjs 仍保留了同名副本。这些名字在网关侧只能定义在
+// lan-gate/plugin-parts.cjs。pwa/sw.js 运行在浏览器 Service Worker 里，无法
+// require 网关模块，它的 isSafePluginId 不在本检查范围内。
+// ---------------------------------------------------------------------------
+const PLUGIN_MANIFEST_HELPERS = new Set([
+  'isSafePluginId',
+  'isSafePluginRev',
+  'dedupePluginEntries',
+  'normalizeRouteKey',
+  'parseBootManifestFromGraph',
+  'parseBootManifestFromHtml',
+])
+const PLUGIN_MANIFEST_HOME = 'lan-gate/plugin-parts.cjs'
+
+function scanPluginManifestHelperDefinitions(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (file === PLUGIN_MANIFEST_HOME) continue
+    const sf = getCachedSourceFile(file, text)
+    const visit = (node) => {
+      let name = null
+      if (ts.isFunctionDeclaration(node) && node.name) name = node.name.text
+      else if (
+        ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+      ) name = node.name.text
+      if (name !== null && PLUGIN_MANIFEST_HELPERS.has(name)) {
+        offenders.push(file + ':' + lineOf(sf, node) + ' 定义了 ' + name + '。请改用 lan-gate/plugin-parts.cjs 的导出（模块级导出或 createPluginParts 返回的方法）。')
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function pluginManifestScanInputs() {
+  const modules = walk(path.join(root, 'lan-gate'))
+    .filter((f) => f.endsWith('.cjs'))
+    .map((f) => 'lan-gate/' + f)
+  return ['lan-gate-server.cjs', ...modules].map((file) => ({ file, text: read(file) }))
+}
+
+test('⑭b plugin manifest helpers are defined only in lan-gate/plugin-parts.cjs', () => {
+  // Negative proof: the copies that lan-gate-server.cjs kept after #287 must be caught.
+  const pastServerCopies = {
+    file: 'lan-gate-server.cjs',
+    text: [
+      'function isSafePluginId(id) { return false }',
+      'function isSafePluginRev(rev) { return false }',
+      'function dedupePluginEntries(entries) { return [] }',
+      'const normalizeRouteKey = (rawUrl) => String(rawUrl)',
+      'function parseBootManifestFromGraph(graph) { return null }',
+      'function parseBootManifestFromHtml(html) { return null }',
+      '',
+    ].join('\n'),
+  }
+  const detected = scanPluginManifestHelperDefinitions([pastServerCopies])
+  assert.strictEqual(detected.length, PLUGIN_MANIFEST_HELPERS.size, 'expected scanner to catch every past server copy, got: ' + JSON.stringify(detected))
+  assert.ok(detected[0].includes(PLUGIN_MANIFEST_HOME), 'failure message must point at the shared module: ' + detected[0])
+  assert.deepEqual(
+    scanPluginManifestHelperDefinitions([
+      { file: 'lan-gate-server.cjs', text: "const { normalizeRouteKey, parseBootManifestFromGraph } = pluginPartsMod\nfunction remember(html) { return pluginParts.parseBootManifestFromHtml(html) }\n" },
+      { file: PLUGIN_MANIFEST_HOME, text: 'function isSafePluginId(id) { return false }\nfunction createPluginParts(ctx) {\n  function parseBootManifestFromHtml(html) { return null }\n}\n' },
+    ]),
+    [],
+    'imports and definitions inside lan-gate/plugin-parts.cjs must not be flagged',
+  )
+
+  const offenders = scanPluginManifestHelperDefinitions(pluginManifestScanInputs())
+  assert.deepEqual(
+    offenders,
+    [],
+    '插件清单逻辑只能在 lan-gate/plugin-parts.cjs 里定义：\n  ' + offenders.join('\n  '),
+  )
+})
+
 function scanHeaderFrameScheduler(file, src) {
   const problems = []
   const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, false)
