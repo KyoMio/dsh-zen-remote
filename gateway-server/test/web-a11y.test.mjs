@@ -59,6 +59,267 @@ function elementsWithClass(html, name, ...tokens) {
   });
 }
 
+function stripCssComments(css) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < css.length; i += 1) {
+    const ch = css[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < css.length) {
+        out += css[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function findMatchingBrace(css, openIdx) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < css.length; i += 1) {
+    const ch = css[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < css.length) {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parseRuleList(body) {
+  const rules = [];
+  let i = 0;
+  while (i < body.length) {
+    const openIdx = body.indexOf('{', i);
+    if (openIdx === -1) break;
+    const closeIdx = findMatchingBrace(body, openIdx);
+    if (closeIdx === -1) break;
+    const header = body.slice(i, openIdx).trim();
+    const inner = body.slice(openIdx + 1, closeIdx).trim();
+    i = closeIdx + 1;
+    if (!header || header.startsWith('@')) continue;
+
+    const selectors = header
+      .split(',')
+      .map((s) => s.trim().replace(/\s+/g, ' '))
+      .filter(Boolean);
+    const declarations = new Map();
+    let declStart = 0;
+    let quote = null;
+    let parenDepth = 0;
+    for (let j = 0; j <= inner.length; j += 1) {
+      const ch = inner[j];
+      if (j < inner.length) {
+        if (quote) {
+          if (ch === '\\' && j + 1 < inner.length) {
+            j += 1;
+          } else if (ch === quote) {
+            quote = null;
+          }
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          continue;
+        }
+        if (ch === '(') {
+          parenDepth += 1;
+          continue;
+        }
+        if (ch === ')') {
+          parenDepth = Math.max(0, parenDepth - 1);
+          continue;
+        }
+        if (ch !== ';' || parenDepth > 0) continue;
+      }
+      const chunk = inner.slice(declStart, j).trim();
+      declStart = j + 1;
+      const colonIdx = chunk.indexOf(':');
+      if (colonIdx === -1) continue;
+      const prop = chunk.slice(0, colonIdx).trim().toLowerCase();
+      const val = chunk.slice(colonIdx + 1).trim();
+      if (prop && val) declarations.set(prop, val);
+    }
+    rules.push({ selectors, declarations });
+  }
+  return rules;
+}
+
+function parseContainerBlocks(css) {
+  const clean = stripCssComments(css);
+  const blocks = [];
+  const token = /@container\b/g;
+  let match;
+  while ((match = token.exec(clean)) !== null) {
+    const openIdx = clean.indexOf('{', match.index);
+    if (openIdx === -1) break;
+    const closeIdx = findMatchingBrace(clean, openIdx);
+    if (closeIdx === -1) break;
+    const condition = clean.slice(match.index + '@container'.length, openIdx).trim();
+    const body = clean.slice(openIdx + 1, closeIdx);
+    blocks.push({ condition, rules: parseRuleList(body) });
+    token.lastIndex = closeIdx + 1;
+  }
+  return blocks;
+}
+
+function matchesContainerWidth(condition, widthPx) {
+  const clauses = [...condition.matchAll(/\(\s*(min|max)-width\s*:\s*(\d+)px\s*\)/g)];
+  if (clauses.length === 0) return false;
+  return clauses.every(([, bound, px]) => {
+    const limit = Number(px);
+    return bound === 'max' ? widthPx <= limit : widthPx >= limit;
+  });
+}
+
+function resolveContainerStylesAtWidth(blocks, widthPx) {
+  const styles = new Map();
+  for (const block of blocks) {
+    if (!matchesContainerWidth(block.condition, widthPx)) continue;
+    for (const rule of block.rules) {
+      for (const selector of rule.selectors) {
+        let decls = styles.get(selector);
+        if (!decls) {
+          decls = new Map();
+          styles.set(selector, decls);
+        }
+        for (const [prop, val] of rule.declarations) {
+          decls.set(prop, val);
+        }
+      }
+    }
+  }
+  return styles;
+}
+
+function countGridColumns(templateValue) {
+  if (!templateValue) return 0;
+  const repeatMatch = templateValue.match(/^repeat\(\s*(\d+)\s*,/);
+  if (repeatMatch) return Number(repeatMatch[1]);
+  const tracks = [];
+  let token = '';
+  let depth = 0;
+  for (const ch of templateValue.trim()) {
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (/\s/.test(ch) && depth === 0) {
+      if (token) {
+        tracks.push(token);
+        token = '';
+      }
+    } else {
+      token += ch;
+    }
+  }
+  if (token) tracks.push(token);
+  return tracks.length;
+}
+
+function assertAdminTableContainerLayout(css) {
+  const blocks = parseContainerBlocks(css);
+  const tableBlocks = blocks.filter((block) =>
+    block.rules.some((rule) => rule.selectors.some((sel) => sel.startsWith('.table-wrapper'))),
+  );
+  assert.ok(tableBlocks.length >= 3, 'expected dedicated @container scopes for .table-wrapper at 1168px, 820px, and 680px');
+
+  // 1169px: desktop 9-column table must NOT fold into cards.
+  const at1169 = resolveContainerStylesAtWidth(blocks, 1169);
+  assert.equal(at1169.get('.table-wrapper tr')?.get('display'), undefined, '1169px must stay in desktop table layout');
+  assert.equal(at1169.get('.table-wrapper table')?.get('display'), undefined, '1169px must not fold .table-wrapper table');
+  assert.equal(at1169.get('.table-wrapper tbody')?.get('display'), undefined, '1169px must not fold .table-wrapper tbody');
+  assert.equal(at1169.get('.table-wrapper thead')?.get('clip'), undefined, '1169px must keep desktop thead visible');
+
+  // Shared card-mode accessibility & wrapping invariants whenever folded (<=1168px).
+  const assertFoldedCardInvariants = (styles, widthPx) => {
+    assert.equal(styles.get('.table-wrapper table')?.get('display'), 'block', `${widthPx}px must fold table to block`);
+    assert.equal(styles.get('.table-wrapper tbody')?.get('display'), 'block', `${widthPx}px must fold tbody to block`);
+    assert.match(
+      styles.get('.table-wrapper thead')?.get('clip') ?? '',
+      /^rect\(0,\s*0,\s*0,\s*0\)$/,
+      `${widthPx}px must visually hide thead with clip: rect(0, 0, 0, 0)`,
+    );
+    assert.equal(
+      styles.get('.table-wrapper thead')?.get('clip-path'),
+      'inset(50%)',
+      `${widthPx}px must visually hide thead with clip-path: inset(50%)`,
+    );
+    assert.match(
+      styles.get('.table-wrapper td::before')?.get('content') ?? '',
+      /attr\(data-label\)\s*\/\s*""/,
+      `${widthPx}px must keep empty alt text on td::before`,
+    );
+    assert.equal(
+      styles.get('.table-wrapper .admin-actions-row')?.get('flex-wrap'),
+      'wrap',
+      `${widthPx}px must allow .admin-actions-row to wrap`,
+    );
+  };
+
+  // 1168px and 821px: 4-column card grid with full-width account and actions rows.
+  for (const widthPx of [1168, 821]) {
+    const styles = resolveContainerStylesAtWidth(blocks, widthPx);
+    assertFoldedCardInvariants(styles, widthPx);
+    assert.equal(styles.get('.table-wrapper tr')?.get('display'), 'grid', `${widthPx}px must render card grid`);
+    assert.equal(
+      countGridColumns(styles.get('.table-wrapper tr')?.get('grid-template-columns')),
+      4,
+      `${widthPx}px must use a 4-column card grid`,
+    );
+    assert.equal(styles.get('.table-wrapper td:first-child')?.get('grid-column'), '1 / -1', `${widthPx}px account cell must span full row`);
+    assert.equal(styles.get('.table-wrapper td.admin-actions-cell')?.get('grid-column'), '1 / -1', `${widthPx}px actions cell must span full row`);
+  }
+
+  // 820px and 681px: 3-column card grid with full-width account and actions rows.
+  for (const widthPx of [820, 681]) {
+    const styles = resolveContainerStylesAtWidth(blocks, widthPx);
+    assertFoldedCardInvariants(styles, widthPx);
+    assert.equal(styles.get('.table-wrapper tr')?.get('display'), 'grid', `${widthPx}px must render card grid`);
+    assert.equal(
+      countGridColumns(styles.get('.table-wrapper tr')?.get('grid-template-columns')),
+      3,
+      `${widthPx}px must step down to a 3-column card grid`,
+    );
+    assert.equal(styles.get('.table-wrapper td:first-child')?.get('grid-column'), '1 / -1', `${widthPx}px account cell must span full row`);
+    assert.equal(styles.get('.table-wrapper td.admin-actions-cell')?.get('grid-column'), '1 / -1', `${widthPx}px actions cell must span full row`);
+  }
+
+  // 680px: single-column vertical card layout.
+  const at680 = resolveContainerStylesAtWidth(blocks, 680);
+  assertFoldedCardInvariants(at680, 680);
+  assert.equal(at680.get('.table-wrapper tr')?.get('display'), 'block', '680px must collapse to single-column block cards');
+}
+
 function requireTag(html, name, { classes = [], role } = {}) {
   const found = openingTags(html, name).filter((attrs) => {
     if (role !== undefined && attrValue(attrs, 'role') !== role) return false;
@@ -988,27 +1249,73 @@ describe('gateway web console accessibility semantics', () => {
     // Admin cards keep the card label plus the empty alternative text for screen readers.
     assert.match(css, /\.table-wrapper\s+td::before\s*\{[^}]*content:\s*attr\(data-label\)\s*\/[^}]*""/);
 
-    // Admin user table card-fold container query must cover the English table minimum width (>=1160px),
-    // lay out medium-width cards as a multi-column grid with full-width account/actions rows,
-    // allow .admin-actions-row to wrap, and preserve visually hidden thead clip rules.
-    const tableFoldMatch = css.match(
-      /@container\s*\(\s*max-width:\s*(\d+)px\s*\)\s*\{([\s\S]*?\.table-wrapper\s+thead\s*\{[\s\S]*?\.table-wrapper\s+\.admin-actions-row\s*\{[^}]*\}[\s\S]*?)\n\}/,
-    );
-    assert.ok(tableFoldMatch, 'expected @container (max-width: ...px) card-fold block for .table-wrapper');
-    const tableFoldBreakpoint = Number(tableFoldMatch[1]);
-    const tableFoldBody = tableFoldMatch[2];
-    assert.ok(
-      tableFoldBreakpoint >= 1160,
-      `expected .table-wrapper card-fold breakpoint >= 1160px to cover EN table min-width, got ${tableFoldBreakpoint}px`,
-    );
-    assert.match(tableFoldBody, /\.table-wrapper\s+tr\s*\{[^}]*display:\s*grid\s*;/);
-    assert.match(tableFoldBody, /\.table-wrapper\s+td:first-child\s*,\s*\.table-wrapper\s+td\.admin-actions-cell\s*\{[^}]*grid-column:\s*1\s*\/\s*-1\s*;/);
-    assert.match(tableFoldBody, /\.table-wrapper\s+\.admin-actions-row\s*\{[^}]*flex-wrap:\s*wrap\s*;/);
-    assert.match(tableFoldBody, /\.table-wrapper\s+thead\s*\{[^}]*clip:\s*rect\(0,\s*0,\s*0,\s*0\)\s*;/);
-    assert.match(tableFoldBody, /\.table-wrapper\s+td::before\s*\{[^}]*content:\s*attr\(data-label\)\s*\/[^}]*""/);
+    // Admin user table container queries must independently enforce each scope and column count
+    // across the 680/681, 820/821, and 1168/1169px boundaries without cross-block regex leakage.
+    assertAdminTableContainerLayout(css);
 
     // Promoted h1 resets default margins.
     assert.match(css, /\.login-brand-title\s*\{[^}]*margin:\s*0\s*;/);
+  });
+
+  test('admin table @container layout assertion catches breakpoint, column-count, override, and cross-block regressions', () => {
+    const css = fs.readFileSync(GLOBAL_CSS_PATH, 'utf8');
+    const mutate = (pattern, replacement) => {
+      const next = css.replace(pattern, replacement);
+      assert.notEqual(next, css, `expected mutation pattern ${pattern} to match global.css`);
+      return next;
+    };
+
+    // 1. Lowering the primary fold breakpoint to 1160px leaves 1168px unfolded (EN overflow).
+    assert.throws(() => {
+      assertAdminTableContainerLayout(mutate('@container (max-width: 1168px)', '@container (max-width: 1160px)'));
+    }, /1168px/);
+
+    // 2. Raising the primary fold breakpoint to 2000px folds the desktop table at 1169px.
+    assert.throws(() => {
+      assertAdminTableContainerLayout(mutate('@container (max-width: 1168px)', '@container (max-width: 2000px)'));
+    }, /1169px/);
+
+    // 3. Degrading the 4-column card grid to single-column (1fr or display: block).
+    assert.throws(() => {
+      assertAdminTableContainerLayout(
+        mutate(
+          /(\.table-wrapper\s+tr\s*\{\s*display:\s*grid;\s*)grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
+          '$1grid-template-columns: 1fr;',
+        ),
+      );
+    }, /4-column/);
+    assert.throws(() => {
+      assertAdminTableContainerLayout(
+        mutate(
+          /(\.table-wrapper\s+tr\s*\{\s*)display:\s*grid;\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/,
+          '$1display: block;',
+        ),
+      );
+    }, /card grid/);
+
+    // 4. Removing the 820px (3-column) or 680px (single-column) container query overrides.
+    assert.throws(() => {
+      assertAdminTableContainerLayout(mutate(/@container\s*\(max-width:\s*820px\)\s*\{[\s\S]*?\n\}/, ''));
+    }, /820px|@container scopes/);
+    assert.throws(() => {
+      assertAdminTableContainerLayout(mutate(/@container\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\n\}/, ''));
+    }, /680px|@container scopes/);
+    assert.throws(() => {
+      const noOverrides = css
+        .replace(/@container\s*\(max-width:\s*820px\)\s*\{[\s\S]*?\n\}/, '')
+        .replace(/@container\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\n\}/, '');
+      assert.notEqual(noOverrides, css);
+      assertAdminTableContainerLayout(noOverrides);
+    }, /820px|680px|@container scopes/);
+
+    // 5. Inserting an unrelated 1168px @container block while reverting the real table fold to 680px.
+    const spoofed = mutate(
+      '@container (max-width: 1168px)',
+      '@container (max-width: 1168px) {\n  .unrelated-scope { color: inherit; }\n}\n@container (max-width: 680px)',
+    );
+    assert.throws(() => {
+      assertAdminTableContainerLayout(spoofed);
+    }, /1168px/);
   });
 
   test('rendered NetworkView and DeviceDetail .device-table markup matches mobile grid-shrink and wrap CSS rules', async () => {
