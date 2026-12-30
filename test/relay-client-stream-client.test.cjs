@@ -160,11 +160,65 @@ test('streamClient.openStream: firstFrameTimeoutMs trips on ping-only stream and
   assert.equal(ctx.state, 'offline')
 })
 
-test('streamClient.openStream: duplex uplink forwards sequential batches and surfaces uplink refusal', async () => {
+function makeUplinkSource() {
+  const pending = []
+  let waiter = null
+  let ended = false
+  let returned = false
+  return {
+    iterable: {
+      [Symbol.asyncIterator]() {
+        return {
+          async next() {
+            while (pending.length === 0 && !ended && !returned) {
+              await new Promise((resolve) => { waiter = resolve })
+            }
+            if (pending.length > 0) return { done: false, value: pending.shift() }
+            return { done: true, value: undefined }
+          },
+          async return() {
+            returned = true
+            const w = waiter
+            waiter = null
+            w?.()
+            return { done: true, value: undefined }
+          },
+        }
+      },
+    },
+    push(item) {
+      pending.push(item)
+      const w = waiter
+      waiter = null
+      w?.()
+    },
+    end() {
+      ended = true
+      const w = waiter
+      waiter = null
+      w?.()
+    },
+    get returned() {
+      return returned
+    },
+  }
+}
+
+test('streamClient.openStream: duplex uplink enforces single-flight batching, sequential seq, and source release', async () => {
   const uplinkPosts = []
+  let inFlight = 0
+  let maxInFlight = 0
+  let releaseFirstUplink
+  let firstUplinkReceived
+  const firstUplinkArrived = new Promise((resolve) => { firstUplinkReceived = resolve })
+  let secondUplinkReceived
+  const secondUplinkArrived = new Promise((resolve) => { secondUplinkReceived = resolve })
+  let thirdUplinkReceived
+  const thirdUplinkArrived = new Promise((resolve) => { thirdUplinkReceived = resolve })
   let closeDownstream
   const encoder = new TextEncoder()
-  const { streamClient } = makeStreamHarness(async (url, init) => {
+
+  const ctx = makeStreamHarness(async (url, init) => {
     if (String(url).endsWith('/stream')) {
       const body = new ReadableStream({
         start(controller) {
@@ -179,24 +233,93 @@ test('streamClient.openStream: duplex uplink forwards sequential batches and sur
     }
     const parsed = JSON.parse(String(init.body))
     uplinkPosts.push(parsed)
-    if (parsed.end === true) {
-      setTimeout(() => closeDownstream?.(), 5)
+    inFlight += 1
+    if (inFlight > maxInFlight) maxInFlight = inFlight
+    try {
+      if (uplinkPosts.length === 1) {
+        firstUplinkReceived()
+        await new Promise((resolve) => { releaseFirstUplink = resolve })
+      } else if (uplinkPosts.length === 2) {
+        secondUplinkReceived()
+      } else if (uplinkPosts.length === 3) {
+        thirdUplinkReceived()
+        if (parsed.end === true) setTimeout(() => closeDownstream?.(), 5)
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    } finally {
+      inFlight -= 1
     }
-    return new Response(JSON.stringify({ ok: true }), { status: 200 })
   })
 
-  async function* inputFrames() {
-    yield { key: 'a' }
-    yield { key: 'b' }
-  }
+  const up = makeUplinkSource()
+  up.push({ key: 'a' })
 
-  for await (const _frame of streamClient.openStream('terminal', 'attach', {}, undefined, { uplink: inputFrames() })) {
-    // consumes until end
-  }
-  assert.ok(uplinkPosts.length >= 1)
-  assert.equal(uplinkPosts[0].streamId, 'dup-1')
-  assert.equal(uplinkPosts[0].seq, 1)
-  const sentItems = uplinkPosts.flatMap((p) => p.items ?? [])
-  assert.deepEqual(sentItems, [{ key: 'a' }, { key: 'b' }])
-  assert.equal(uplinkPosts[uplinkPosts.length - 1].end, true)
+  const consumePromise = (async () => {
+    for await (const _frame of ctx.streamClient.openStream('terminal', 'attach', {}, undefined, { uplink: up.iterable })) {
+      // consumes until downstream end
+    }
+  })()
+
+  await firstUplinkArrived
+  assert.deepEqual(uplinkPosts[0], { streamId: 'dup-1', seq: 1, items: [{ key: 'a' }] })
+
+  // Push two more frames while seq 1 is in flight: single-flight must hold them until seq 1 completes.
+  up.push({ key: 'b' })
+  up.push({ key: 'c' })
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(uplinkPosts.length, 1)
+  assert.equal(maxInFlight, 1)
+
+  releaseFirstUplink()
+  await secondUplinkArrived
+  assert.deepEqual(uplinkPosts[1], { streamId: 'dup-1', seq: 2, items: [{ key: 'b' }, { key: 'c' }] })
+  assert.equal(maxInFlight, 1)
+
+  up.end()
+  await thirdUplinkArrived
+  assert.deepEqual(uplinkPosts[2], { streamId: 'dup-1', seq: 3, end: true })
+
+  await consumePromise
+  assert.deepEqual(uplinkPosts.map((p) => p.seq), [1, 2, 3])
+  assert.equal(maxInFlight, 1)
+  assert.equal(up.returned, true)
+  assert.equal(ctx.state, 'online')
+})
+
+test('streamClient.openStream: duplex uplink 409 out-of-order refusal aborts downstream, surfaces original code, and releases uplink', async () => {
+  const encoder = new TextEncoder()
+  let downstreamAborted = false
+  const ctx = makeStreamHarness(async (url, init) => {
+    if (String(url).endsWith('/stream')) {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(`${JSON.stringify({ type: 'uplink', streamId: 'dup-refuse' })}\n`))
+          init.signal.addEventListener('abort', () => {
+            downstreamAborted = true
+            try { controller.error(new Error('aborted')) } catch {}
+          }, { once: true })
+        },
+      })
+      return new Response(body, { status: 200 })
+    }
+    return new Response(
+      JSON.stringify({ ok: false, error: { code: 'out-of-order', message: 'expected seq 1' } }),
+      { status: 409, headers: { 'content-type': 'application/json' } },
+    )
+  })
+
+  const up = makeUplinkSource()
+  up.push({ key: 'x' })
+
+  await assert.rejects(
+    async () => {
+      for await (const _frame of ctx.streamClient.openStream('terminal', 'attach', {}, undefined, { uplink: up.iterable })) {
+        // should reject with uplink refusal
+      }
+    },
+    (err) => err instanceof RelayError && err.code === 'out-of-order' && err.status === 409,
+  )
+  assert.equal(downstreamAborted, true)
+  assert.equal(up.returned, true)
+  assert.equal(ctx.state, 'online')
 })

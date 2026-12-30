@@ -60,7 +60,7 @@ function makeDeps(overrides = {}) {
   }
 }
 
-test('createRequestAbortScope: links external abort, arms timeout, and cleans up listeners', async () => {
+test('createRequestAbortScope: links external abort, arms timeout, and cleans up listeners and unfired timers', async () => {
   const external = new AbortController()
   const scope = createRequestAbortScope(external.signal)
   assert.equal(scope.signal.aborted, false)
@@ -70,6 +70,19 @@ test('createRequestAbortScope: links external abort, arms timeout, and cleans up
   assert.equal(scope.externalAborted(), true)
   scope.cleanup()
 
+  // Cleanup before external abort must detach the listener so later external aborts do not fire.
+  const detachedExternal = new AbortController()
+  const detachedScope = createRequestAbortScope(detachedExternal.signal)
+  detachedScope.cleanup()
+  detachedExternal.abort()
+  assert.equal(detachedScope.signal.aborted, false)
+
+  const detachedOnceExternal = new AbortController()
+  const detachedOnceScope = createRequestAbortScope(detachedOnceExternal.signal, { once: true })
+  detachedOnceScope.cleanup()
+  detachedOnceExternal.abort()
+  assert.equal(detachedOnceScope.signal.aborted, false)
+
   const timedScope = createRequestAbortScope()
   timedScope.armTimeout(15)
   await new Promise((resolve) => setTimeout(resolve, 40))
@@ -77,6 +90,15 @@ test('createRequestAbortScope: links external abort, arms timeout, and cleans up
   assert.equal(timedScope.activeTimeoutMs, 15)
   assert.equal(timedScope.signal.aborted, true)
   timedScope.cleanup()
+
+  // Cleanup before timers fire must cancel both idle and hard timeouts.
+  const cancelledTimerScope = createRequestAbortScope()
+  cancelledTimerScope.armTimeout(15)
+  cancelledTimerScope.armHardTimeout(20)
+  cancelledTimerScope.cleanup()
+  await new Promise((resolve) => setTimeout(resolve, 45))
+  assert.equal(cancelledTimerScope.timedOut, false)
+  assert.equal(cancelledTimerScope.signal.aborted, false)
 })
 
 test('classifyTransportError: maps aborted, request-timeout, timeout, offline, and preserves RelayError', () => {

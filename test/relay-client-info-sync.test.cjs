@@ -175,3 +175,99 @@ test('infoSync: periodic refresh uses canonicalJson for plugins and stop() cance
   h.infoSync.stop()
   assert.equal(h.clock.activeTimerCount, 0)
 })
+
+test('infoSync: A->B->A while B is in flight sends B then A and converges to A', async () => {
+  const sent = []
+  const resolvers = []
+  const h = makeHarness(async (_url, init) => {
+    const { name } = JSON.parse(String(init.body))
+    sent.push(name)
+    return await new Promise((resolve) => {
+      resolvers.push(() => resolve({ ok: true, payload: { ok: true, name } }))
+    })
+  }, {
+    infoRefreshMs: 0,
+    handshakeInfo: {
+      relayProtocol: 1,
+      serverId: 'srv-1',
+      serverName: 'InitialServer',
+      dshVersion: '0.4.0',
+      fingerprints: {},
+      deviceName: 'A',
+    },
+  })
+
+  h.infoSync.queueDeviceName('B')
+  assert.equal(h.infoSync.deviceNameSyncing, true)
+  assert.deepEqual(sent, ['B'])
+
+  // Revert back to A before B completes: must be queued rather than treated as a no-op.
+  h.infoSync.queueDeviceName('A')
+  assert.equal(h.infoSync.deviceNameSyncing, true)
+  assert.deepEqual(sent, ['B'])
+
+  // Complete B; the single-flight drain loop immediately pushes A.
+  resolvers[0]()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(sent, ['B', 'A'])
+  assert.equal(h.infoSync.deviceNameSyncing, true)
+  assert.equal(h.handshakeInfo.deviceName, 'B')
+
+  // Complete A; final synced state matches the user's last save (A).
+  resolvers[1]()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(sent, ['B', 'A'])
+  assert.equal(h.infoSync.deviceNameSyncing, false)
+  assert.equal(h.handshakeInfo.deviceName, 'A')
+})
+
+test('infoSync: rapid A->B->C serializes pushes so stale B never overwrites C and syncing stays true until C settles', async () => {
+  const sent = []
+  let inFlight = 0
+  let maxInFlight = 0
+  const resolvers = []
+  const h = makeHarness(async (_url, init) => {
+    const { name } = JSON.parse(String(init.body))
+    sent.push(name)
+    inFlight += 1
+    if (inFlight > maxInFlight) maxInFlight = inFlight
+    return await new Promise((resolve) => {
+      resolvers.push(() => {
+        inFlight -= 1
+        resolve({ ok: true, payload: { ok: true, name } })
+      })
+    })
+  }, {
+    infoRefreshMs: 0,
+    handshakeInfo: {
+      relayProtocol: 1,
+      serverId: 'srv-1',
+      serverName: 'InitialServer',
+      dshVersion: '0.4.0',
+      fingerprints: {},
+      deviceName: 'A',
+    },
+  })
+
+  h.infoSync.queueDeviceName('B')
+  h.infoSync.queueDeviceName('C')
+  assert.equal(maxInFlight, 1)
+  assert.deepEqual(sent, ['B'])
+  assert.equal(h.infoSync.deviceNameSyncing, true)
+
+  // Finishing B starts C next without ever allowing concurrent out-of-order completion.
+  resolvers[0]()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(maxInFlight, 1)
+  assert.deepEqual(sent, ['B', 'C'])
+  assert.equal(h.infoSync.deviceNameSyncing, true)
+  assert.equal(h.handshakeInfo.deviceName, 'B')
+
+  resolvers[1]()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(maxInFlight, 1)
+  assert.deepEqual(sent, ['B', 'C'])
+  assert.equal(h.infoSync.deviceNameSyncing, false)
+  assert.equal(h.handshakeInfo.deviceName, 'C')
+})
+

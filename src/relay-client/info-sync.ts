@@ -70,49 +70,71 @@ export function createRelayInfoSync(deps: {
     notify()
   }
 
-  async function pushDeviceName(name: string): Promise<boolean> {
-    const creds = currentCredentials()
-    if (creds === undefined) {
-      pendingDeviceName = name
+  async function pushDeviceName(initialName: string): Promise<boolean> {
+    if (currentCredentials() === undefined || deviceNamePushBusy) {
+      pendingDeviceName = initialName
       return false
     }
-    const digestAtStart = getCredentialsDigest()
     deviceNamePushBusy = true
-    deviceNamePushSeq += 1
-    let payload: unknown
+    let name: string | undefined = initialName
+    let lastConfirmed = false
     try {
-      const result = await transport.fetchJsonWithTimeout(
-        `${creds.url}${DEVICE_NAME_PATH}`,
-        requestInit(creds.token, JSON.stringify({ name })),
-        transport.requestTimeoutMs,
-      )
-      if (result.ok) payload = result.payload
-    } catch {
-      payload = undefined
+      while (name !== undefined) {
+        const creds = currentCredentials()
+        if (creds === undefined) {
+          if (pendingDeviceName === undefined) pendingDeviceName = name
+          return false
+        }
+        const digestAtStart = getCredentialsDigest()
+        deviceNamePushSeq += 1
+        let payload: unknown
+        try {
+          const result = await transport.fetchJsonWithTimeout(
+            `${creds.url}${DEVICE_NAME_PATH}`,
+            requestInit(creds.token, JSON.stringify({ name })),
+            transport.requestTimeoutMs,
+          )
+          if (result.ok) payload = result.payload
+        } catch {
+          payload = undefined
+        }
+        deviceNamePushSeq += 1
+        if (isStopped() || getCredentialsDigest() !== digestAtStart) return false
+        if (getState() !== 'online') {
+          if (pendingDeviceName === undefined) pendingDeviceName = name
+          return false
+        }
+        const confirmed = isRecord(payload) && payload.ok === true && infoString(payload.name) === name
+        if (confirmed) {
+          const currentInfo = getHandshakeInfo()
+          if (currentInfo !== undefined && currentInfo.deviceName !== name) {
+            setHandshakeInfo({ ...currentInfo, deviceName: name })
+          }
+          deviceNameAuthoritative = true
+          lastConfirmed = true
+          if (pendingDeviceName === undefined) return true
+          const next = pendingDeviceName
+          pendingDeviceName = undefined
+          if (next === name) return true
+          name = next
+          continue
+        }
+        lastConfirmed = false
+        if (pendingDeviceName === undefined || pendingDeviceName === name) {
+          pendingDeviceName = name
+          return false
+        }
+        name = pendingDeviceName
+        pendingDeviceName = undefined
+      }
+      return lastConfirmed
+    } finally {
+      deviceNamePushBusy = false
     }
-    deviceNamePushBusy = false
-    deviceNamePushSeq += 1
-    if (isStopped() || getCredentialsDigest() !== digestAtStart) return false
-    if (getState() !== 'online') {
-      pendingDeviceName = name
-      return false
-    }
-    const confirmed = isRecord(payload) && payload.ok === true && infoString(payload.name) === name
-    if (!confirmed) {
-      pendingDeviceName = name
-      return false
-    }
-    const currentInfo = getHandshakeInfo()
-    if (currentInfo !== undefined && currentInfo.deviceName !== name) {
-      setHandshakeInfo({ ...currentInfo, deviceName: name })
-    }
-    deviceNameAuthoritative = true
-    pendingDeviceName = undefined
-    return true
   }
 
   function flushPendingDeviceName(): void {
-    if (pendingDeviceName === undefined) return
+    if (deviceNamePushBusy || pendingDeviceName === undefined) return
     const name = pendingDeviceName
     pendingDeviceName = undefined
     const handshakeInfo = getHandshakeInfo()
@@ -132,10 +154,15 @@ export function createRelayInfoSync(deps: {
       pendingDeviceName = trimmed
       return
     }
+    if (deviceNamePushBusy) {
+      pendingDeviceName = trimmed
+      return
+    }
     if (trimmed === (handshakeInfo.deviceName ?? '')) {
       pendingDeviceName = undefined
       return
     }
+    pendingDeviceName = undefined
     void pushDeviceName(trimmed)
   }
 

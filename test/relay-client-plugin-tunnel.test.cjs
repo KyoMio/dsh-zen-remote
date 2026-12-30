@@ -214,10 +214,15 @@ test('pluginTunnelSend and pluginTunnelClose: send headers/bytes and classify ca
     return new Response(JSON.stringify({ ok: true }), { status: 200 })
   })
 
-  await pluginTunnel.pluginTunnelSend('tun-7', 3, new Uint8Array([1, 2, 3]))
+  const payload = new Uint8Array([0x00, 0x01, 0x02, 0x7f, 0x80, 0xff])
+  await pluginTunnel.pluginTunnelSend('tun-7', 3, payload)
   assert.match(calls[0].url, /\/plugin-tunnel\/send$/)
+  assert.equal(calls[0].headers['content-type'], 'application/octet-stream')
   assert.equal(calls[0].headers['x-zr-tunnel'], 'tun-7')
   assert.equal(calls[0].headers['x-zr-seq'], '3')
+  assert.ok(calls[0].body instanceof Uint8Array)
+  assert.equal(calls[0].body.byteLength, payload.byteLength)
+  assert.deepEqual(Array.from(calls[0].body), Array.from(payload))
 
   await pluginTunnel.pluginTunnelClose('tun-7')
   assert.match(calls[1].url, /\/plugin-tunnel\/close$/)
