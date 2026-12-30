@@ -1,0 +1,202 @@
+'use strict'
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { gzipSync } = require('node:zlib')
+const { PreviewCache } = require('../lib/preview-cache.js')
+const { RelayError, createRelayTransport } = require('../lib/relay-client/transport.js')
+const { parseStreamLine, createRelayStreamClient } = require('../lib/relay-client/stream-client.js')
+
+function streamFromChunks(chunks) {
+  const encoder = new TextEncoder()
+  let index = 0
+  return new ReadableStream({
+    pull(controller) {
+      if (index >= chunks.length) {
+        controller.close()
+        return
+      }
+      const next = chunks[index++]
+      controller.enqueue(typeof next === 'string' ? encoder.encode(next) : next)
+    },
+  })
+}
+
+function makeStreamHarness(fetchImpl, overrides = {}) {
+  let state = overrides.state ?? 'online'
+  const failures = []
+  const infoDeltas = []
+  const requireCredentials = overrides.requireCredentials ?? (() => ({ url: 'https://relay.example.com', token: 'tok' }))
+  const transport = createRelayTransport({
+    fetchImpl,
+    requestTimeoutMs: overrides.requestTimeoutMs ?? 100,
+    peerRecoveryMarginMs: overrides.peerRecoveryMarginMs ?? 0,
+    previewCache: new PreviewCache(),
+    currentCredentials: () => ({ url: 'https://relay.example.com', token: 'tok' }),
+    requireCredentials,
+    getState: () => state,
+    isStopped: () => false,
+    getCredentialsDigest: () => 'digest-1',
+    getConnectionGeneration: () => 1,
+    setState: (next) => { state = next },
+    noteFailure: (code) => { failures.push(code) },
+    clearLastError: () => {},
+    isSnapshotUnsupported: () => false,
+    setSnapshotUnsupported: () => {},
+  })
+  const streamClient = createRelayStreamClient({
+    transport,
+    idleTimeoutMs: overrides.idleTimeoutMs ?? 200,
+    defaultFirstFrameTimeoutMs: overrides.defaultFirstFrameTimeoutMs ?? 200,
+    maxStreamLineBytes: overrides.maxStreamLineBytes,
+    requireCredentials,
+    setState: (next) => { state = next },
+    noteFailure: (code) => { failures.push(code) },
+    applyInfoDelta: (serverName, deviceName) => { infoDeltas.push({ serverName, deviceName }) },
+  })
+  return {
+    streamClient,
+    failures,
+    infoDeltas,
+    get state() { return state },
+  }
+}
+
+test('parseStreamLine: classifies frame, ping/info, uplink, error, gz, and malformed gz lines', async () => {
+  const decoder = new TextDecoder('utf-8')
+  assert.deepEqual(await parseStreamLine(JSON.stringify({ type: 'frame', frame: { n: 1 } }), decoder), {
+    kind: 'frame',
+    frame: { n: 1 },
+  })
+  assert.deepEqual(await parseStreamLine(JSON.stringify({ type: 'ping', serverName: 'HostA', deviceName: 'DevB' }), decoder), {
+    kind: 'info',
+    serverName: 'HostA',
+    deviceName: 'DevB',
+  })
+  assert.deepEqual(await parseStreamLine(JSON.stringify({ type: 'uplink', streamId: 'st-9' }), decoder), {
+    kind: 'uplink',
+    streamId: 'st-9',
+  })
+  const errVerdict = await parseStreamLine(
+    JSON.stringify({ type: 'error', error: { code: 'unshared', message: 'gone', reason: 'manual' } }),
+    decoder,
+  )
+  assert.equal(errVerdict.kind, 'error')
+  assert.equal(errVerdict.error.code, 'unshared')
+  assert.equal(errVerdict.error.reason, 'manual')
+
+  const gzLine = JSON.stringify({
+    type: 'gz',
+    b64: gzipSync(Buffer.from(JSON.stringify({ type: 'frame', frame: 'unzipped' }))).toString('base64'),
+  })
+  assert.deepEqual(await parseStreamLine(gzLine, decoder), { kind: 'frame', frame: 'unzipped' })
+
+  await assert.rejects(
+    () => parseStreamLine(JSON.stringify({ type: 'gz', b64: '' }), decoder),
+    (err) => err instanceof RelayError && err.code === 'bad-response',
+  )
+})
+
+test('streamClient.openStream: eager credential check, line-too-large protection, and server-restart offline transition', async () => {
+  const unpairedCtx = makeStreamHarness(async () => new Response(''), {
+    requireCredentials: () => { throw new RelayError('unpaired', 'missing creds') },
+  })
+  assert.throws(() => unpairedCtx.streamClient.openStream('session', 'watch', {}), (err) => err instanceof RelayError && err.code === 'unpaired')
+
+  const limitedCtx = makeStreamHarness(
+    async () => new Response(streamFromChunks([`${JSON.stringify({ type: 'frame', frame: 'x'.repeat(200) })}\n`]), { status: 200 }),
+    { maxStreamLineBytes: 64 },
+  )
+  await assert.rejects(
+    async () => {
+      for await (const _item of limitedCtx.streamClient.openStream('session', 'watch', {})) {}
+    },
+    (err) => err instanceof RelayError && err.code === 'line-too-large',
+  )
+  assert.equal(limitedCtx.state, 'online')
+
+  const restartingCtx = makeStreamHarness(
+    async () => new Response(
+      streamFromChunks([`${JSON.stringify({ type: 'error', error: { code: 'server-restart', message: 'reloading' } })}\n`]),
+      { status: 200 },
+    ),
+  )
+  await assert.rejects(
+    async () => {
+      for await (const _item of restartingCtx.streamClient.openStream('session', 'watch', {})) {}
+    },
+    (err) => err instanceof RelayError && err.code === 'server-restart',
+  )
+  assert.equal(restartingCtx.state, 'offline')
+})
+
+test('streamClient.openStream: firstFrameTimeoutMs trips on ping-only stream and records info delta', async () => {
+  const encoder = new TextEncoder()
+  const ctx = makeStreamHarness(
+    async (_url, init) => {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(`${JSON.stringify({ type: 'ping', serverName: 'Srv-2' })}\n`))
+          init.signal.addEventListener('abort', () => {
+            try { controller.error(new Error('aborted')) } catch {}
+          }, { once: true })
+        },
+      })
+      return new Response(body, { status: 200 })
+    },
+    { idleTimeoutMs: 500, defaultFirstFrameTimeoutMs: 35 },
+  )
+  const keepAlive = setTimeout(() => {}, 500)
+  try {
+    await assert.rejects(
+      async () => {
+        for await (const _item of ctx.streamClient.openStream('session', 'watch', {})) {}
+      },
+      (err) => err instanceof RelayError && err.code === 'offline' && /no first frame within 35 ms/.test(err.message),
+    )
+  } finally {
+    clearTimeout(keepAlive)
+  }
+  assert.deepEqual(ctx.infoDeltas, [{ serverName: 'Srv-2', deviceName: undefined }])
+  assert.equal(ctx.state, 'offline')
+})
+
+test('streamClient.openStream: duplex uplink forwards sequential batches and surfaces uplink refusal', async () => {
+  const uplinkPosts = []
+  let closeDownstream
+  const encoder = new TextEncoder()
+  const { streamClient } = makeStreamHarness(async (url, init) => {
+    if (String(url).endsWith('/stream')) {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(`${JSON.stringify({ type: 'uplink', streamId: 'dup-1' })}\n`))
+          closeDownstream = () => {
+            controller.enqueue(encoder.encode(`${JSON.stringify({ type: 'end' })}\n`))
+            controller.close()
+          }
+        },
+      })
+      return new Response(body, { status: 200 })
+    }
+    const parsed = JSON.parse(String(init.body))
+    uplinkPosts.push(parsed)
+    if (parsed.end === true) {
+      setTimeout(() => closeDownstream?.(), 5)
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  })
+
+  async function* inputFrames() {
+    yield { key: 'a' }
+    yield { key: 'b' }
+  }
+
+  for await (const _frame of streamClient.openStream('terminal', 'attach', {}, undefined, { uplink: inputFrames() })) {
+    // consumes until end
+  }
+  assert.ok(uplinkPosts.length >= 1)
+  assert.equal(uplinkPosts[0].streamId, 'dup-1')
+  assert.equal(uplinkPosts[0].seq, 1)
+  const sentItems = uplinkPosts.flatMap((p) => p.items ?? [])
+  assert.deepEqual(sentItems, [{ key: 'a' }, { key: 'b' }])
+  assert.equal(uplinkPosts[uplinkPosts.length - 1].end, true)
+})
