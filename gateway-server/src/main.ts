@@ -81,6 +81,12 @@ export interface StartGatewayOptions {
    */
   closeBudgetMs?: number;
   /**
+   * 关停阶段末批遥测刷盘的独立上限（毫秒，可选）；缺省为 Math.floor(closeBudgetMs * 0.5)。
+   * 传入有限数值时会被钳制在 [0, Math.floor(closeBudgetMs * 0.5)] 区间内，
+   * 避免突破尾段保护的同时允许在总预算充裕时单独收紧遥测截止时间。
+   */
+  telemetryCloseBudgetMs?: number;
+  /**
    * 失败兜底路径上每一步资源停止的独立短预算（毫秒，默认 1000）。
    */
   abortStepBudgetMs?: number;
@@ -455,7 +461,11 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
         await bounded('udp shutdown', () => udp.close());
         await bounded('ws hub shutdown', () => {
           const tailReserveMs = Math.min(200, Math.floor(closeBudgetMs * 0.45));
-          const maxTelemetryBudgetMs = Math.floor(closeBudgetMs * 0.5);
+          const defaultMaxTelemetryBudgetMs = Math.floor(closeBudgetMs * 0.5);
+          const maxTelemetryBudgetMs =
+            options.telemetryCloseBudgetMs !== undefined && Number.isFinite(options.telemetryCloseBudgetMs)
+              ? Math.min(defaultMaxTelemetryBudgetMs, Math.max(0, options.telemetryCloseBudgetMs))
+              : defaultMaxTelemetryBudgetMs;
           const telemetryDeadlineMs = Math.min(deadline - tailReserveMs, performance.now() + maxTelemetryBudgetMs);
           return hub.close({ telemetryDeadlineMs });
         });

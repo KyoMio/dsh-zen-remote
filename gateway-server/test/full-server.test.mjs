@@ -980,7 +980,7 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     };
     let gw;
     try {
-      gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 2000, telemetryCloseBudgetMs: 220, abortStepBudgetMs: 180 });
       await driveRelayTraffic(gw);
       holdForever = true;
       const startedAt = Date.now();
@@ -1013,7 +1013,7 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     };
     let gw;
     try {
-      gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 2000, telemetryCloseBudgetMs: 220, abortStepBudgetMs: 180 });
       await driveRelayTraffic(gw);
       const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
       gw.hub.wss.close = (cb) => {
@@ -1052,12 +1052,12 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     };
     let gw;
     try {
-      gw = await startGateway(makeConfig(), { closeBudgetMs: 650, abortStepBudgetMs: 180 });
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 2000, telemetryCloseBudgetMs: 150, abortStepBudgetMs: 180 });
       await driveRelayTraffic(gw);
       const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
       gw.hub.wss.close = (cb) => {
-        // 超过 325ms 遥测上限，同时留足约 300ms 尾段预算给 HTTP 与 store 关停
-        setTimeout(() => origWssClose(cb), 350);
+        // 超过 150ms 遥测上限，同时留足约 1800ms 尾段预算给 UDP、HTTP 与 store 关停
+        setTimeout(() => origWssClose(cb), 200);
       };
       trackFlush = true;
       const startedAt = Date.now();
@@ -1088,10 +1088,10 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     console.warn = (...args) => warnings.push(args.map(String).join(' '));
     let gw;
     try {
-      gw = await startGateway(makeConfig(), { closeBudgetMs: 650, abortStepBudgetMs: 180 });
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 2000, telemetryCloseBudgetMs: 150, abortStepBudgetMs: 180 });
       const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
       gw.hub.wss.close = (cb) => {
-        setTimeout(() => origWssClose(cb), 350);
+        setTimeout(() => origWssClose(cb), 200);
       };
       await gw.close();
       assert.equal(

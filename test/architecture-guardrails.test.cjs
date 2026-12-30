@@ -3004,6 +3004,83 @@ function scanShortRealDeadlines(files) {
   return offenders
 }
 
+const MIN_CLOSE_BUDGET_NET_HEADROOM_MS = 500
+
+function isCloseHookTarget(expr) {
+  if (expr === undefined) return false
+  if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.name)) {
+    return expr.name.text === 'close'
+  }
+  if (ts.isElementAccessExpression(expr) && expr.argumentExpression !== undefined) {
+    const arg = unwrapParens(expr.argumentExpression)
+    return arg !== undefined && ts.isStringLiteralLike(arg) && arg.text === 'close'
+  }
+  return false
+}
+
+function isSetTimeoutCall(call) {
+  const callee = unwrapParens(call.expression)
+  if (callee === undefined) return false
+  if (ts.isIdentifier(callee)) return callee.text === 'setTimeout'
+  if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name) && callee.name.text === 'setTimeout') {
+    return ts.isIdentifier(callee.expression) && (callee.expression.text === 'globalThis' || callee.expression.text === 'global')
+  }
+  return false
+}
+
+function maxSetTimeoutDelayInNode(root) {
+  let maxDelay = 0
+  const visit = (child) => {
+    if (ts.isCallExpression(child) && isSetTimeoutCall(child) && child.arguments.length >= 2) {
+      const delay = resolveNumericConstant(child.arguments[1], child.arguments[1])
+      if (delay !== null && delay > maxDelay) maxDelay = delay
+    }
+    ts.forEachChild(child, visit)
+  }
+  visit(root)
+  return maxDelay
+}
+
+function injectedCloseHookDelayMs(node) {
+  const testCall = enclosingTestCall(node)
+  if (testCall === null) return 0
+  const callback = testCallbackFor(testCall)
+  if (callback === null || callback.body === undefined) return 0
+  let totalDelay = 0
+  const visit = (child) => {
+    if (ts.isCallExpression(child) && isSuiteCallExpression(child.expression)) return
+    if (ts.isBinaryExpression(child) && child.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const lhs = unwrapParens(child.left)
+      if (isCloseHookTarget(lhs)) {
+        let rhs = unwrapParens(child.right)
+        if (rhs !== undefined && ts.isIdentifier(rhs)) {
+          const decl = findLexicalBinding(rhs.text, rhs)
+          if (decl && decl.initializer !== undefined) rhs = unwrapParens(decl.initializer)
+        }
+        if (rhs !== undefined && (ts.isArrowFunction(rhs) || ts.isFunctionExpression(rhs)) && rhs.body !== undefined) {
+          totalDelay += maxSetTimeoutDelayInNode(rhs.body)
+        }
+        return
+      }
+    }
+    ts.forEachChild(child, visit)
+  }
+  visit(callback.body)
+  return totalDelay
+}
+
+function checkCloseBudgetValue(offenders, file, sf, node, value) {
+  if (value === null) return
+  if (value < 300) {
+    reportNarrowCloseBudget(offenders, file, sf, node, value)
+    return
+  }
+  const injectedDelayMs = injectedCloseHookDelayMs(node)
+  if (injectedDelayMs > 0 && value - injectedDelayMs < MIN_CLOSE_BUDGET_NET_HEADROOM_MS) {
+    reportNarrowNetCloseBudget(offenders, file, sf, node, value, injectedDelayMs)
+  }
+}
+
 function scanNarrowCloseBudgets(files) {
   const offenders = []
   for (const { file, text } of files) {
@@ -3012,11 +3089,11 @@ function scanNarrowCloseBudgets(files) {
       if (ts.isPropertyAssignment(node)) {
         if (getPropertyNameText(node.name) === 'closeBudgetMs') {
           const value = resolveNumericConstant(node.initializer, node.initializer)
-          if (value !== null && value < 300) reportNarrowCloseBudget(offenders, file, sf, node, value)
+          checkCloseBudgetValue(offenders, file, sf, node, value)
         }
       } else if (ts.isShorthandPropertyAssignment(node) && node.name.text === 'closeBudgetMs') {
         const value = resolveNumericConstant(node.name, node.name)
-        if (value !== null && value < 300) reportNarrowCloseBudget(offenders, file, sf, node, value)
+        checkCloseBudgetValue(offenders, file, sf, node, value)
       }
       ts.forEachChild(node, visit)
     }
@@ -3029,6 +3106,14 @@ function reportNarrowCloseBudget(offenders, file, sf, node, value) {
   offenders.push(
     `${file}:${lineOf(sf, node)} closeBudgetMs: ${value} 小于 300ms：CI 负载下 UDP/WS/HTTP 前置关停步骤会先耗尽预算，`
     + `跳过预期分支并抛出 gateway close budget exhausted。请设为 >=300（推荐 closeBudgetMs: 450, abortStepBudgetMs: 180），并同步调整 elapsed 上界断言。`,
+  )
+}
+
+function reportNarrowNetCloseBudget(offenders, file, sf, node, value, injectedDelayMs) {
+  const netHeadroomMs = value - injectedDelayMs
+  offenders.push(
+    `${file}:${lineOf(sf, node)} closeBudgetMs: ${value} 扣除同作用域关停钩子注入延迟 ${injectedDelayMs}ms 后仅剩 ${netHeadroomMs}ms 净余量（< ${MIN_CLOSE_BUDGET_NET_HEADROOM_MS}ms）：`
+    + `并发 CI 抖动下剩余关停步骤易超时。请使用 telemetryCloseBudgetMs 解耦遥测上限并增大 closeBudgetMs（保证净余量 >= ${MIN_CLOSE_BUDGET_NET_HEADROOM_MS}ms）。`,
   )
 }
 
@@ -4117,6 +4202,36 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   ])
   assert.equal(shadowedParamBudget.length, 1, 'a parameter default 120 must shadow an outer 450 and be reported: ' + JSON.stringify(shadowedParamBudget))
   assert.ok(shadowedParamBudget[0].includes(PARAM_BUDGET_TEST_FILE))
+
+  const narrowNetHeadroomBudgets = scanNarrowCloseBudgets([
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('exhausted', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 650, abortStepBudgetMs: 180 });\n  gw.hub.wss.close = (cb) => { setTimeout(() => origWssClose(cb), 350); };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('pre-delay', async () => {\n  const DELAY_MS = 140;\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });\n  gw.hub.wss.close = (cb) => { setTimeout(() => origWssClose(cb), DELAY_MS); };\n});\n",
+    },
+  ])
+  assert.equal(narrowNetHeadroomBudgets.length, 2, 'closeBudgetMs minus injected close-hook delay < 500ms must be reported: ' + JSON.stringify(narrowNetHeadroomBudgets))
+  assert.ok(
+    narrowNetHeadroomBudgets.every((line) => line.includes('gateway-server/test/full-server.test.mjs') && line.includes('telemetryCloseBudgetMs')),
+    'net-headroom error must name the file and telemetryCloseBudgetMs fix: ' + JSON.stringify(narrowNetHeadroomBudgets),
+  )
+  assert.deepEqual(
+    scanNarrowCloseBudgets([
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('decoupled', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000, telemetryCloseBudgetMs: 150, abortStepBudgetMs: 180 });\n  gw.hub.wss.close = (cb) => { setTimeout(() => origWssClose(cb), 200); };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('unrelated timeout', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });\n  await Promise.race([gw.close(), new Promise((r) => setTimeout(r, 3000))]);\n});\n",
+      },
+    ]),
+    [],
+    'decoupled wide close budgets with >=500ms net headroom and unrelated setTimeout calls must pass',
+  )
 
   const detectedModes = scanBarePosixModeAssertions([
     { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('key mode', () => {\n  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
