@@ -1904,6 +1904,7 @@ test('MF-6 delayed uiWorkspace readiness preserves deep-link session across inje
         get childElementCount() { return el.children.length },
         get firstElementChild() { return el.children[0] || null },
         setAttribute(k, v) { attrs.set(String(k), String(v)) },
+        removeAttribute(k) { attrs.delete(String(k)) },
         getAttribute(k) { return attrs.has(String(k)) ? attrs.get(String(k)) : null },
         hasAttribute(k) { return attrs.has(String(k)) },
         addEventListener(ev, fn) { (el.listeners[ev] ||= []).push(fn) },
@@ -1921,6 +1922,19 @@ test('MF-6 delayed uiWorkspace readiness preserves deep-link session across inje
         querySelector(sel) {
           if (sel === '.zb-msg' || sel === '#dsh-zen-boot-msg') return msgEl
           if (sel === '[data-act="retry"]') return retryEl
+          const attrMatch = /^\[([a-z0-9-]+)="([^"]*)"\]$/i.exec(sel)
+          if (attrMatch) {
+            const [, attrName, attrVal] = attrMatch
+            const findIn = (node) => {
+              for (const child of node.children || []) {
+                if (child.getAttribute(attrName) === attrVal) return child
+                const nested = findIn(child)
+                if (nested) return nested
+              }
+              return null
+            }
+            return findIn(el)
+          }
           return null
         },
       }
@@ -1980,7 +1994,15 @@ test('MF-6 delayed uiWorkspace readiness preserves deep-link session across inje
         documentElement: { getAttribute: () => null },
         head: headEl,
         body: bodyEl,
-        getElementById: (id) => (id === 'root' ? rootEl : id === 'dsh-zen-boot' ? bootEl : null),
+        getElementById: (id) => {
+          if (id === 'root') return rootEl
+          if (id === 'dsh-zen-boot') return bootEl
+          for (const container of [bodyEl, headEl]) {
+            const match = (container.children || []).find((c) => c.id === id)
+            if (match) return match
+          }
+          return null
+        },
         querySelector: () => null,
         querySelectorAll: () => [],
         createElement: (tag) => makeEl(tag),
@@ -2021,10 +2043,40 @@ test('MF-6 delayed uiWorkspace readiness preserves deep-link session across inje
     }, { filename: 'inject.js' })
     win.document.readyState = 'interactive'
     for (const fn of [...(docListeners.readystatechange || [])]) fn()
+    const syncHomeDomFromTree = (tree) => {
+      const findVnode = (node) => {
+        if (!node || typeof node !== 'object') return null
+        if (node.props && node.props['data-mobile-nav'] === 'home') return node
+        const children = node.props && node.props.children
+        if (Array.isArray(children)) {
+          for (const child of children) {
+            const found = findVnode(child)
+            if (found) return found
+          }
+        } else if (children && typeof children === 'object') {
+          return findVnode(children)
+        }
+        return null
+      }
+      const homeVnode = findVnode(tree)
+      assert.ok(homeVnode, 'MobileHome rendered [data-mobile-nav="home"]')
+      let homeEl = rootEl.querySelector('[data-mobile-nav="home"]')
+      if (!homeEl) {
+        homeEl = makeEl('div')
+        homeEl.setAttribute('data-mobile-nav', 'home')
+        rootEl.appendChild(homeEl)
+      }
+      homeEl.setAttribute('data-view', String(homeVnode.props['data-view'] ?? ''))
+      homeEl.setAttribute('aria-hidden', String(Boolean(homeVnode.props['aria-hidden'])))
+      homeEl.setAttribute('aria-busy', String(Boolean(homeVnode.props['aria-busy'])))
+      return homeEl
+    }
     return {
-      h, pwa, lateUi, swListeners, replacedUrls, timers, retryEl,
+      h, pwa, lateUi, swListeners, replacedUrls, timers, retryEl, bodyEl, rootEl,
       setUiReady: (v) => { uiReady = v },
       advanceClock: (ms) => { nowMs += ms },
+      syncHomeDomFromTree,
+      getUpdateBanner: () => win.document.getElementById('dsh-zen-update-banner'),
     }
   }
 
@@ -2097,6 +2149,108 @@ test('MF-6 delayed uiWorkspace readiness preserves deep-link session across inje
     assert.deepEqual(fxAuthLost.replacedUrls, ['/?__dsh_pwa_retry=1'])
   } finally {
     fxAuthLost.h.cleanup()
+  }
+
+  // 5. Phone cold-starts with ?session=old, MobileHome mounts and switches to session view
+  //    (aria-hidden="true" -> isRealUiMounted() === true) BEFORE uiWorkspace is ready.
+  //    Shell update shows the update banner; clicking Refresh must still preserve pendingRouteSession='old'.
+  const fxMountedPending = makeDelayedFixture('?session=old')
+  try {
+    fxMountedPending.h.applyIndex()
+    assert.deepEqual(fxMountedPending.h.opened, [], 'openSession not called while uiWorkspace is unavailable')
+    assert.equal(fxMountedPending.h.windowStub.location.search, '', 'URL query param cleared on applyIndex')
+    assert.equal(fxMountedPending.pwa.pendingRouteSession, 'old', 'pendingRouteSession retained while waiting for uiWorkspace')
+
+    // First render triggers MobileHome effect consuming pending notification flag -> actions.show('session');
+    // second render produces <div data-mobile-nav="home" data-view="session" aria-hidden="true">.
+    fxMountedPending.h.renderMobileHome()
+    assert.deepEqual(fxMountedPending.h.actions.shows, ['session'], 'MobileHome switched to session view before uiWorkspace ready')
+    const sessionTree = fxMountedPending.h.renderMobileHome()
+    const homeEl = fxMountedPending.syncHomeDomFromTree(sessionTree)
+    assert.equal(homeEl.getAttribute('aria-hidden'), 'true', 'home container marked aria-hidden="true" in session view')
+    assert.deepEqual(fxMountedPending.h.opened, [], 'uiWorkspace still not ready after MobileHome switch')
+
+    for (const fn of [...(fxMountedPending.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"mounted-session-pending-1"' } })
+    }
+    assert.deepEqual(fxMountedPending.replacedUrls, [], 'mounted session view defers auto-reload and shows update banner')
+    const banner = fxMountedPending.getUpdateBanner()
+    assert.ok(banner, 'update banner rendered when isRealUiMounted() is true')
+    const refreshBtn = banner.querySelector('[data-act="refresh"]')
+    assert.ok(refreshBtn && refreshBtn.listeners.click && refreshBtn.listeners.click.length > 0, 'refresh button wired')
+    refreshBtn.listeners.click[0]()
+    assert.deepEqual(
+      fxMountedPending.replacedUrls,
+      ['/?session=old&__dsh_pwa_retry=1'],
+      'update-banner refresh preserves pendingRouteSession while uiWorkspace has not opened the session yet',
+    )
+  } finally {
+    fxMountedPending.h.cleanup()
+  }
+
+  // 6. Once uiWorkspace opens the session on a mounted page, pendingRouteSession is cleared and
+  //    an unconsumed pendingNotificationSession is still NOT recovered on update-banner refresh.
+  const fxMountedOpened = makeDelayedFixture('?session=old')
+  try {
+    fxMountedOpened.h.applyIndex()
+    fxMountedOpened.h.renderMobileHome()
+    const sessionTree = fxMountedOpened.h.renderMobileHome()
+    fxMountedOpened.syncHomeDomFromTree(sessionTree)
+
+    const waiting = fxMountedOpened.h.injects.find((entry) => entry.services.includes('uiWorkspace'))
+    assert.ok(waiting, 'delayed uiWorkspace callback registered')
+    fxMountedOpened.setUiReady(true)
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? fxMountedOpened.lateUi : undefined) })
+    assert.deepEqual(fxMountedOpened.h.opened, ['old'], 'uiWorkspace opened the session')
+    assert.equal(fxMountedOpened.pwa.pendingRouteSession, null, 'pendingRouteSession cleared after openSession')
+
+    // Even if a stale unconsumed notification buffer exists on a mounted page, refresh must NOT resurrect it.
+    fxMountedOpened.pwa.pendingNotificationSession = { sessionId: 'stale-notif', url: '/?session=stale-notif' }
+    for (const fn of [...(fxMountedOpened.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"mounted-opened-2"' } })
+    }
+    const banner = fxMountedOpened.getUpdateBanner()
+    assert.ok(banner, 'update banner rendered on mounted page')
+    const refreshBtn = banner.querySelector('[data-act="refresh"]')
+    assert.ok(refreshBtn && refreshBtn.listeners.click && refreshBtn.listeners.click.length > 0, 'refresh button wired')
+    refreshBtn.listeners.click[0]()
+    assert.deepEqual(
+      fxMountedOpened.replacedUrls,
+      ['/?__dsh_pwa_retry=1'],
+      'mounted page after takeover neither carries cleared pendingRouteSession nor resurrects pendingNotificationSession',
+    )
+  } finally {
+    fxMountedOpened.h.cleanup()
+  }
+
+  // 7. Mounted session-view pending route is cleared on auth-lost and does not carry session on refresh.
+  const fxMountedAuthLost = makeDelayedFixture('?session=old')
+  try {
+    fxMountedAuthLost.h.applyIndex()
+    fxMountedAuthLost.h.renderMobileHome()
+    const sessionTree = fxMountedAuthLost.h.renderMobileHome()
+    fxMountedAuthLost.syncHomeDomFromTree(sessionTree)
+    assert.equal(fxMountedAuthLost.pwa.pendingRouteSession, 'old')
+
+    for (const fn of [...(fxMountedAuthLost.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"mounted-auth-lost-3"' } })
+    }
+    const banner = fxMountedAuthLost.getUpdateBanner()
+    assert.ok(banner, 'update banner rendered before auth-lost')
+    const refreshBtn = banner.querySelector('[data-act="refresh"]')
+    assert.ok(refreshBtn && refreshBtn.listeners.click && refreshBtn.listeners.click.length > 0)
+
+    fxMountedAuthLost.pwa.authLost = true
+    fxMountedAuthLost.h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+    assert.equal(fxMountedAuthLost.pwa.pendingRouteSession, null, 'auth-lost clears pendingRouteSession')
+    refreshBtn.listeners.click[0]()
+    assert.deepEqual(
+      fxMountedAuthLost.replacedUrls,
+      ['/?__dsh_pwa_retry=1'],
+      'refresh after auth-lost drops session even on mounted session view',
+    )
+  } finally {
+    fxMountedAuthLost.h.cleanup()
   }
 })
 

@@ -973,7 +973,10 @@
     var session = ''
     if (window.location && window.location.pathname === '/') {
       if (!isRealUiMounted()) {
-        session = extractPendingNotificationSession() || extractPendingRouteSession()
+        session = extractPendingNotificationSession()
+      }
+      if (!session) {
+        session = extractPendingRouteSession()
       }
       if (!session) {
         session = extractSessionFromSearch(window.location.search)
