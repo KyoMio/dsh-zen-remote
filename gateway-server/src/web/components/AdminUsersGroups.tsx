@@ -380,12 +380,12 @@ export function EditUserModal(props: {
   onSaved: () => void;
 }) {
   const { t, client, groups, user, isSelf, onClose, onSaved } = props;
+  const initialExpiryDate =
+    user.groupExpiresAt !== null && !isPermanentExpiry(user.groupExpiresAt) ? formatDate(user.groupExpiresAt) : '';
   const [role, setRole] = useState<UserRole>(user.role);
   const [active, setActive] = useState(user.active);
   const [groupId, setGroupId] = useState(user.groupId);
-  const [expiryDate, setExpiryDate] = useState(
-    user.groupExpiresAt !== null && !isPermanentExpiry(user.groupExpiresAt) ? formatDate(user.groupExpiresAt) : '',
-  );
+  const [expiryDate, setExpiryDate] = useState(initialExpiryDate);
   const [busy, setBusy] = useState(false);
   const [errorKey, setErrorKey] = useState<LocaleKey | null>(null);
 
@@ -397,8 +397,10 @@ export function EditUserModal(props: {
     if (role !== user.role) patch['role'] = role;
     if (!isSelf && active !== user.active) patch['active'] = active;
     if (groups.some((g) => g.id === groupId) && groupId !== user.groupId) patch['groupId'] = groupId;
-    const nextExpiry = expiryDate !== '' ? dateToIso(expiryDate) : null;
-    if (nextExpiry !== user.groupExpiresAt) patch['groupExpiresAt'] = nextExpiry;
+    if (expiryDate !== initialExpiryDate) {
+      const nextExpiry = expiryDate !== '' ? dateToIso(expiryDate) : null;
+      if (nextExpiry !== user.groupExpiresAt) patch['groupExpiresAt'] = nextExpiry;
+    }
     if (Object.keys(patch).length === 0) {
       onSaved();
       return;

@@ -702,9 +702,21 @@ describe('gateway web console accessibility semantics', () => {
         locale: 'en',
         networkId: network.id,
         pwaTunnel: topology.pwaTunnel,
-        member: { ...topology.members[0], pwaUrl: 'https://alpha.example.com' },
+        member: { ...topology.members[0], online: true, pwaUrl: 'https://alpha.example.com' },
+        onMintGrant: async () => ({
+          grantId: 'grant-1',
+          routeId: 'route-1',
+          fqdn: 'alpha.example.com',
+          publicUrl: 'https://alpha.example.com',
+          token: 'tok',
+          loginUrl: 'https://alpha.example.com/?grant=tok',
+          expiresAt: '2026-12-30T00:00:00.000Z',
+          autoApprove: false,
+        }),
       }),
     );
+    assert.ok(pwaHtml.includes(t('devices.pwaGenerateQr')), 'PwaMobileCard renders interactive QR action');
+    assert.ok(pwaHtml.includes(t('devices.pwaAutoApproveLabel')), 'PwaMobileCard renders auto-approve option');
     assert.ok(!pwaHtml.includes(t('devices.pwaIdleHint')), 'PwaMobileCard removes verbose idle hint');
     assert.ok(!pwaHtml.includes(t('devices.pwaFirstLoadHint')), 'PwaMobileCard removes verbose first-load hint');
 
@@ -760,6 +772,154 @@ describe('gateway web console accessibility semantics', () => {
         accountHtml.includes(`>${t('accountSettings.changePasswordTitle')}</button>`),
       'AccountSettingsModal password submit button uses specific verb',
     );
+  });
+
+  test('EditUserModal preserves permanent 9999-12-31 expiry on no-op and role-only saves while sending explicit expiry edits', async () => {
+    const localReq = createRequire(path.join(GATEWAY_ROOT, 'package.json'));
+    const mountEditUserModal = (user) => {
+      const cache = new Map();
+      const hookStates = [];
+      let hookIndex = 0;
+      const fakeReact = {
+        createElement: (type, elementProps, ...children) => ({
+          type,
+          props: { ...(elementProps ?? {}), children: children.length <= 1 ? children[0] : children },
+          key: elementProps?.key ?? null,
+        }),
+        Fragment: ({ children }) => children,
+        useId: () => `edit-user-${hookIndex++}`,
+        useRef: (init) => {
+          const idx = hookIndex++;
+          if (hookStates[idx] === undefined) hookStates[idx] = { current: init };
+          return hookStates[idx];
+        },
+        useState: (init) => {
+          const idx = hookIndex++;
+          if (hookStates[idx] === undefined) hookStates[idx] = typeof init === 'function' ? init() : init;
+          const setState = (next) => {
+            hookStates[idx] = typeof next === 'function' ? next(hookStates[idx]) : next;
+          };
+          return [hookStates[idx], setState];
+        },
+        useMemo: (fn) => {
+          hookIndex++;
+          return fn();
+        },
+        useEffect: () => {
+          hookIndex++;
+        },
+      };
+      const loadTsx = (absPath) => {
+        if (cache.has(absPath)) return cache.get(absPath).exports;
+        const mod = new Module(absPath);
+        cache.set(absPath, mod);
+        mod.require = (id) => {
+          if (id === 'react') return fakeReact;
+          if (id === 'react/jsx-runtime') {
+            const jsx = (type, elementProps, key) => ({ type, props: elementProps ?? {}, key: key ?? null });
+            return { Fragment: fakeReact.Fragment, jsx, jsxs: jsx };
+          }
+          if (id.startsWith('.')) {
+            const resolved = path.resolve(path.dirname(absPath), id);
+            const stem = resolved.endsWith('.js') ? resolved.slice(0, -3) : resolved;
+            for (const candidate of [resolved, `${stem}.tsx`, `${stem}.ts`, `${stem}.js`]) {
+              if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return loadTsx(candidate);
+            }
+          }
+          return localReq(id);
+        };
+        const source = fs.readFileSync(absPath, 'utf8');
+        const transpiled = ts.transpileModule(source, {
+          compilerOptions: {
+            module: ts.ModuleKind.CommonJS,
+            target: ts.ScriptTarget.ES2022,
+            jsx: ts.JsxEmit.ReactJSX,
+            esModuleInterop: true,
+          },
+          fileName: absPath,
+        }).outputText;
+        mod._compile(transpiled, absPath);
+        return mod.exports;
+      };
+
+      const { EditUserModal } = loadTsx(path.join(WEB_ROOT, 'components', 'AdminUsersGroups.tsx'));
+      const patches = [];
+      let savedCount = 0;
+      const client = {
+        updateAdminUser: async (userId, patch) => {
+          patches.push({ userId, patch });
+        },
+      };
+      const groups = [
+        { id: 'grp_default', code: 'default', name: 'Default', isDefault: true, maxNetworks: 3, maxPeersPerNetwork: 8, maxRelayKbps: 1024, monthlyRelayQuotaBytes: 1048576, userCount: 1 },
+      ];
+      const render = () => {
+        hookIndex = 0;
+        return EditUserModal({
+          t,
+          client,
+          groups,
+          user,
+          isSelf: false,
+          onClose: () => {},
+          onSaved: () => {
+            savedCount += 1;
+          },
+        });
+      };
+      const findForm = (tree) => collectTreeNodes(tree, (n) => n.type === 'form')[0];
+      const findDateInput = (tree) => {
+        const field = collectTreeNodes(tree, (n) => typeof n.type === 'function' && n.props?.id === 'admin-edit-expiry')[0];
+        assert.ok(field, 'expected admin-edit-expiry FormField');
+        return field.props.children({ id: 'admin-edit-expiry' });
+      };
+      return { render, findForm, findDateInput, patches, getSavedCount: () => savedCount };
+    };
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+    const permanentUser = {
+      ...makeAdminUser('u-perm', 'perm@example.com'),
+      groupExpiresAt: '9999-12-31T00:00:00.000Z',
+    };
+    const mNoop = mountEditUserModal(permanentUser);
+    const noopTree = mNoop.render();
+    mNoop.findForm(noopTree).props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.deepEqual(mNoop.patches, [], 'unchanged permanent-expiry user emits zero PATCH');
+    assert.equal(mNoop.getSavedCount(), 1, 'no-op save calls onSaved directly');
+
+    const mRole = mountEditUserModal(permanentUser);
+    const roleTree1 = mRole.render();
+    const adminRadio = collectTreeNodes(roleTree1, (n) => n.type === 'input' && n.props?.name === 'admin-edit-role')[1];
+    assert.ok(adminRadio, 'expected admin role radio');
+    adminRadio.props.onChange();
+    const roleTree2 = mRole.render();
+    mRole.findForm(roleTree2).props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.deepEqual(mRole.patches, [{ userId: 'u-perm', patch: { role: 'admin' } }], 'role-only edit omits groupExpiresAt');
+    assert.equal(mRole.getSavedCount(), 1);
+
+    const mSetDate = mountEditUserModal(permanentUser);
+    const dateTree1 = mSetDate.render();
+    mSetDate.findDateInput(dateTree1).props.onChange({ target: { value: '2027-06-15' } });
+    const dateTree2 = mSetDate.render();
+    mSetDate.findForm(dateTree2).props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.deepEqual(mSetDate.patches, [{ userId: 'u-perm', patch: { groupExpiresAt: '2027-06-15T00:00:00.000Z' } }]);
+    assert.equal(mSetDate.getSavedCount(), 1);
+
+    const finiteUser = {
+      ...makeAdminUser('u-fin', 'fin@example.com'),
+      groupExpiresAt: '2027-06-15T00:00:00.000Z',
+    };
+    const mClear = mountEditUserModal(finiteUser);
+    const clearTree1 = mClear.render();
+    mClear.findDateInput(clearTree1).props.onChange({ target: { value: '' } });
+    const clearTree2 = mClear.render();
+    mClear.findForm(clearTree2).props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.deepEqual(mClear.patches, [{ userId: 'u-fin', patch: { groupExpiresAt: null } }]);
+    assert.equal(mClear.getSavedCount(), 1);
   });
 
   test('handleTableRowPointerClick delegates non-interactive cell clicks and ignores buttons and text selection', async () => {
