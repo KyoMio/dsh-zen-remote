@@ -247,6 +247,10 @@ const HTML_BUFFER_MAX = 2 * 1024 * 1024
 
 const PKG_ROOT = __dirname
 const PWA_DIR = path.join(PKG_ROOT, 'pwa')
+// Windows pins the working directory. Keep relative paths anchored to the
+// original launch directory after releasing the plugin directory for updates.
+const releasePackageCwd = process.platform === 'win32' && path.relative(process.cwd(), PKG_ROOT) === ''
+function launchPath(file) { return releasePackageCwd ? path.resolve(PKG_ROOT, file) : file }
 
 // ---- state (v2) -------------------------------------------------------------
 const dshHome = stateStoreMod.dshHome
@@ -3258,8 +3262,8 @@ function handleHttpRequest(req, res) {
       } else {
         var keyPem = typeof body.keyPem === 'string' ? body.keyPem : ''
         var certPem = typeof body.certPem === 'string' ? body.certPem : ''
-        if (!keyPem && typeof body.keyPath === 'string') { try { keyPem = fs.readFileSync(body.keyPath, 'utf8') } catch (e) {} }
-        if (!certPem && typeof body.certPath === 'string') { try { certPem = fs.readFileSync(body.certPath, 'utf8') } catch (e) {} }
+        if (!keyPem && typeof body.keyPath === 'string') { try { keyPem = fs.readFileSync(launchPath(body.keyPath), 'utf8') } catch (e) {} }
+        if (!certPem && typeof body.certPath === 'string') { try { certPem = fs.readFileSync(launchPath(body.certPath), 'utf8') } catch (e) {} }
         if (!keyPem || !certPem) { json(req, res, 400, { ok: false, reason: 'missing-cert-or-key' }); return }
         try {
           nextSecureCtx = tls.createSecureContext({ key: keyPem, cert: certPem })
@@ -3694,6 +3698,11 @@ server.listen(PROXY_PORT, LISTEN_HOST, function () {
   var bound = server.address()
   if (bound && typeof bound.port === 'number') PROXY_PORT = bound.port
   writeRuntimePort(PROXY_PORT)
+  if (releasePackageCwd) {
+    // writeRuntimePort creates the home directory. A read-only home must
+    // not prevent the gateway from serving requests.
+    try { process.chdir(dshHome()) } catch (e) { console.warn('[lan-gate] could not release the plugin working directory') }
+  }
   console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_AUTHORITY + ' (pwa=on, auth=pairing)')
 })
 

@@ -6,8 +6,15 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { renameWithRetrySync } = require('./fs-atomic-core.cjs')
 
+// Windows pins the working directory. lan-gate-server.cjs releases the plugin
+// directory after startup (see releasePackageCwd there), so a relative DSH_HOME
+// must stay anchored to the original launch directory, which is the package root.
+const STATE_PKG_ROOT = path.resolve(__dirname, '..')
+const releasePackageCwd = process.platform === 'win32' && path.relative(process.cwd(), STATE_PKG_ROOT) === ''
+function launchPath(file) { return releasePackageCwd ? path.resolve(STATE_PKG_ROOT, file) : file }
+
 function dshHome() {
-  return process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  return launchPath(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'))
 }
 
 function stateFile() {

@@ -136,8 +136,9 @@ function startGateway(port, targetPort, extraEnv) {
   gw.child._zrHome = home
   return gw
 }
-function startGatewayAt(home, port, targetPort, extraEnv) {
-  const child = spawn(process.execPath, [GATEWAY], {
+function startGatewayAt(home, port, targetPort, extraEnv, { script = GATEWAY, cwd } = {}) {
+  const child = spawn(process.execPath, [script], {
+    cwd,
     env: {
       ...process.env,
       DSH_HOME: home,
