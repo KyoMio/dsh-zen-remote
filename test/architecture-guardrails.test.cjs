@@ -2640,7 +2640,9 @@ function directScopeBindings(container) {
     }
     for (const stmt of statements) {
       if (ts.isVariableStatement(stmt)) addList(stmt.declarationList)
-      else if (
+      else if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined && ts.isIdentifier(stmt.name)) {
+        bindings.set(stmt.name.text, stmt)
+      } else if (
         (ts.isForStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt))
         && stmt.initializer !== undefined
         && ts.isVariableDeclarationList(stmt.initializer)
@@ -3028,37 +3030,255 @@ function isSetTimeoutCall(call) {
   return false
 }
 
-function maxSetTimeoutDelayInNode(root) {
-  let maxDelay = 0
+function isSubtestOrTestCall(call) {
+  if (!ts.isCallExpression(call)) return false
+  if (isTestRegistrationCall(call)) return true
+  const callee = unwrapParens(call.expression)
+  if (callee === undefined) return false
+  if (isTestLikeCallExpression(callee)) return true
+  if (
+    ts.isPropertyAccessExpression(callee)
+    && (callee.name.text === 'only' || callee.name.text === 'skip' || callee.name.text === 'todo')
+    && ts.isPropertyAccessExpression(callee.expression)
+    && callee.expression.name.text === 'test'
+  ) {
+    return true
+  }
+  return false
+}
+
+function enclosingTestScopeCall(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (isSubtestOrTestCall(cur)) {
+      const cb = testCallbackFor(cur)
+      if (cb !== null && nodeWithin(node, cb)) return cur
+    }
+    cur = cur.parent
+  }
+  return null
+}
+
+function isClearTimeoutCall(call) {
+  const callee = unwrapParens(call.expression)
+  if (callee === undefined) return false
+  if (ts.isIdentifier(callee)) return callee.text === 'clearTimeout'
+  if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name) && callee.name.text === 'clearTimeout') {
+    return ts.isIdentifier(callee.expression) && (callee.expression.text === 'globalThis' || callee.expression.text === 'global')
+  }
+  return false
+}
+
+function collectClearedTimerNames(root) {
+  const cleared = new Set()
   const visit = (child) => {
-    if (ts.isCallExpression(child) && isSetTimeoutCall(child) && child.arguments.length >= 2) {
-      const delay = resolveNumericConstant(child.arguments[1], child.arguments[1])
-      if (delay !== null && delay > maxDelay) maxDelay = delay
+    if (ts.isCallExpression(child) && isClearTimeoutCall(child) && child.arguments.length >= 1) {
+      const arg = unwrapParens(child.arguments[0])
+      if (arg !== undefined && ts.isIdentifier(arg)) cleared.add(arg.text)
     }
     ts.forEachChild(child, visit)
   }
   visit(root)
-  return maxDelay
+  return cleared
+}
+
+function assignedTimerName(call) {
+  let cur = call
+  while (cur.parent !== undefined && ts.isParenthesizedExpression(cur.parent)) cur = cur.parent
+  const parent = cur.parent
+  if (parent === undefined) return null
+  if (ts.isVariableDeclaration(parent) && parent.initializer === cur && ts.isIdentifier(parent.name)) {
+    return parent.name.text
+  }
+  if (
+    ts.isBinaryExpression(parent)
+    && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    && parent.right === cur
+  ) {
+    const lhs = unwrapParens(parent.left)
+    if (lhs !== undefined && ts.isIdentifier(lhs)) return lhs.text
+  }
+  return null
+}
+
+function isPromiseStaticCall(call, method) {
+  const callee = unwrapParens(call.expression)
+  return callee !== undefined
+    && ts.isPropertyAccessExpression(callee)
+    && ts.isIdentifier(callee.expression)
+    && callee.expression.text === 'Promise'
+    && callee.name.text === method
+}
+
+function isNewPromiseExpression(node) {
+  if (!ts.isNewExpression(node)) return false
+  const expr = unwrapParens(node.expression)
+  return expr !== undefined && ts.isIdentifier(expr) && expr.text === 'Promise'
+}
+
+function isCloseRelatedCallee(expr) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined) return false
+  if (ts.isIdentifier(cur)) return /close/i.test(cur.text)
+  if (ts.isPropertyAccessExpression(cur)) {
+    if (/close/i.test(cur.name.text)) return true
+    if ((cur.name.text === 'call' || cur.name.text === 'apply' || cur.name.text === 'bind') && isCloseRelatedCallee(cur.expression)) {
+      return true
+    }
+  }
+  return false
+}
+
+function callbackDelaysClose(cbNode, paramNames, resolveNames) {
+  const cb = unwrapParens(cbNode)
+  if (cb === undefined) return false
+  if (ts.isIdentifier(cb)) {
+    return paramNames.has(cb.text) || resolveNames.has(cb.text) || /close/i.test(cb.text)
+  }
+  if (isCloseRelatedCallee(cb)) return true
+  if (!(ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) || cb.body === undefined) return false
+  let delays = false
+  const visit = (node) => {
+    if (delays) return
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (callee !== undefined) {
+        if (ts.isIdentifier(callee) && (paramNames.has(callee.text) || resolveNames.has(callee.text))) {
+          delays = true
+          return
+        }
+        if (isCloseRelatedCallee(callee)) {
+          delays = true
+          return
+        }
+        if (
+          ts.isPropertyAccessExpression(callee)
+          && (callee.name.text === 'call' || callee.name.text === 'apply')
+          && ts.isIdentifier(callee.expression)
+          && (paramNames.has(callee.expression.text) || resolveNames.has(callee.expression.text))
+        ) {
+          delays = true
+          return
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(cb.body)
+  return delays
+}
+
+function delayInCloseHookNode(node, ctx) {
+  if (node === undefined) return 0
+  if (ts.isFunctionDeclaration(node)) return 0
+  if (ts.isBlock(node)) {
+    let sum = 0
+    for (const stmt of node.statements) sum += delayInCloseHookNode(stmt, ctx)
+    return sum
+  }
+  if (ts.isIfStatement(node)) {
+    const thenDelay = delayInCloseHookNode(node.thenStatement, ctx)
+    const elseDelay = node.elseStatement !== undefined ? delayInCloseHookNode(node.elseStatement, ctx) : 0
+    return Math.max(thenDelay, elseDelay)
+  }
+  if (ts.isConditionalExpression(node)) {
+    return Math.max(delayInCloseHookNode(node.whenTrue, ctx), delayInCloseHookNode(node.whenFalse, ctx))
+  }
+  if (ts.isCallExpression(node)) {
+    if (isPromiseStaticCall(node, 'race')) return 0
+    if (isPromiseStaticCall(node, 'all') || isPromiseStaticCall(node, 'allSettled')) {
+      const firstArg = node.arguments.length > 0 ? unwrapParens(node.arguments[0]) : undefined
+      if (firstArg !== undefined && ts.isArrayLiteralExpression(firstArg)) {
+        let maxParallel = 0
+        for (const el of firstArg.elements) {
+          const d = delayInCloseHookNode(el, ctx)
+          if (d > maxParallel) maxParallel = d
+        }
+        return maxParallel
+      }
+    }
+    if (isSetTimeoutCall(node) && node.arguments.length >= 2) {
+      const timerVar = assignedTimerName(node)
+      if (timerVar !== null && ctx.clearedTimers.has(timerVar)) return 0
+      const delay = resolveNumericConstant(node.arguments[1], node.arguments[1])
+      const cb = unwrapParens(node.arguments[0])
+      const nestedDelay = cb !== undefined && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && cb.body !== undefined
+        ? delayInCloseHookNode(cb.body, ctx)
+        : 0
+      if (nestedDelay > 0 || callbackDelaysClose(cb, ctx.paramNames, ctx.resolveNames)) {
+        return (delay !== null && delay > 0 ? delay : 0) + nestedDelay
+      }
+      return 0
+    }
+  }
+  if (isNewPromiseExpression(node) && node.arguments !== undefined && node.arguments.length >= 1) {
+    const exec = unwrapParens(node.arguments[0])
+    if (exec !== undefined && (ts.isArrowFunction(exec) || ts.isFunctionExpression(exec)) && exec.body !== undefined) {
+      const nextResolveNames = new Set(ctx.resolveNames)
+      if (exec.parameters.length >= 1 && ts.isIdentifier(exec.parameters[0].name)) {
+        nextResolveNames.add(exec.parameters[0].name.text)
+      }
+      return delayInCloseHookNode(exec.body, {
+        ...ctx,
+        resolveNames: nextResolveNames,
+      })
+    }
+  }
+  let sum = 0
+  ts.forEachChild(node, (child) => {
+    sum += delayInCloseHookNode(child, ctx)
+  })
+  return sum
+}
+
+function injectedDelayInCloseHook(fnNode) {
+  if (fnNode.body === undefined) return 0
+  const paramNames = new Set()
+  for (const param of fnNode.parameters) {
+    if (ts.isIdentifier(param.name)) paramNames.add(param.name.text)
+  }
+  const clearedTimers = collectClearedTimerNames(fnNode.body)
+  return delayInCloseHookNode(fnNode.body, {
+    paramNames,
+    resolveNames: new Set(),
+    clearedTimers,
+  })
+}
+
+function resolveCloseHookFunction(expr) {
+  let cur = unwrapParens(expr)
+  const seen = new Set()
+  while (cur !== undefined && ts.isIdentifier(cur)) {
+    const decl = findLexicalBinding(cur.text, cur)
+    if (!decl || seen.has(decl)) return null
+    seen.add(decl)
+    if (ts.isFunctionDeclaration(decl)) return decl
+    if (decl.initializer !== undefined) {
+      cur = unwrapParens(decl.initializer)
+    } else {
+      return null
+    }
+  }
+  if (cur !== undefined && (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur) || ts.isFunctionDeclaration(cur))) {
+    return cur
+  }
+  return null
 }
 
 function injectedCloseHookDelayMs(node) {
-  const testCall = enclosingTestCall(node)
+  const testCall = enclosingTestScopeCall(node)
   if (testCall === null) return 0
   const callback = testCallbackFor(testCall)
   if (callback === null || callback.body === undefined) return 0
   let totalDelay = 0
   const visit = (child) => {
-    if (ts.isCallExpression(child) && isSuiteCallExpression(child.expression)) return
+    if (ts.isCallExpression(child) && (isSuiteCallExpression(child.expression) || isSubtestOrTestCall(child))) return
     if (ts.isBinaryExpression(child) && child.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       const lhs = unwrapParens(child.left)
       if (isCloseHookTarget(lhs)) {
-        let rhs = unwrapParens(child.right)
-        if (rhs !== undefined && ts.isIdentifier(rhs)) {
-          const decl = findLexicalBinding(rhs.text, rhs)
-          if (decl && decl.initializer !== undefined) rhs = unwrapParens(decl.initializer)
-        }
-        if (rhs !== undefined && (ts.isArrowFunction(rhs) || ts.isFunctionExpression(rhs)) && rhs.body !== undefined) {
-          totalDelay += maxSetTimeoutDelayInNode(rhs.body)
+        const fnNode = resolveCloseHookFunction(child.right)
+        if (fnNode !== null && fnNode.body !== undefined) {
+          totalDelay += injectedDelayInCloseHook(fnNode)
         }
         return
       }
@@ -4228,10 +4448,72 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
         file: 'gateway-server/test/full-server.test.mjs',
         text: "test('unrelated timeout', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });\n  await Promise.race([gw.close(), new Promise((r) => setTimeout(r, 3000))]);\n});\n",
       },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('sibling subtests isolated', async (t) => {\n  await t.test('udp hang', async () => {\n    await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });\n  });\n  await t.test('idle close with delay', async () => {\n    const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000, telemetryCloseBudgetMs: 150 });\n    gw.hub.wss.close = (cb) => { setTimeout(() => origWssClose(cb), 200); };\n  });\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('parent isolated from child subtest delay', async (t) => {\n  await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });\n  await t.test('child delay', async () => {\n    const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000, telemetryCloseBudgetMs: 150 });\n    gw.hub.wss.close = (cb) => { setTimeout(() => origWssClose(cb), 200); };\n  });\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "function delayedClose(cb) { setTimeout(() => origWssClose(cb), 350); }\ntest('inner function shadows outer delayedClose', async () => {\n  function delayedClose(cb) { origWssClose(cb); }\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 650 });\n  gw.hub.wss.close = delayedClose;\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('cleared watchdog timer is not injected delay', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  gw.hub.wss.close = (cb) => {\n    const watchdog = setTimeout(() => { warn('slow'); }, 3000);\n    origWssClose((err) => { clearTimeout(watchdog); cb?.(err); });\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('independent monitoring timer is not injected delay', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 2000 });\n  gw.hub.wss.close = (cb) => {\n    setTimeout(() => { warn('slow'); }, 3000);\n    origWssClose(cb);\n  };\n});\n",
+      },
+      {
+        file: 'gateway-server/test/full-server.test.mjs',
+        text: "test('exact 500ms net headroom passes', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 700 });\n  gw.hub.wss.close = (cb) => { setTimeout(() => origWssClose(cb), 200); };\n});\n",
+      },
     ]),
     [],
-    'decoupled wide close budgets with >=500ms net headroom and unrelated setTimeout calls must pass',
+    'decoupled wide budgets, isolated sibling subtests, shadowed named functions, watchdog timers, and exact 500ms net headroom must pass',
   )
+
+  const subtestViolation = scanNarrowCloseBudgets([
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('parent', async (t) => {\n  await t.test('bad subtest', async () => {\n    const gw = await startGateway(makeConfig(), { closeBudgetMs: 650 });\n    gw.hub.wss.close = (cb) => { setTimeout(() => origWssClose(cb), 350); };\n  });\n});\n",
+    },
+  ])
+  assert.equal(subtestViolation.length, 1, 'narrow net headroom inside t.test() subtest must be reported: ' + JSON.stringify(subtestViolation))
+
+  const namedFnViolations = scanNarrowCloseBudgets([
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('named function hook', async () => {\n  function delayedClose(cb) { setTimeout(() => origWssClose(cb), 350); }\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 650 });\n  gw.hub.wss.close = delayedClose;\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "function delayedClose(cb) { origWssClose(cb); }\ntest('inner delayed function shadows outer clean function', async () => {\n  function delayedClose(cb) { setTimeout(() => origWssClose(cb), 350); }\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 650 });\n  gw.hub.wss.close = delayedClose;\n});\n",
+    },
+  ])
+  assert.equal(namedFnViolations.length, 2, 'named FunctionDeclaration close hooks and lexical shadowing must be caught: ' + JSON.stringify(namedFnViolations))
+
+  const serialAndBoundaryViolations = scanNarrowCloseBudgets([
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('two serial awaits', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 800 });\n  gw.hub.wss.close = async () => {\n    await new Promise((r) => setTimeout(r, 200));\n    await new Promise((r) => setTimeout(r, 200));\n    return origClose();\n  };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('nested serial setTimeout callbacks', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 800 });\n  gw.hub.wss.close = (cb) => {\n    setTimeout(() => { setTimeout(() => origWssClose(cb), 200); }, 200);\n  };\n});\n",
+    },
+    {
+      file: 'gateway-server/test/full-server.test.mjs',
+      text: "test('499ms net headroom fails', async () => {\n  const gw = await startGateway(makeConfig(), { closeBudgetMs: 699 });\n  gw.hub.wss.close = (cb) => { setTimeout(() => origWssClose(cb), 200); };\n});\n",
+    },
+  ])
+  assert.equal(serialAndBoundaryViolations.length, 3, 'serial delays and 499ms net headroom must be caught: ' + JSON.stringify(serialAndBoundaryViolations))
+  assert.ok(serialAndBoundaryViolations[0].includes('400ms'), 'serial await error must report summed 400ms delay: ' + serialAndBoundaryViolations[0])
+  assert.ok(serialAndBoundaryViolations[2].includes('499ms'), '499ms boundary error must report 499ms net headroom: ' + serialAndBoundaryViolations[2])
 
   const detectedModes = scanBarePosixModeAssertions([
     { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('key mode', () => {\n  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
@@ -4565,7 +4847,11 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   const shortOffenders = scanShortRealDeadlines(inputs)
   assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
   const budgetOffenders = scanNarrowCloseBudgets(inputs)
-  assert.deepEqual(budgetOffenders, [], '发现小于 300ms 的关停预算：\n  ' + budgetOffenders.join('\n  '))
+  assert.deepEqual(
+    budgetOffenders,
+    [],
+    '发现过窄的关停预算（closeBudgetMs < 300ms 或扣除关停钩子注入延迟后净余量 < 500ms）：\n  ' + budgetOffenders.join('\n  '),
+  )
   const modeOffenders = scanBarePosixModeAssertions(inputs)
   assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
   const cleanupOrderOffenders = scanInvertedCleanupAfterCalls(inputs)

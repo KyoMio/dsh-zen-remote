@@ -968,12 +968,14 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     // 受控永不完成的写：刻意不解扣——解扣会对已关 store 触发迟到拒绝；
     // 挂起的 promise 无定时器/无 I/O，不阻碍测试进程退出
     let holdForever = false;
+    let flushCallsDuringClose = 0;
     const original = SqliteStore.prototype.flushMemberTelemetry;
     const origWarn = console.warn;
     const warnings = [];
     console.warn = (...args) => warnings.push(args.map(String).join(' '));
     SqliteStore.prototype.flushMemberTelemetry = async function (updates) {
       if (holdForever && updates.length > 0) {
+        flushCallsDuringClose += 1;
         await new Promise(() => {});
       }
       return original.call(this, updates);
@@ -987,9 +989,26 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
       await gw.close();
       const elapsed = Date.now() - startedAt;
       assert.ok(elapsed < 2000, `close 必须在预算内有界完成（耗时 ${elapsed}ms）`);
+      assert.equal(flushCallsDuringClose, 1, '遥测预算充足时必须实际进入末批刷盘再触发超时');
+      const timeoutWarning = warnings.find(
+        (line) =>
+          /final telemetry flush incomplete/i.test(line) &&
+          /exceeded\s+(\d+)ms shutdown telemetry budget/i.test(line) &&
+          /unconfirmed:\s*[1-9]\d*\s*bytes across\s*[1-9]\d*\s*members/i.test(line),
+      );
       assert.ok(
-        warnings.some((line) => /final telemetry flush incomplete/i.test(line) && /unconfirmed/i.test(line)),
-        `遥测超时时必须打印包含未确认信息的 warning，实际：${JSON.stringify(warnings)}`,
+        timeoutWarning,
+        `遥测超时时必须打印包含超时预算与未确认信息的 warning，实际：${JSON.stringify(warnings)}`,
+      );
+      const matchedBudget = timeoutWarning.match(/exceeded\s+(\d+)ms shutdown telemetry budget/i);
+      const observedBudgetMs = Number(matchedBudget[1]);
+      assert.ok(
+        observedBudgetMs > 0 && observedBudgetMs <= 220,
+        `遥测超时告警中的预算应落在 (0, 220]ms 内，实际：${observedBudgetMs}ms`,
+      );
+      assert.ok(
+        !warnings.some((line) => /exhausted before final flush/i.test(line)),
+        `遥测预算充足时不得走提前耗尽跳过分支，实际：${JSON.stringify(warnings)}`,
       );
       await assert.rejects(() => fetch(gw.base + '/'), undefined, '关停后资源停净：HTTP 拒连');
     } finally {
@@ -1001,12 +1020,15 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
 
   test('wss.close() 存在前置延迟时末批遥测扣除已耗时间并在总预算内告警放行', async () => {
     let holdForever = false;
+    let flushCallsDuringClose = 0;
     const originalFlush = SqliteStore.prototype.flushMemberTelemetry;
     const origWarn = console.warn;
+    const origPerfNow = performance.now;
     const warnings = [];
     console.warn = (...args) => warnings.push(args.map(String).join(' '));
     SqliteStore.prototype.flushMemberTelemetry = async function (updates) {
       if (holdForever && updates.length > 0) {
+        flushCallsDuringClose += 1;
         await new Promise(() => {});
       }
       return originalFlush.call(this, updates);
@@ -1015,21 +1037,44 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     try {
       gw = await startGateway(makeConfig(), { closeBudgetMs: 2000, telemetryCloseBudgetMs: 220, abortStepBudgetMs: 180 });
       await driveRelayTraffic(gw);
+      let fakeNow = Math.trunc(origPerfNow.call(performance));
+      performance.now = () => fakeNow;
       const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
       gw.hub.wss.close = (cb) => {
-        setTimeout(() => origWssClose(cb), 140);
+        // 受控时钟推进 140ms：精确验证前置耗时扣减（220 - 140 = 80ms），避免受 CI 调度抖动影响
+        fakeNow += 140;
+        origWssClose(cb);
       };
       holdForever = true;
       const startedAt = Date.now();
       await gw.close();
+      performance.now = origPerfNow;
       const elapsed = Date.now() - startedAt;
       assert.ok(elapsed < 2000, `扣除 wss.close() 延迟后仍须在总预算内完成（耗时 ${elapsed}ms）`);
+      assert.equal(flushCallsDuringClose, 1, '扣除前置耗时后仍有剩余遥测预算，必须实际进入末批刷盘');
+      const timeoutWarning = warnings.find(
+        (line) =>
+          /final telemetry flush incomplete/i.test(line) &&
+          /exceeded\s+(\d+)ms shutdown telemetry budget/i.test(line) &&
+          /unconfirmed:\s*[1-9]\d*\s*bytes across\s*[1-9]\d*\s*members/i.test(line),
+      );
       assert.ok(
-        warnings.some((line) => /final telemetry flush incomplete/i.test(line) && /unconfirmed/i.test(line)),
-        `扣除延迟后超时必须打印包含未确认信息的 warning，实际：${JSON.stringify(warnings)}`,
+        timeoutWarning,
+        `扣除延迟后超时必须打印包含超时预算与未确认信息的 warning，实际：${JSON.stringify(warnings)}`,
+      );
+      const matchedBudget = timeoutWarning.match(/exceeded\s+(\d+)ms shutdown telemetry budget/i);
+      assert.equal(
+        Number(matchedBudget[1]),
+        80,
+        `末批遥测预算须精确扣除 140ms 前置耗时（220 - 140 = 80ms），实际告警：${timeoutWarning}`,
+      );
+      assert.ok(
+        !warnings.some((line) => /exhausted before final flush/i.test(line)),
+        `扣除前置耗时后剩余预算为正，不得走提前耗尽跳过分支，实际：${JSON.stringify(warnings)}`,
       );
       await assert.rejects(() => fetch(gw.base + '/'), undefined, '关停后资源停净：HTTP 拒连');
     } finally {
+      performance.now = origPerfNow;
       console.warn = origWarn;
       SqliteStore.prototype.flushMemberTelemetry = originalFlush;
       if (gw !== undefined) await gw.close().catch(() => {});
@@ -1103,6 +1148,42 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     } finally {
       console.warn = origWarn;
       if (gw !== undefined) await gw.close().catch(() => {});
+    }
+  });
+
+  test('telemetryCloseBudgetMs 钳制上下限与缺省/非有限回退遵循 [0, floor(closeBudgetMs * 0.5)]', async () => {
+    const cases = [
+      { label: '缺省回退 50%', options: { closeBudgetMs: 1000 }, expectedMs: 500 },
+      { label: 'NaN 回退 50%', options: { closeBudgetMs: 1000, telemetryCloseBudgetMs: Number.NaN }, expectedMs: 500 },
+      { label: 'Infinity 回退 50%', options: { closeBudgetMs: 1000, telemetryCloseBudgetMs: Number.POSITIVE_INFINITY }, expectedMs: 500 },
+      { label: '-Infinity 回退 50%', options: { closeBudgetMs: 1000, telemetryCloseBudgetMs: Number.NEGATIVE_INFINITY }, expectedMs: 500 },
+      { label: '负值钳制至 0', options: { closeBudgetMs: 1000, telemetryCloseBudgetMs: -50 }, expectedMs: 0 },
+      { label: '超上限钳制至 50%', options: { closeBudgetMs: 1000, telemetryCloseBudgetMs: 9999 }, expectedMs: 500 },
+      { label: '显式区间内取值生效', options: { closeBudgetMs: 1000, telemetryCloseBudgetMs: 180 }, expectedMs: 180 },
+    ];
+    const origPerfNow = performance.now;
+    try {
+      for (const tc of cases) {
+        const gw = await startGateway(makeConfig(), tc.options);
+        try {
+          const fakeNow = Math.trunc(origPerfNow.call(performance));
+          performance.now = () => fakeNow;
+          let observedBudgetMs = null;
+          const origHubClose = gw.hub.close.bind(gw.hub);
+          gw.hub.close = (opts) => {
+            observedBudgetMs = opts.telemetryDeadlineMs - fakeNow;
+            return origHubClose(opts);
+          };
+          await gw.close();
+          performance.now = origPerfNow;
+          assert.equal(observedBudgetMs, tc.expectedMs, `${tc.label}：期望 ${tc.expectedMs}ms，实际 ${observedBudgetMs}ms`);
+        } finally {
+          performance.now = origPerfNow;
+          await gw.close().catch(() => {});
+        }
+      }
+    } finally {
+      performance.now = origPerfNow;
     }
   });
 
