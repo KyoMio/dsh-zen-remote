@@ -2484,6 +2484,20 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             return
           }
           if (route === CLIENT_PEER_LEAVE_ROUTE) {
+            const expectedNetworkId =
+              typeof body.expectedNetworkId === 'string' && body.expectedNetworkId.trim() !== ''
+                ? body.expectedNetworkId.trim()
+                : undefined
+            if (expectedNetworkId !== undefined) {
+              const currentNetworkId = engine.status().networkId ?? null
+              if (currentNetworkId !== expectedNetworkId) {
+                responseJson(res, 409, {
+                  ok: false,
+                  error: { code: 'network-changed', currentNetworkId },
+                })
+                return
+              }
+            }
             const out = await engine.leaveNetwork()
             options.telemetry?.notifyStateChanged()
             const gatewaySynced =

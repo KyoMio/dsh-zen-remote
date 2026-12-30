@@ -31,6 +31,7 @@ import { describeRemoteStatus, subscribeIfVirtual } from '../client-data/remote-
 import type { RemoteStatusStore } from '../client-data/remote-status.ts'
 import { isVirtual } from '../virtual-id.js'
 import { NS } from './locales.ts'
+import { alertDialog, confirmDialog } from './ConfirmDialog.tsx'
 import { RemoteBadgeIcon } from './RemoteBadgeIcon.tsx'
 import type { RemoteBadgeShape } from './RemoteBadgeIcon.tsx'
 
@@ -59,18 +60,39 @@ export function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps
   const description = describeRemoteStatus(snap.view, t, sessionId)
   const close = (): void => {
     if (description.state === 'offline') {
-      window.alert(t(snap.view?.peerMode ? 'remoteStatusPeerOfflineClick' : 'remoteStatusOfflineClick'))
+      void alertDialog({
+        title: t('infoRemoteAccess'),
+        body: t(snap.view?.peerMode ? 'remoteStatusPeerOfflineClick' : 'remoteStatusOfflineClick'),
+        confirmLabel: t('confirmDialog.ok'),
+      })
       return
     }
     if (description.state === 'revoked' || description.state === 'unpaired') {
-      window.alert(description.hoverText)
+      void alertDialog({
+        title: t('infoRemoteAccess'),
+        body: description.hoverText,
+        confirmLabel: t('confirmDialog.ok'),
+      })
       return
     }
-    if (!window.confirm(t('remoteStatusUnshareConfirm'))) return
-    void status.unshare(sessionId).then((outcome) => {
-      if (outcome.ok) return
-      if (outcome.code === undefined) window.alert(t('remoteStatusUnshareFail'))
-      else window.alert(t('remoteStatusUnshareFailCode', { code: outcome.code }))
+    void confirmDialog({
+      title: t('shareRemoteOff'),
+      body: t('remoteStatusUnshareConfirm'),
+      confirmLabel: t('shareRemoteOff'),
+      cancelLabel: t('confirmDialog.cancel'),
+      tone: 'danger',
+    }).then((confirmed) => {
+      if (!confirmed) return
+      void status.unshare(sessionId).then((outcome) => {
+        if (outcome.ok) return
+        void alertDialog({
+          title: t('confirmDialog.noticeTitle'),
+          body: outcome.code === undefined
+            ? t('remoteStatusUnshareFail')
+            : t('remoteStatusUnshareFailCode', { code: outcome.code }),
+          confirmLabel: t('confirmDialog.ok'),
+        })
+      })
     })
   }
   return (

@@ -29,6 +29,8 @@ import {
   effectiveNetworkMaxPeers,
   filterJoinedMembers,
   formatBytesQuota,
+  formatDate,
+  formatDateTime,
   formatInviteExpiry,
   formatLatencyRange,
   formatQuotaExpiry,
@@ -37,6 +39,7 @@ import {
   inviteExpiryDelay,
   isInviteLinkExpired,
   isMemberPluginOutdated,
+  isPermanentExpiry,
   isQuotaExceeded,
   maskInviteUri,
   memberStatusView,
@@ -2059,24 +2062,35 @@ describe('invite expiry localization', () => {
     assert.equal(resolveInviteLinkState({ admissionMode: 'key', joinKey: null, joinUri: null, inviteExpired: true, inviteExpiresAt: past }, now), 'inactive');
   });
 
-  test('uses the active UI locale and handles missing or invalid dates', () => {
+  test('formats dates and timestamps uniformly as YYYY-MM-DD / YYYY-MM-DD HH:mm across locales', () => {
     const date = new Date(2026, 10, 29, 6, 0, 58);
-    assert.equal(formatInviteExpiry(date.toISOString(), 'zh'), '2026/11/29 06:00');
-    assert.equal(formatInviteExpiry(date.toISOString(), 'en'), date.toLocaleString('en-US'));
+    assert.equal(formatDateTime(date.toISOString()), '2026-11-29 06:00');
+    assert.equal(formatInviteExpiry(date.toISOString(), 'zh'), '2026-11-29 06:00');
+    assert.equal(formatInviteExpiry(date.toISOString(), 'en'), '2026-11-29 06:00');
     assert.equal(formatInviteExpiry(null, 'zh'), '—');
     assert.equal(formatInviteExpiry('', 'en'), '—');
     assert.equal(formatInviteExpiry('invalid', 'zh'), '—');
+    assert.equal(formatDate('2026-06-01T15:30:00.000Z'), '2026-06-01');
+    assert.equal(formatDate(null), '—');
+    assert.equal(formatDate('invalid'), '—');
   });
 });
 
 describe('GC-7b：formatQuotaExpiry 配额到期展示', () => {
   const future = '2026-06-01T00:00:00.000Z';
+  const sentinel = '9999-12-31T00:00:00.000Z';
   const before = Date.parse('2026-01-15T00:00:00.000Z');
   const after = Date.parse('2026-07-01T00:00:00.000Z');
 
-  test('null → 长期有效 / No expiry（按 locale 取词）', () => {
-    assert.equal(formatQuotaExpiry(null, 'zh', before), '长期有效');
+  test('null 或 >= 9999 哨兵年 → 永久有效 / No expiry（按 locale 取词）', () => {
+    assert.equal(isPermanentExpiry(null), true);
+    assert.equal(isPermanentExpiry(sentinel), true);
+    assert.equal(isPermanentExpiry(future), false);
+    assert.equal(isPermanentExpiry('not-a-date'), false);
+    assert.equal(formatQuotaExpiry(null, 'zh', before), '永久有效');
     assert.equal(formatQuotaExpiry(null, 'en', before), 'No expiry');
+    assert.equal(formatQuotaExpiry(sentinel, 'zh', before), '永久有效');
+    assert.equal(formatQuotaExpiry(sentinel, 'en', before), 'No expiry');
   });
 
   test('未到期 → UTC 年月日；到期（含同刻）→ 尾缀到期标记', () => {
@@ -2089,6 +2103,17 @@ describe('GC-7b：formatQuotaExpiry 配额到期展示', () => {
 
   test('无法解析的 ISO → —，绝不抛错或显示 Invalid Date', () => {
     assert.equal(formatQuotaExpiry('not-a-date', 'zh', before), '—');
+  });
+
+  test('账号设置入口无省略号，网络保存与删除操作使用明确动词', () => {
+    assert.doesNotMatch(LOCALES.zh['account.settings'], /[…\.]/);
+    assert.doesNotMatch(LOCALES.en['account.settings'], /[…\.]/);
+    assert.equal(LOCALES.zh['network.saveSettings'], '保存网络设置');
+    assert.equal(LOCALES.en['network.saveSettings'], 'Save network settings');
+    assert.equal(LOCALES.zh['network.deleteNetwork'], '删除网络');
+    assert.equal(LOCALES.en['network.deleteNetwork'], 'Delete network');
+    assert.equal(LOCALES.zh['accountSettings.changePasswordTitle'], '修改密码');
+    assert.equal(LOCALES.en['accountSettings.changePasswordTitle'], 'Change password');
   });
 });
 

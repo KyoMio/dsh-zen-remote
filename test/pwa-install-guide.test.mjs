@@ -241,7 +241,7 @@ test('KMN-35: iOS non-Safari install guidance is no longer Safari-only and injec
   assert.ok(injectSrc.includes("iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First add this page to your Home Screen from your browser’s Share menu (Safari recommended), then open it from the Home Screen icon.'"))
 })
 
-test('gateway pairing page & mobile boot shell include first-load note in zh and en', async (t) => {
+test('gateway pairing page labels inputs, drops repeated first-load note, and mobile boot shell keeps first-load note in zh and en', async (t) => {
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end('<!doctype html><html><head></head><body><div id="root"></div></body></html>')
@@ -262,16 +262,25 @@ test('gateway pairing page & mobile boot shell include first-load note in zh and
     headers: { ...REMOTE_HEADERS, 'accept-language': 'zh-CN,zh;q=0.9', accept: 'text/html' },
   })
   assert.equal(zhPair.status, 401)
-  assert.match(zhPair.body, /data-pwa-load-hint="1"/)
-  assert.match(zhPair.body, /data-pwa-load-hint="1">首次加载需耐心等待，后续加载将会更快</)
+  assert.doesNotMatch(zhPair.body, /data-pwa-load-hint="1"/, 'pairing page omits repeated bottom first-load disclaimer')
+  assert.match(zhPair.body, /<label for="code">配对码<\/label>/)
+  assert.match(zhPair.body, /<label for="name">设备名（可选）<\/label>/)
+  assert.match(zhPair.body, /input#code::placeholder\{[^}]*letter-spacing:0/)
+  assert.match(zhPair.body, /<button class="btn" id="go">确认连接<\/button>/)
+  assert.match(zhPair.body, /DeepSeek Harness/)
+  assert.doesNotMatch(zhPair.body, /电脑端 DSH/)
 
   const enPair = await request(port, {
     path: '/',
     headers: { ...REMOTE_HEADERS, 'accept-language': 'en-US,en;q=0.9', accept: 'text/html' },
   })
   assert.equal(enPair.status, 401)
-  assert.match(enPair.body, /data-pwa-load-hint="1"/)
-  assert.match(enPair.body, /First load may take a moment/)
+  assert.doesNotMatch(enPair.body, /data-pwa-load-hint="1"/, 'English pairing page omits repeated bottom first-load disclaimer')
+  assert.match(enPair.body, /<label for="code">Pairing code<\/label>/)
+  assert.match(enPair.body, /<label for="name">Device name \(optional\)<\/label>/)
+  assert.match(enPair.body, /<button class="btn" id="go">Connect<\/button>/)
+  assert.match(enPair.body, /DeepSeek Harness/)
+  assert.doesNotMatch(enPair.body, /on the DSH Plugins page/)
 
   const { cookie } = await pairDevice(port, 'TestPhone')
   const zhApp = await request(port, {
@@ -805,4 +814,171 @@ test('MobileHome: crossing 768px breakpoint in both directions on the same mount
   await runBreakpointScenario(390, [844, 1200, 767, 768, 767], { exerciseCopyError: true })
   // Tablet/Desktop -> Phone -> Tablet (844 -> 390 -> 768 -> 767 -> 768)
   await runBreakpointScenario(844, [390, 768, 767, 768])
+})
+
+test('MobileHome: PWA install guide uses simplified title, single description without callout boxes, and dismisses on Escape (even after stale history reload)', async (t) => {
+  const savedWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const savedLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  const savedLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const savedHistory = Object.getOwnPropertyDescriptor(globalThis, 'history')
+  const savedFetch = globalThis.fetch
+  let runtime = null
+  t.after(() => {
+    runtime?.cleanup()
+    const restore = (key, desc) => {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else delete globalThis[key]
+    }
+    restore('window', savedWindow)
+    restore('document', savedDocument)
+    restore('navigator', savedNavigator)
+    restore('location', savedLocation)
+    restore('localStorage', savedLocalStorage)
+    restore('history', savedHistory)
+    globalThis.fetch = savedFetch
+  })
+
+  assert.equal(zh.pwaInstallTitle, '添加到主屏幕')
+  assert.equal(en.pwaInstallTitle, 'Add to Home Screen')
+
+  const localData = new Map()
+  const localStore = {
+    getItem: (k) => (localData.has(k) ? localData.get(k) : null),
+    setItem: (k, v) => { localData.set(k, String(v)) },
+    removeItem: (k) => { localData.delete(k) },
+  }
+  const winListeners = new Map()
+  const docListeners = new Map()
+  const historyEntries = [{ state: { dshNav: 1 } }]
+  let historyIdx = 0
+  const historyStub = {
+    get state() { return historyEntries[historyIdx]?.state ?? null },
+    pushState(state) {
+      historyEntries.length = historyIdx + 1
+      historyEntries.push({ state })
+      historyIdx += 1
+    },
+    replaceState(state) {
+      historyEntries[historyIdx] = { state }
+    },
+    back() {
+      if (historyIdx <= 0) return
+      historyIdx -= 1
+      for (const fn of [...(winListeners.get('popstate') ?? [])]) {
+        fn({ state: historyEntries[historyIdx].state })
+      }
+    },
+  }
+  const navStub = {
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+    maxTouchPoints: 5,
+    onLine: true,
+  }
+  const docStub = {
+    referrer: '',
+    visibilityState: 'visible',
+    documentElement: { dataset: { lanDevice: '1' } },
+    body: { appendChild: (n) => n, removeChild: (n) => n },
+    head: { appendChild() {}, querySelector: () => null },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    activeElement: null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn)
+    },
+  }
+  const windowStub = {
+    __DSH_PWA__: { viaGateway: true },
+    innerWidth: 390,
+    location: { href: 'https://pwa.example.test/', origin: 'https://pwa.example.test', protocol: 'https:', pathname: '/', search: '', hash: '', reload() {} },
+    matchMedia: (q) => ({ matches: String(q).includes('max-width'), addEventListener() {}, removeEventListener() {} }),
+    localStorage: localStore,
+    navigator: navStub,
+    document: docStub,
+    history: historyStub,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set())
+      winListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn)
+    },
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    setInterval: (...args) => globalThis.setInterval(...args),
+    clearInterval: (id) => globalThis.clearInterval(id),
+  }
+  Object.defineProperty(globalThis, 'window', { value: windowStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'document', { value: docStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'navigator', { value: navStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'localStorage', { value: localStore, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'history', { value: historyStub, configurable: true, writable: true })
+  globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) })
+
+  runtime = createHookRuntime()
+  const mods = loadClientModules({ home: './client/MobileHome.js' }, {
+    react: runtime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }, windowStub)
+
+  const storeState = { view: 'home', workspace: 'all' }
+  const props = {
+    useStore: (sel) => sel(storeState),
+    useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+    useWorkspaces: (sel) => sel({ items: [], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+    useSessionPendingInteraction: (sel) => sel(new Map()),
+    useConnectionState: (sel) => sel('connected'),
+    actions: { filter() {}, show(v) { storeState.view = v } },
+    openSession() {},
+    startSession() {},
+    downloadSessionLog() {},
+    archiveSession: async () => {},
+    openPluginsPanel() {},
+    t: (key) => zh[key] ?? key,
+  }
+
+  let tree = null
+  const flush = async () => {
+    for (let i = 0; i < 4; i += 1) {
+      await Promise.resolve()
+      tree = runtime.render(mods.home.MobileHome, props)
+    }
+  }
+
+  await flush()
+  const sheet = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-sheet')
+  assert.ok(sheet, 'PWA install guide sheet is open initially')
+  assert.equal(textOf(findOne(sheet, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-title')), '添加到主屏幕')
+  assert.equal(textOf(findOne(sheet, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-desc')), zh.pwaInstallDesc)
+  assert.equal(findAll(sheet, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-note').length, 0, 'stacked blue callout boxes are removed')
+
+  let prevented = false
+  for (const fn of [...(docListeners.get('keydown') ?? [])]) {
+    fn({ key: 'Escape', preventDefault() { prevented = true }, stopPropagation() {} })
+  }
+  await flush()
+  assert.equal(prevented, true)
+  assert.equal(findAll(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-sheet').length, 0, 'document Escape dismisses PWA install guide')
+  assert.ok(localData.has('dsh-pwa-install-snooze'), 'Escape dismissal writes snooze')
+
+  findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'home-install').props.onClick()
+  await flush()
+  const reopened = findOne(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-sheet')
+  assert.ok(reopened, 'manual open shows PWA install guide again')
+  assert.equal(reopened.props.onKeyDown, undefined, 'pwa-install-sheet delegates Escape to useFocusTrap without a duplicate onKeyDown')
+  let reopenedPrevented = false
+  for (const fn of [...(docListeners.get('keydown') ?? [])]) {
+    fn({ key: 'Escape', preventDefault() { reopenedPrevented = true }, stopPropagation() {} })
+  }
+  await flush()
+  assert.equal(reopenedPrevented, true)
+  assert.equal(findAll(tree, (n) => n.props?.['data-mobile-nav'] === 'pwa-install-sheet').length, 0, 'document Escape dismisses reopened PWA install guide')
 })

@@ -4,6 +4,8 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { Button, SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { confirmDialog } from '../ConfirmDialog.tsx'
+import type { ConfirmDialogRequest } from '../ConfirmDialog.tsx'
 import { showZenToast } from '../notifications/toast-bus.ts'
 import { useVisibilityClock, useVisibilityPolling } from '../visibility-polling.ts'
 import { FormField } from '../FormField.tsx'
@@ -678,6 +680,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   })
 
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
+  const peerViewRef = useRef<PeerStatusView | undefined>(peerView)
+  peerViewRef.current = peerView
   const [peerBusyNode, setPeerBusyNode] = useState<string | null>(null)
   const [peerActionFailed, setPeerActionFailed] = useState(false)
   const [peerJoinMode, setPeerJoinMode] = useState<'invite' | 'gateway'>('invite')
@@ -1288,7 +1292,14 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const runUnpair = async (): Promise<void> => {
     const snap = config.getSnapshot()
     if (!form.available || !form.writable || form.saving || unpairBusy || !snap.available || !snap.writable || snap.saving) return
-    if (!window.confirm(t('settings.client.unpairConfirm'))) return
+    const req: ConfirmDialogRequest = {
+      title: t('settings.client.unpair'),
+      body: t('settings.client.unpairConfirm'),
+      confirmLabel: t('settings.client.unpair'),
+      cancelLabel: t('confirmDialog.cancel'),
+      tone: 'danger',
+    }
+    if (!(await confirmDialog(req))) return
     const latest = config.getSnapshot()
     if (!latest.available || !latest.writable || latest.saving) return
     const seq = ++unpairSeqRef.current
@@ -1344,7 +1355,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }
 
   const runUnpairEntry = async (entryId: string): Promise<void> => {
-    if (!window.confirm(t('settings.client.unpairServerConfirm'))) return
+    if (!(await confirmDialog({
+      title: t('settings.client.serverRemove'),
+      body: t('settings.client.unpairServerConfirm'),
+      confirmLabel: t('settings.client.serverRemove'),
+      cancelLabel: t('confirmDialog.cancel'),
+      tone: 'danger',
+    }))) return
     setEntryBusy(entryId)
     setEntryActionFailed(false)
     if (await postClientRoute(CLIENT_UNPAIR_ROUTE, JSON.stringify({ entryId }))) loadClientStatus()
@@ -1353,7 +1370,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }
 
   const runUnpairAllServers = async (): Promise<void> => {
-    if (!window.confirm(t('settings.client.unpairAllServersConfirm'))) return
+    if (!(await confirmDialog({
+      title: t('settings.client.unpairAllServers'),
+      body: t('settings.client.unpairAllServersConfirm'),
+      confirmLabel: t('settings.client.unpairAllServers'),
+      cancelLabel: t('confirmDialog.cancel'),
+      tone: 'danger',
+    }))) return
     setEntryBusy('all')
     setEntryActionFailed(false)
     if (await postClientRoute(CLIENT_UNPAIR_ROUTE, JSON.stringify({ all: true }))) loadClientStatus()
@@ -1612,7 +1635,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
           {t('settings.deviceRename')}
         </Button>
         <Button variant="ghost" size="sm" disabled={!localOps || localBusy} onClick={() => {
-          if (window.confirm(t('settings.revokeConfirm'))) void runDeviceAction({ action: 'revoke', id: device.id })
+          void confirmDialog({
+            title: t('settings.deviceRevoke'),
+            body: t('settings.revokeConfirm'),
+            confirmLabel: t('settings.deviceRevoke'),
+            cancelLabel: t('confirmDialog.cancel'),
+            tone: 'danger',
+          }).then((confirmed) => {
+            if (confirmed) void runDeviceAction({ action: 'revoke', id: device.id })
+          })
         }}>{t('settings.deviceRevoke')}</Button>
       </div>
       {renaming?.id === device.id && (
@@ -2075,8 +2106,24 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     size="sm"
                     disabled={peerBusyNode !== null}
                     onClick={() => {
-                      if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
-                      void runPeerNodeAction(CLIENT_PEER_LEAVE_ROUTE, 'leave', {})
+                      const targetNetworkId = peerViewRef.current?.networkId?.trim() || undefined
+                      void confirmDialog({
+                        title: t('wizard.peer.leave'),
+                        body: t('wizard.peer.leaveConfirm'),
+                        confirmLabel: t('wizard.peer.leave'),
+                        cancelLabel: t('confirmDialog.cancel'),
+                        tone: 'danger',
+                      }).then((confirmed) => {
+                        if (!confirmed) return
+                        const currentNetworkId = peerViewRef.current?.networkId?.trim() || undefined
+                        if (peerViewRef.current?.configured !== true || currentNetworkId !== targetNetworkId) {
+                          setPeerActionFailed(true)
+                          void loadPeerStatus()
+                          return
+                        }
+                        const payload = targetNetworkId !== undefined ? { expectedNetworkId: targetNetworkId } : {}
+                        void runPeerNodeAction(CLIENT_PEER_LEAVE_ROUTE, 'leave', payload)
+                      })
                     }}
                   >
                     {t('wizard.peer.leave')}
@@ -2539,7 +2586,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
           {(data?.devices.length ?? 0) > 0 && (
             <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
               <Button variant="ghost" size="sm" disabled={!localOps || localBusy} onClick={() => {
-                if (window.confirm(t('settings.revokeAllConfirm'))) void runDeviceAction({ action: 'revoke-all' })
+                void confirmDialog({
+                  title: t('settings.revokeAll'),
+                  body: t('settings.revokeAllConfirm'),
+                  confirmLabel: t('settings.revokeAll'),
+                  cancelLabel: t('confirmDialog.cancel'),
+                  tone: 'danger',
+                }).then((confirmed) => {
+                  if (confirmed) void runDeviceAction({ action: 'revoke-all' })
+                })
               }}>{t('settings.revokeAll')}</Button>
             </div>
           )}
@@ -3016,7 +3071,14 @@ function SharesList({ shares, t }: { shares: SharesStore, t: SectionT }) {
   }
 
   const runUnshareAll = async (): Promise<void> => {
-    if (!window.confirm(t('settings.shareCloseAllConfirm'))) return
+    const confirmed = await confirmDialog({
+      title: t('settings.shareCloseAll'),
+      body: t('settings.shareCloseAllConfirm'),
+      confirmLabel: t('settings.shareCloseAll'),
+      cancelLabel: t('confirmDialog.cancel'),
+      tone: 'danger',
+    })
+    if (!confirmed) return
     setShareBusy(true)
     setShareFailed(false)
     const outcome = await shares.unshareAll()

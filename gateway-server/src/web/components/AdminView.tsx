@@ -186,31 +186,36 @@ export function RuntimeStrip(props: {
   title?: string;
   usersCount?: number;
   groupsCount?: number;
+  loading?: boolean;
+  accountsLoading?: boolean;
   allowSignup?: boolean;
   smtpConfigured?: boolean;
 }) {
-  const { t, runtime, title, usersCount, groupsCount, allowSignup, smtpConfigured } = props;
+  const { t, runtime, title, usersCount, groupsCount, loading = false, accountsLoading = false, allowSignup, smtpConfigured } = props;
   const udpText = (() => {
     if (runtime === null || runtime.udpPort === 0) return '—';
     return runtime.udpAltPort > 0 ? `${runtime.udpPort} / ${runtime.udpAltPort}` : `${runtime.udpPort}`;
   })();
 
-  const kpis: Array<{ label: string; value: string; sub?: string; mono?: boolean; accent?: boolean }> = [
+  const kpis: Array<{ label: string; value: string; sub?: string; mono?: boolean; accent?: boolean; loading?: boolean }> = [
     {
       label: t('summary.onlineDevices'),
       value: runtime === null ? '—' : String(runtime.onlineDevices),
       mono: true,
       accent: runtime !== null && runtime.onlineDevices > 0,
+      loading: loading && runtime === null,
     },
     {
       label: t('admin.runtimeRelayRate'),
       value: runtime === null ? '—' : formatRate(runtime.totalLiveRelayKbps),
       mono: true,
+      loading: loading && runtime === null,
     },
     {
       label: t('devices.totalRelay'),
       value: runtime === null ? '—' : formatBytes(runtime.cumulativeRelayBytes),
       mono: true,
+      loading: loading && runtime === null,
     },
     {
       label: t('admin.kpiAccounts'),
@@ -220,6 +225,7 @@ export function RuntimeStrip(props: {
           ? t('admin.kpiAccountsSub', { users: usersCount, groups: groupsCount })
           : undefined,
       mono: true,
+      loading: accountsLoading && usersCount === undefined,
     },
   ];
 
@@ -251,7 +257,7 @@ export function RuntimeStrip(props: {
   const showHeadBar = title !== undefined || allowSignup !== undefined || smtpConfigured !== undefined || runtime !== null;
 
   return (
-    <section className="admin-overview" aria-label={title ?? t('view.admin')}>
+    <section className="admin-overview" aria-label={title ?? t('view.admin')} aria-busy={(loading && runtime === null) || (accountsLoading && usersCount === undefined) ? true : undefined}>
       {showHeadBar && (
         <div className="admin-head-bar">
           {title !== undefined && <h2 className="page-title">{title}</h2>}
@@ -284,11 +290,21 @@ export function RuntimeStrip(props: {
         {kpis.map((kpi) => (
           <div className="admin-kpi-card" key={kpi.label}>
             <div className="admin-kpi-label">{kpi.label}</div>
-            <div className={kpi.mono ? 'admin-kpi-value mono' : 'admin-kpi-value'}>
-              {kpi.accent && <span className="dot ok" aria-hidden="true" />}
-              <span>{kpi.value}</span>
-            </div>
-            {kpi.sub !== undefined && <div className="admin-kpi-sub">{kpi.sub}</div>}
+            {kpi.loading ? (
+              <div className="admin-kpi-value">
+                <span className="skeleton-bar skeleton-kpi" aria-hidden="true" />
+              </div>
+            ) : (
+              <div className={kpi.mono ? 'admin-kpi-value mono' : 'admin-kpi-value'}>
+                {kpi.accent && <span className="dot ok" aria-hidden="true" />}
+                <span>{kpi.value}</span>
+              </div>
+            )}
+            {kpi.loading ? (
+              <span className="skeleton-bar skeleton-sub" aria-hidden="true" />
+            ) : (
+              kpi.sub !== undefined && <div className="admin-kpi-sub">{kpi.sub}</div>
+            )}
           </div>
         ))}
       </div>
@@ -558,14 +574,20 @@ export function AdminView(props: AdminViewProps) {
     upgradeCmdCopy.reset();
   }, [upgradeCmd, upgradeCmdCopy.reset]);
 
+  const runtimeLoading = runtime === null && (adminLoad.runtime === 'idle' || adminLoad.runtime === 'loading');
+  const usersLoading = users.length === 0 && (adminLoad.users === 'idle' || adminLoad.users === 'loading');
+  const groupsLoading = groups.length === 0 && (adminLoad.groups === 'idle' || adminLoad.groups === 'loading');
+
   return (
     <section className="admin-view">
       <RuntimeStrip
         t={t}
         runtime={runtime}
         title={t('view.admin')}
-        usersCount={users.length}
-        groupsCount={groups.length}
+        usersCount={usersLoading ? undefined : users.length}
+        groupsCount={groupsLoading ? undefined : groups.length}
+        loading={runtimeLoading}
+        accountsLoading={usersLoading || groupsLoading}
         allowSignup={settings?.allowSignup}
         smtpConfigured={settings?.smtp.configured ?? runtime?.smtpConfigured}
       />
@@ -687,6 +709,7 @@ export function AdminView(props: AdminViewProps) {
           users={users}
           currentUserId={currentUserId}
           groups={groups}
+          loading={usersLoading}
           ui={ui}
           onUi={onUi}
           onSetUserActive={onSetUserActive}
@@ -703,6 +726,7 @@ export function AdminView(props: AdminViewProps) {
           users={users}
           currentUserId={currentUserId}
           groups={groups}
+          loading={groupsLoading}
           ui={ui}
           onUi={onUi}
           onSetUserActive={onSetUserActive}

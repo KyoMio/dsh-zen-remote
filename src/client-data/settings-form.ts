@@ -145,6 +145,8 @@ export interface AdminStatusBody {
   viaGateway?: boolean
   peerOverview?: {
     gatewayState: string
+    networkId?: string
+    networkName?: string
     peerCount: number
     directCount: number
     relayCount: number
@@ -493,6 +495,7 @@ export interface PeerStatusView {
   pauseReason?: 'member' | 'quota' | undefined
   relayQuotaExhausted?: boolean | undefined
   networkId: string | undefined
+  networkName?: string | undefined
   gatewayOrigin: string | undefined
   relayRoute?: string
   preferredRelayId?: string | null
@@ -759,6 +762,7 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
   const pauseReason = safe.pauseReason === 'member' || safe.pauseReason === 'quota' ? safe.pauseReason : undefined
   const relayQuotaExhausted = safe.relayQuotaExhausted === true
   const clockSkew = safe.clockSkew === true
+  const networkName = asStringSet(safe.networkName) || undefined
   return {
     configured: safe.configured === true,
     nodeId: asStringSet(safe.nodeId),
@@ -769,6 +773,7 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     ...(pauseReason !== undefined ? { pauseReason } : {}),
     ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
     networkId: asStringSet(safe.networkId) || undefined,
+    ...(networkName !== undefined ? { networkName } : {}),
     gatewayOrigin: asStringSet(safe.gatewayOrigin) || undefined,
     ...(relayRoute !== '' ? { relayRoute } : {}),
     ...(preferredRelayId !== undefined ? { preferredRelayId } : {}),

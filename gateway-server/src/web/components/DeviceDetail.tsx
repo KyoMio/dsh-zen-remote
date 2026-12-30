@@ -224,7 +224,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
           )}
           <span className="status-inline">
             <span className="dot-row">
-              <span className={`dot ${status.dot}`} aria-hidden="true" />
+              {status.dot !== 'ok' && <span className={`dot ${status.dot}`} aria-hidden="true" />}
               {status.word}
             </span>
             {!member.online && member.lastSeenAt !== null && (
@@ -419,7 +419,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
                       <span className="device-name-row">
                         <span className="device-name">{displayName(row.other, t)}</span>
                         <span className="dot-row peer-live-status">
-                          <span className={`dot ${peerStatus.dot}`} aria-hidden="true" />
+                          {peerStatus.dot !== 'ok' && <span className={`dot ${peerStatus.dot}`} aria-hidden="true" />}
                           {peerStatus.word}
                         </span>
                       </span>
@@ -428,7 +428,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
                   </td>
                   <td role="cell" className="conn-kind-cell" data-label={t('devices.path')}>
                     <div className="conn-kind">
-                      <span className={`dot ${row.dot}`} aria-hidden="true" />
+                      {row.dot !== 'ok' && <span className={`dot ${row.dot}`} aria-hidden="true" />}
                       {row.kindWord}
                     </div>
                   </td>

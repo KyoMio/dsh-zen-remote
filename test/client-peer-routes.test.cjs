@@ -1758,3 +1758,69 @@ test('CLIENT_PEER_STATUS_ROUTE forwards clockSkew when present', async () => {
     await closeServer(server)
   }
 })
+
+test('CLIENT_PEER_LEAVE_ROUTE rejects expectedNetworkId mismatch with 409 network-changed without leaving', async () => {
+  let currentNetworkId = 'fedcba9876543210'
+  const { engine, calls } = makePeerEngine({
+    leaveResult: { ok: true, gatewaySynced: true },
+  })
+  engine.status = () => ({
+    nodeId: 'abcd1234',
+    gatewayState: currentNetworkId === null ? 'unconfigured' : 'authorized',
+    networkId: currentNetworkId,
+    maxPeers: 8,
+    natType: 'cone',
+    peers: [],
+  })
+  const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine })
+  try {
+    const mismatch = await request(port, {
+      method: 'POST',
+      path: PEER_LEAVE_PATH,
+      headers: sameOrigin(port),
+      body: { expectedNetworkId: '0123456789abcdef' },
+    })
+    assert.equal(mismatch.status, 409)
+    assert.deepEqual(JSON.parse(mismatch.body), {
+      ok: false,
+      error: { code: 'network-changed', currentNetworkId: 'fedcba9876543210' },
+    })
+    assert.deepEqual(calls, [], 'must not call engine.leaveNetwork when networkId changed')
+
+    currentNetworkId = null
+    const unconfiguredMismatch = await request(port, {
+      method: 'POST',
+      path: PEER_LEAVE_PATH,
+      headers: sameOrigin(port),
+      body: { expectedNetworkId: '0123456789abcdef' },
+    })
+    assert.equal(unconfiguredMismatch.status, 409)
+    assert.deepEqual(JSON.parse(unconfiguredMismatch.body), {
+      ok: false,
+      error: { code: 'network-changed', currentNetworkId: null },
+    })
+    assert.deepEqual(calls, [], 'must not call engine.leaveNetwork when already unconfigured')
+
+    currentNetworkId = '0123456789abcdef'
+    const matched = await request(port, {
+      method: 'POST',
+      path: PEER_LEAVE_PATH,
+      headers: sameOrigin(port),
+      body: { expectedNetworkId: '  0123456789abcdef  ' },
+    })
+    assert.equal(matched.status, 200)
+    assert.deepEqual(JSON.parse(matched.body), { ok: true, gatewaySynced: true })
+    assert.deepEqual(calls, [['leave']])
+
+    const omitted = await request(port, {
+      method: 'POST',
+      path: PEER_LEAVE_PATH,
+      headers: sameOrigin(port),
+      body: {},
+    })
+    assert.equal(omitted.status, 200)
+    assert.deepEqual(calls, [['leave'], ['leave']])
+  } finally {
+    await closeServer(server)
+  }
+})

@@ -399,10 +399,6 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
 
               {member.online && onMintGrant !== undefined && (
                 <>
-                  {grant === null && (
-                    <p className="pwa-mobile-hint">{t('devices.pwaIdleHint')}</p>
-                  )}
-
                   <label className="pwa-mobile-option">
                     <input
                       type="checkbox"
@@ -446,8 +442,6 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
                       )}
                     </>
                   )}
-
-                  <p className="pwa-mobile-hint">{t('devices.pwaFirstLoadHint')}</p>
                 </>
               )}
             </div>

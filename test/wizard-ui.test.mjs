@@ -329,17 +329,19 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
   assert.equal(lastUiState?.stage, 'online')
 })
 
-test('active split pane uses fixed desktop height and inline self-hosted join uses compact input with WizardCard popup', () => {
+test('active split pane uses fixed desktop height and inline self-hosted join uses compact input with inline advanced panel', () => {
   const panel = readFileSync(new URL('../src/client/wizard/PeerAdvancedJoin.tsx', import.meta.url), 'utf8')
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
   assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\]\s*\{[^}]*block-size:\s*232px;/)
   assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\]:has\(\[data-zen-remote="official-gateway-block"\]\)\s*\{[^}]*block-size:\s*auto;\s*min-block-size:\s*232px;/)
   assert.match(WIZARD_CSS, /\.zr-wizard-peerFull\[data-active="true"\]\s*\{[^}]*position:\s*relative;/)
-  assert.doesNotMatch(panel, /showModal\(|<dialog/)
+  assert.doesNotMatch(panel, /showModal\(|<dialog|<WizardCard/)
   assert.match(panel, /<input[\s\S]*id="zr-wizard-peer-invite"/)
-  assert.match(panel, /<WizardCard/)
+  assert.match(panel, /export function PeerAdvancedPanel/)
   assert.match(panel, /<p role="alert"/)
   assert.doesNotMatch(wizard, /peerOAuthUi\.selectedName/)
+  assert.doesNotMatch(wizard, /zr-wizard-stepTag/)
+  assert.doesNotMatch(wizard, /<PeerAdvancedModal/)
 })
 
 test('the self-hosted result uses the shared success view only after authorization, while OAuth can return to selection', () => {
@@ -1451,6 +1453,8 @@ function createComponentHarness(t, opts) {
   const dispose = () => {
     if (disposed) return
     disposed = true
+    if (confirmModalHooks !== null) cleanupHooks(confirmModalHooks)
+    cleanupHooks(confirmHooks)
     if (childHooks !== null) cleanupHooks(childHooks)
     cleanupHooks(mainHooks)
     for (const cleanup of cleanups) cleanup?.()
@@ -1474,6 +1478,8 @@ function createComponentHarness(t, opts) {
   })
   const mainHooks = makeHooks()
   let childHooks = null
+  const confirmHooks = makeHooks()
+  let confirmModalHooks = null
   let activeHooks = mainHooks
   let dirty = false
   const depsChanged = (prev, next) => {
@@ -1576,10 +1582,11 @@ function createComponentHarness(t, opts) {
   const extraEntries = (opts.extraEntries ?? []).map((entry) => JSON.stringify(entry)).join(', ')
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return { entry: __localRequire(${JSON.stringify(opts.entry)}), focusTrap: __localRequire("./client/a11y/useFocusTrap.js"), extras: [${extraEntries}].map((id) => __localRequire(id)) };`,
+    `return { entry: __localRequire(${JSON.stringify(opts.entry)}), focusTrap: __localRequire("./client/a11y/useFocusTrap.js"), confirmDialog: __localRequire("./client/ConfirmDialog.js"), extras: [${extraEntries}].map((id) => __localRequire(id)) };`,
   )
   let mod
   let focusTrapMod
+  let confirmDialogMod
   let extraModules = []
   new Function('window', patched)({
     __ModuleLoader__: {
@@ -1587,6 +1594,7 @@ function createComponentHarness(t, opts) {
         const loaded = reg.factory((id) => stubs[id] ?? {})
         mod = loaded.entry
         focusTrapMod = loaded.focusTrap
+        confirmDialogMod = loaded.confirmDialog
         extraModules = loaded.extras
       },
     },
@@ -1626,6 +1634,7 @@ function createComponentHarness(t, opts) {
 
   let tree = null
   let childTree = null
+  let confirmTree = null
   const renderCycle = () => {
     dirty = false
     tree = renderWithHooks(mainHooks, () => opts.render(mod))
@@ -1642,6 +1651,21 @@ function createComponentHarness(t, opts) {
         childTree = null
       }
     }
+    if (confirmDialogMod?.ConfirmDialogHost) {
+      const hostEl = renderWithHooks(confirmHooks, () => confirmDialogMod.ConfirmDialogHost())
+      flushHooks(confirmHooks)
+      if (hostEl !== null && hostEl !== undefined && typeof hostEl.type === 'function') {
+        if (confirmModalHooks === null) confirmModalHooks = makeHooks()
+        confirmTree = renderWithHooks(confirmModalHooks, () => hostEl.type(hostEl.props))
+        flushHooks(confirmModalHooks)
+      } else {
+        if (confirmModalHooks !== null) {
+          cleanupHooks(confirmModalHooks)
+          confirmModalHooks = null
+        }
+        confirmTree = hostEl ?? null
+      }
+    }
   }
   const flushAsync = async () => {
     await Promise.resolve()
@@ -1656,6 +1680,13 @@ function createComponentHarness(t, opts) {
     }
     renderCycle()
   }
+  const clickConfirmAction = async (action) => {
+    renderCycle()
+    const btn = collectNodes(confirmTree, (n) => n.type === 'button' && n.props?.['data-confirm-action'] === action)[0]
+    assert.ok(btn, `expected confirm dialog button data-confirm-action="${action}"`)
+    btn.props.onClick()
+    await settle()
+  }
 
   return {
     SwitchStub,
@@ -1663,6 +1694,10 @@ function createComponentHarness(t, opts) {
     textOf,
     getTree: () => tree,
     getChildTree: () => childTree,
+    getConfirmTree: () => confirmTree,
+    acceptConfirm: () => clickConfirmAction('confirm'),
+    cancelConfirm: () => clickConfirmAction('cancel'),
+    confirmDialogMod,
     getActiveFocusTrapCount: () => focusTrapMod?.getActiveFocusTrapCount?.() ?? -1,
     settle,
     renderCycle,
@@ -2035,7 +2070,8 @@ test('GatewayWizard through a paired browser keeps PWA and peer connectivity sep
   await refresh()
   assert.deepEqual(calls, ['/_dsh/zen-remote/admin/status'])
   assert.match(text(), /wizard\.peer\.pairing\.online/)
-  assert.match(text(), /wizard\.overview\.peerConnSummary 1 2/)
+  assert.match(text(), /wizard\.overview\.peerConnDirect 1/)
+  assert.match(text(), /wizard\.overview\.peerConnRelay 2/)
   assert.match(text(), /wizard\.overview\.peerNetworkCount 4/)
   assert.match(text(), /wizard\.overview\.peerMountedCount 1/)
   assert.doesNotMatch(text(), /notJoined|pwaAwaitingGateway/)
@@ -2059,7 +2095,8 @@ test('GatewayWizard through a paired browser keeps PWA and peer connectivity sep
   await h.settle()
   assert.match(text(), /wizard\.pwaConnected/)
   assert.match(text(), /wizard\.remoteOnly/)
-  assert.match(text(), /wizard\.overview\.peerConnSummary 1 0/)
+  assert.match(text(), /wizard\.overview\.peerConnDirect 1/)
+  assert.match(text(), /wizard\.overview\.peerConnRelay 0/)
   assert.match(text(), /wizard\.overview\.peerNetworkCount 2/)
   assert.doesNotMatch(text(), /statusUnavailable|pwaAwaitingGateway/)
   calls.length = 0
@@ -2067,7 +2104,7 @@ test('GatewayWizard through a paired browser keeps PWA and peer connectivity sep
   await refresh()
   assert.deepEqual(calls, ['/_dsh/zen-remote/client/remote-status'])
   assert.match(text(), /settings\.refreshFailed/)
-  assert.doesNotMatch(text(), /pwaConnected|peerConnSummary|peer\.pairing\.online/)
+  assert.doesNotMatch(text(), /pwaConnected|peerConnDirect|peerConnRelay|peer\.pairing\.online/)
   admin.ok = true
   admin.peerOverview = { gatewayState: 'unconfigured', directCount: 0, relayCount: 0, peerCount: 0, mountedCount: 0 }
   await refresh()
@@ -3666,7 +3703,8 @@ test('MF-11: hydration aborted while networks is loading reloads cleanly when th
   await h.settle()
   assert.equal(networksCalls, 1, 'first hydration reached the networks request')
   assert.equal(lastState?.stage, 'input')
-  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.starting']), 'hydration shows its loading state')
+  assert.equal(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.starting']), false, 'idle hydration must not show fake redirecting spinner')
+  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.intro']), 'ready description is visible without fake loading spinner')
   active = false
   await h.settle()
   active = true
@@ -5015,7 +5053,7 @@ test('B-P1-2: PeerSuccess rejects stale hostedStatus and tickets from another ne
   assert.equal(h.collectNodes(h.getTree(), (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 0, 'refuses Net-A ticket for Net-B route even when net-B ready')
 })
 
-test('PeerAdvancedJoin and PeerAdvancedModal block official gateway URLs and offer one-click switch to OAuth', async (t) => {
+test('PeerAdvancedJoin and PeerAdvancedPanel block official gateway URLs and offer one-click switch to OAuth', async (t) => {
   let switchedCount = 0
   const hInline = createComponentHarness(t, {
     entry: './client/wizard/PeerAdvancedJoin.js',
@@ -5043,48 +5081,57 @@ test('PeerAdvancedJoin and PeerAdvancedModal block official gateway URLs and off
   assert.equal(switchedCount, 1)
 
   let modalSwitched = 0
-  const hModal = createComponentHarness(t, {
+  let panelMod
+  const hPanel = createComponentHarness(t, {
     entry: './client/wizard/PeerAdvancedJoin.js',
     fetch: async () => new Response('{}', { status: 200 }),
-    render: (mod) => mod.PeerAdvancedModal({
-      t: (k) => en[k] ?? k,
-      config: { mode: 'gateway' },
-      hostName: 'box',
-      gatewayUrl: 'https://example.com',
-      gatewayEmail: 'u@example.com',
-      gatewayPassword: 'pw',
-      selectionToken: '',
-      candidateNetworks: [],
-      selectedNetId: '',
-      busy: false,
-      error: null,
-      officialOrigin: 'https://console.example.com',
-      onChange: () => {},
-      onHostNameChange: () => {},
-      onGatewayUrlChange: () => {},
-      onGatewayEmailChange: () => {},
-      onGatewayPasswordChange: () => {},
-      onSelectedNetIdChange: () => {},
-      onSubmit: () => { throw new Error('must not submit') },
-      onClose: () => {},
-      onSwitchToOfficialOAuth: () => { modalSwitched += 1 },
-      errorCopy: (c) => c,
-    }),
+    render: (mod) => {
+      panelMod = mod
+      return mod.PeerAdvancedPanel({
+        t: (k) => en[k] ?? k,
+        config: { mode: 'gateway' },
+        hostName: 'box',
+        gatewayUrl: 'https://example.com',
+        gatewayEmail: 'u@example.com',
+        gatewayPassword: 'pw',
+        selectionToken: '',
+        candidateNetworks: [],
+        selectedNetId: '',
+        busy: false,
+        error: null,
+        officialOrigin: 'https://console.example.com',
+        onChange: () => {},
+        onHostNameChange: () => {},
+        onGatewayUrlChange: () => {},
+        onGatewayEmailChange: () => {},
+        onGatewayPasswordChange: () => {},
+        onSelectedNetIdChange: () => {},
+        onSwitchToOfficialOAuth: () => { modalSwitched += 1 },
+        errorCopy: (c) => c,
+      })
+    },
   })
-  await hModal.settle()
-  const blockModal = hModal.collectNodes(hModal.getTree(), (n) => n.props?.['data-zen-remote'] === 'official-gateway-block')
+  await hPanel.settle()
+  const blockModal = hPanel.collectNodes(hPanel.getTree(), (n) => n.props?.['data-zen-remote'] === 'official-gateway-block')
   assert.equal(blockModal.length, 1)
-  const wizardCard = hModal.collectNodes(hModal.getTree(), (n) => n.props?.primaryAction !== undefined)[0]
-  assert.ok(wizardCard?.props?.primaryAction, 'expected WizardCard primaryAction button')
-  assert.equal(wizardCard.props.primaryAction.props.disabled, true)
-  const switchBtnModal = hModal.collectNodes(blockModal[0], (n) => n.type === 'button')[0]
+  assert.equal(panelMod.isPeerAdvancedSubmitDisabled({
+    config: { mode: 'gateway' },
+    gatewayUrl: 'https://example.com',
+    gatewayEmail: 'u@example.com',
+    gatewayPassword: 'pw',
+    selectionToken: '',
+    selectedNetId: '',
+    busy: false,
+    officialOrigin: 'https://console.example.com',
+  }), true)
+  const switchBtnModal = hPanel.collectNodes(blockModal[0], (n) => n.type === 'button')[0]
   switchBtnModal.props.onClick()
   assert.equal(modalSwitched, 1)
 
-  const hModalManual = createComponentHarness(t, {
+  const hPanelManual = createComponentHarness(t, {
     entry: './client/wizard/PeerAdvancedJoin.js',
     fetch: async () => new Response('{}', { status: 200 }),
-    render: (mod) => mod.PeerAdvancedModal({
+    render: (mod) => mod.PeerAdvancedPanel({
       t: (k) => en[k] ?? k,
       config: { mode: 'advanced', gatewayAddress: 'relay.example.com:19393', networkId: '0123456789abcdef', joinKey: '' },
       hostName: 'box',
@@ -5103,17 +5150,23 @@ test('PeerAdvancedJoin and PeerAdvancedModal block official gateway URLs and off
       onGatewayEmailChange: () => {},
       onGatewayPasswordChange: () => {},
       onSelectedNetIdChange: () => {},
-      onSubmit: () => { throw new Error('must not submit') },
-      onClose: () => {},
       onSwitchToOfficialOAuth: () => { modalSwitched += 1 },
       errorCopy: (c) => c,
     }),
   })
-  await hModalManual.settle()
-  const blockManual = hModalManual.collectNodes(hModalManual.getTree(), (n) => n.props?.['data-zen-remote'] === 'official-gateway-block')
+  await hPanelManual.settle()
+  const blockManual = hPanelManual.collectNodes(hPanelManual.getTree(), (n) => n.props?.['data-zen-remote'] === 'official-gateway-block')
   assert.equal(blockManual.length, 1)
-  const manualCard = hModalManual.collectNodes(hModalManual.getTree(), (n) => n.props?.primaryAction !== undefined)[0]
-  assert.equal(manualCard.props.primaryAction.props.disabled, true)
+  assert.equal(panelMod.isPeerAdvancedSubmitDisabled({
+    config: { mode: 'advanced', gatewayAddress: 'relay.example.com:19393', networkId: '0123456789abcdef', joinKey: '' },
+    gatewayUrl: '',
+    gatewayEmail: '',
+    gatewayPassword: '',
+    selectionToken: '',
+    selectedNetId: '',
+    busy: false,
+    officialOrigin: 'https://console.example.com',
+  }), true)
 })
 
 test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, and non-disruptive invite migration banner', async (t) => {
@@ -5189,7 +5242,7 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
   const migBanner = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'peer-invite-migration-banner')
   assert.equal(migBanner.length, 1, 'non-disruptive invite migration banner shown in Peer Overview')
   const passDots = h.collectNodes(h.getTree(), (n) => n.props?.className === 'zr-wizard-dot' && n.props?.['data-state'] === 'pass')
-  assert.ok(passDots.length >= 1, 'green connected indicator stays intact')
+  assert.equal(passDots.length, 0, 'healthy overview cells render neutral text without redundant green dots')
   assert.deepEqual(leaveCalls, [], 'never disconnects existing peer connection')
 
   const ctaBtn = h.collectNodes(migBanner[0], (n) => n.type === 'button')[0]
@@ -5202,6 +5255,18 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
   const advDetails = h.collectNodes(h.getTree(), (n) => n.type === 'details' && n.props?.className === 'zr-wizard-advancedDetails')
   assert.equal(advDetails.length, 1)
   assert.equal(advDetails[0].props.open, false, 'advanced/self-hosted options start collapsed')
+  assert.equal(
+    h.collectNodes(h.getTree(), (n) => n.props?.className === 'zr-wizard-stepTag').length,
+    0,
+    'single-layer stepper omits duplicate step eyebrow tag',
+  )
+  const selectedRadios = h.collectNodes(h.getTree(), (n) => n.props?.role === 'radio' && n.props?.['aria-checked'] === true)
+  assert.equal(selectedRadios.length, 1, 'only one radio option is selected at a time')
+  const footerAuthorizeBtn = h.collectNodes(
+    h.getTree(),
+    (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-wizard-btnPrimary') && h.textOf(n) === en['wizard.peer.pairing.authorizeCta'],
+  )
+  assert.equal(footerAuthorizeBtn.length, 1, 'wizard modal footer renders explicit right-aligned OAuth authorize CTA')
 
   // B-P2-2: resolveActiveVerifyPairing + deriveWizardLights let failed manual Retest turn light fail while keeping unexpired matching QR.
   const fixedNow = Date.now()
@@ -5230,6 +5295,150 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
     { gateway: 'pass', publicUrl: 'fail', pairing: 'pending' },
     'manual Retest failure turns publicUrl fail independently of active QR state',
   )
+
+  {
+    let peerOk = true
+    let peerAttempts = 0
+    const p1 = createComponentHarness(t, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const u = String(url)
+        if (u.endsWith('/client/peer/status')) {
+          peerAttempts += 1
+          if (!peerOk) return new Response('unavailable', { status: 503 })
+          return new Response(JSON.stringify({
+            configured: true,
+            nodeId: 'a5aeedfd',
+            networkId: '0123456789abcdef',
+            gatewayState: 'authorized',
+            maxPeers: 8,
+            maxServers: 8,
+            mountedCount: 1,
+            limitReached: false,
+            peers: [{ nodeId: 'bb22cc33', name: 'studio', mounted: true, path: 'p2p', rttMs: 12 }],
+          }), { status: 200 })
+        }
+        if (u.endsWith('/admin/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            gatewayReachable: true,
+            viaGateway: false,
+            gateway: {
+              port: 3088,
+              devices: [
+                { id: 'd1', name: 'iPhone', role: 'web', kind: 'phone', lastSeen: Date.now(), hasPush: true, pushEnabled: true },
+                { id: 'd2', name: 'MacBook', role: 'desktop-client', kind: 'desktop', lastSeen: Date.now(), hasPush: false, pushEnabled: false },
+              ],
+              hosted: { enabled: true, ready: true, networkId: '0123456789abcdef', routeId: 'r1', fqdn: 'dev.example.test' },
+            },
+            config: { values: { role: 'peer', serverName: 'mac-mini' } },
+          }), { status: 200 })
+        }
+        if (u.endsWith('/wizard/status')) {
+          return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k, p) => {
+          let s = zh[k] ?? k
+          if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+          return s
+        },
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+          savedRoleIsClient: () => false,
+          savedRoleIsPeer: () => true,
+          rowRoleKnown: () => true,
+          rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+        },
+        saveRowFields: async () => true,
+      }),
+    })
+    await p1.settle()
+    const healthyText = p1.textOf(p1.getTree())
+    assert.equal(
+      p1.collectNodes(p1.getTree(), (n) => n.props?.className === 'zr-wizard-dot' && n.props?.['data-state'] === 'pass').length,
+      0,
+      'healthy peer overview renders zero green pass dots',
+    )
+    const overviewValues = p1.collectNodes(p1.getTree(), (n) => n.props?.className === 'zr-wizard-overviewValue').map((n) => p1.textOf(n))
+    assert.ok(overviewValues.some((v) => v.includes(zh['wizard.light.pass'])), 'real /client/peer/status falls back to authorized status text when networkName is absent')
+    const monoIds = p1.collectNodes(p1.getTree(), (n) => n.props?.className === 'zr-wizard-monoId').map((n) => p1.textOf(n))
+    assert.ok(monoIds.includes('0123456789abcdef'), 'real /client/peer/status renders networkId in mono subtitle')
+    assert.equal(healthyText.includes(' · '), false, 'overview omits middot metadata concatenation')
+    const leaveBtn = p1.collectNodes(p1.getTree(), (n) => n.type === 'button' && p1.textOf(n) === zh['wizard.peer.leave'])[0]
+    assert.ok(String(leaveBtn?.props?.className ?? '').includes('zr-wizard-btnDanger'), 'leave button carries danger styling')
+
+    peerOk = false
+    const refreshBtn = p1.collectNodes(p1.getTree(), (n) => n.type === 'button' && p1.textOf(n) === zh['settings.client.statusRefresh'])[0]
+    refreshBtn.props.onClick()
+    await p1.settle()
+    const banners = p1.collectNodes(p1.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner')
+    assert.equal(banners.length, 1, 'shows exactly one aggregated OverviewDegradedBanner')
+    const degradedText = p1.textOf(p1.getTree())
+    assert.ok(degradedText.includes('0123456789abcdef') && degradedText.includes(zh['wizard.light.pass']), 'preserves last-known peer state and networkId while degraded')
+    assert.equal(degradedText.includes(zh['wizard.peer.pwaAwaitingGateway']), false, 'does not falsely claim not joined in PWA section')
+
+    peerOk = true
+    const beforeRetry = peerAttempts
+    const retryBtn = p1.collectNodes(banners[0], (n) => n.type === 'button')[0]
+    retryBtn.props.onClick()
+    await p1.settle()
+    assert.ok(peerAttempts > beforeRetry, 'inline retry triggers fresh status fetch')
+    assert.equal(p1.collectNodes(p1.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner').length, 0)
+    p1.dispose()
+
+    const pRemote = createComponentHarness(t, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const u = String(url)
+        if (u.endsWith('/admin/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            gatewayReachable: true,
+            viaGateway: true,
+            peerOverview: {
+              gatewayState: 'authorized',
+              peerCount: 1,
+              directCount: 1,
+              relayCount: 0,
+              mountedCount: 1,
+            },
+            gateway: { port: 3088, devices: [] },
+            config: { values: { role: 'peer', serverName: 'mac-mini' } },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ error: { code: 'via-gateway' } }), { status: 403 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k, p) => {
+          let s = zh[k] ?? k
+          if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+          return s
+        },
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+          savedRoleIsClient: () => false,
+          savedRoleIsPeer: () => true,
+          rowRoleKnown: () => true,
+          rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+        },
+        saveRowFields: async () => true,
+      }),
+    })
+    await pRemote.settle()
+    const remoteText = pRemote.textOf(pRemote.getTree())
+    assert.ok(remoteText.includes(zh['wizard.peer.pairing.online']), 'viaGateway peer overview falls back to online status copy')
+    assert.equal(
+      pRemote.collectNodes(pRemote.getTree(), (n) => n.props?.className === 'zr-wizard-monoId').length,
+      0,
+      'viaGateway peer overview redacts local nodeId and networkId',
+    )
+    pRemote.dispose()
+  }
 })
 
 test('C-P1-3, C-P2-2 & Image 3: normalizeVerifyUrl, deriveWizardLights startProbeFailed precedence, and peerHero flattened pairPanel CSS', async () => {
@@ -6437,7 +6646,7 @@ test('MF-02A: same-commit Advanced options and live ticket keep DOM-top and focu
   h.dispose()
 })
 
-test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-hosted advanced card', async (t) => {
+test('MF-02B: inline self-hosted advanced view switches in-place without modal stacking and blocks late ticket hijack', async (t) => {
   const NOW = 1_700_000_000_000
   t.mock.timers.enable({ apis: ['Date'], now: NOW })
   const ticketGates = []
@@ -6452,31 +6661,20 @@ test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-h
   }
   const h = createComponentHarness(t, {
     entry: './client/wizard/GatewayWizard.js',
-    extraEntries: ['./client/wizard/PeerAdvancedJoin.js', './client/wizard/WizardCard.js', './client/a11y/ModalDialog.js'],
+    extraEntries: ['./client/wizard/PeerAdvancedJoin.js'],
     child: {
       select: (tree, { collectNodes }) => {
         const node = collectNodes(
           tree,
           (n) => typeof n.type === 'function'
             && typeof n.props?.onHostNameChange === 'function'
-            && typeof n.props?.onGatewayUrlChange === 'function'
-            && typeof n.props?.onClose === 'function',
+            && typeof n.props?.onGatewayUrlChange === 'function',
         )[0]
         return node?.props ?? null
       },
       render: (props, { extraModules }) => {
-        const [peerMod, wizardCardMod, modalDialogMod] = extraModules
-        const expand = (node) => {
-          if (Array.isArray(node)) return node.map(expand)
-          if (node === null || node === undefined || typeof node !== 'object') return node
-          if (node.type === wizardCardMod.WizardCard) return expand(wizardCardMod.WizardCard(node.props))
-          if (node.type === modalDialogMod.ModalDialog) return expand(modalDialogMod.ModalDialog(node.props))
-          if (node.props?.children !== undefined) {
-            return { ...node, props: { ...node.props, children: expand(node.props.children) } }
-          }
-          return node
-        }
-        return expand(peerMod.PeerAdvancedModal(props))
+        const [peerMod] = extraModules
+        return peerMod.PeerAdvancedPanel(props)
       },
     },
     fetch: async (url) => {
@@ -6548,12 +6746,11 @@ test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-h
     h.getTree(),
     (n) => typeof n.type === 'function' && typeof n.props?.onOpenAdvanced === 'function',
   )[0]
-  const findPeerAdvancedModal = () => h.collectNodes(
+  const findPeerAdvancedPanel = () => h.collectNodes(
     h.getTree(),
     (n) => typeof n.type === 'function'
       && typeof n.props?.onHostNameChange === 'function'
-      && typeof n.props?.onGatewayUrlChange === 'function'
-      && typeof n.props?.onClose === 'function',
+      && typeof n.props?.onGatewayUrlChange === 'function',
   )[0]
   const isTicketOpen = () => h.collectNodes(
     h.getTree(),
@@ -6570,8 +6767,6 @@ test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-h
   directQrBtn.props.onClick()
   assert.equal(ticketGates.length, 1, 'Direct QR request is pending')
 
-  // While it hangs, open the peer configure modal and then the self-hosted
-  // advanced WizardCard (z-index 1000).
   const rejoinBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.peer.rejoin')[0]
   assert.ok(rejoinBtn, 'expected peer rejoin button')
   rejoinBtn.props.onClick()
@@ -6580,36 +6775,29 @@ test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-h
   assert.ok(peerJoin, 'expected PeerAdvancedJoin in the peer configure modal')
   peerJoin.props.onOpenAdvanced()
   await h.settle()
-  assert.ok(findPeerAdvancedModal(), 'self-hosted advanced card element is present')
-  const cardTree = h.getChildTree()
-  assert.ok(cardTree, 'PeerAdvancedModal -> WizardCard -> ModalDialog actually rendered')
-  const cardDialogs = h.collectNodes(cardTree, (n) => n.props?.role === 'dialog' && n.props?.['aria-modal'] === 'true')
-  assert.equal(cardDialogs.length, 1, 'the real ModalDialog produced one modal dialog')
-  assert.equal(h.getActiveFocusTrapCount(), 2, 'parent wizard modal and child card each own a trap')
+  assert.ok(findPeerAdvancedPanel(), 'inline self-hosted advanced panel is rendered inside the single modal')
+  const panelTree = h.getChildTree()
+  assert.ok(panelTree, 'PeerAdvancedPanel rendered inline')
+  assert.equal(h.collectNodes(panelTree, (n) => n.props?.role === 'dialog').length, 0, 'no second stacked dialog modal')
+  assert.equal(h.getActiveFocusTrapCount(), 1, 'single wizard modal owns the single focus trap')
 
-  // The delayed ticket response must be dropped: no dialog, no third trap, no Escape hijack.
   await releaseTicket()
   await h.settle()
-  assert.ok(findPeerAdvancedModal(), 'advanced card stays open after the late ticket resolves')
-  assert.ok(h.getChildTree(), 'real child card stays mounted')
-  assert.equal(isTicketOpen(), false, 'late ticket renders no dialog over the advanced card')
+  assert.ok(findPeerAdvancedPanel(), 'inline advanced panel stays open after late ticket resolves')
+  assert.equal(isTicketOpen(), false, 'late ticket renders no dialog over the open advanced view')
   assert.equal(h.textOf(h.getTree()).includes('ticket=tk-late'), false, 'late ticket URL is not rendered')
-  assert.equal(h.getActiveFocusTrapCount(), 2, 'late ticket does not push a third focus trap above the card')
+  assert.equal(h.getActiveFocusTrapCount(), 1, 'late ticket does not push a second focus trap')
 
-  // First Escape is handled by the child card's trap only: the child closes,
-  // the parent wizard modal remains open with its own trap.
   for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
   await h.settle()
-  assert.equal(h.getChildTree(), null, 'first Escape unmounts the real child card')
-  assert.equal(findPeerAdvancedModal(), undefined, 'advanced card element is gone')
-  assert.equal(isWizardModalOpen(), true, 'parent wizard modal survives the child card Escape')
-  assert.equal(isTicketOpen(), false)
-  assert.equal(h.getActiveFocusTrapCount(), 1, 'parent wizard trap remains after the child closes')
+  assert.equal(findPeerAdvancedPanel(), undefined, 'first Escape leaves inline advanced view')
+  assert.ok(findPeerAdvancedJoin(), 'first Escape returns to inline self-hosted invite form')
+  assert.equal(isWizardModalOpen(), true, 'wizard modal stays open after first Escape')
+  assert.equal(h.getActiveFocusTrapCount(), 1)
 
-  // Second Escape now reaches the parent wizard.
   for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
   await h.settle()
-  assert.equal(isWizardModalOpen(), false, 'second Escape closes the parent wizard modal')
+  assert.equal(isWizardModalOpen(), false, 'second Escape closes the wizard modal')
   assert.equal(h.getActiveFocusTrapCount(), 0)
   h.dispose()
 })
@@ -6856,7 +7044,6 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     }
   }
 
-  // 3. PeerAdvancedModal: TabList + TabPanel ARIA, disabled skips navigation, zero dangling aria-controls
   {
     const r = createTreeRenderer()
     const advMod = loadClientModule('./client/wizard/PeerAdvancedJoin.js', r.reactStub)
@@ -6879,31 +7066,29 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
       onGatewayEmailChange: () => {},
       onGatewayPasswordChange: () => {},
       onSelectedNetIdChange: () => {},
-      onSubmit: () => {},
-      onClose: () => {},
       errorCopy: (e) => e,
     })
-    let tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    let tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     const tablist = r.collect(tree, (n) => n.props?.role === 'tablist')[0]
     assert.equal(tablist.props['aria-label'], 'wizard.peer.advancedModalTitle')
     let tabs = r.collect(tree, (n) => n.props?.role === 'tab')
     assert.deepEqual(tabs.map((x) => x.props.tabIndex), [0, -1])
     assert.deepEqual(tabs.map((x) => x.props['data-selected']), [true, false])
-    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedModal initial')
+    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedPanel initial')
 
     const focused = r.attachMockRefs(tree)
     tabs[0].props.onKeyDown(r.makeKeyEvent('ArrowRight'))
     assert.equal(focused[0], tabs[1])
     assert.equal(cfg.mode, 'gateway')
 
-    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     tabs = r.collect(tree, (n) => n.props?.role === 'tab')
     assert.deepEqual(tabs.map((x) => x.props['aria-selected']), [false, true])
     assert.deepEqual(tabs.map((x) => x.props.tabIndex), [-1, 0])
-    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedModal gateway')
+    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedPanel gateway')
 
     // When busy=true, all tabs are disabled and ArrowLeft does not switch mode
-    const busyTree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(true) })
+    const busyTree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(true) })
     const busyTabs = r.collect(busyTree, (n) => n.props?.role === 'tab')
     assert.deepEqual(busyTabs.map((x) => x.props.disabled), [true, true])
     busyTabs[1].props.onKeyDown(r.makeKeyEvent('ArrowLeft'))
@@ -6912,12 +7097,12 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     // Tab switches preserve the manual form draft: type the three manual
     // fields, switch to the gateway tab and back, and find them untouched.
     cfg = { mode: 'advanced', gatewayAddress: '', networkId: '', joinKey: '' }
-    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     const typeInto = (id, value) => {
       const input = r.collect(tree, (n) => n.type === 'input' && n.props?.id === id)[0]
       assert.ok(input, `expected input #${id}`)
       input.props.onChange({ currentTarget: { value }, target: { value } })
-      tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+      tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     }
     typeInto('zr-wizard-peer-adv-gateway', 'relay.example.com:19393')
     typeInto('zr-wizard-peer-adv-net', '0123456789abcdef')
@@ -6931,7 +7116,7 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     tabs = r.collect(tree, (n) => n.props?.role === 'tab')
     tabs[0].props.onKeyDown(r.makeKeyEvent('ArrowRight'))
     assert.equal(cfg.mode, 'gateway', 'ArrowRight switches to the gateway tab')
-    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     tabs = r.collect(tree, (n) => n.props?.role === 'tab')
     assert.deepEqual(tabs.map((x) => x.props['aria-selected']), [false, true])
     tabs[1].props.onKeyDown(r.makeKeyEvent('ArrowLeft'))
@@ -6939,9 +7124,9 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
     assert.equal(cfg.gatewayAddress, 'relay.example.com:19393', 'manual gateway address survives the tab round-trip')
     assert.equal(cfg.networkId, '0123456789abcdef', 'manual network id survives the tab round-trip')
     assert.equal(cfg.joinKey, 'join-secret', 'manual join key survives the tab round-trip')
-    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tree = r.expand({ type: advMod.PeerAdvancedPanel, props: makeProps(false) })
     const advPanel = r.collect(tree, (n) => n.props?.role === 'tabpanel')[0]
-    assert.equal(advPanel.props.tabIndex, 0, 'PeerAdvancedModal tabpanel is a tab stop for its static content')
+    assert.equal(advPanel.props.tabIndex, 0, 'PeerAdvancedPanel tabpanel is a tab stop for its static content')
     assert.deepEqual(
       r.collect(tree, (n) => n.type === 'input')
         .filter((n) => typeof n.props.id === 'string' && n.props.id.startsWith('zr-wizard-peer-adv-'))
@@ -8182,7 +8367,6 @@ test('Inline error feedback: SettingsSection shows and clears FormError for host
       return rootEl.type(rootEl.props)
     },
   })
-  if (globalThis.window) globalThis.window.confirm = () => true
 
   await hClient.settle()
   const actionFailAlerts = () => hClient.collectNodes(
@@ -8213,6 +8397,7 @@ test('Inline error feedback: SettingsSection shows and clears FormError for host
   assert.ok(unpairBtn())
   unpairBtn().props.onClick()
   await hClient.settle()
+  await hClient.acceptConfirm()
   assert.equal(actionFailAlerts().length, 1, 'clearDeviceToken() === false must show inline settings.actionFail')
   assert.equal(hClient.textOf(hClient.getTree()).includes('settings.client.unpairDone'), false)
 
@@ -8220,12 +8405,14 @@ test('Inline error feedback: SettingsSection shows and clears FormError for host
   clearMode = 'throw'
   unpairBtn().props.onClick()
   await hClient.settle()
+  await hClient.acceptConfirm()
   assert.equal(actionFailAlerts().length, 1, 'clearDeviceToken() throw must show inline settings.actionFail')
 
   // Legacy unpair succeeding -> clears error and shows unpairDone
   clearMode = 'true'
   unpairBtn().props.onClick()
   await hClient.settle()
+  await hClient.acceptConfirm()
   assert.equal(actionFailAlerts().length, 0, 'successful unpair retry must clear inline error')
   assert.equal(hClient.textOf(hClient.getTree()).includes('settings.client.unpairDone'), true)
   hClient.dispose()
@@ -9019,6 +9206,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   // M3c: unpair pending -> token cleared externally -> old clearDeviceToken returns false -> no residual error
   m3UnpairBtn().props.onClick()
   await hM3Client.settle()
+  await hM3Client.acceptConfirm()
   const staleUnpair = m3UnpairDeferred
   m3HasToken = false
   emitM3Scope()
@@ -9036,6 +9224,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   await hM3Client.settle()
   m3UnpairBtn().props.onClick()
   await hM3Client.settle()
+  await hM3Client.acceptConfirm()
   const staleUnpairAfterRefresh = m3UnpairDeferred
   m3ClientState = 'online'
   m3RefreshBtn().props.onClick()
@@ -9057,6 +9246,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
 
   m3UnpairBtn().props.onClick()
   await hM3Client.settle()
+  await hM3Client.acceptConfirm()
   const realUnpairDeferred = m3UnpairDeferred
   // Host config controller publishes configured:false snapshot BEFORE clearDeviceToken() resolves true
   m3HasToken = false
@@ -9115,10 +9305,6 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   const m3aShares = { subscribe: () => () => {}, getSnapshot: () => ({ ready: true, role: 'client', entries: [] }), unshare: async () => ({ ok: true }), unshareAll: async () => ({ ok: true }) }
   const hM3a = createComponentHarness(t, {
     entry: './client/settings/SettingsSection.js',
-    confirm: () => {
-      m3aConfirmCalls += 1
-      return true
-    },
     fetch: async (url) => {
       const target = String(url)
       if (target.endsWith('/client/status')) {
@@ -9148,6 +9334,9 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   // 1) Start unpair: host scope.mutate() is now pending and form.saving === true.
   m3aUnpairBtn().props.onClick()
   await hM3a.settle()
+  assert.ok(hM3a.getConfirmTree(), 'clicking unpair opens in-app ConfirmDialog')
+  m3aConfirmCalls += 1
+  await hM3a.acceptConfirm()
   assert.equal(m3aConfirmCalls, 1)
   assert.equal(m3aMutateCalls, 1)
   assert.equal(m3aForm.getSnapshot().saving, true, 'real directWrite() must hold form.saving while scope.mutate() is pending')
@@ -9163,6 +9352,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   // Even a direct onClick invocation must be ignored by runUnpair without confirming or triggering settings.actionFail.
   m3aUnpairBtn().props.onClick()
   await hM3a.settle()
+  assert.equal(hM3a.getConfirmTree(), null, 'runUnpair must ignore clicks without opening ConfirmDialog while form.saving is true')
   assert.equal(m3aConfirmCalls, 1, 'runUnpair must ignore clicks while form.saving is true')
   assert.equal(m3aMutateCalls, 1, 'runUnpair must not re-enter clearDeviceToken() while directWrite() lock is held')
   assert.equal(m3aActionFails().length, 0, 'manual refresh during in-flight mutate() must not allow duplicate confirm to trigger settings.actionFail')
@@ -9177,6 +9367,9 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   // 4) Retry unpair succeeds with real controller ordering (configured:false snapshot before mutate resolves true).
   m3aUnpairBtn().props.onClick()
   await hM3a.settle()
+  assert.ok(hM3a.getConfirmTree(), 'retrying unpair opens in-app ConfirmDialog again')
+  m3aConfirmCalls += 1
+  await hM3a.acceptConfirm()
   assert.equal(m3aConfirmCalls, 2)
   assert.equal(m3aMutateCalls, 2)
   const retryMutate = m3aMutateDeferred
@@ -10622,6 +10815,806 @@ test('Clipboard copy failure feedback: WizardCard, PeerSuccess, and GatewayWizar
   }
   hDesktop.dispose()
   hostGwForm.dispose()
+})
+
+test('P5: unified in-app ConfirmDialog, right-aligned modal footers, and settings.fieldRemoteWorkspaceRoots wording', async (t) => {
+  assert.equal(zh['settings.fieldRemoteWorkspaceRoots'], '允许访问的根目录')
+  assert.equal(en['settings.fieldRemoteWorkspaceRoots'], 'Allowed workspace root directories')
+
+  let leaveCalls = 0
+  const hPeer = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-p5',
+          networkName: 'Studio Mesh',
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        leaveCalls += 1
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted/status')) {
+        return new Response(JSON.stringify({ configured: false }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            port: 3088,
+            devices: [{ id: 'dev-1', name: 'My iPhone', role: 'web', kind: 'phone', pushEnabled: true, hasPush: true, lastSeen: Date.now() }],
+          },
+          config: { values: { role: 'peer', serverName: 'mac-mini' }, sources: {} },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k, p) => {
+        let s = zh[k] ?? k
+        if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+        return s
+      },
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+      },
+      saveRowFields: async () => true,
+    }),
+  })
+  await hPeer.settle()
+
+  const leaveBtn = hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'button' && hPeer.textOf(n) === zh['wizard.peer.leave'])[0]
+  assert.ok(leaveBtn)
+  leaveBtn.props.onClick()
+  await hPeer.settle()
+  const dlg = hPeer.getConfirmTree()
+  assert.ok(dlg, 'ConfirmDialogHost renders modal on leave click')
+  assert.ok(hPeer.textOf(dlg).includes(zh['wizard.peer.leaveConfirm']))
+  const footerBtns = hPeer.collectNodes(dlg, (n) => n.type === 'button')
+  assert.deepEqual(footerBtns.map((b) => b.props['data-confirm-action']), ['cancel', 'confirm'])
+  assert.ok(String(footerBtns[1].props.className).includes('zr-confirm-btnDanger'))
+
+  await hPeer.cancelConfirm()
+  assert.equal(hPeer.getConfirmTree(), null)
+  assert.equal(leaveCalls, 0)
+
+  leaveBtn.props.onClick()
+  await hPeer.settle()
+  assert.ok(hPeer.getConfirmTree())
+  for (const listener of hPeer.docListeners.get('keydown') ?? []) {
+    listener({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  }
+  await hPeer.settle()
+  assert.equal(hPeer.getConfirmTree(), null)
+  assert.equal(leaveCalls, 0)
+
+  leaveBtn.props.onClick()
+  await hPeer.settle()
+  await hPeer.acceptConfirm()
+  assert.equal(hPeer.getConfirmTree(), null)
+  assert.equal(leaveCalls, 1)
+
+  let noticeDone = false
+  const noticePromise = hPeer.confirmDialogMod.alertDialog({
+    title: zh['confirmDialog.noticeTitle'],
+    body: 'Test alert body',
+    confirmLabel: zh['confirmDialog.ok'],
+  }).then(() => { noticeDone = true })
+  await hPeer.settle()
+  const alertTree = hPeer.getConfirmTree()
+  assert.ok(alertTree)
+  const alertBtns = hPeer.collectNodes(alertTree, (n) => n.type === 'button')
+  assert.deepEqual(alertBtns.map((b) => b.props['data-confirm-action']), ['confirm'])
+  await hPeer.acceptConfirm()
+  await noticePromise
+  assert.equal(noticeDone, true)
+
+  const manageBtn = hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'button' && hPeer.textOf(n) === zh['wizard.peer.managePairedDevices'])[0]
+  assert.ok(manageBtn)
+  manageBtn.props.onClick()
+  await hPeer.settle()
+  const devicesFooter = hPeer.collectNodes(hPeer.getTree(), (n) => n.props?.className === 'zr-wizard-modalFooter').pop()
+  assert.ok(devicesFooter)
+  const rightGroup = devicesFooter.props.children[1]
+  const rightBtns = hPeer.collectNodes(rightGroup, (n) => n.type === 'button')
+  assert.deepEqual(
+    rightBtns.map((b) => hPeer.textOf(b)),
+    [zh['wizard.card.close'], zh['wizard.overview.pairDesktop'], zh['wizard.overview.pairPhone']],
+    'devices modal right footer group places secondary actions left and primary CTA rightmost',
+  )
+  assert.ok(String(rightBtns[rightBtns.length - 1].props.className).includes('zr-wizard-btnPrimary'))
+
+  hPeer.dispose()
+})
+
+test('PeerOAuthPairing aborts slow auto-resume on manual auth and never reverts selected network B to A', async (t) => {
+  let resolveAutoStatus
+  let autoStatusSignal = null
+  let statusCalls = 0
+  let networksCalls = 0
+  const actionsRef = { current: null }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (!target.endsWith('/client/peer/pairing')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') {
+        statusCalls += 1
+        if (statusCalls === 1) {
+          autoStatusSignal = init?.signal ?? null
+          return await new Promise((resolve) => {
+            resolveAutoStatus = () => resolve(new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 }))
+          })
+        }
+        return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+      }
+      if (body.action === 'networks') {
+        networksCalls += 1
+        if (networksCalls === 1) {
+          return new Response(JSON.stringify({
+            ok: true,
+            networks: [
+              { id: 'net-a', name: 'Network A', admissionMode: 'both' },
+              { id: 'net-b', name: 'Network B', admissionMode: 'both' },
+            ],
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          networks: [
+            { id: 'net-a', name: 'Stale Auto A', admissionMode: 'both' },
+          ],
+        }), { status: 200 })
+      }
+      if (body.action === 'profile') {
+        return new Response(JSON.stringify({ ok: true, email: 'alice@example.com' }), { status: 200 })
+      }
+      if (body.action === 'relays') {
+        return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      t: (k) => en[k] ?? k,
+      active: true,
+      selectedRole: true,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      actionsRef,
+    }),
+  })
+
+  await h.settle()
+  assert.equal(statusCalls, 1, 'auto-resume starts initial status probe')
+  assert.ok(autoStatusSignal && !autoStatusSignal.aborted, 'auto-resume signal is live before manual start')
+
+  actionsRef.current.startBrowser()
+  await h.settle()
+  assert.equal(autoStatusSignal.aborted, true, 'manual start aborts in-flight auto-resume controller')
+
+  const radios = () => h.collectNodes(h.getTree(), (n) => n.type === 'input' && n.props?.type === 'radio' && n.props?.name === 'zr-oauth-network')
+  assert.equal(radios().length, 2, 'manual auth populated both networks')
+  assert.equal(radios()[0].props.checked, true)
+  radios()[1].props.onChange()
+  await h.settle()
+  assert.equal(radios()[1].props.checked, true, 'user selected network B')
+
+  resolveAutoStatus()
+  await h.settle()
+
+  const afterRadios = radios()
+  assert.equal(afterRadios.length, 2, 'late auto-resume does not overwrite networks list')
+  assert.equal(afterRadios[1].props.checked, true, 'late auto-resume does not revert selected network B back to A')
+  assert.equal(h.textOf(h.getTree()).includes('Stale Auto A'), false)
+  h.dispose()
+})
+
+test('GatewayWizard and SettingsSection guard ConfirmDialog peer leave against network switch and 409 network-changed', async (t) => {
+  let currentNetworkId = 'net-a'
+  let leaveStatus = 200
+  const leavePayloads = []
+  let peerStatusCount = 0
+
+  const hWiz = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        peerStatusCount += 1
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          networkId: currentNetworkId,
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        leavePayloads.push(JSON.parse(String(init?.body ?? '{}')))
+        if (leaveStatus === 409) {
+          return new Response(JSON.stringify({
+            ok: false,
+            error: { code: 'network-changed', currentNetworkId: 'net-b' },
+          }), { status: 409 })
+        }
+        return new Response(JSON.stringify({ ok: true, gatewaySynced: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { port: 3088, devices: [] },
+          config: { values: { role: 'peer', serverName: 'mac-mini' }, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => zh[k] ?? k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+      },
+      saveRowFields: async () => true,
+    }),
+  })
+  await hWiz.settle()
+
+  const overviewLeaveBtn = () => hWiz.collectNodes(hWiz.getTree(), (n) => n.type === 'button' && hWiz.textOf(n) === zh['wizard.peer.leave'])[0]
+  overviewLeaveBtn().props.onClick()
+  await hWiz.settle()
+  assert.ok(hWiz.getConfirmTree(), 'overview leave opens ConfirmDialog')
+
+  currentNetworkId = 'net-b'
+  hWiz.runIntervals()
+  await hWiz.settle()
+
+  const statusBeforeConfirm = peerStatusCount
+  await hWiz.acceptConfirm()
+  assert.deepEqual(leavePayloads, [], 'aborts leave without POST when networkId changed during ConfirmDialog')
+  assert.ok(peerStatusCount > statusBeforeConfirm, 'refreshes peer status after target-change abort')
+  assert.ok(hWiz.textOf(hWiz.getTree()).includes(zh['wizard.peer.actionFailed']), 'surfaces peerActionFailed on target-change abort')
+
+  overviewLeaveBtn().props.onClick()
+  await hWiz.settle()
+  leaveStatus = 409
+  await hWiz.acceptConfirm()
+  assert.deepEqual(leavePayloads, [{ expectedNetworkId: 'net-b' }], 'POSTs captured expectedNetworkId')
+  assert.ok(hWiz.textOf(hWiz.getTree()).includes(zh['wizard.peer.actionFailed']), 'surfaces peerActionFailed on 409 network-changed')
+  hWiz.dispose()
+
+  let modalLeaveStatus = 409
+  const modalLeavePayloads = []
+  let peerGatewayState = 'pending-approval'
+  const hModal = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          networkId: 'net-modal',
+          gatewayOrigin: 'http://10.0.0.1:4088',
+          gatewayState: peerGatewayState,
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/join')) {
+        return new Response(JSON.stringify({ ok: true, networkId: 'net-modal', manualApproval: true }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        modalLeavePayloads.push(JSON.parse(String(init?.body ?? '{}')))
+        if (modalLeaveStatus === 409) {
+          return new Response(JSON.stringify({ ok: false, error: { code: 'network-changed', currentNetworkId: 'net-other' } }), { status: 409 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { port: 3088, devices: [] },
+          config: { values: { role: 'peer', serverName: 'mac-mini' }, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => zh[k] ?? k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+      },
+      saveRowFields: async () => true,
+    }),
+  })
+  await hModal.settle()
+  const rejoinBtn = hModal.collectNodes(hModal.getTree(), (n) => n.type === 'button' && hModal.textOf(n) === zh['wizard.peer.rejoin'])[0]
+  assert.ok(rejoinBtn)
+  rejoinBtn.props.onClick()
+  await hModal.settle()
+  const advJoin = hModal.collectNodes(hModal.getTree(), (n) => typeof n.type === 'function' && n.type.name === 'PeerAdvancedJoin')[0]
+  assert.ok(advJoin, 'expected PeerAdvancedJoin in modal')
+  advJoin.props.onChange({ mode: 'invite', inviteUri: 'zr-net://10.0.0.1:4088/0123456789abcdef' })
+  await hModal.settle()
+  hModal.collectNodes(hModal.getTree(), (n) => typeof n.type === 'function' && n.type.name === 'PeerAdvancedJoin')[0].props.onJoin()
+  await hModal.settle()
+
+  const wizardModal = () => hModal.collectNodes(hModal.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-modal')[0]
+  assert.ok(wizardModal(), 'wizard modal is open on verify step')
+  const modalLeaveBtn = () => hModal.collectNodes(wizardModal(), (n) => n.type === 'button' && hModal.textOf(n) === zh['wizard.peer.leave'])[0]
+  assert.ok(modalLeaveBtn(), 'verify modal renders leave button while pending approval')
+
+  modalLeaveBtn().props.onClick()
+  await hModal.settle()
+  await hModal.acceptConfirm()
+  assert.deepEqual(modalLeavePayloads, [{ expectedNetworkId: 'net-modal' }])
+  assert.ok(wizardModal(), 'verify modal stays open when runPeerLeave fails with 409')
+  assert.ok(hModal.textOf(wizardModal()).includes(zh['wizard.peer.actionFailed']))
+
+  modalLeaveStatus = 200
+  modalLeaveBtn().props.onClick()
+  await hModal.settle()
+  await hModal.acceptConfirm()
+  assert.equal(wizardModal(), undefined, 'verify modal closes once runPeerLeave succeeds')
+  hModal.dispose()
+
+  let settingsNetId = 'net-s1'
+  const settingsLeavePayloads = []
+  const rowValue = { role: 'peer', serverName: 'mac-mini' }
+  const scope = {
+    getSnapshot: () => ({ status: 'ready', value: rowValue, base: {}, user: rowValue, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  }
+  const form = new ZenRemoteSettingsForm(scope)
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'peer', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const hSettings = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'cc33dd44',
+          networkId: settingsNetId,
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        settingsLeavePayloads.push(JSON.parse(String(init?.body ?? '{}')))
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { devices: [] },
+          config: { values: rowValue, sources: {} },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => zh[k] ?? k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hSettings.settle()
+  const settingsLeaveBtn = () => hSettings.collectNodes(
+    hSettings.getTree(),
+    (n) => typeof n.props?.onClick === 'function' && hSettings.textOf(n) === zh['wizard.peer.leave'],
+  )[0]
+  assert.ok(settingsLeaveBtn(), 'SettingsSection renders peer leave button')
+
+  settingsLeaveBtn().props.onClick()
+  await hSettings.settle()
+  settingsNetId = 'net-s2'
+  hSettings.runIntervals()
+  await hSettings.settle()
+  await hSettings.acceptConfirm()
+  assert.deepEqual(settingsLeavePayloads, [], 'SettingsSection aborts leave without POST when networkId changed')
+  assert.ok(hSettings.textOf(hSettings.getTree()).includes(zh['wizard.peer.actionFailed']))
+
+  settingsLeaveBtn().props.onClick()
+  await hSettings.settle()
+  await hSettings.acceptConfirm()
+  assert.deepEqual(settingsLeavePayloads, [{ expectedNetworkId: 'net-s2' }], 'SettingsSection POSTs expectedNetworkId on matching leave')
+  hSettings.dispose()
+})
+
+test('GatewayWizard local peer overview shows degraded banner and stale PWA hint when /admin/status fails initially or after success', async (t) => {
+  let adminOk = false
+  let adminAttempts = 0
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'a5aeedfd',
+          networkId: '0123456789abcdef',
+          gatewayState: 'authorized',
+          maxPeers: 8,
+          maxServers: 8,
+          mountedCount: 0,
+          limitReached: false,
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        adminAttempts += 1
+        if (!adminOk) return new Response('service unavailable', { status: 503 })
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            port: 3088,
+            devices: [],
+            hosted: { enabled: true, ready: true, networkId: '0123456789abcdef', routeId: 'r1', fqdn: 'dev.example.test' },
+          },
+          config: { values: { role: 'peer', serverName: 'mac-mini' } },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k, p) => {
+        let s = zh[k] ?? k
+        if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, String(pv))
+        return s
+      },
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : field === 'serverName' ? 'mac-mini' : undefined),
+      },
+      saveRowFields: async () => true,
+    }),
+  })
+
+  await h.settle()
+  const initialBanners = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner')
+  assert.equal(initialBanners.length, 1, 'initial /admin/status 503 surfaces overview degraded banner')
+  assert.ok(h.textOf(initialBanners[0]).includes(zh['settings.refreshFailed']))
+  const initialPhone = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-phone')[0]
+  assert.ok(h.textOf(initialPhone).includes(zh['wizard.overview.degradedPwaNote']))
+  assert.equal(h.textOf(initialPhone).includes(zh['wizard.peer.pwaAwaitingGateway']), false)
+
+  adminOk = true
+  const beforeRecovery = adminAttempts
+  h.collectNodes(initialBanners[0], (n) => n.type === 'button')[0].props.onClick()
+  await h.settle()
+  assert.ok(adminAttempts > beforeRecovery)
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner').length, 0)
+  const readyPhone = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-phone')[0]
+  assert.ok(h.textOf(readyPhone).includes('https://dev.example.test/'))
+  assert.equal(h.collectNodes(readyPhone, (n) => n.props?.['data-zen-remote'] === 'wizard-phone-degraded-note').length, 0)
+
+  adminOk = false
+  const refreshBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['settings.client.statusRefresh'])[0]
+  refreshBtn.props.onClick()
+  await h.settle()
+  const staleBanners = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner')
+  assert.equal(staleBanners.length, 1, 'subsequent /admin/status 503 surfaces degraded banner')
+  assert.ok(h.textOf(staleBanners[0]).includes(zh['settings.refreshFailed']))
+  const stalePhone = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-phone')[0]
+  assert.ok(h.textOf(stalePhone).includes('https://dev.example.test/'), 'preserves last-known hosted URL')
+  const staleNotes = h.collectNodes(stalePhone, (n) => n.props?.['data-zen-remote'] === 'wizard-phone-degraded-note')
+  assert.equal(staleNotes.length, 1, 'displays degradedPwaNote alongside cached URL when /admin/status fails')
+  assert.ok(h.textOf(staleNotes[0]).includes(zh['wizard.overview.degradedPwaNote']))
+
+  adminOk = true
+  h.collectNodes(staleBanners[0], (n) => n.type === 'button')[0].props.onClick()
+  await h.settle()
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'overview-degraded-banner').length, 0)
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-phone-degraded-note').length, 0)
+  h.dispose()
+})
+
+test('ConfirmDialogHost promotes backdrop into Top Layer via manual popover to escape shell.overlay without react-dom', async () => {
+  const { loadClientModule } = await import('./helpers/client-bundle-harness.mjs')
+
+  let idSeq = 0
+  const refs = []
+  let refIdx = 0
+  const mod = loadClientModule('client/ConfirmDialog.js', {
+    react: {
+      useId: () => `cd-${idSeq++}`,
+      useRef: (init) => {
+        const i = refIdx++
+        if (!(i in refs)) refs[i] = { current: init }
+        return refs[i]
+      },
+      useCallback: (fn) => fn,
+      useSyncExternalStore: (_sub, getSnapshot) => getSnapshot(),
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: Symbol('Fragment'),
+    },
+  })
+
+  assert.match(mod.CONFIRM_DIALOG_CSS, /z-index:\s*2000;/, 'ConfirmDialog layers above GatewayWizard (z-index: 950)')
+  assert.match(mod.CONFIRM_DIALOG_CSS, /width:\s*100%;[\s\S]*height:\s*100%;[\s\S]*margin:\s*0;[\s\S]*border:\s*0;/, 'resets UA [popover] box sizing and borders')
+  const wizardZ = Number(WIZARD_CSS.match(/\[data-zen-remote="wizard-modal"\]\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? 0)
+  assert.ok(wizardZ > 0 && 2000 > wizardZ, `ConfirmDialog z-index 2000 must exceed wizard-modal (${wizardZ})`)
+
+  const pending = mod.confirmDialog({
+    title: 'Leave',
+    body: 'Confirm leave?',
+    confirmLabel: 'Leave',
+    cancelLabel: 'Cancel',
+    tone: 'danger',
+  })
+
+  refIdx = 0
+  const el = mod.ConfirmDialogHost()
+  assert.equal(el.props.backdropProps['data-zen-remote'], 'confirm-dialog')
+  assert.equal(typeof el.props.backdropRef, 'function')
+
+  const ops = []
+  const attrs = new Map()
+  const topLayerEl = {
+    getAttribute: (k) => attrs.get(k) ?? null,
+    setAttribute: (k, v) => { attrs.set(k, v); ops.push(`set:${k}=${v}`) },
+    removeAttribute: (k) => { attrs.delete(k); ops.push(`rm:${k}`) },
+    showPopover: () => { ops.push('show') },
+    hidePopover: () => { ops.push('hide') },
+  }
+  el.props.backdropRef(topLayerEl)
+  assert.deepEqual(ops, ['set:popover=manual', 'hide', 'show'], 'promotes dialog into Top Layer via manual popover')
+  assert.equal(attrs.get('popover'), 'manual')
+
+  el.props.backdropRef(null)
+  assert.deepEqual(ops, ['set:popover=manual', 'hide', 'show', 'hide'], 'hides popover cleanly on unmount')
+
+  const failingAttrs = new Map()
+  const failingEl = {
+    getAttribute: (k) => failingAttrs.get(k) ?? null,
+    setAttribute: (k, v) => { failingAttrs.set(k, v) },
+    removeAttribute: (k) => { failingAttrs.delete(k) },
+    showPopover: () => { throw new Error('InvalidStateError') },
+  }
+  el.props.backdropRef(failingEl)
+  assert.equal(failingAttrs.has('popover'), false, 'removes popover attribute if showPopover rejects so fixed fallback stays visible')
+
+  const plainEl = {
+    getAttribute: () => null,
+    setAttribute: () => { throw new Error('should not set popover without showPopover') },
+    removeAttribute: () => {},
+  }
+  el.props.backdropRef(plainEl)
+
+  el.props.onClose()
+  assert.equal(await pending, false)
+})
+
+test('M2 follow-up: canceling PeerOAuthPairing during joining binds expectedNetworkId and preserves OAuth session on 409 network-changed', async (t) => {
+  const leaveBodies = []
+  let pairingCancelCalls = 0
+  let statusPolls = 0
+  let currentNetworkId = 'net-a'
+  const actionsRef = { current: null }
+  const observedStates = []
+  const contextChanges = []
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/pairing')) {
+        const payload = JSON.parse(String(init?.body ?? '{}'))
+        if (payload.action === 'status') {
+          return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+        }
+        if (payload.action === 'networks') {
+          return new Response(JSON.stringify({
+            ok: true,
+            networks: [
+              { id: 'net-a', name: 'Network A', admissionMode: 'both', frozen: false },
+              { id: 'net-b', name: 'Network B', admissionMode: 'both', frozen: false },
+            ],
+          }), { status: 200 })
+        }
+        if (payload.action === 'profile') {
+          return new Response(JSON.stringify({ ok: true, email: 'ops@example.test' }), { status: 200 })
+        }
+        if (payload.action === 'join') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        if (payload.action === 'cancel') {
+          pairingCancelCalls += 1
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/status')) {
+        statusPolls += 1
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'bb22cc33',
+          networkId: currentNetworkId,
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        leaveBodies.push(body)
+        if (body.expectedNetworkId !== currentNetworkId) {
+          return new Response(
+            JSON.stringify({ ok: false, error: { code: 'network-changed', currentNetworkId } }),
+            { status: 409 },
+          )
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      t: (k) => zh[k] ?? k,
+      active: true,
+      selectedRole: true,
+      prepare: async () => {},
+      onStep: () => {},
+      onNetworkContextChange: (id) => { contextChanges.push(id) },
+      onStateChange: (s) => { observedStates.push(s) },
+      actionsRef,
+      hideInlineActions: true,
+    }),
+  })
+  await h.settle()
+  assert.equal(observedStates.at(-1)?.stage, 'select')
+
+  // Host switches to Network B while user starts joining Network A
+  currentNetworkId = 'net-b'
+  actionsRef.current.join()
+  await h.settle()
+  assert.equal(observedStates.at(-1)?.stage, 'joining')
+
+  const pollsBeforeCancel = statusPolls
+  actionsRef.current.cancel()
+  await h.settle()
+
+  assert.deepEqual(leaveBodies, [{ expectedNetworkId: 'net-a' }], 'sends expectedNetworkId bound at join time')
+  assert.equal(pairingCancelCalls, 0, 'does not revoke OAuth session when leave returns 409 network-changed')
+  assert.ok(statusPolls > pollsBeforeCancel, 'refreshes peer status after 409 network-changed')
+  assert.equal(contextChanges.at(-1), 'net-b', 'syncs refreshed network context')
+  assert.equal(observedStates.at(-1)?.stage, 'select', 'returns to select instead of resetting OAuth to input')
+  assert.ok(
+    h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.networkChanged']),
+    'surfaces networkChanged error alert',
+  )
+  h.dispose()
+
+  // Network exception thrown by fetch during leave must also preserve OAuth session, refresh status, and exit joining.
+  let throwLeaveCancelCalls = 0
+  let throwLeaveStatusPolls = 0
+  const throwLeaveActionsRef = { current: null }
+  const throwLeaveStates = []
+  const throwLeaveContexts = []
+  const hErr = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/pairing')) {
+        const payload = JSON.parse(String(init?.body ?? '{}'))
+        if (payload.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+        if (payload.action === 'networks') {
+          return new Response(JSON.stringify({
+            ok: true,
+            networks: [{ id: 'net-a', name: 'Network A', admissionMode: 'both', frozen: false }],
+          }), { status: 200 })
+        }
+        if (payload.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'ops@example.test' }), { status: 200 })
+        if (payload.action === 'join') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        if (payload.action === 'cancel') {
+          throwLeaveCancelCalls += 1
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/status')) {
+        throwLeaveStatusPolls += 1
+        return new Response(JSON.stringify({
+          configured: false,
+          nodeId: 'bb22cc33',
+          networkId: null,
+          gatewayState: 'unconfigured',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        throw new TypeError('Failed to fetch')
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      t: (k) => zh[k] ?? k,
+      active: true,
+      selectedRole: true,
+      prepare: async () => {},
+      onStep: () => {},
+      onNetworkContextChange: (id) => { throwLeaveContexts.push(id) },
+      onStateChange: (s) => { throwLeaveStates.push(s) },
+      actionsRef: throwLeaveActionsRef,
+      hideInlineActions: true,
+    }),
+  })
+  await hErr.settle()
+  assert.equal(throwLeaveStates.at(-1)?.stage, 'select')
+  throwLeaveActionsRef.current.join()
+  await hErr.settle()
+  assert.equal(throwLeaveStates.at(-1)?.stage, 'joining')
+  const pollsBeforeThrow = throwLeaveStatusPolls
+  throwLeaveActionsRef.current.cancel()
+  await hErr.settle()
+  assert.equal(throwLeaveCancelCalls, 0, 'does not revoke OAuth session when leave fetch throws')
+  assert.ok(throwLeaveStatusPolls > pollsBeforeThrow, 'refreshes peer status after leave fetch throws')
+  assert.equal(throwLeaveContexts.at(-1), null, 'syncs cleared network context after leave fetch throws')
+  assert.equal(throwLeaveStates.at(-1)?.stage, 'select', 'exits joining back to select so modal unlocks')
+  hErr.dispose()
 })
 
 

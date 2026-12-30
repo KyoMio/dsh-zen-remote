@@ -502,11 +502,38 @@ describe('gateway web console accessibility semantics', () => {
     const peerStatusTags = tagsWithClass(peerBody, 'span', 'peer-live-status');
     assert.equal(peerStatusTags.length, 1, 'peer status container renders inside the button');
     assert.notEqual(attrValue(peerStatusTags[0], 'aria-hidden'), 'true', 'peer status stays exposed');
-    assert.ok(
-      tagsWithClass(peerBody, 'span', 'dot').some((attrs) => attrValue(attrs, 'aria-hidden') === 'true'),
-      'decorative peer dot stays aria-hidden',
+    assert.equal(
+      tagsWithClass(peerBody, 'span', 'dot', 'ok').length,
+      0,
+      'healthy online peer renders neutral text without a green dot',
     );
     assertOnlyDecorativeHidden(peerBody, 'DeviceDetail row button');
+
+    const offlineTopology = makeTopology();
+    offlineTopology.members[1] = { ...offlineTopology.members[1], online: false };
+    const offlineHtml = renderToStaticMarkup(
+      React.createElement(DeviceDetail, {
+        t,
+        locale: 'en',
+        topology: offlineTopology,
+        member: offlineTopology.members[0],
+        isAdmin: true,
+        ui: state.ui,
+        onUi: () => {},
+        busy: false,
+        onBack: () => {},
+        onSelectDevice: () => {},
+        onMemberAction: () => {},
+        onRemoveMember: () => {},
+      }),
+    );
+    const offlineButtons = elementsWithClass(offlineHtml, 'button', 'row-trigger-btn');
+    assert.equal(offlineButtons.length, 1);
+    assert.ok(
+      tagsWithClass(offlineButtons[0][2], 'span', 'dot', 'muted').some((attrs) => attrValue(attrs, 'aria-hidden') === 'true'),
+      'offline exception peer keeps decorative muted dot with aria-hidden',
+    );
+    assertOnlyDecorativeHidden(offlineButtons[0][2], 'DeviceDetail offline row button');
   });
 
   test('DeviceDetail keeps a single <h1> while renaming', () => {
@@ -570,6 +597,329 @@ describe('gateway web console accessibility semantics', () => {
     for (const attrs of requireTag(usersHtml, 'td', { role: 'cell' })) {
       assert.match(attrs, /data-label="[^"]+"/);
     }
+    assert.equal(
+      tagsWithClass(usersHtml, 'span', 'dot', 'ok').length,
+      0,
+      'healthy active verified users render neutral status without a green dot',
+    );
+    assert.ok(tagsWithClass(usersHtml, 'th', 'num-col').length >= 4, 'numeric admin table headers right-align with .num-col');
+    assert.ok(tagsWithClass(usersHtml, 'td', 'num-col').length >= 4, 'numeric admin table cells right-align with .num-col');
+    assert.ok(tagsWithClass(usersHtml, 'div', 'admin-actions-row').length >= 1, 'admin action buttons render in a single-row container');
+
+    const loadingUsersHtml = renderToStaticMarkup(
+      React.createElement(AdminUsersGroups, {
+        t,
+        mode: 'users',
+        client,
+        users: [],
+        currentUserId: 'u-admin',
+        groups: [],
+        loading: true,
+        ui: state.ui,
+        onUi: () => {},
+        onSetUserActive: () => {},
+        onRefreshUsers: async () => {},
+        onRefreshGroups: async () => {},
+      }),
+    );
+    assert.ok(tagsWithClass(loadingUsersHtml, 'span', 'skeleton-bar').length > 0, 'loading users table shows skeleton bars');
+    assert.equal(tagsWithClass(loadingUsersHtml, 'span', 'muted-count').length, 0, 'loading users table does not flash a 0 count');
+
+    const sentinelUser = { ...makeAdminUser('u-2', 'bob@example.com'), groupExpiresAt: '9999-12-31T00:00:00.000Z' };
+    const sentinelHtml = renderToStaticMarkup(
+      React.createElement(AdminUsersGroups, {
+        t,
+        mode: 'users',
+        client,
+        users: [sentinelUser],
+        currentUserId: 'u-admin',
+        groups: [],
+        ui: state.ui,
+        onUi: () => {},
+        onSetUserActive: () => {},
+        onRefreshUsers: async () => {},
+        onRefreshGroups: async () => {},
+      }),
+    );
+    assert.ok(sentinelHtml.includes(t('accountSettings.noExpiry')), 'sentinel >= 9999 expiry shows No expiry');
+    assert.ok(!sentinelHtml.includes('9999-12-31'), 'sentinel 9999 year is never displayed raw');
+  });
+
+  test('UI polish: neutral online status, empty requests collapse, RuntimeStrip skeletons, compressed PwaMobileCard, and specific action labels', async () => {
+    const { NetworkView } = await viteServer.ssrLoadModule('/src/web/components/NetworkView.tsx');
+    const { PwaMobileCard } = await viteServer.ssrLoadModule('/src/web/components/PwaMobileCard.tsx');
+    const { RuntimeStrip } = await viteServer.ssrLoadModule('/src/web/components/AdminView.tsx');
+    const { TopBar } = await viteServer.ssrLoadModule('/src/web/components/TopBar.tsx');
+    const { AccountSettingsModal } = await viteServer.ssrLoadModule('/src/web/components/AccountSettingsModal.tsx');
+
+    const state = createInitialState();
+    const network = makeNetwork();
+    const topology = makeTopology();
+
+    const networkHtml = renderToStaticMarkup(
+      React.createElement(NetworkView, {
+        t,
+        locale: 'en',
+        network,
+        topology,
+        ui: state.ui,
+        onUi: () => {},
+        busy: false,
+        onCopyInvite: () => {},
+        onPatchNetwork: async () => {},
+        onDeleteNetwork: async () => {},
+        onRotateInviteKey: async () => {},
+        onMemberAction: () => {},
+        onRemoveMember: () => {},
+      }),
+    );
+    assert.equal(tagsWithClass(networkHtml, 'span', 'dot', 'ok').length, 0, 'NetworkView removes green dots from healthy online/direct rows');
+    assert.equal(tagsWithClass(networkHtml, 'section', 'cell-requests', 'is-empty').length, 1, 'empty join requests card carries .is-empty for mobile collapse');
+
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(NetworkView, {
+        t,
+        locale: 'en',
+        network,
+        topology,
+        ui: { ...state.ui, dialog: 'network-settings' },
+        onUi: () => {},
+        busy: false,
+        onCopyInvite: () => {},
+        onPatchNetwork: async () => {},
+        onDeleteNetwork: async () => {},
+        onRotateInviteKey: async () => {},
+        onMemberAction: () => {},
+        onRemoveMember: () => {},
+      }),
+    );
+    assert.ok(settingsHtml.includes(t('network.saveSettings')), 'NetworkSettingsModal uses specific Save network settings verb');
+    assert.ok(settingsHtml.includes(t('network.deleteNetwork')), 'NetworkSettingsModal uses specific Delete network verb');
+
+    const pwaHtml = renderToStaticMarkup(
+      React.createElement(PwaMobileCard, {
+        t,
+        locale: 'en',
+        networkId: network.id,
+        pwaTunnel: topology.pwaTunnel,
+        member: { ...topology.members[0], online: true, pwaUrl: 'https://alpha.example.com' },
+        onMintGrant: async () => ({
+          grantId: 'grant-1',
+          routeId: 'route-1',
+          fqdn: 'alpha.example.com',
+          publicUrl: 'https://alpha.example.com',
+          token: 'tok',
+          loginUrl: 'https://alpha.example.com/?grant=tok',
+          expiresAt: '2026-12-30T00:00:00.000Z',
+          autoApprove: false,
+        }),
+      }),
+    );
+    assert.ok(pwaHtml.includes(t('devices.pwaGenerateQr')), 'PwaMobileCard renders interactive QR action');
+    assert.ok(pwaHtml.includes(t('devices.pwaAutoApproveLabel')), 'PwaMobileCard renders auto-approve option');
+    assert.ok(!pwaHtml.includes(t('devices.pwaIdleHint')), 'PwaMobileCard removes verbose idle hint');
+    assert.ok(!pwaHtml.includes(t('devices.pwaFirstLoadHint')), 'PwaMobileCard removes verbose first-load hint');
+
+    const runtimeLoadingHtml = renderToStaticMarkup(
+      React.createElement(RuntimeStrip, {
+        t,
+        runtime: null,
+        loading: true,
+        accountsLoading: true,
+      }),
+    );
+    assert.ok(tagsWithClass(runtimeLoadingHtml, 'span', 'skeleton-bar').length >= 4, 'RuntimeStrip renders KPI skeletons while loading');
+
+    const topBarHtml = renderToStaticMarkup(
+      React.createElement(TopBar, {
+        t,
+        user: { id: 'u-admin', email: 'admin@example.com', role: 'admin' },
+        quota: null,
+        networks: [network],
+        topology: {},
+        selectedNetworkId: network.id,
+        onSelectNetwork: () => {},
+        onCreateNetwork: () => {},
+        onGoHome: () => {},
+        view: 'networks',
+        onChangeView: () => {},
+        theme: 'light',
+        onToggleTheme: () => {},
+        onToggleLocale: () => {},
+        onLogout: () => {},
+        onOpenAccountSettings: () => {},
+        ui: { ...state.ui, accountMenuOpen: true },
+        onUi: () => {},
+      }),
+    );
+    assert.ok(topBarHtml.includes(t('view.networks')), 'TopBar keeps Networks nav inside account dropdown');
+    assert.ok(topBarHtml.includes(t('view.admin')), 'TopBar keeps Gateway admin nav inside account dropdown');
+    assert.ok(topBarHtml.includes(`>${t('account.settings')}<`), 'TopBar renders Account settings without ellipsis');
+
+    const accountHtml = renderToStaticMarkup(
+      React.createElement(AccountSettingsModal, {
+        t,
+        user: { id: 'u-1', email: 'alice@example.com', role: 'user' },
+        smtpConfigured: false,
+        onClose: () => {},
+        onChangePassword: async () => {},
+        onRequestEmailChange: async () => ({ otpRequired: false, cooldownSec: 60 }),
+        onConfirmEmailChange: async () => {},
+      }),
+    );
+    assert.ok(
+      accountHtml.includes(`type="submit">${t('accountSettings.changePasswordTitle')}</button>`) ||
+        accountHtml.includes(`>${t('accountSettings.changePasswordTitle')}</button>`),
+      'AccountSettingsModal password submit button uses specific verb',
+    );
+  });
+
+  test('EditUserModal preserves permanent 9999-12-31 expiry on no-op and role-only saves while sending explicit expiry edits', async () => {
+    const localReq = createRequire(path.join(GATEWAY_ROOT, 'package.json'));
+    const mountEditUserModal = (user) => {
+      const cache = new Map();
+      const hookStates = [];
+      let hookIndex = 0;
+      const fakeReact = {
+        createElement: (type, elementProps, ...children) => ({
+          type,
+          props: { ...(elementProps ?? {}), children: children.length <= 1 ? children[0] : children },
+          key: elementProps?.key ?? null,
+        }),
+        Fragment: ({ children }) => children,
+        useId: () => `edit-user-${hookIndex++}`,
+        useRef: (init) => {
+          const idx = hookIndex++;
+          if (hookStates[idx] === undefined) hookStates[idx] = { current: init };
+          return hookStates[idx];
+        },
+        useState: (init) => {
+          const idx = hookIndex++;
+          if (hookStates[idx] === undefined) hookStates[idx] = typeof init === 'function' ? init() : init;
+          const setState = (next) => {
+            hookStates[idx] = typeof next === 'function' ? next(hookStates[idx]) : next;
+          };
+          return [hookStates[idx], setState];
+        },
+        useMemo: (fn) => {
+          hookIndex++;
+          return fn();
+        },
+        useEffect: () => {
+          hookIndex++;
+        },
+      };
+      const loadTsx = (absPath) => {
+        if (cache.has(absPath)) return cache.get(absPath).exports;
+        const mod = new Module(absPath);
+        cache.set(absPath, mod);
+        mod.require = (id) => {
+          if (id === 'react') return fakeReact;
+          if (id === 'react/jsx-runtime') {
+            const jsx = (type, elementProps, key) => ({ type, props: elementProps ?? {}, key: key ?? null });
+            return { Fragment: fakeReact.Fragment, jsx, jsxs: jsx };
+          }
+          if (id.startsWith('.')) {
+            const resolved = path.resolve(path.dirname(absPath), id);
+            const stem = resolved.endsWith('.js') ? resolved.slice(0, -3) : resolved;
+            for (const candidate of [resolved, `${stem}.tsx`, `${stem}.ts`, `${stem}.js`]) {
+              if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return loadTsx(candidate);
+            }
+          }
+          return localReq(id);
+        };
+        const source = fs.readFileSync(absPath, 'utf8');
+        const transpiled = ts.transpileModule(source, {
+          compilerOptions: {
+            module: ts.ModuleKind.CommonJS,
+            target: ts.ScriptTarget.ES2022,
+            jsx: ts.JsxEmit.ReactJSX,
+            esModuleInterop: true,
+          },
+          fileName: absPath,
+        }).outputText;
+        mod._compile(transpiled, absPath);
+        return mod.exports;
+      };
+
+      const { EditUserModal } = loadTsx(path.join(WEB_ROOT, 'components', 'AdminUsersGroups.tsx'));
+      const patches = [];
+      let savedCount = 0;
+      const client = {
+        updateAdminUser: async (userId, patch) => {
+          patches.push({ userId, patch });
+        },
+      };
+      const groups = [
+        { id: 'grp_default', code: 'default', name: 'Default', isDefault: true, maxNetworks: 3, maxPeersPerNetwork: 8, maxRelayKbps: 1024, monthlyRelayQuotaBytes: 1048576, userCount: 1 },
+      ];
+      const render = () => {
+        hookIndex = 0;
+        return EditUserModal({
+          t,
+          client,
+          groups,
+          user,
+          isSelf: false,
+          onClose: () => {},
+          onSaved: () => {
+            savedCount += 1;
+          },
+        });
+      };
+      const findForm = (tree) => collectTreeNodes(tree, (n) => n.type === 'form')[0];
+      const findDateInput = (tree) => {
+        const field = collectTreeNodes(tree, (n) => typeof n.type === 'function' && n.props?.id === 'admin-edit-expiry')[0];
+        assert.ok(field, 'expected admin-edit-expiry FormField');
+        return field.props.children({ id: 'admin-edit-expiry' });
+      };
+      return { render, findForm, findDateInput, patches, getSavedCount: () => savedCount };
+    };
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+    const permanentUser = {
+      ...makeAdminUser('u-perm', 'perm@example.com'),
+      groupExpiresAt: '9999-12-31T00:00:00.000Z',
+    };
+    const mNoop = mountEditUserModal(permanentUser);
+    const noopTree = mNoop.render();
+    mNoop.findForm(noopTree).props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.deepEqual(mNoop.patches, [], 'unchanged permanent-expiry user emits zero PATCH');
+    assert.equal(mNoop.getSavedCount(), 1, 'no-op save calls onSaved directly');
+
+    const mRole = mountEditUserModal(permanentUser);
+    const roleTree1 = mRole.render();
+    const adminRadio = collectTreeNodes(roleTree1, (n) => n.type === 'input' && n.props?.name === 'admin-edit-role')[1];
+    assert.ok(adminRadio, 'expected admin role radio');
+    adminRadio.props.onChange();
+    const roleTree2 = mRole.render();
+    mRole.findForm(roleTree2).props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.deepEqual(mRole.patches, [{ userId: 'u-perm', patch: { role: 'admin' } }], 'role-only edit omits groupExpiresAt');
+    assert.equal(mRole.getSavedCount(), 1);
+
+    const mSetDate = mountEditUserModal(permanentUser);
+    const dateTree1 = mSetDate.render();
+    mSetDate.findDateInput(dateTree1).props.onChange({ target: { value: '2027-06-15' } });
+    const dateTree2 = mSetDate.render();
+    mSetDate.findForm(dateTree2).props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.deepEqual(mSetDate.patches, [{ userId: 'u-perm', patch: { groupExpiresAt: '2027-06-15T00:00:00.000Z' } }]);
+    assert.equal(mSetDate.getSavedCount(), 1);
+
+    const finiteUser = {
+      ...makeAdminUser('u-fin', 'fin@example.com'),
+      groupExpiresAt: '2027-06-15T00:00:00.000Z',
+    };
+    const mClear = mountEditUserModal(finiteUser);
+    const clearTree1 = mClear.render();
+    mClear.findDateInput(clearTree1).props.onChange({ target: { value: '' } });
+    const clearTree2 = mClear.render();
+    mClear.findForm(clearTree2).props.onSubmit({ preventDefault() {} });
+    await flush();
+    assert.deepEqual(mClear.patches, [{ userId: 'u-fin', patch: { groupExpiresAt: null } }]);
+    assert.equal(mClear.getSavedCount(), 1);
   });
 
   test('handleTableRowPointerClick delegates non-interactive cell clicks and ignores buttons and text selection', async () => {
