@@ -11,7 +11,7 @@ import {
   type LocalPluginInfo,
   type PluginBridgeStatusView,
 } from './plugin-bridge.ts'
-import { isFullyQualifiedPath } from './remote-path.ts'
+import { isValidWorkspaceRootSyntax } from './remote-path.ts'
 import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance-types.ts'
 export type { HostedPwaGuidance, HostedPwaTunnelMode, LocalPluginInfo }
 
@@ -1112,11 +1112,6 @@ export function boolField(field: string, defaultValue = false): SettingsFieldSpe
     format: (value) => ((defaultValue ? value !== false : value === true) ? 'true' : 'false'),
     parse: (text) => (text === 'true' || text === 'false' ? { kind: 'set', value: text === 'true' } : undefined),
   }
-}
-
-function isValidWorkspaceRootSyntax(entry: string): boolean {
-  if (entry.startsWith('//')) return isFullyQualifiedPath(entry, 'win32')
-  return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
 }
 
 export function normalizeValidWorkspaceRoots(value: unknown): string[] | undefined {
