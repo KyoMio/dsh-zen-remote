@@ -337,10 +337,11 @@ async function loginToGateway(
   origin: string,
   email: string,
   password: string,
-  devicePublicKeyHex: string,
+  engine: PeerEngine,
 ): Promise<GatewayLoginOutcome> {
   let loginRes: Response
   try {
+    const devicePublicKeyHex = engine.pairingIdentity().publicKeyHex
     loginRes = await fetchImpl(`${origin}/api/v1/auth/login`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -551,7 +552,7 @@ export async function handlePeerJoinRoute(
     reachable.origin,
     email,
     password,
-    engine.pairingIdentity().publicKeyHex,
+    engine,
   )
   if (!login.ok) {
     responseJson(res, login.status, { ok: false, error: { code: login.code } })

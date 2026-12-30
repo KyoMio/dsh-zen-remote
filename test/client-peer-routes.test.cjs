@@ -1824,3 +1824,128 @@ test('CLIENT_PEER_LEAVE_ROUTE rejects expectedNetworkId mismatch with 409 networ
     await closeServer(server)
   }
 })
+
+test('CLIENT_PEER_JOIN_ROUTE never downgrades bare fc/fd/fe80 public domains to HTTP while preserving private IPv6 fallback', async () => {
+  // Public hostnames starting with fc/fd/fe80 without scheme must fail 502 after HTTPS ping fails,
+  // never falling back to plaintext HTTP for ping or login.
+  for (const publicHost of ['fcloud.example.org', 'fd.example.org', 'fe80.example.org']) {
+    const { engine, calls } = makePeerEngine()
+    const fetchCalls = []
+    const fetchImpl = async (url, init) => {
+      const target = String(url)
+      fetchCalls.push(`${init?.method ?? 'GET'} ${target}`)
+      if (target.startsWith('https://')) throw new Error('ECONNREFUSED')
+      if (target.endsWith('/peer/v1/ping')) {
+        return new Response(JSON.stringify({ ok: true, data: { gateway: true } }), { status: 200 })
+      }
+      throw new Error(`unexpected plaintext fetch: ${target}`)
+    }
+    const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine, fetchImpl })
+    try {
+      const res = await request(port, {
+        method: 'POST',
+        path: PEER_JOIN_PATH,
+        headers: sameOrigin(port),
+        body: { gatewayUrl: publicHost, email: 'u@example.com', password: 'pw' },
+      })
+      assert.equal(res.status, 502, `${publicHost} must return 502 when HTTPS probe fails`)
+      assert.deepEqual(JSON.parse(res.body), { ok: false, error: { code: 'gateway-unreachable' } })
+      assert.deepEqual(fetchCalls, [`GET https://${publicHost}:19393/peer/v1/ping`])
+      assert.deepEqual(calls, [])
+    } finally {
+      await closeServer(server)
+    }
+  }
+
+  // Real private/loopback IPv6 literals without scheme keep HTTPS->HTTP fallback compatibility.
+  for (const privateV6 of ['[fc00::1]:19393', '[fd00::1]:19393', '[fe80::1]:19393', '[::1]:19393']) {
+    const { engine, calls } = makePeerEngine()
+    const fetchCalls = []
+    const fetchImpl = async (url, init) => {
+      const target = String(url)
+      fetchCalls.push(`${init?.method ?? 'GET'} ${target}`)
+      if (target.startsWith('https://')) throw new Error('ECONNREFUSED')
+      if (target.endsWith('/peer/v1/ping')) {
+        return new Response(JSON.stringify({ ok: true, data: { gateway: true } }), { status: 200 })
+      }
+      if (target.endsWith('/api/v1/auth/login')) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'set-cookie': 'zr_gw_session=v6tok; Path=/' },
+        })
+      }
+      if (target.endsWith('/api/v1/networks')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              networks: [{ id: '1122334455667788', name: 'LAN v6', admissionMode: 'manual' }],
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (target.endsWith('/api/v1/auth/logout')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      throw new Error(`unexpected fetch: ${target}`)
+    }
+    const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine, fetchImpl })
+    try {
+      const res = await request(port, {
+        method: 'POST',
+        path: PEER_JOIN_PATH,
+        headers: sameOrigin(port),
+        body: { gatewayUrl: privateV6, email: 'u@example.com', password: 'pw' },
+      })
+      assert.equal(res.status, 200, `${privateV6} should still allow HTTP fallback`)
+      assert.deepEqual(JSON.parse(res.body), {
+        ok: true,
+        networkId: '1122334455667788',
+        manualApproval: true,
+      })
+      assert.deepEqual(fetchCalls, [
+        `GET https://${privateV6}/peer/v1/ping`,
+        `GET http://${privateV6}/peer/v1/ping`,
+        `POST http://${privateV6}/api/v1/auth/login`,
+        `GET http://${privateV6}/api/v1/networks`,
+        `POST http://${privateV6}/api/v1/auth/logout`,
+      ])
+      assert.deepEqual(calls, [['join', `zr-net://${privateV6}/1122334455667788`]])
+    } finally {
+      await closeServer(server)
+    }
+  }
+})
+
+test('CLIENT_PEER_JOIN_ROUTE returns 502 gateway-unreachable without leaking internals when pairingIdentity() throws', async () => {
+  const { engine, calls } = makePeerEngine()
+  engine.pairingIdentity = () => {
+    throw new Error('volatile config read failed at /secret/internal/path')
+  }
+  const fetchCalls = []
+  const fetchImpl = async (url, init) => {
+    const target = String(url)
+    fetchCalls.push(`${init?.method ?? 'GET'} ${target}`)
+    if (target.endsWith('/peer/v1/ping')) {
+      return new Response(JSON.stringify({ ok: true, data: { gateway: true } }), { status: 200 })
+    }
+    throw new Error(`unexpected fetch after pairingIdentity failure: ${target}`)
+  }
+  const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine, fetchImpl })
+  try {
+    const res = await request(port, {
+      method: 'POST',
+      path: PEER_JOIN_PATH,
+      headers: sameOrigin(port),
+      body: { gatewayUrl: 'https://gw.example.org:19393', email: 'u@example.com', password: 'pw' },
+    })
+    assert.equal(res.status, 502)
+    assert.deepEqual(JSON.parse(res.body), { ok: false, error: { code: 'gateway-unreachable' } })
+    assert.equal(res.body.includes('/secret/internal/path'), false, 'must not leak internal error message')
+    assert.deepEqual(fetchCalls, ['GET https://gw.example.org:19393/peer/v1/ping'])
+    assert.deepEqual(calls, [])
+  } finally {
+    await closeServer(server)
+  }
+})

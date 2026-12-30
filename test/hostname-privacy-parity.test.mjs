@@ -10,17 +10,17 @@ import { isLoopbackOrPrivateHostname as gatewayImpl } from '../gateway-server/sr
 
 const SAMPLES = [
   // 带方括号的 IPv6（Node 的 URL.hostname 形式）
-  '[::1]', '[::1', '[fd00::1]', '[fe80::1]', '[FC00::1]', '[2001:db8::1]', '[::ffff:127.0.0.1]', '[]',
+  '[::1]', '[::1', '[0:0:0:0:0:0:0:1]', '[fd00::1]', '[fe80::1]', '[febf::1]', '[fec0::1]', '[FC00::1]', '[fc::1]', '[2001:db8::1]', '[::ffff:127.0.0.1]', '[]',
   // 不带方括号的 IPv6
-  '::1', '::1]', 'fd00::1', 'fc00::1', 'fe80::1', 'FD12:3456::1', '2001:db8::1', '::',
+  '::1', '::1]', '0:0:0:0:0:0:0:1', 'fd00::1', 'fc00::1', 'fe80::1', 'febf::1', 'fec0::1', 'fc::1', 'FD12:3456::1', '2001:db8::1', '::', 'fd00::1::2', 'fe80:not:an:ip',
   // 名字与后缀
   'localhost', 'LOCALHOST', 'LocalHost', 'nas.local', 'router.lan', 'NAS.LOCAL', 'example.com', 'localhost.example.com', 'mylocal',
   // IPv4 各段与边界
   '127.0.0.1', '127.255.255.255', '10.0.0.1', '192.168.1.1', '172.16.0.1', '172.31.255.255', '172.15.0.1', '172.32.0.1',
   '169.254.1.1', '100.64.0.1', '100.127.255.255', '100.63.255.255', '100.128.0.1', '8.8.8.8', '1.1.1.1',
   '256.0.0.1', '10.256.0.1', '192.168.1', '192.168.1.1.1',
-  // 按决定保留的前缀行为：这些域名仍被判为内网，两边必须一致
-  'fdsa.example.com', 'fcbarcelona.com', 'fe80', 'fd',
+  // 以 fc/fd/fe80 开头的公网域名或非 IPv6 字符串不得误判为私网 IPv6
+  'fcloud.example.org', 'fd.example.org', 'fe80.example.org', 'fdsa.example.com', 'fcbarcelona.com', 'fe80', 'fd',
   '', '[', ']',
 ]
 
@@ -34,16 +34,22 @@ test('main repo and gateway-server agree on loopback/private hostname classifica
   assert.deepEqual(mismatches, [], 'isLoopbackOrPrivateHostname 两边结果不一致：\n  ' + mismatches.join('\n  '))
 })
 
-test('bracketed IPv6 literals are classified like their bare form, and the prefix behavior is unchanged', () => {
+test('bracketed IPv6 literals are classified like their bare form, and only real private IPv6 literals match', () => {
   for (const impl of [mainImpl, gatewayImpl]) {
-    for (const bare of ['::1', 'fd00::1', 'fe80::1', '2001:db8::1']) {
+    for (const bare of ['::1', '0:0:0:0:0:0:0:1', 'fc00::1', 'fd00::1', 'fe80::1', 'febf::1', 'fec0::1', 'fc::1', '2001:db8::1']) {
       assert.equal(impl('[' + bare + ']'), impl(bare), 'bracketed ' + bare)
     }
     assert.equal(impl('[::1]'), true)
+    assert.equal(impl('0:0:0:0:0:0:0:1'), true)
+    assert.equal(impl('[fc00::1]'), true)
     assert.equal(impl('[fd00::1]'), true)
+    assert.equal(impl('[fe80::1]'), true)
+    assert.equal(impl('[febf::1]'), true)
+    assert.equal(impl('[fec0::1]'), false)
+    assert.equal(impl('[fc::1]'), false)
     assert.equal(impl('[2001:db8::1]'), false)
-    // Kyomio 决定：IPv6 前缀判断不收紧，这类域名保持判为内网
-    assert.equal(impl('fdsa.example.com'), true)
-    assert.equal(impl('fcbarcelona.com'), true)
+    for (const publicHost of ['fcloud.example.org', 'fd.example.org', 'fe80.example.org', 'fdsa.example.com', 'fcbarcelona.com', 'fe80', 'fd']) {
+      assert.equal(impl(publicHost), false, publicHost + ' must not be treated as private IPv6')
+    }
   }
 })
