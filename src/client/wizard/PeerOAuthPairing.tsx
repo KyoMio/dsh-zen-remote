@@ -707,9 +707,11 @@ export function PeerOAuthPairing({
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(expectedNetworkId ? { expectedNetworkId } : {}),
-        })
-        const leaveBody = (await leaveRes.json().catch(() => ({}))) as { ok?: boolean; error?: { code?: string } }
-        if (!leaveRes.ok || leaveBody.ok !== true) {
+        }).catch(() => null)
+        const leaveBody = leaveRes !== null
+          ? (await leaveRes.json().catch(() => ({}))) as { ok?: boolean; error?: { code?: string } }
+          : null
+        if (leaveRes === null || !leaveRes.ok || leaveBody?.ok !== true) {
           joiningNetworkIdRef.current = null
           const statusRes = await fetch(CLIENT_PEER_STATUS_ROUTE, { cache: 'no-store' }).catch(() => null)
           if (statusRes?.ok) {
@@ -720,9 +722,11 @@ export function PeerOAuthPairing({
             }
           }
           setStage('select')
-          const code = leaveRes.status === 409 || leaveBody.error?.code === 'network-changed'
-            ? 'network-changed'
-            : 'failed'
+          const code = leaveRes === null
+            ? 'network'
+            : leaveRes.status === 409 || leaveBody?.error?.code === 'network-changed'
+              ? 'network-changed'
+              : 'failed'
           throw new Error(code)
         }
       }

@@ -11547,7 +11547,74 @@ test('M2 follow-up: canceling PeerOAuthPairing during joining binds expectedNetw
     'surfaces networkChanged error alert',
   )
   h.dispose()
-})
 
+  // Network exception thrown by fetch during leave must also preserve OAuth session, refresh status, and exit joining.
+  let throwLeaveCancelCalls = 0
+  let throwLeaveStatusPolls = 0
+  const throwLeaveActionsRef = { current: null }
+  const throwLeaveStates = []
+  const throwLeaveContexts = []
+  const hErr = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/pairing')) {
+        const payload = JSON.parse(String(init?.body ?? '{}'))
+        if (payload.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+        if (payload.action === 'networks') {
+          return new Response(JSON.stringify({
+            ok: true,
+            networks: [{ id: 'net-a', name: 'Network A', admissionMode: 'both', frozen: false }],
+          }), { status: 200 })
+        }
+        if (payload.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'ops@example.test' }), { status: 200 })
+        if (payload.action === 'join') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        if (payload.action === 'cancel') {
+          throwLeaveCancelCalls += 1
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/status')) {
+        throwLeaveStatusPolls += 1
+        return new Response(JSON.stringify({
+          configured: false,
+          nodeId: 'bb22cc33',
+          networkId: null,
+          gatewayState: 'unconfigured',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/leave')) {
+        throw new TypeError('Failed to fetch')
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      t: (k) => zh[k] ?? k,
+      active: true,
+      selectedRole: true,
+      prepare: async () => {},
+      onStep: () => {},
+      onNetworkContextChange: (id) => { throwLeaveContexts.push(id) },
+      onStateChange: (s) => { throwLeaveStates.push(s) },
+      actionsRef: throwLeaveActionsRef,
+      hideInlineActions: true,
+    }),
+  })
+  await hErr.settle()
+  assert.equal(throwLeaveStates.at(-1)?.stage, 'select')
+  throwLeaveActionsRef.current.join()
+  await hErr.settle()
+  assert.equal(throwLeaveStates.at(-1)?.stage, 'joining')
+  const pollsBeforeThrow = throwLeaveStatusPolls
+  throwLeaveActionsRef.current.cancel()
+  await hErr.settle()
+  assert.equal(throwLeaveCancelCalls, 0, 'does not revoke OAuth session when leave fetch throws')
+  assert.ok(throwLeaveStatusPolls > pollsBeforeThrow, 'refreshes peer status after leave fetch throws')
+  assert.equal(throwLeaveContexts.at(-1), null, 'syncs cleared network context after leave fetch throws')
+  assert.equal(throwLeaveStates.at(-1)?.stage, 'select', 'exits joining back to select so modal unlocks')
+  hErr.dispose()
+})
 
 
