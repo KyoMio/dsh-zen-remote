@@ -20,6 +20,9 @@ export const RELAY_LEDGER_SCHEMA = [
   )`,
   `CREATE INDEX IF NOT EXISTS relay_byte_leases_owner_month
     ON relay_byte_leases (owner_id, year_month)`,
+  `CREATE INDEX IF NOT EXISTS relay_byte_leases_open_owner_month
+    ON relay_byte_leases (owner_id, year_month, outstanding_bytes)
+    WHERE outstanding_bytes > 0`,
   `CREATE TABLE IF NOT EXISTS relay_usage_batches (
     relay_id TEXT NOT NULL,
     boot_id TEXT NOT NULL,

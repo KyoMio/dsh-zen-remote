@@ -239,6 +239,116 @@ function runTestChild(mode, schema, deadlineMs) {
     });
   });
 
+  test('relay_byte_leases partial covering index accelerates active balance queries on PostgreSQL', { timeout: 30_000 }, async (t) => {
+    const { rows: idxRows } = await store.query(
+      `SELECT indexname, indexdef
+         FROM pg_indexes
+        WHERE schemaname = current_schema()
+          AND tablename = 'relay_byte_leases'
+          AND indexname IN ('relay_byte_leases_owner_month', 'relay_byte_leases_open_owner_month')
+        ORDER BY indexname`,
+    );
+    const byName = new Map(idxRows.map((r) => [r.indexname, r.indexdef]));
+    assert.ok(byName.has('relay_byte_leases_owner_month'), 'relay_byte_leases_owner_month must be preserved');
+    assert.ok(byName.has('relay_byte_leases_open_owner_month'), 'relay_byte_leases_open_owner_month must exist');
+    assert.match(byName.get('relay_byte_leases_open_owner_month'), /WHERE\s+\(?outstanding_bytes\s*>\s*0\)?/i);
+
+    const group = await store.createUserGroup({
+      code: `pgidx${randomBytes(3).toString('hex')}`,
+      name: 'PG Partial Index',
+      maxNetworks: 4,
+      maxPeersPerNetwork: 8,
+      relayRateKbps: 4096,
+      monthlyRelayQuotaBytes: 1_000_000,
+    });
+    const owner = await store.createUser({
+      email: `pg-lease-idx-${randomBytes(4).toString('hex')}@local`,
+      passwordHash: await hashPassword('pg-lease-idx-pass'),
+      role: 'user',
+      groupId: group.id,
+    });
+    t.after(async () => {
+      await store.deleteUser(owner.id).catch(() => {});
+      await store.deleteUserGroup(group.id).catch(() => {});
+    });
+    const net = await store.createNetwork({
+      ownerId: owner.id,
+      name: 'pg-lease-idx-net',
+      admissionMode: 'manual',
+      joinKeyEnc: enc('pg-idx-key'),
+      maxPeers: 4,
+    });
+
+    const nowMs = Date.parse('2026-12-15T00:00:00.000Z');
+    const yearMonth = '2026-12';
+    await store.query(
+      `INSERT INTO relay_byte_leases
+         (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms, closed)
+       SELECT 'pg-closed-' || g, 'relay-1', $1, $2, $3, 262144, 262144, 0, $4, 1
+         FROM generate_series(1, 20000) AS g`,
+      [net.id, owner.id, yearMonth, nowMs - 1000],
+    );
+    await store.query(
+      `INSERT INTO relay_byte_leases
+         (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms, closed)
+       VALUES
+         ('pg-open-1', 'relay-1', $1, $2, $3, 200000, 200000, 120000, $4, 0),
+         ('pg-open-2', 'relay-1', $1, $2, $3, 300000, 300000, 180000, $4, 0)`,
+      [net.id, owner.id, yearMonth, nowMs + 30_000],
+    );
+    await store.query('ANALYZE relay_byte_leases');
+
+    const capturedSql = [];
+    await withRootClient(databaseUrlFor(ownedSchema, 'zr_pg_lease_idx_plan'), async (client) => {
+      const spied = new PgStore(async (sql, params) => {
+        capturedSql.push(sql);
+        return client.query(sql, params);
+      });
+      const granted = await spied.reserveRelayLease(
+        { leaseId: 'pg-open-3', relayId: 'relay-1', networkId: net.id, bytes: 100_000 },
+        nowMs,
+      );
+      assert.equal(granted?.bytes, 100_000);
+      const totals = await spied.getRelayLedgerTotals(owner.id, yearMonth);
+      const fullScan = await client.query(
+        'SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2',
+        [owner.id, yearMonth],
+      );
+      assert.equal(Number(fullScan.rows[0].bytes), 400_000);
+      assert.equal(totals.reservedBytes, 400_000);
+
+      const reserveSumSql = capturedSql.find((sql) => sql.includes('SUM(outstanding_bytes)') && !sql.includes('control_bytes'));
+      const totalsSql = capturedSql.find((sql) => sql.includes('SUM(outstanding_bytes)') && sql.includes('control_bytes'));
+      assert.ok(reserveSumSql, 'PgStore.reserveRelayLease must execute SUM(outstanding_bytes) query');
+      assert.ok(totalsSql, 'PgStore.getRelayLedgerTotals must execute SUM(outstanding_bytes) subquery');
+
+      const collectIndexScans = (node, out = []) => {
+        if (!node || typeof node !== 'object') return out;
+        if (typeof node['Index Name'] === 'string') {
+          out.push({ nodeType: node['Node Type'], indexName: node['Index Name'] });
+        }
+        if (Array.isArray(node.Plans)) {
+          for (const child of node.Plans) collectIndexScans(child, out);
+        }
+        return out;
+      };
+
+      const reserveExplain = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${reserveSumSql}`, [owner.id, yearMonth]);
+      const reserveScans = collectIndexScans(reserveExplain.rows[0]['QUERY PLAN'][0].Plan);
+      assert.ok(
+        reserveScans.some((s) => s.indexName === 'relay_byte_leases_open_owner_month' && (s.nodeType === 'Index Scan' || s.nodeType === 'Index Only Scan')),
+        `reserveRelayLease SUM must use partial index relay_byte_leases_open_owner_month, got: ${JSON.stringify(reserveScans)}`,
+      );
+
+      const totalsExplain = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${totalsSql}`, [owner.id, yearMonth]);
+      const totalsScans = collectIndexScans(totalsExplain.rows[0]['QUERY PLAN'][0].Plan);
+      assert.ok(
+        totalsScans.some((s) => s.indexName === 'relay_byte_leases_open_owner_month' && (s.nodeType === 'Index Scan' || s.nodeType === 'Index Only Scan')),
+        `getRelayLedgerTotals reserved_bytes must use partial index relay_byte_leases_open_owner_month, got: ${JSON.stringify(totalsScans)}`,
+      );
+    });
+  });
+
   after(async () => {
     const problems = [];
     if (store !== undefined) {

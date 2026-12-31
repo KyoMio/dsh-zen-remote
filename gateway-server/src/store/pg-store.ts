@@ -1162,7 +1162,7 @@ export class PgStore implements GatewayStore {
         [ownerId, yearMonth])).rows[0];
       const concurrentlyIssued = await findLease();
       if (concurrentlyIssued !== undefined) return readLease(input, concurrentlyIssued);
-      const reserved = (await tx('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2',
+      const reserved = (await tx('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2 AND outstanding_bytes > 0',
         [ownerId, yearMonth])).rows[0];
       const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
         Number(usage?.relay_bytes ?? 0), Number(reserved?.bytes ?? 0));
@@ -1221,7 +1221,7 @@ export class PgStore implements GatewayStore {
   async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
     const { rows } = await this.query(`SELECT
       COALESCE((SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $1 AND year_month = $2), 0) AS data_bytes,
-      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2) AS reserved_bytes,
+      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2 AND outstanding_bytes > 0) AS reserved_bytes,
       (SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
         WHERE l.owner_id = $1 AND l.year_month = $2) AS control_bytes`, [ownerId, yearMonth]);
     const row = rows[0];

@@ -2903,6 +2903,130 @@ describe('GatewayStore batch aggregate methods', () => {
     }
   });
 
+  test('SqliteStore relay lease balance queries use partial covering index relay_byte_leases_open_owner_month', async (t) => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    t.after(() => store.close());
+
+    const indexNames = store.db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'relay_byte_leases'",
+    ).all().map((row) => row.name);
+    assert.ok(indexNames.includes('relay_byte_leases_owner_month'), 'existing owner_month index must be preserved');
+    assert.ok(indexNames.includes('relay_byte_leases_open_owner_month'), 'partial covering index must be created');
+
+    const nowMs = Date.parse('2026-12-15T00:00:00.000Z');
+    const yearMonth = '2026-12';
+    const quotaBytes = 10_000_000;
+    const capped = await store.createUserGroup({
+      code: 'leaseidx',
+      name: 'Lease Partial Index',
+      maxNetworks: 10,
+      maxPeersPerNetwork: 8,
+      relayRateKbps: 4096,
+      monthlyRelayQuotaBytes: quotaBytes,
+    });
+    const owner = await store.createUser({ email: 'lease-idx@local', passwordHash: TENANT_HASH, role: 'user', groupId: capped.id });
+    const net = await store.createNetwork({ ownerId: owner.id, name: 'lease-idx-net', admissionMode: 'manual', joinKeyEnc: '', maxPeers: 4 });
+
+    // Seed 100,000 closed historical leases + 2 active leases for the same (owner_id, year_month).
+    const closedCount = 100_000;
+    store.db.exec('BEGIN IMMEDIATE');
+    try {
+      const insertClosed = store.db.prepare(
+        `INSERT INTO relay_byte_leases
+           (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms, closed)
+         VALUES (?, 'relay-1', ?, ?, ?, 262144, 262144, 0, ?, 1)`,
+      );
+      for (let i = 0; i < closedCount; i += 1) {
+        insertClosed.run(`closed-${i}`, net.id, owner.id, yearMonth, nowMs - 1000);
+      }
+      const insertOpen = store.db.prepare(
+        `INSERT INTO relay_byte_leases
+           (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms, closed)
+         VALUES (?, 'relay-1', ?, ?, ?, ?, ?, ?, ?, 0)`,
+      );
+      insertOpen.run('open-1', net.id, owner.id, yearMonth, 200_000, 200_000, 150_000, nowMs + 30_000);
+      insertOpen.run('open-2', net.id, owner.id, yearMonth, 300_000, 300_000, 250_000, nowMs + 30_000);
+      store.db.exec('COMMIT');
+    } catch (err) {
+      store.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    // Capture exact SQL executed by reserveRelayLease and getRelayLedgerTotals and verify EXPLAIN QUERY PLAN.
+    const capturedSql = [];
+    const origPrepare = store.db.prepare.bind(store.db);
+    store.db.prepare = (sql) => {
+      capturedSql.push(sql);
+      return origPrepare(sql);
+    };
+    let granted;
+    let totals;
+    try {
+      granted = await store.reserveRelayLease(
+        { leaseId: 'open-3', relayId: 'relay-1', networkId: net.id, bytes: 100_000 },
+        nowMs,
+      );
+      totals = await store.getRelayLedgerTotals(owner.id, yearMonth);
+    } finally {
+      store.db.prepare = origPrepare;
+    }
+
+    assert.equal(granted?.bytes, 100_000);
+    const fullScanReserved = Number(
+      store.db.prepare('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ?')
+        .get(owner.id, yearMonth).bytes,
+    );
+    assert.equal(fullScanReserved, 500_000);
+    assert.equal(totals.reservedBytes, fullScanReserved);
+
+    const reserveSumSql = capturedSql.find((sql) => sql.includes('SUM(outstanding_bytes)') && !sql.includes('control_bytes'));
+    const totalsSql = capturedSql.find((sql) => sql.includes('SUM(outstanding_bytes)') && sql.includes('control_bytes'));
+    assert.ok(reserveSumSql, 'reserveRelayLease must execute SUM(outstanding_bytes) query');
+    assert.ok(totalsSql, 'getRelayLedgerTotals must execute SUM(outstanding_bytes) subquery');
+
+    const explainPlan = (sql) => store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((row) => String(row.detail));
+    const reservePlan = explainPlan(reserveSumSql);
+    const totalsPlan = explainPlan(totalsSql);
+    assert.ok(
+      reservePlan.some((d) => d.includes('USING COVERING INDEX relay_byte_leases_open_owner_month')),
+      `reserveRelayLease SUM must use covering index relay_byte_leases_open_owner_month, got: ${JSON.stringify(reservePlan)}`,
+    );
+    assert.ok(
+      totalsPlan.some((d) => d.includes('USING COVERING INDEX relay_byte_leases_open_owner_month')),
+      `getRelayLedgerTotals reserved_bytes must use covering index relay_byte_leases_open_owner_month, got: ${JSON.stringify(totalsPlan)}`,
+    );
+
+    // Measure median latency of reserveRelayLease under 100,000 closed leases.
+    const samples = [];
+    for (let i = 0; i < 25; i += 1) {
+      const t0 = performance.now();
+      const lease = await store.reserveRelayLease(
+        { leaseId: `bench-${i}`, relayId: 'relay-1', networkId: net.id, bytes: 1024 },
+        nowMs,
+      );
+      samples.push(performance.now() - t0);
+      assert.equal(lease?.bytes, 1024);
+    }
+    samples.sort((a, b) => a - b);
+    const medianMs = samples[Math.floor(samples.length / 2)];
+    assert.ok(medianMs < 1, `expected sub-millisecond median reserveRelayLease latency with partial covering index, got ${medianMs.toFixed(4)} ms`);
+
+    // Verify quota enforcement matches exact unfiltered sum.
+    const expectedReserved = 500_000 + 25 * 1024;
+    const remaining = quotaBytes - expectedReserved;
+    const cappedGrant = await store.reserveRelayLease(
+      { leaseId: 'cap-hit', relayId: 'relay-1', networkId: net.id, bytes: remaining + 10_000 },
+      nowMs,
+    );
+    assert.equal(cappedGrant?.bytes, remaining);
+    const denied = await store.reserveRelayLease(
+      { leaseId: 'cap-denied', relayId: 'relay-1', networkId: net.id, bytes: 1 },
+      nowMs,
+    );
+    assert.equal(denied, null);
+    assert.equal((await store.getRelayLedgerTotals(owner.id, yearMonth)).reservedBytes, quotaBytes);
+  });
+
   test('SqliteStore countNetworkMemberStats merges 505 unique networks across 500-row chunks and deduplicates ids', async () => {
     const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
     try {

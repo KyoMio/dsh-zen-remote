@@ -1087,7 +1087,7 @@ export class SqliteStore implements GatewayStore {
       const { yearMonth, expiresAt } = relayLeaseWindow(nowMs, isExpiredFallback ? null : user.groupExpiresAt);
       const usage = this.db.prepare('SELECT CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
         .get(ownerId, yearMonth) as Row | undefined;
-      const reserved = this.db.prepare('SELECT CAST(COALESCE(SUM(outstanding_bytes), 0) AS TEXT) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ?')
+      const reserved = this.db.prepare('SELECT CAST(COALESCE(SUM(outstanding_bytes), 0) AS TEXT) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ? AND outstanding_bytes > 0')
         .get(ownerId, yearMonth) as Row;
       const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
         Number(usage?.relay_bytes ?? 0), toNum(reserved.bytes));
@@ -1131,7 +1131,7 @@ export class SqliteStore implements GatewayStore {
   async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
     const row = this.db.prepare(`SELECT
       COALESCE((SELECT CAST(relay_bytes AS TEXT) FROM monthly_relay_usage WHERE user_id = $owner AND year_month = $month), '0') AS data_bytes,
-      CAST((SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $owner AND year_month = $month) AS TEXT) AS reserved_bytes,
+      CAST((SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $owner AND year_month = $month AND outstanding_bytes > 0) AS TEXT) AS reserved_bytes,
       CAST((SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
         WHERE l.owner_id = $owner AND l.year_month = $month) AS TEXT) AS control_bytes`)
       .get({ owner: ownerId, month: yearMonth }) as Row;
