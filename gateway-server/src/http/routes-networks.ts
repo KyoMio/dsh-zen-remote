@@ -39,7 +39,7 @@ import type {
   TransitionAction,
   UserRecord,
 } from '../store/types.js';
-import { isLoopbackOrPrivateHostname } from './hostname.js';
+import { formatInviteTlsQuery } from './hostname.js';
 
 const ADMISSION_MODES: readonly AdmissionMode[] = ['key', 'manual', 'both'];
 
@@ -106,24 +106,24 @@ function buildJoinEndpoint(ctx: RouteContext): {
   query: string;
 } {
   let isTls: boolean;
-  let isPrivate: boolean;
   let authority: string;
   let gatewayUrl: string;
+  let query: string;
   if (ctx.config.publicUrl !== undefined) {
     const pub = new URL(ctx.config.publicUrl);
     isTls = pub.protocol === 'https:';
-    isPrivate = isLoopbackOrPrivateHostname(pub.hostname);
     authority = pub.port !== '' ? pub.host : `${pub.hostname}:${isTls ? '443' : '80'}`;
     gatewayUrl = pub.origin;
+    query = formatInviteTlsQuery(pub.hostname, isTls);
   } else {
     authority = ctx.req.headers['host'] ?? '';
     const hostname = extractHostname(authority);
     isTls = requestIsHttps(ctx.req);
-    isPrivate = hostname === '' || isLoopbackOrPrivateHostname(hostname);
     gatewayUrl = authority !== '' ? `${isTls ? 'https' : 'http'}://${authority}` : '';
+    query = hostname === ''
+      ? (isTls ? '?tls=1' : '')
+      : formatInviteTlsQuery(hostname, isTls);
   }
-  const inferredTls = !isPrivate;
-  const query = isTls === inferredTls ? '' : isTls ? '?tls=1' : '?tls=0';
   return { scheme: 'zr-net', authority, gatewayUrl, query };
 }
 

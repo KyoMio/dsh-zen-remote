@@ -25,9 +25,56 @@ const HOSTNAME_PATTERN = /^[A-Za-z0-9._\-]+$/
 const BRACKETED_IPV6_PATTERN = /^\[[0-9A-Fa-f:.]+\]$/
 const PORT_PATTERN = /^\d+$/
 
-export function isLoopbackOrPrivateHostname(hostname: string): boolean {
+function parseIpv6Hextets(addr: string): number[] | null {
+  if (!addr.includes(':')) return null
+  const dbl = addr.indexOf('::')
+  if (dbl >= 0 && addr.indexOf('::', dbl + 2) >= 0) return null
+  const leftStr = dbl >= 0 ? addr.slice(0, dbl) : addr
+  const rightStr = dbl >= 0 ? addr.slice(dbl + 2) : ''
+  const leftParts = leftStr === '' ? [] : leftStr.split(':')
+  const rightParts = rightStr === '' ? [] : rightStr.split(':')
+
+  const expand = (parts: string[], allowEmbeddedIpv4OnLast: boolean): number[] | null => {
+    const out: number[] = []
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i]
+      if (part === undefined) return null
+      if (allowEmbeddedIpv4OnLast && i === parts.length - 1 && part.includes('.')) {
+        const m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(part)
+        if (!m4) return null
+        const a = Number(m4[1])
+        const b = Number(m4[2])
+        const c = Number(m4[3])
+        const d = Number(m4[4])
+        if (a > 255 || b > 255 || c > 255 || d > 255) return null
+        out.push((a << 8) | b, (c << 8) | d)
+        continue
+      }
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return null
+      out.push(Number.parseInt(part, 16))
+    }
+    return out
+  }
+
+  const left = expand(leftParts, dbl < 0)
+  if (left === null) return null
+  const right = expand(rightParts, dbl >= 0)
+  if (right === null) return null
+
+  if (dbl < 0) {
+    return left.length === 8 ? left : null
+  }
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function normalizeHostname(hostname: string): string {
   // URL.hostname 形式的 IPv6 字面量带方括号（如 [::1]），先去掉再判定，与 gateway-server/src/http/hostname.ts 对齐。
-  const h = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1).toLowerCase() : hostname.toLowerCase()
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1).toLowerCase() : hostname.toLowerCase()
+}
+
+function classifyNonIpv6PrivateHostname(h: string): boolean | null {
   if (h === 'localhost') return true
   if (h.endsWith('.local') || h.endsWith('.lan')) return true // mDNS names / home-router suffixes
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
@@ -42,10 +89,39 @@ export function isLoopbackOrPrivateHostname(hostname: string): boolean {
     if (a === 100 && b >= 64 && b <= 127) return true // CGNAT 100.64.0.0/10 (Tailscale)
     return false
   }
-  if (h === '::1') return true
-  if (h.startsWith('fc') || h.startsWith('fd')) return true // IPv6 ULA fc00::/7
-  if (h.startsWith('fe80')) return true // IPv6 link-local
+  return null
+}
+
+export function isLoopbackOrPrivateHostname(hostname: string): boolean {
+  const h = normalizeHostname(hostname)
+  const nonV6 = classifyNonIpv6PrivateHostname(h)
+  if (nonV6 !== null) return nonV6
+  const v6 = parseIpv6Hextets(h)
+  if (v6 !== null) {
+    if (v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1) {
+      return true // IPv6 loopback ::1
+    }
+    const first = v6[0]
+    if (first !== undefined && (first & 0xfe00) === 0xfc00) return true // IPv6 ULA fc00::/7
+    if (first !== undefined && (first & 0xffc0) === 0xfe80) return true // IPv6 link-local fe80::/10
+  }
   return false
+}
+
+function isLegacyLoopbackOrPrivateHostname(hostname: string): boolean {
+  const h = normalizeHostname(hostname)
+  const nonV6 = classifyNonIpv6PrivateHostname(h)
+  if (nonV6 !== null) return nonV6
+  return h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')
+}
+
+function formatInviteTlsQuery(hostname: string, isTls: boolean): '' | '?tls=0' | '?tls=1' {
+  const inferredTls = !isLoopbackOrPrivateHostname(hostname)
+  const legacyInferredTls = !isLegacyLoopbackOrPrivateHostname(hostname)
+  if (isTls === inferredTls && isTls === legacyInferredTls) {
+    return ''
+  }
+  return isTls ? '?tls=1' : '?tls=0'
 }
 
 function parseInviteAuthority(authority: string, defaultPort: number = PEER_INVITE_DEFAULT_PORT): { rawHost: string; hostname: string; port: number } | null {
@@ -170,7 +246,7 @@ export function formatInviteUri(params: {
       : scheme === 'zr-net+insecure'
         ? false
         : inferredTls
-  const query = desiredTls === inferredTls ? '' : desiredTls ? '?tls=1' : '?tls=0'
+  const query = formatInviteTlsQuery(address.hostname, desiredTls)
   return `zr-net://${params.host}/${networkId}${query}${fragment}`
 }
 
@@ -256,8 +332,7 @@ export function buildKeylessInviteUri(params: {
   networkId: string
 }): string {
   const networkId = requireNetworkId(params.networkId, 'networkId')
-  const defaultTls = !isLoopbackOrPrivateHostname(params.hostname)
-  const query = params.tls === defaultTls ? '' : params.tls ? '?tls=1' : '?tls=0'
+  const query = formatInviteTlsQuery(params.hostname, params.tls)
   return `zr-net://${params.rawHost}:${params.port}/${networkId}${query}`
 }
 
@@ -304,7 +379,7 @@ export function assembleInviteUri(input: {
     : parsed.schemeMode === 'http'
       ? false
       : defaultTls
-  const query = tls === defaultTls ? '' : tls ? '?tls=1' : '?tls=0'
+  const query = formatInviteTlsQuery(parsed.hostname, tls)
   return { ok: true, inviteUri: `zr-net://${parsed.rawHost}:${parsed.port}/${networkId}${query}${fragment}` }
 }
 

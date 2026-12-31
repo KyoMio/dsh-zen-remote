@@ -253,6 +253,54 @@ test('formatInviteUri: round-trips through parseInviteUri', () => {
   assert.throws(() => formatInviteUri({ host: 'peer.example.com', networkId: '0123456789abcdef', scheme: 'nope' }), TypeError)
 })
 
+test('cross-version invite TLS query: hosts with legacy/new default mismatch always emit explicit ?tls=0|1', () => {
+  const netId = '0123456789abcdef'
+  // Public domains starting with fc/fd/fe80 were misclassified as private in v3.1.12;
+  // explicit ?tls=1 guarantees legacy plugins still connect over wss:// / https://.
+  for (const host of ['fcloud.example.org', 'fd.example.org:8443', 'fe80.example.org', '[fc::1]:8443']) {
+    const tlsUri = formatInviteUri({ host, networkId: netId, tls: true })
+    assert.equal(tlsUri, `zr-net://${host}/${netId}?tls=1`)
+    assert.equal(parseInviteUri(tlsUri)?.defaultTls, true)
+    assert.ok(parseInviteUri(tlsUri)?.wsUrl.startsWith('wss://'))
+
+    const plainUri = formatInviteUri({ host, networkId: netId, tls: false })
+    assert.equal(plainUri, `zr-net://${host}/${netId}?tls=0`)
+    assert.equal(parseInviteUri(plainUri)?.defaultTls, false)
+    assert.ok(parseInviteUri(plainUri)?.wsUrl.startsWith('ws://'))
+  }
+
+  // Real private IPv6 forms not recognized by v3.1.12 (febf::1, expanded ::1) must also carry explicit ?tls=0|1.
+  for (const host of ['[febf::1]:19393', '[0:0:0:0:0:0:0:1]:19393']) {
+    const plainUri = formatInviteUri({ host, networkId: netId, tls: false })
+    assert.equal(plainUri, `zr-net://${host}/${netId}?tls=0`)
+    assert.equal(parseInviteUri(plainUri)?.defaultTls, false)
+
+    const tlsUri = formatInviteUri({ host, networkId: netId, tls: true })
+    assert.equal(tlsUri, `zr-net://${host}/${netId}?tls=1`)
+    assert.equal(parseInviteUri(tlsUri)?.defaultTls, true)
+  }
+
+  assert.equal(
+    buildKeylessInviteUri({ rawHost: 'fcloud.example.org', hostname: 'fcloud.example.org', port: 443, tls: true, networkId: netId }),
+    `zr-net://fcloud.example.org:443/${netId}?tls=1`,
+  )
+  assert.equal(
+    buildKeylessInviteUri({ rawHost: '[febf::1]', hostname: 'febf::1', port: 19393, tls: false, networkId: netId }),
+    `zr-net://[febf::1]:19393/${netId}?tls=0`,
+  )
+
+  const assembledPublic = assembleInviteUri({ gatewayAddress: 'https://fcloud.example.org', networkId: netId })
+  assert.equal(assembledPublic.ok, true)
+  if (assembledPublic.ok) {
+    assert.equal(assembledPublic.inviteUri, `zr-net://fcloud.example.org:443/${netId}?tls=1`)
+  }
+  const assembledV6 = assembleInviteUri({ gatewayAddress: '[febf::1]:19393', networkId: netId })
+  assert.equal(assembledV6.ok, true)
+  if (assembledV6.ok) {
+    assert.equal(assembledV6.inviteUri, `zr-net://[febf::1]:19393/${netId}?tls=0`)
+  }
+})
+
 test('GC-1a parseInviteUri: ?tls=0|1 on plain zr-net overrides host inference; legacy schemes refuse any query', () => {
   // TLS forced onto a private host via the query flag.
   const tlsOnPrivate = parseInviteUri('zr-net://192.168.1.10/0123456789abcdef?tls=1')

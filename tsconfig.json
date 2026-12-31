@@ -72,7 +72,8 @@
     "src/wizard/probe.ts",
     "src/wizard/verify.ts",
     "src/hosted-pwa/*.ts",
-    "src/plugin-route-intercept/*.ts"
+    "src/plugin-route-intercept/*.ts",
+    "src/client-routes/*.ts"
   ],
   "exclude": [
     "src/client",

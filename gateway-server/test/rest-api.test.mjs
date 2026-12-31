@@ -1394,6 +1394,94 @@ describe('publicUrl 协议与缺省端口映射（HTTP 公网直连与无端口�
     }
   });
 
+  test('新旧版本默认 TLS 推断不同的主机（fc/fd/fe80 公网域名、febf::1 等）显式附 ?tls=1 或 ?tls=0 兼容旧插件', async () => {
+    const cases = [
+      {
+        publicUrl: 'https://fcloud.example.org',
+        expectedPrefix: 'zr-net://fcloud.example.org:443/',
+        expectedQuery: '?tls=1',
+      },
+      {
+        publicUrl: 'https://fd.example.org:8443',
+        expectedPrefix: 'zr-net://fd.example.org:8443/',
+        expectedQuery: '?tls=1',
+      },
+      {
+        publicUrl: 'https://fe80.example.org',
+        expectedPrefix: 'zr-net://fe80.example.org:443/',
+        expectedQuery: '?tls=1',
+      },
+      {
+        publicUrl: 'http://fcloud.example.org:19393',
+        expectedPrefix: 'zr-net://fcloud.example.org:19393/',
+        expectedQuery: '?tls=0',
+      },
+      {
+        publicUrl: 'http://[febf::1]:19393',
+        expectedPrefix: 'zr-net://[febf::1]:19393/',
+        expectedQuery: '?tls=0',
+      },
+    ];
+    for (const item of cases) {
+      const h = await startServer({ publicUrl: item.publicUrl });
+      try {
+        const { cookie } = await seedSession(h.store, { email: ADMIN_EMAIL, role: 'admin' });
+        const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'compat-tls', inviteMaxUses: 10 } });
+        assert.equal(res.status, 200);
+        assert.equal(
+          res.json.data.joinUri,
+          `${item.expectedPrefix}${res.json.data.id}${item.expectedQuery}#${res.json.data.joinKey}`,
+          item.publicUrl,
+        );
+      } finally {
+        await stopServer(h);
+      }
+    }
+
+    // 未配 publicUrl 时，受信任代理传入 Host: fcloud.example.org + X-Forwarded-Proto: https 同样显式附 ?tls=1
+    const trustedH = await startServer({ trustedProxies: ['127.0.0.0/8'] });
+    try {
+      const { cookie } = await seedSession(trustedH.store, { email: ADMIN_EMAIL, role: 'admin' });
+      const baseUrl = new URL(trustedH.base);
+      const payload = JSON.stringify({ name: 'compat-xfp', inviteMaxUses: 10 });
+      const res = await new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: baseUrl.hostname,
+            port: Number(baseUrl.port),
+            path: '/api/v1/networks',
+            method: 'POST',
+            headers: {
+              host: 'fcloud.example.org',
+              origin: 'https://fcloud.example.org',
+              'x-forwarded-proto': 'https',
+              cookie,
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(payload),
+            },
+          },
+          (response) => {
+            const chunks = [];
+            response.on('data', (chunk) => chunks.push(chunk));
+            response.on('end', () => {
+              const raw = Buffer.concat(chunks).toString('utf8');
+              resolve({ status: response.statusCode, json: JSON.parse(raw) });
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end(payload);
+      });
+      assert.equal(res.status, 200);
+      assert.equal(
+        res.json.data.joinUri,
+        `zr-net://fcloud.example.org/${res.json.data.id}?tls=1#${res.json.data.joinKey}`,
+      );
+    } finally {
+      await stopServer(trustedH);
+    }
+  });
+
   test('缺省 publicUrl 时未信任 X-Forwarded-Proto 被忽略，受信任 CIDR 代理才返回 https://origin', async () => {
     const h = await startServer();
     const trustedH = await startServer({ trustedProxies: ['127.0.0.0/8'] });
