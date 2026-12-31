@@ -421,10 +421,10 @@ export const SETTINGS_CSS = `
 [data-zen-remote="settings"] .zr-settings-quota-barFill {
   height: 100%;
   border-radius: 999px;
-  background: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
+  background: var(--zr-n-caution-icon, var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508)));
 }
 [data-zen-remote="settings"] .zr-settings-quota-pill[data-tone="danger"] .zr-settings-quota-barFill {
-  background: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+  background: var(--zr-n-danger-icon, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
 }
 [data-zen-remote="settings"] .zr-settings-quota-meta {
   font-size: 11.5px;

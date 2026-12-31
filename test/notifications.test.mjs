@@ -274,7 +274,7 @@ function createQuotaPwaFixture(options = {}) {
       for (const fn of [...(winListeners[type] || [])]) fn(ev)
       return true
     },
-    __DSH_PWA__: { lang: 'zh' },
+    __DSH_PWA__: { lang: options.lang ?? 'zh' },
   }
   const timers = []
   let nextTimerId = 1
@@ -2651,4 +2651,110 @@ test('RemoteComposerBanner renders tone/icon, inline reconnect with serverId, Si
   } finally {
     runtime.cleanup()
   }
+})
+
+test('pwa/inject.js floating quota capsule switches copy and signature on base -> pack transition (zh and en)', async () => {
+  const fxZh = createQuotaPwaFixture({ desktop: false, origin: 'https://pack.example', lang: 'zh' })
+  await fxZh.fireLoad()
+  // Base warning at 82%
+  await fxZh.respond(0, {
+    relayQuotaState: {
+      level: 'warning',
+      pct: 82,
+      usedBytes: 8200,
+      baseQuotaBytes: 10000,
+      packRemainingBytes: 0,
+      softThrottled: false,
+      hardStopped: false,
+    },
+    relayQuotaActionOrigins: ['https://pack.example'],
+  })
+  let el = fxZh.doc.getElementById('dsh-zen-quota-banner')
+  assert.ok(el)
+  assert.equal(el.getAttribute('data-tone'), 'caution')
+  assert.equal(el.getAttribute('data-level'), 'warning')
+  assert.equal(el.getAttribute('data-pool'), 'base')
+  assert.match(el.textContent, /本月中转流量已用 82%/)
+
+  // Live transition to pack warning at the exact same level (warning) and pct (82)
+  await fxZh.runTimer((timer) => timer.ms === 30_000)
+  await fxZh.respond(0, {
+    relayQuotaState: {
+      level: 'warning',
+      pct: 82,
+      usedBytes: 10000,
+      baseQuotaBytes: 10000,
+      packRemainingBytes: 1800,
+      packTotalBytes: 10000,
+      softThrottled: false,
+      hardStopped: false,
+    },
+    relayQuotaActionOrigins: ['https://pack.example'],
+  })
+  el = fxZh.doc.getElementById('dsh-zen-quota-banner')
+  assert.ok(el)
+  assert.equal(el.getAttribute('data-tone'), 'caution')
+  assert.equal(el.getAttribute('data-level'), 'warning')
+  assert.equal(el.getAttribute('data-pool'), 'pack')
+  assert.match(el.textContent, /高速流量包已用 82%/)
+
+  // Escalate to pack critical without packTotalBytes (older gateway backward-compat)
+  await fxZh.runTimer((timer) => timer.ms === 30_000)
+  await fxZh.respond(0, {
+    relayQuotaState: {
+      level: 'critical',
+      pct: 95,
+      usedBytes: 12000,
+      baseQuotaBytes: 10000,
+      packRemainingBytes: 500,
+      softThrottled: false,
+      hardStopped: false,
+    },
+    relayQuotaActionOrigins: ['https://pack.example'],
+  })
+  el = fxZh.doc.getElementById('dsh-zen-quota-banner')
+  assert.ok(el)
+  assert.equal(el.getAttribute('data-level'), 'critical')
+  assert.equal(el.getAttribute('data-pool'), 'pack')
+  assert.match(el.textContent, /高速流量包即将用尽（95%）/)
+
+  // English pack warning + critical + invalid packTotalBytes still accepted cleanly
+  const fxEn = createQuotaPwaFixture({ desktop: false, origin: 'https://pack-en.example', lang: 'en' })
+  await fxEn.fireLoad()
+  await fxEn.respond(0, {
+    relayQuotaState: {
+      level: 'warning',
+      pct: 84,
+      usedBytes: 10000,
+      baseQuotaBytes: 10000,
+      packRemainingBytes: 1600,
+      packTotalBytes: -5,
+      softThrottled: false,
+      hardStopped: false,
+    },
+    relayQuotaActionOrigins: ['https://pack-en.example'],
+  })
+  let enEl = fxEn.doc.getElementById('dsh-zen-quota-banner')
+  assert.ok(enEl)
+  assert.equal(enEl.getAttribute('data-pool'), 'pack')
+  assert.match(enEl.textContent, /Traffic pack 84% used/)
+
+  await fxEn.runTimer((timer) => timer.ms === 30_000)
+  await fxEn.respond(0, {
+    relayQuotaState: {
+      level: 'critical',
+      pct: 96,
+      usedBytes: 10000,
+      baseQuotaBytes: 10000,
+      packRemainingBytes: 400,
+      packTotalBytes: 10000,
+      softThrottled: false,
+      hardStopped: false,
+    },
+    relayQuotaActionOrigins: ['https://pack-en.example'],
+  })
+  enEl = fxEn.doc.getElementById('dsh-zen-quota-banner')
+  assert.ok(enEl)
+  assert.equal(enEl.getAttribute('data-pool'), 'pack')
+  assert.match(enEl.textContent, /Traffic pack almost used up \(96%\)/)
 })

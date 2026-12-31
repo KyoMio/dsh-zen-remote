@@ -602,13 +602,41 @@ test('parseRelayQuotaState validates fields strictly and safeQuotaActionHref enf
   assert.equal(parseRelayQuotaState({ ...quotaState(), hardStopped: 1 }), null)
   const parsed = parseRelayQuotaState({
     ...quotaState(),
+    packRemainingBytes: 256,
+    packTotalBytes: 1024,
     softThrottleRateKbps: 512,
     actionUrl: 'https://gw.example.com/topup?x=1',
     actionKind: 'topup',
   })
+  assert.equal(parsed.packTotalBytes, 1024)
   assert.equal(parsed.softThrottleRateKbps, 512)
   assert.equal(parsed.actionUrl, 'https://gw.example.com/topup?x=1')
   assert.equal(parsed.actionKind, 'topup')
+  const packTotalEqual = parseRelayQuotaState({
+    ...quotaState(),
+    packRemainingBytes: 1024,
+    packTotalBytes: 1024,
+  })
+  assert.equal(packTotalEqual.packTotalBytes, 1024)
+  const packTotalOmitted = parseRelayQuotaState({
+    ...quotaState(),
+    packRemainingBytes: 256,
+  })
+  assert.equal('packTotalBytes' in packTotalOmitted, false, 'older gateways omitting packTotalBytes remain backward-compatible')
+  for (const invalidCase of [
+    { packRemainingBytes: 0, packTotalBytes: 1024 },
+    { packRemainingBytes: 512, packTotalBytes: 256 },
+    { packRemainingBytes: 512, packTotalBytes: 0 },
+    { packRemainingBytes: 512, packTotalBytes: -100 },
+    { packRemainingBytes: 512, packTotalBytes: 512.5 },
+    { packRemainingBytes: 512, packTotalBytes: '1024' },
+    { packRemainingBytes: 512, packTotalBytes: Number.NaN },
+    { packRemainingBytes: 512, packTotalBytes: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
+    const cleaned = parseRelayQuotaState({ ...quotaState(), ...invalidCase })
+    assert.ok(cleaned !== null, 'invalid optional packTotalBytes must not reject an otherwise valid quotaState')
+    assert.equal('packTotalBytes' in cleaned, false, `invalid packTotalBytes ${JSON.stringify(invalidCase)} is omitted`)
+  }
   const junkOptional = parseRelayQuotaState({
     ...quotaState(),
     softThrottleRateKbps: -5,

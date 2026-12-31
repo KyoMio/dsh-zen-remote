@@ -810,10 +810,12 @@ export type RelayQuotaWarningLevel = 'warning' | 'critical' | 'exhausted'
 export interface RelayQuotaWarningView {
   readonly tone: 'caution' | 'danger'
   readonly level: RelayQuotaWarningLevel
+  readonly activePool: 'base' | 'pack' | 'exhausted'
   readonly pct: number | null
   readonly usedBytes: number | null
   readonly baseQuotaBytes: number | null
   readonly packRemainingBytes: number | null
+  readonly packTotalBytes: number | null
   readonly softThrottled: boolean
   readonly hardStopped: boolean
   readonly softThrottleRateKbps: number | null
@@ -825,10 +827,14 @@ export interface RelayQuotaWarningView {
 export type RelayQuotaCopyKey =
   | 'quota.pill.warning'
   | 'quota.pill.critical'
+  | 'quota.pill.packWarning'
+  | 'quota.pill.packCritical'
   | 'quota.pill.exhaustedSoft'
   | 'quota.pill.exhausted'
   | 'quota.meta.usedBase'
   | 'quota.meta.packRemaining'
+  | 'quota.meta.baseUsedPackOf'
+  | 'quota.meta.baseUsedPackOnly'
   | 'quota.meta.softThrottle'
   | 'quota.meta.softThrottleUpgrade'
   | 'quota.meta.softThrottleNoRate'
@@ -861,10 +867,12 @@ export function deriveRelayQuotaWarning(
       ...base,
       tone: 'danger',
       level: 'exhausted',
+      activePool: 'exhausted',
       pct: null,
       usedBytes: null,
       baseQuotaBytes: null,
       packRemainingBytes: null,
+      packTotalBytes: null,
       hardStopped: true,
       legacy: true,
     }
@@ -876,14 +884,30 @@ export function deriveRelayQuotaWarning(
     : classified.level === 'critical'
       ? 'critical'
       : 'warning'
+  const activePool: 'base' | 'pack' | 'exhausted' = warningLevel === 'exhausted'
+    ? 'exhausted'
+    : quota.usedBytes >= quota.baseQuotaBytes && quota.packRemainingBytes > 0
+      ? 'pack'
+      : 'base'
+  const packTotalBytes = warningLevel === 'exhausted'
+    ? null
+    : quota.packRemainingBytes > 0
+      && typeof quota.packTotalBytes === 'number'
+      && Number.isSafeInteger(quota.packTotalBytes)
+      && quota.packTotalBytes > 0
+      && quota.packTotalBytes >= quota.packRemainingBytes
+      ? quota.packTotalBytes
+      : null
   const actionHref = safeQuotaActionHref(quota.actionUrl, allowedOrigins)
   return {
     tone: warningLevel === 'exhausted' ? 'danger' : 'caution',
     level: warningLevel,
+    activePool,
     pct: quota.pct,
     usedBytes: quota.usedBytes,
     baseQuotaBytes: quota.baseQuotaBytes,
     packRemainingBytes: quota.packRemainingBytes,
+    packTotalBytes,
     softThrottled: classified.softThrottle,
     hardStopped: classified.hardStop,
     softThrottleRateKbps: classified.softThrottle ? (quota.softThrottleRateKbps ?? null) : null,
@@ -908,10 +932,29 @@ export function relayQuotaCopyParts(warning: RelayQuotaWarningView): RelayQuotaC
         : 'quota.meta.softThrottleNoRate',
     }
   }
-  if (warning.hardStopped) {
+  if (warning.hardStopped || warning.activePool === 'exhausted') {
     return {
       titleKey: 'quota.pill.exhausted',
       detailKey: 'quota.meta.hardStop',
+    }
+  }
+  if (warning.activePool === 'pack') {
+    const pack = formatQuotaBytes(warning.packRemainingBytes ?? 0)
+    return {
+      titleKey: warning.level === 'critical' ? 'quota.pill.packCritical' : 'quota.pill.packWarning',
+      titleParams: { pct: String(warning.pct ?? 0) },
+      ...(warning.packTotalBytes !== null
+        ? {
+            detailKey: 'quota.meta.baseUsedPackOf' as const,
+            detailParams: {
+              pack,
+              total: formatQuotaBytes(warning.packTotalBytes),
+            },
+          }
+        : {
+            detailKey: 'quota.meta.baseUsedPackOnly' as const,
+            detailParams: { pack },
+          }),
     }
   }
   if (warning.level === 'critical') {

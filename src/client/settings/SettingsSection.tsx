@@ -2011,6 +2011,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     className="zr-settings-version-pill zr-settings-quota-pill"
                     data-zen-remote="relay-quota-pill"
                     data-tone={peerQuotaWarning.tone}
+                    data-pool={peerQuotaWarning.activePool}
                     role="status"
                   >
                     <div className="zr-settings-quota-main">
@@ -2025,6 +2026,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                           <div
                             className="zr-settings-quota-bar"
                             role="progressbar"
+                            aria-label={t(quotaCopy.titleKey, quotaCopy.titleParams)}
                             aria-valuemin={0}
                             aria-valuemax={100}
                             aria-valuenow={Math.min(100, Math.max(0, peerQuotaWarning.pct))}
@@ -2034,20 +2036,30 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                               style={{ width: `${Math.min(100, Math.max(0, peerQuotaWarning.pct))}%` }}
                             />
                           </div>
-                          <span className="zr-settings-quota-meta">
-                            {t('quota.meta.usedBase', {
-                              used: formatQuotaBytes(peerQuotaWarning.usedBytes),
-                              base: formatQuotaBytes(peerQuotaWarning.baseQuotaBytes),
-                            })}
-                          </span>
-                          <span className="zr-settings-quota-meta">
-                            {t('quota.meta.packRemaining', {
-                              pack: formatQuotaBytes(peerQuotaWarning.packRemainingBytes),
-                            })}
-                          </span>
+                          {peerQuotaWarning.activePool === 'pack' ? (
+                            <span className="zr-settings-quota-meta">
+                              {t(quotaCopy.detailKey, quotaCopy.detailParams)}
+                            </span>
+                          ) : (
+                            <>
+                              <span className="zr-settings-quota-meta">
+                                {t('quota.meta.usedBase', {
+                                  used: formatQuotaBytes(peerQuotaWarning.usedBytes),
+                                  base: formatQuotaBytes(peerQuotaWarning.baseQuotaBytes),
+                                })}
+                              </span>
+                              {peerQuotaWarning.packRemainingBytes > 0 && (
+                                <span className="zr-settings-quota-meta">
+                                  {t('quota.meta.packRemaining', {
+                                    pack: formatQuotaBytes(peerQuotaWarning.packRemainingBytes),
+                                  })}
+                                </span>
+                              )}
+                            </>
+                          )}
                         </>
                       )}
-                      {quotaCopy.detailKey !== 'quota.meta.usedBase' && (
+                      {peerQuotaWarning.activePool === 'exhausted' && (
                         <span className="zr-settings-quota-meta">
                           {t(quotaCopy.detailKey, quotaCopy.detailParams)}
                         </span>

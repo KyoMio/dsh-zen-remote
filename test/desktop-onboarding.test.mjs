@@ -1484,7 +1484,179 @@ test('DesktopOnboardingPill resets open popover when quota warning hides or chan
       0,
       'category escalation closes the stale popover',
     )
+
+    // Base -> pack transition also resets an open popover and updates the pill label
+    pill = harness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await harness.settle()
+    assert.equal(harness.collect(harness.getTree(), (n) => n.props?.role === 'dialog').length, 1)
+    currentBody = bodyFor({
+      ...quotaState,
+      level: 'critical',
+      pct: 96,
+      usedBytes: 10 * 1024 * 1024,
+      baseQuotaBytes: 10 * 1024 * 1024,
+      packRemainingBytes: 400 * 1024,
+      packTotalBytes: 10 * 1024 * 1024,
+    })
+    pollTick()
+    await harness.settle()
+    wrap = harness.getTree()
+    assert.equal(wrap.props['data-pool'], 'pack')
+    assert.equal(
+      harness.collect(wrap, (n) => n.props?.role === 'dialog').length,
+      0,
+      'base to pack pool switch closes the stale popover',
+    )
+    pill = harness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.match(harness.textOf(pill), /Traffic pack almost used up \(96%\)/)
   } finally {
     harness.dispose()
+  }
+})
+
+test('DesktopOnboardingPill switches cleanly between base and pack quota displays and never shows 0 B traffic pack remaining', async () => {
+  const peerBodyFor = (relayQuotaState) => ({
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'authorized',
+    networkId: '0123456789abcdef',
+    gatewayOrigin: 'https://gw.example.com',
+    relayQuotaState,
+    peers: [],
+  })
+  const mountPeerPill = (relayQuotaState) => mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          ingressMode: 'off',
+          config: { values: { role: 'peer' } },
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      if (u.endsWith('/client/peer/status')) return new Response(JSON.stringify(peerBodyFor(relayQuotaState)), { status: 200 })
+      return new Response(JSON.stringify({ state: 'unpaired', servers: [] }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+
+  // 1. Base warning with packRemainingBytes === 0 must never render "Traffic pack remaining 0 B"
+  const baseZeroHarness = mountPeerPill({
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+  })
+  try {
+    await baseZeroHarness.settle()
+    const wrap = baseZeroHarness.getTree()
+    assert.equal(wrap.props['data-pool'], 'base')
+    const pill = baseZeroHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await baseZeroHarness.settle()
+    const dialog = baseZeroHarness.collect(baseZeroHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const meter = baseZeroHarness.collect(dialog, (n) => n.props?.className === 'zr-quota-meter')[0]
+    assert.equal(meter.props['data-pool'], 'base')
+    const text = baseZeroHarness.textOf(dialog)
+    assert.match(text, /Used 8\.00 MB \/ base quota 10\.0 MB/)
+    assert.doesNotMatch(text, /Traffic pack remaining|流量包剩余|0 B/)
+  } finally {
+    baseZeroHarness.dispose()
+  }
+
+  // 2. Pack warning with packTotalBytes shows single traffic-pack detail line and hides conflicting base usage line
+  const packWithTotalHarness = mountPeerPill({
+    level: 'warning',
+    pct: 80,
+    usedBytes: 10 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 2 * 1024 * 1024,
+    packTotalBytes: 10 * 1024 * 1024,
+    softThrottled: false,
+    hardStopped: false,
+    actionUrl: 'https://gw.example.com/topup',
+    actionKind: 'topup',
+  })
+  try {
+    await packWithTotalHarness.settle()
+    const wrap = packWithTotalHarness.getTree()
+    assert.equal(wrap.props['data-tone'], 'caution')
+    assert.equal(wrap.props['data-pool'], 'pack')
+    const pill = packWithTotalHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.match(packWithTotalHarness.textOf(pill), /Traffic pack 80% used/)
+    pill.props.onClick()
+    await packWithTotalHarness.settle()
+    const dialog = packWithTotalHarness.collect(packWithTotalHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const meter = packWithTotalHarness.collect(dialog, (n) => n.props?.className === 'zr-quota-meter')[0]
+    assert.equal(meter.props['data-pool'], 'pack')
+    const progress = packWithTotalHarness.collect(dialog, (n) => n.props?.role === 'progressbar')[0]
+    assert.equal(progress.props['aria-valuenow'], 80)
+    assert.match(progress.props['aria-label'], /Traffic pack 80% used/)
+    const text = packWithTotalHarness.textOf(dialog)
+    assert.match(text, /Monthly base used · Traffic pack 2\.00 MB \/ 10\.0 MB left/)
+    assert.equal(
+      text.split('Monthly base used · Traffic pack 2.00 MB / 10.0 MB left').length - 1,
+      1,
+      'pack detail line renders exactly once',
+    )
+    assert.doesNotMatch(text, /base quota|Traffic pack remaining/)
+  } finally {
+    packWithTotalHarness.dispose()
+  }
+
+  // 3. Pack critical fallback when older gateway omits packTotalBytes
+  const packNoTotalHarness = mountPeerPill({
+    level: 'critical',
+    pct: 95,
+    usedBytes: 12 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 512 * 1024,
+    softThrottled: false,
+    hardStopped: false,
+  })
+  try {
+    await packNoTotalHarness.settle()
+    const wrap = packNoTotalHarness.getTree()
+    const pill = packNoTotalHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.match(packNoTotalHarness.textOf(pill), /Traffic pack almost used up \(95%\)/)
+    pill.props.onClick()
+    await packNoTotalHarness.settle()
+    const dialog = packNoTotalHarness.collect(packNoTotalHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const text = packNoTotalHarness.textOf(dialog)
+    assert.match(text, /Monthly base used · Traffic pack 512 KB left/)
+    assert.doesNotMatch(text, /base quota|Traffic pack remaining/)
+  } finally {
+    packNoTotalHarness.dispose()
+  }
+
+  // 4. Exhausted with packRemainingBytes === 0 must never render "Traffic pack remaining 0 B"
+  const exhaustedZeroHarness = mountPeerPill({
+    level: 'exhausted',
+    pct: 100,
+    usedBytes: 10 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 0,
+    softThrottled: true,
+    hardStopped: false,
+  })
+  try {
+    await exhaustedZeroHarness.settle()
+    const wrap = exhaustedZeroHarness.getTree()
+    assert.equal(wrap.props['data-pool'], 'exhausted')
+    const pill = exhaustedZeroHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await exhaustedZeroHarness.settle()
+    const dialog = exhaustedZeroHarness.collect(exhaustedZeroHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const text = exhaustedZeroHarness.textOf(dialog)
+    assert.match(text, /Used 10\.0 MB \/ base quota 10\.0 MB/)
+    assert.doesNotMatch(text, /Traffic pack remaining|流量包剩余|0 B/)
+  } finally {
+    exhaustedZeroHarness.dispose()
   }
 })

@@ -1714,9 +1714,95 @@ test('derivePeerStatusView parses relayQuotaState, sanitizes action URLs, and de
   ])
   assert.equal(warning.tone, 'caution')
   assert.equal(warning.level, 'critical')
+  assert.equal(warning.activePool, 'base')
+  assert.equal(warning.packTotalBytes, null)
   assert.equal(warning.actionHref, 'https://gw.example.com/plans')
   assert.equal(warning.actionKind, 'upgrade')
   assert.equal(relayQuotaCopyParts(warning).titleKey, 'quota.pill.critical')
+  assert.equal(relayQuotaCopyParts(warning).detailKey, 'quota.meta.usedBase')
+
+  const baseWithPackTotal = deriveRelayQuotaWarning({
+    level: 'warning',
+    pct: 80,
+    usedBytes: 8 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 5 * 1024 * 1024,
+    packTotalBytes: 10 * 1024 * 1024,
+    softThrottled: false,
+    hardStopped: false,
+  }, false)
+  assert.equal(baseWithPackTotal.activePool, 'base')
+  assert.equal(baseWithPackTotal.packTotalBytes, 10 * 1024 * 1024)
+  assert.equal(relayQuotaCopyParts(baseWithPackTotal).titleKey, 'quota.pill.warning')
+  assert.equal(relayQuotaCopyParts(baseWithPackTotal).detailKey, 'quota.meta.usedBase')
+
+  const baseZeroPack = deriveRelayQuotaWarning({
+    level: 'warning',
+    pct: 85,
+    usedBytes: 8500,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    packTotalBytes: 5000,
+    softThrottled: false,
+    hardStopped: false,
+  }, false)
+  assert.equal(baseZeroPack.activePool, 'base')
+  assert.equal(baseZeroPack.packTotalBytes, null)
+
+  const packWarn = deriveRelayQuotaWarning({
+    level: 'warning',
+    pct: 80,
+    usedBytes: 10 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 2 * 1024 * 1024,
+    packTotalBytes: 10 * 1024 * 1024,
+    softThrottled: false,
+    hardStopped: false,
+  }, false)
+  assert.equal(packWarn.tone, 'caution')
+  assert.equal(packWarn.level, 'warning')
+  assert.equal(packWarn.activePool, 'pack')
+  assert.equal(packWarn.packTotalBytes, 10 * 1024 * 1024)
+  assert.deepEqual(relayQuotaCopyParts(packWarn), {
+    titleKey: 'quota.pill.packWarning',
+    titleParams: { pct: '80' },
+    detailKey: 'quota.meta.baseUsedPackOf',
+    detailParams: { pack: '2.00 MB', total: '10.0 MB' },
+  })
+
+  const packCriticalNoTotal = deriveRelayQuotaWarning({
+    level: 'critical',
+    pct: 95,
+    usedBytes: 12 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 512 * 1024,
+    softThrottled: false,
+    hardStopped: false,
+  }, false)
+  assert.equal(packCriticalNoTotal.tone, 'caution')
+  assert.equal(packCriticalNoTotal.level, 'critical')
+  assert.equal(packCriticalNoTotal.activePool, 'pack')
+  assert.equal(packCriticalNoTotal.packTotalBytes, null)
+  assert.deepEqual(relayQuotaCopyParts(packCriticalNoTotal), {
+    titleKey: 'quota.pill.packCritical',
+    titleParams: { pct: '95' },
+    detailKey: 'quota.meta.baseUsedPackOnly',
+    detailParams: { pack: '512 KB' },
+  })
+
+  const packInvalidTotal = deriveRelayQuotaWarning({
+    level: 'warning',
+    pct: 82,
+    usedBytes: 10 * 1024 * 1024,
+    baseQuotaBytes: 10 * 1024 * 1024,
+    packRemainingBytes: 2 * 1024 * 1024,
+    packTotalBytes: 1 * 1024 * 1024,
+    softThrottled: false,
+    hardStopped: false,
+  }, false)
+  assert.equal(packInvalidTotal.activePool, 'pack')
+  assert.equal(packInvalidTotal.packTotalBytes, null)
+  assert.equal(relayQuotaCopyParts(packInvalidTotal).detailKey, 'quota.meta.baseUsedPackOnly')
 
   const hostile = derivePeerStatusView({
     configured: true,
@@ -1731,11 +1817,14 @@ test('derivePeerStatusView parses relayQuotaState, sanitizes action URLs, and de
     ...quotaState,
     level: 'exhausted',
     pct: 100,
+    packRemainingBytes: 0,
     softThrottled: true,
     hardStopped: false,
     softThrottleRateKbps: 256,
   }, false, ['https://gw.example.com'])
   assert.equal(soft.tone, 'danger')
+  assert.equal(soft.activePool, 'exhausted')
+  assert.equal(soft.packTotalBytes, null)
   assert.equal(soft.softThrottled, true)
   assert.equal(soft.hardStopped, false)
   assert.equal(soft.softThrottleRateKbps, 256)
@@ -1744,6 +1833,7 @@ test('derivePeerStatusView parses relayQuotaState, sanitizes action URLs, and de
     ...quotaState,
     level: 'exhausted',
     pct: 100,
+    packRemainingBytes: 0,
     softThrottled: true,
     hardStopped: false,
     actionUrl: 'https://gw.example.com/topup',
@@ -1754,6 +1844,7 @@ test('derivePeerStatusView parses relayQuotaState, sanitizes action URLs, and de
     ...quotaState,
     level: 'exhausted',
     pct: 100,
+    packRemainingBytes: 0,
     softThrottled: true,
     hardStopped: false,
     actionUrl: undefined,
@@ -1762,6 +1853,8 @@ test('derivePeerStatusView parses relayQuotaState, sanitizes action URLs, and de
 
   const legacy = deriveRelayQuotaWarning(undefined, true)
   assert.equal(legacy.tone, 'danger')
+  assert.equal(legacy.activePool, 'exhausted')
+  assert.equal(legacy.packTotalBytes, null)
   assert.equal(legacy.legacy, true)
   assert.equal(legacy.actionHref, null)
   assert.equal(relayQuotaCopyParts(legacy).detailKey, 'wizard.peer.relayQuotaExhaustedBanner')

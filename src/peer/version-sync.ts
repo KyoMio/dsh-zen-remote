@@ -176,6 +176,7 @@ export interface RelayQuotaState {
   usedBytes: number
   baseQuotaBytes: number
   packRemainingBytes: number
+  packTotalBytes?: number
   softThrottled: boolean
   hardStopped: boolean
   softThrottleRateKbps?: number
@@ -299,6 +300,15 @@ export function parseRelayQuotaState(
   const softThrottled = record['softThrottled']
   const hardStopped = record['hardStopped']
   if (typeof softThrottled !== 'boolean' || typeof hardStopped !== 'boolean') return null
+  const rawPackTotal = record['packTotalBytes']
+  const packTotalBytes =
+    typeof rawPackTotal === 'number'
+    && Number.isSafeInteger(rawPackTotal)
+    && rawPackTotal > 0
+    && rawPackTotal >= packRemainingBytes
+    && packRemainingBytes > 0
+      ? rawPackTotal
+      : undefined
   const rawRate = record['softThrottleRateKbps']
   const softThrottleRateKbps =
     typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate > 0 && rawRate <= 1_000_000_000
@@ -323,6 +333,7 @@ export function parseRelayQuotaState(
     usedBytes,
     baseQuotaBytes,
     packRemainingBytes,
+    ...(packTotalBytes !== undefined ? { packTotalBytes } : {}),
     softThrottled,
     hardStopped,
     ...(softThrottleRateKbps !== undefined ? { softThrottleRateKbps } : {}),

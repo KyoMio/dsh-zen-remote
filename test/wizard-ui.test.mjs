@@ -11731,44 +11731,101 @@ test('SettingsSection renders all six relay quota states and filters quick links
   }
   await h.settle()
 
-  // 1. warning with same-origin quick link
+  // 1. warning with same-origin quick link and positive traffic pack
   assert.ok(pill(), 'warning renders quota pill')
   assert.equal(pill().props['data-tone'], 'caution')
+  assert.equal(pill().props['data-pool'], 'base')
   assert.equal(link().props.href, 'https://gw.example.test/topup')
   assert.equal(h.textOf(link()), 'quota.action.topup')
+  assert.match(h.textOf(pill()), /quota\.meta\.usedBase/)
+  assert.match(h.textOf(pill()), /quota\.meta\.packRemaining/)
+
+  // 1b. base warning with packRemainingBytes === 0 hides packRemaining completely
+  await refresh({ ...baseQuota, packRemainingBytes: 0 })
+  assert.equal(pill().props['data-pool'], 'base')
+  assert.match(h.textOf(pill()), /quota\.meta\.usedBase/)
+  assert.doesNotMatch(h.textOf(pill()), /quota\.meta\.packRemaining/)
+
+  // 1c. pack warning with packTotalBytes shows traffic-pack progress bar and single pack detail line
+  await refresh({
+    ...baseQuota,
+    level: 'warning',
+    pct: 84,
+    usedBytes: 10000,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 1600,
+    packTotalBytes: 10000,
+    actionUrl: 'https://gw.example.test/topup',
+    actionKind: 'topup',
+  })
+  assert.equal(pill().props['data-tone'], 'caution')
+  assert.equal(pill().props['data-pool'], 'pack')
+  const packBar = h.collectNodes(pill(), (n) => n.props?.role === 'progressbar')[0]
+  assert.equal(packBar.props['aria-valuenow'], 84)
+  assert.equal(packBar.props['aria-label'], 'quota.pill.packWarning')
+  assert.match(h.textOf(pill()), /quota\.pill\.packWarning/)
+  assert.match(h.textOf(pill()), /quota\.meta\.baseUsedPackOf/)
+  assert.equal(h.textOf(pill()).split('quota.meta.baseUsedPackOf').length - 1, 1)
+  assert.doesNotMatch(h.textOf(pill()), /quota\.meta\.usedBase/)
+  assert.doesNotMatch(h.textOf(pill()), /quota\.meta\.packRemaining/)
+
+  // 1d. pack critical fallback when older gateway omits packTotalBytes
+  await refresh({
+    ...baseQuota,
+    level: 'critical',
+    pct: 95,
+    usedBytes: 12000,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 500,
+  })
+  assert.equal(pill().props['data-tone'], 'caution')
+  assert.equal(pill().props['data-pool'], 'pack')
+  const packCritBar = h.collectNodes(pill(), (n) => n.props?.role === 'progressbar')[0]
+  assert.equal(packCritBar.props['aria-label'], 'quota.pill.packCritical')
+  assert.match(h.textOf(pill()), /quota\.pill\.packCritical/)
+  assert.match(h.textOf(pill()), /quota\.meta\.baseUsedPackOnly/)
+  assert.doesNotMatch(h.textOf(pill()), /quota\.meta\.usedBase/)
+  assert.doesNotMatch(h.textOf(pill()), /quota\.meta\.packRemaining/)
 
   // 2. critical with console-origin link
   await refresh({ ...baseQuota, level: 'critical', pct: 96, actionUrl: 'https://console.example.test/plans', actionKind: 'upgrade' })
   assert.equal(pill().props['data-tone'], 'caution')
+  assert.equal(pill().props['data-pool'], 'base')
   assert.equal(link().props.href, 'https://console.example.test/plans')
   assert.equal(h.textOf(link()), 'quota.action.upgrade')
 
-  // 3. soft throttle with third-party link stripped
+  // 3. soft throttle with third-party link stripped and 0 pack remaining hidden
   await refresh({
     ...baseQuota,
     level: 'exhausted',
     pct: 100,
+    packRemainingBytes: 0,
     softThrottled: true,
     hardStopped: false,
     softThrottleRateKbps: 128,
     actionUrl: 'https://evil.example/topup',
   })
   assert.equal(pill().props['data-tone'], 'danger')
+  assert.equal(pill().props['data-pool'], 'exhausted')
   assert.equal(link(), undefined, 'third-party link is hidden')
   assert.match(h.textOf(pill()), /quota\.meta\.softThrottle/)
+  assert.doesNotMatch(h.textOf(pill()), /quota\.meta\.packRemaining/)
 
-  // 4. hard stop with javascript: link stripped
+  // 4. hard stop with javascript: link stripped and 0 pack remaining hidden
   await refresh({
     ...baseQuota,
     level: 'exhausted',
     pct: 100,
+    packRemainingBytes: 0,
     softThrottled: false,
     hardStopped: true,
     actionUrl: 'javascript:alert(1)',
   })
   assert.equal(pill().props['data-tone'], 'danger')
+  assert.equal(pill().props['data-pool'], 'exhausted')
   assert.equal(link(), undefined, 'javascript action link is hidden')
   assert.match(h.textOf(pill()), /quota\.meta\.hardStop/)
+  assert.doesNotMatch(h.textOf(pill()), /quota\.meta\.packRemaining/)
 
   // 5. legacy gateway exhaustion without quotaState
   await refresh(undefined, true)

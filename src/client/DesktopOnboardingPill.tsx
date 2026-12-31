@@ -797,7 +797,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   const alertCategory = state.kind === 'hidden'
     ? 'hidden'
     : state.kind === 'relay_quota'
-      ? `relay_quota:${state.warning.level}:${state.warning.tone}:${state.warning.legacy
+      ? `relay_quota:${state.warning.level}:${state.warning.tone}:${state.warning.activePool}:${state.warning.legacy
         ? 'legacy'
         : state.warning.softThrottled
           ? 'soft'
@@ -1000,6 +1000,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
       data-zen-remote="desktop-onboarding"
       data-kind={state.kind}
       data-tone={pillTone}
+      data-pool={quotaWarningView?.activePool}
     >
       <button
         ref={pillRef}
@@ -1044,14 +1045,19 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
           <p className="zr-onboarding-popoverTitle">{dialogTitle}</p>
           {isQuota && quotaWarningView !== null && quotaCopy !== null ? (
             <>
-              {quotaCopy.detailKey !== 'quota.meta.usedBase' ? (
+              {quotaWarningView.activePool === 'exhausted' ? (
                 <p className="zr-onboarding-popoverBody">{t(quotaCopy.detailKey, quotaCopy.detailParams)}</p>
               ) : null}
               {quotaWarningView.pct !== null && quotaWarningView.usedBytes !== null && quotaWarningView.baseQuotaBytes !== null && quotaWarningView.packRemainingBytes !== null ? (
-                <div className="zr-quota-meter" data-tone={quotaWarningView.tone}>
+                <div
+                  className="zr-quota-meter"
+                  data-tone={quotaWarningView.tone}
+                  data-pool={quotaWarningView.activePool}
+                >
                   <div
                     className="zr-quota-bar"
                     role="progressbar"
+                    aria-label={t(quotaCopy.titleKey, quotaCopy.titleParams)}
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={Math.min(100, Math.max(0, quotaWarningView.pct))}
@@ -1061,17 +1067,27 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
                       style={{ width: `${Math.min(100, Math.max(0, quotaWarningView.pct))}%` }}
                     />
                   </div>
-                  <p className="zr-quota-meta">
-                    {t('quota.meta.usedBase', {
-                      used: formatQuotaBytes(quotaWarningView.usedBytes),
-                      base: formatQuotaBytes(quotaWarningView.baseQuotaBytes),
-                    })}
-                  </p>
-                  <p className="zr-quota-meta">
-                    {t('quota.meta.packRemaining', {
-                      pack: formatQuotaBytes(quotaWarningView.packRemainingBytes),
-                    })}
-                  </p>
+                  {quotaWarningView.activePool === 'pack' ? (
+                    <p className="zr-quota-meta">
+                      {t(quotaCopy.detailKey, quotaCopy.detailParams)}
+                    </p>
+                  ) : (
+                    <>
+                      <p className="zr-quota-meta">
+                        {t('quota.meta.usedBase', {
+                          used: formatQuotaBytes(quotaWarningView.usedBytes),
+                          base: formatQuotaBytes(quotaWarningView.baseQuotaBytes),
+                        })}
+                      </p>
+                      {quotaWarningView.packRemainingBytes > 0 ? (
+                        <p className="zr-quota-meta">
+                          {t('quota.meta.packRemaining', {
+                            pack: formatQuotaBytes(quotaWarningView.packRemainingBytes),
+                          })}
+                        </p>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               ) : null}
               {(quotaWarningView.actionHref !== null || quotaWarningView.tone === 'caution') ? (

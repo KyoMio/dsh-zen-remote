@@ -1026,3 +1026,51 @@ test('parseRemoteStatusBody parses compatPolicy, evaluates bridge support agains
     off()
   }
 })
+
+test('remote-status store detects relayQuotaState.packTotalBytes changes', async () => {
+  const { createRemoteStatusStore } = await importStore()
+  let payload = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'A',
+    closed: {},
+    bridgedPlugins: [],
+    servers: {},
+    relayQuotaState: {
+      level: 'warning',
+      pct: 80,
+      usedBytes: 1000,
+      baseQuotaBytes: 1000,
+      packRemainingBytes: 200,
+      packTotalBytes: 1000,
+      softThrottled: false,
+      hardStopped: false,
+    },
+  }
+  const fetchImpl = async () => ({ ok: true, status: 200, json: async () => structuredClone(payload) })
+  const store = createRemoteStatusStore(fetchImpl, ALWAYS_VISIBLE, 60_000)
+  let notifications = 0
+  const off = store.subscribe(() => { notifications += 1 })
+  try {
+    await settle()
+    const first = store.getSnapshot()
+    assert.equal(first.view.relayQuotaState.packTotalBytes, 1000)
+
+    notifications = 0
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 0, 'identical packTotalBytes does not re-notify subscribers')
+
+    payload = {
+      ...payload,
+      relayQuotaState: {
+        ...payload.relayQuotaState,
+        packTotalBytes: 2000,
+      },
+    }
+    assert.equal(await store.refresh(), true)
+    assert.equal(notifications, 1, 'changed packTotalBytes notifies subscribers')
+    assert.equal(store.getSnapshot().view.relayQuotaState.packTotalBytes, 2000)
+  } finally {
+    off()
+  }
+})

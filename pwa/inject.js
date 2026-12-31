@@ -56,6 +56,8 @@
       stillUnreachable: '仍无法连接，请检查网络后重试',
       quotaWarn: '本月中转流量已用 {pct}%',
       quotaCritical: '本月中转流量即将用尽（已用 {pct}%）',
+      quotaPackWarn: '高速流量包已用 {pct}%',
+      quotaPackCritical: '高速流量包即将用尽（{pct}%）',
       quotaExhaustedSoft: '本月流量已达上限，当前连接速率受限',
       quotaExhaustedSoftTopup: '本月流量已达上限，购买流量包以恢复高速连接',
       quotaExhaustedSoftUpgrade: '本月流量已达上限，升级套餐以恢复高速连接',
@@ -103,6 +105,8 @@
       stillUnreachable: 'Still unable to connect. Check your network and try again.',
       quotaWarn: 'Relay data {pct}% used this month',
       quotaCritical: 'Relay data almost used up ({pct}% used)',
+      quotaPackWarn: 'Traffic pack {pct}% used',
+      quotaPackCritical: 'Traffic pack almost used up ({pct}%)',
       quotaExhaustedSoft: 'Monthly traffic limit reached. Relay speed is currently limited.',
       quotaExhaustedSoftTopup: 'Monthly traffic limit reached. Purchase a traffic pack to restore high-speed relay.',
       quotaExhaustedSoftUpgrade: 'Monthly traffic limit reached. Upgrade your plan to restore high-speed relay.',
@@ -1940,6 +1944,10 @@
       softThrottled: raw.softThrottled,
       hardStopped: raw.hardStopped
     }
+    var rawPackTotal = raw.packTotalBytes
+    if (safeInt(rawPackTotal) && rawPackTotal > 0 && rawPackTotal >= raw.packRemainingBytes && raw.packRemainingBytes > 0) {
+      out.packTotalBytes = rawPackTotal
+    }
     if (typeof raw.softThrottleRateKbps === 'number' && isFinite(raw.softThrottleRateKbps) && raw.softThrottleRateKbps > 0 && raw.softThrottleRateKbps <= 1000000000) {
       out.softThrottleRateKbps = raw.softThrottleRateKbps
     }
@@ -1957,6 +1965,8 @@
       return {
         tone: 'danger',
         level: 'exhausted',
+        activePool: 'exhausted',
+        packTotalBytes: null,
         legacy: true,
         pct: null,
         softThrottled: false,
@@ -1969,9 +1979,23 @@
     var classified = classifyQuotaStateJs(quota, exhaustedFlag === true)
     if (classified.level === 'ok') return null
     var danger = classified.level === 'exhausted'
+    var activePool = danger
+      ? 'exhausted'
+      : (quota.usedBytes >= quota.baseQuotaBytes && quota.packRemainingBytes > 0 ? 'pack' : 'base')
+    var packTotalBytes = !danger
+      && quota.packRemainingBytes > 0
+      && typeof quota.packTotalBytes === 'number'
+      && isFinite(quota.packTotalBytes)
+      && Math.floor(quota.packTotalBytes) === quota.packTotalBytes
+      && quota.packTotalBytes > 0
+      && quota.packTotalBytes >= quota.packRemainingBytes
+      ? quota.packTotalBytes
+      : null
     return {
       tone: danger ? 'danger' : 'caution',
       level: classified.level,
+      activePool: activePool,
+      packTotalBytes: packTotalBytes,
       legacy: false,
       pct: classified.state.pct,
       softThrottled: classified.softThrottle,
@@ -2060,6 +2084,10 @@
   }
 
   function quotaCopyForViewJs(view) {
+    if (view.activePool === 'pack') {
+      if (view.level === 'warning') return quotaText('quotaPackWarn', { pct: String(view.pct) })
+      if (view.level === 'critical') return quotaText('quotaPackCritical', { pct: String(view.pct) })
+    }
     if (view.level === 'warning') return quotaText('quotaWarn', { pct: String(view.pct) })
     if (view.level === 'critical') return quotaText('quotaCritical', { pct: String(view.pct) })
     if (view.legacy) return quotaText('quotaLegacyExhausted')
@@ -2318,7 +2346,7 @@
       return
     }
     var copy = quotaCopyForViewJs(view)
-    var signature = [view.tone, view.level, view.pct, view.rate, view.actionHref, view.actionKind, view.legacy ? '1' : '0', copy].join('|')
+    var signature = [view.tone, view.level, view.activePool, view.pct, view.rate, view.actionHref, view.actionKind, view.legacy ? '1' : '0', copy].join('|')
     if (quotaBannerEl && quotaBannerEl.parentNode && quotaBannerSignature === signature) {
       if (!quotaBannerViewMounted) {
         quotaBannerViewMounted = true
@@ -2337,6 +2365,7 @@
     el.setAttribute('data-zen-remote', 'quota-banner')
     el.setAttribute('data-tone', view.tone)
     el.setAttribute('data-level', view.level)
+    el.setAttribute('data-pool', view.activePool)
     var head = document.createElement('div')
     head.className = 'dsh-zen-quota-head'
     var icon = document.createElement('span')

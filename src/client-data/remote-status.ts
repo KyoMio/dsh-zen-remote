@@ -558,6 +558,7 @@ function relayQuotaStateEquals(a: RelayQuotaState | undefined, b: RelayQuotaStat
     && a.usedBytes === b.usedBytes
     && a.baseQuotaBytes === b.baseQuotaBytes
     && a.packRemainingBytes === b.packRemainingBytes
+    && a.packTotalBytes === b.packTotalBytes
     && a.softThrottled === b.softThrottled
     && a.hardStopped === b.hardStopped
     && a.softThrottleRateKbps === b.softThrottleRateKbps
