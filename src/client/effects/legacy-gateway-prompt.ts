@@ -11,6 +11,13 @@ import { en, zh } from '../locales.ts'
 
 const UPGRADE_COMMAND = 'docker compose pull && docker compose up -d'
 const CONNECTING_RETRY_DELAYS_MS = [1500, 3000, 6000] as const
+const BRAND_MARK_SVG =
+  '<svg viewBox="0 0 256 256" width="16" height="16" aria-hidden="true">' +
+  '<circle cx="128" cy="128" r="128" fill="#3D5CFF"/>' +
+  '<g transform="translate(35.84 35.84) scale(0.72)" fill="#FFFFFF">' +
+  '<path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z"/>' +
+  '<path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z"/>' +
+  '</g></svg>'
 
 const MODAL_CSS = `
 dialog[data-zen-remote="legacy-gateway-modal"] {
@@ -26,6 +33,31 @@ dialog[data-zen-remote="legacy-gateway-modal"] {
 }
 dialog[data-zen-remote="legacy-gateway-modal"]::backdrop {
   background: rgba(0, 0, 0, 0.48);
+}
+dialog[data-zen-remote="legacy-gateway-modal"] .zr-lgw-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+dialog[data-zen-remote="legacy-gateway-modal"] .zr-lgw-brand-icon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 50%;
+}
+dialog[data-zen-remote="legacy-gateway-modal"] .zr-lgw-brand-icon svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+dialog[data-zen-remote="legacy-gateway-modal"] .zr-lgw-brand-name {
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+  letter-spacing: 0.01em;
 }
 dialog[data-zen-remote="legacy-gateway-modal"] h3 {
   margin: 0 0 8px;
@@ -268,6 +300,19 @@ export function mountLegacyGatewayUpgradePrompt(
       dialog.className = 'zr-u-dialog'
       dialog.dataset.zenRemote = 'legacy-gateway-modal'
 
+      const brand = doc.createElement('div')
+      brand.className = 'zr-lgw-brand'
+      brand.setAttribute?.('data-zen-remote', 'brand-header')
+      const brandIcon = doc.createElement('span')
+      brandIcon.className = 'zr-lgw-brand-icon'
+      brandIcon.setAttribute?.('aria-hidden', 'true')
+      brandIcon.innerHTML = BRAND_MARK_SVG
+      const brandName = doc.createElement('span')
+      brandName.className = 'zr-lgw-brand-name'
+      brandName.textContent = 'Zen Remote'
+      brand.appendChild?.(brandIcon)
+      brand.appendChild?.(brandName)
+
       const title = doc.createElement('h3')
       title.textContent = dict['legacyGatewayModal.title'] ?? ''
       const body = doc.createElement('p')
@@ -359,6 +404,7 @@ export function mountLegacyGatewayUpgradePrompt(
       actions.appendChild?.(remindBtn)
       actions.appendChild?.(neverBtn)
 
+      dialog.appendChild?.(brand)
       dialog.appendChild?.(title)
       dialog.appendChild?.(body)
       dialog.appendChild?.(cmdLabel)

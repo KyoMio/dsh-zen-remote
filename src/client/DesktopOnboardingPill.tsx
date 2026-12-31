@@ -117,6 +117,13 @@ export const DESKTOP_ONBOARDING_CSS = `
 [data-zen-remote="desktop-onboarding"][data-kind="relay_quota"][data-tone="danger"] .zr-onboarding-dot {
   background: var(--zr-n-danger-icon, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)));
 }
+[data-zen-remote="desktop-onboarding"] .zr-brand-mark {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: block;
+  border-radius: 50%;
+}
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-pillText {
   flex: 1 1 auto;
   min-width: 0;
@@ -127,7 +134,6 @@ export const DESKTOP_ONBOARDING_CSS = `
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-count {
   flex: none;
-  margin-left: auto;
   padding: 0 6px;
   border-radius: 999px;
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
@@ -176,18 +182,31 @@ export const DESKTOP_ONBOARDING_CSS = `
   padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-popoverHead {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-brandName {
+  font-size: 11.5px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+  letter-spacing: 0.01em;
+}
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-popoverTitle {
   margin: 0;
-  font-size: 13px;
-  line-height: 18px;
+  font-size: 13.5px;
+  line-height: 19px;
   font-weight: 600;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-close {
@@ -958,6 +977,22 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     )
   )
 
+  const brandMark = (
+    <svg
+      className="zr-brand-mark"
+      viewBox="0 0 256 256"
+      width="16"
+      height="16"
+      aria-hidden="true"
+    >
+      <circle cx="128" cy="128" r="128" fill="#3D5CFF" />
+      <g transform="translate(35.84 35.84) scale(0.72)" fill="#FFFFFF">
+        <path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z" />
+        <path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z" />
+      </g>
+    </svg>
+  )
+
   return (
     <div
       ref={rootRef}
@@ -977,9 +1012,10 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
           setPopoverOpen((open) => !open)
         }}
       >
-        <span className="zr-onboarding-dot" aria-hidden="true" />
+        {brandMark}
         <span className="zr-onboarding-pillText">{pillLabel}</span>
         {isCompat ? <span className="zr-onboarding-count">{state.items.length}</span> : null}
+        <span className="zr-onboarding-dot" aria-hidden="true" />
       </button>
 
       {popoverOpen ? (
@@ -992,7 +1028,10 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
           style={{ left: `${popoverAnchor.left}px`, bottom: `${popoverAnchor.bottom}px` }}
         >
           <div className="zr-onboarding-popoverHead">
-            <p className="zr-onboarding-popoverTitle">{dialogTitle}</p>
+            <div className="zr-onboarding-brand" data-zen-remote="brand-header">
+              {brandMark}
+              <span className="zr-onboarding-brandName">Zen Remote</span>
+            </div>
             <button
               type="button"
               className="zr-onboarding-close"
@@ -1002,6 +1041,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
               ×
             </button>
           </div>
+          <p className="zr-onboarding-popoverTitle">{dialogTitle}</p>
           {isQuota && quotaWarningView !== null && quotaCopy !== null ? (
             <>
               {quotaCopy.detailKey !== 'quota.meta.usedBase' ? (

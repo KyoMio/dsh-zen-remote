@@ -1464,9 +1464,16 @@ test('DesktopOnboardingPill resets open popover when quota warning hides or chan
     )
 
     pill = harness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    const pillLogo = harness.collect(pill, (n) => n.type === 'svg' && n.props?.className === 'zr-brand-mark')[0]
+    assert.ok(pillLogo, 'sidebar pill renders circular Zen Remote brand mark')
+    assert.ok(harness.collect(pillLogo, (n) => n.type === 'circle' && n.props?.r === '128').length === 1, 'brand mark uses circular badge')
     pill.props.onClick()
     await harness.settle()
-    assert.equal(harness.collect(harness.getTree(), (n) => n.props?.role === 'dialog').length, 1)
+    const openedDialog = harness.collect(harness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.ok(openedDialog)
+    const brandHeader = harness.collect(openedDialog, (n) => n.props?.['data-zen-remote'] === 'brand-header')[0]
+    assert.ok(brandHeader, 'popover card renders Zen Remote brand header')
+    assert.equal(harness.collect(brandHeader, (n) => n.props?.className === 'zr-onboarding-brandName')[0]?.props?.children, 'Zen Remote')
     currentBody = bodyFor({ ...quotaState, level: 'critical', pct: 96 })
     pollTick()
     await harness.settle()
