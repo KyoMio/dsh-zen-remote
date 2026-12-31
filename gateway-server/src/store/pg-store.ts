@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { generatePassword, hashPassword } from '../master-key.js';
 import { deriveHostedRouteId } from '../pwa-tunnel/domain.js';
 import {
-  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, RELAY_OPEN_LEASE_INDEX_DDL, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
   balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
@@ -104,6 +104,8 @@ const HOSTED_ROUTE_BACKFILL_BATCH_SIZE = 500;
 const HOSTED_ROUTE_INDEX_LOCK_KEY = 1515279694;
 /** 管理查询索引创建的事务级咨询锁 key：多实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
 const ADMIN_QUERY_INDEX_LOCK_KEY = 1515279695;
+/** relay_byte_leases_open_owner_month 索引创建的事务级咨询锁 key：多实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
+const RELAY_OPEN_LEASE_INDEX_LOCK_KEY = 1515279696;
 
 const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `CREATE TABLE IF NOT EXISTS system_settings (
@@ -360,6 +362,10 @@ export class PgStore implements GatewayStore {
         'CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id)',
         [],
       );
+    });
+    await this.inTransaction(async (tx) => {
+      await tx('SELECT pg_advisory_xact_lock($1::bigint)', [RELAY_OPEN_LEASE_INDEX_LOCK_KEY]);
+      await tx(RELAY_OPEN_LEASE_INDEX_DDL, []);
     });
   }
 
@@ -1162,7 +1168,7 @@ export class PgStore implements GatewayStore {
         [ownerId, yearMonth])).rows[0];
       const concurrentlyIssued = await findLease();
       if (concurrentlyIssued !== undefined) return readLease(input, concurrentlyIssued);
-      const reserved = (await tx('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2',
+      const reserved = (await tx('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2 AND outstanding_bytes > 0',
         [ownerId, yearMonth])).rows[0];
       const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
         Number(usage?.relay_bytes ?? 0), Number(reserved?.bytes ?? 0));
@@ -1221,7 +1227,7 @@ export class PgStore implements GatewayStore {
   async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
     const { rows } = await this.query(`SELECT
       COALESCE((SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $1 AND year_month = $2), 0) AS data_bytes,
-      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2) AS reserved_bytes,
+      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2 AND outstanding_bytes > 0) AS reserved_bytes,
       (SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
         WHERE l.owner_id = $1 AND l.year_month = $2) AS control_bytes`, [ownerId, yearMonth]);
     const row = rows[0];

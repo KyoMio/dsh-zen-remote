@@ -69,6 +69,10 @@ export const RELAY_LEDGER_SCHEMA = [
         AND b.sequence_no = relay_batch_directions.sequence_no)`,
 ] as const;
 
+export const RELAY_OPEN_LEASE_INDEX_DDL = `CREATE INDEX IF NOT EXISTS relay_byte_leases_open_owner_month
+  ON relay_byte_leases (owner_id, year_month, outstanding_bytes)
+  WHERE outstanding_bytes > 0`;
+
 export const SELECT_RELAY_BATCH = `SELECT b.*, d.outbound_bytes, d.inbound_bytes
   FROM (SELECT * FROM relay_usage_batches UNION ALL SELECT * FROM relay_deleted_batches) b
   LEFT JOIN relay_batch_directions d USING (relay_id, boot_id, sequence_no)`;
