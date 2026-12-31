@@ -8880,6 +8880,7 @@ function createLandscapeBootFixture(options = {}) {
   const retry = actions.appendChild(makeEl('button'))
   retry.setAttribute('data-act', 'retry')
   retry.hidden = true
+  retry.disabled = false
 
   const winListeners = {}
   const desktopMq = {
@@ -9006,6 +9007,7 @@ function createLandscapeBootFixture(options = {}) {
     setInterval: () => 1,
     clearInterval: () => {},
     URL,
+    URLSearchParams,
     console,
   }
   return {
@@ -9301,4 +9303,352 @@ test('inject.js: landscape auth-lost after real UI mount re-arms the viewport wa
 
   for (const fn of [...fx.retry.listeners.click]) fn()
   assert.deepStrictEqual(fx.replacedUrls, ['/'], 'pairing Retry navigates to pairing once')
+})
+
+test('gateway: inline bootShellScript fallback retry() preserves root session parameter and falls back cleanly', async () => {
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+  const cases = [
+    { pathname: '/', search: '?session=sess-42', expected: '/?session=sess-42&__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/', search: '?session=sess-42', expected: '/?session=sess-42&__dsh_pwa_retry=1', withUsp: false },
+    { pathname: '/', search: '?session=' + encodeURIComponent('a/b&c=d'), expected: '/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/', search: '?session=', expected: '/?__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/', search: '?session=%20%20', expected: '/?__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/', search: '', expected: '/?__dsh_pwa_retry=1', withUsp: true },
+    { pathname: '/lan-gate/pwa-handoff', search: '?session=sess-42', expected: '/?__dsh_pwa_retry=1', withUsp: true },
+  ]
+  for (const c of cases) {
+    const fx = createLandscapeBootFixture({ desktop: false })
+    fx.win.location.pathname = c.pathname
+    fx.win.location.search = c.search
+    if (!c.withUsp) delete fx.sandbox.URLSearchParams
+    vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+    assert.strictEqual(fx.retry.listeners.click.length, 1, `inline fallback binds retry click (${c.pathname}${c.search})`)
+    fx.retry.listeners.click[0]()
+    assert.deepStrictEqual(
+      fx.replacedUrls,
+      [c.expected],
+      `inline fallback retry target for ${c.pathname}${c.search} (URLSearchParams=${c.withUsp})`
+    )
+  }
+})
+
+test('gateway: retired bootstrap 404 recovery script preserves root session parameter', async () => {
+  const paired = await pairDevice(SHARED_PORT, 'upgrade-session-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  const bootstrap = '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev='
+  const live = '123456789abc'
+  const old = '987654321abc'
+  sharedHandler = (req, res) => {
+    if (req.url !== '/') { res.writeHead(404); res.end('missing'); return }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end('<html><head><script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=' + live + '"></script></head><body><div id="root"></div></body></html>')
+  }
+  const retired = await request(SHARED_PORT, { path: bootstrap + old, headers })
+  assert.strictEqual(retired.status, 200)
+  const origin = 'https://example.test'
+  const runCase = (pathname, search) => {
+    const calls = []
+    const win = {}
+    win.top = win
+    win.stop = () => calls.push('stop')
+    const loc = { origin, pathname, search, replace: (target) => calls.push(target) }
+    const doc = { currentScript: { src: origin + bootstrap + old } }
+    vm.runInNewContext(retired.body, {
+      document: doc,
+      window: win,
+      location: loc,
+      URL,
+      URLSearchParams,
+      matchMedia: () => ({ matches: false }),
+    })
+    return calls
+  }
+  assert.deepStrictEqual(runCase('/', '?session=sess-42'), ['stop', '/?session=sess-42&__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(
+    runCase('/', '?session=' + encodeURIComponent('a/b&c=d')),
+    ['stop', '/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1']
+  )
+  assert.deepStrictEqual(runCase('/', '?session='), ['stop', '/?__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(runCase('/', '?session=%20'), ['stop', '/?__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(runCase('/', ''), ['stop', '/?__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(runCase('/lan-gate/pwa-handoff', '?t=expired&session=sess-42'), ['stop', '/?__dsh_pwa_retry=1'])
+  assert.deepStrictEqual(runCase('/', '?session=sess-42&__dsh_pwa_retry=1'), [], 'retry marker prevents reload loop')
+})
+
+test('inject.js: retryFromNetwork preserves root session and pendingNotificationSession across reload, boot failure, and manual retry', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+
+  const bootInject = ({ pathname = '/', search = '', urlApiMode = 'all' } = {}) => {
+    const fx = createLandscapeBootFixture({ desktop: false, readyState: 'loading', serviceWorker: true })
+    fx.win.location.pathname = pathname
+    fx.win.location.search = search
+    if (urlApiMode === 'url-only') {
+      delete fx.sandbox.URLSearchParams
+    } else if (urlApiMode === 'none') {
+      delete fx.sandbox.URL
+      delete fx.sandbox.URLSearchParams
+    }
+    vm.runInNewContext(injectSrc, fx.sandbox, { filename: 'inject.js' })
+    vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+    fx.doc.readyState = 'interactive'
+    for (const fn of [...(fx.docListeners.readystatechange || [])]) fn()
+    return fx
+  }
+
+  // 1. Pre-mount shell-updated reload preserves ?session=sess-42 via browser primary URLSearchParams branch
+  const shellReload = bootInject({ search: '?session=sess-42' })
+  for (const fn of [...(shellReload.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-1"' } })
+  }
+  assert.deepStrictEqual(shellReload.replacedUrls, ['/?session=sess-42&__dsh_pwa_retry=1'])
+
+  // 2. Bootstrap failure auto-retry preserves special characters across URLSearchParams, URL-only, and manual fallback
+  const encodedSpecial = encodeURIComponent('a/b&c=d')
+  for (const urlApiMode of ['all', 'url-only', 'none']) {
+    const bootFail = bootInject({ search: '?session=' + encodedSpecial, urlApiMode })
+    const failure = bootFail.makeEl('div')
+    failure.setAttribute('data-dsh-boot', '')
+    failure.textContent = 'HARNESS Failed to load plugins'
+    bootFail.root.appendChild(failure)
+    for (const obs of bootFail.observers) { if (!obs.disconnected) obs.cb() }
+    assert.deepStrictEqual(
+      bootFail.replacedUrls,
+      ['/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1'],
+      `auto-retry preserves special chars with urlApiMode=${urlApiMode}`
+    )
+  }
+
+  // 2b. Manual retry on a fresh retried document after another boot failure: button is visible and enabled before click
+  const manualRetry = bootInject({ search: '?session=' + encodedSpecial + '&__dsh_pwa_retry=1' })
+  const repeatFailure = manualRetry.makeEl('div')
+  repeatFailure.setAttribute('data-dsh-boot', '')
+  repeatFailure.textContent = 'HARNESS Failed to load plugins'
+  manualRetry.root.appendChild(repeatFailure)
+  for (const obs of manualRetry.observers) { if (!obs.disconnected) obs.cb() }
+  assert.deepStrictEqual(manualRetry.replacedUrls, [], 'retried document does not auto-retry again')
+  assert.strictEqual(manualRetry.retry.hidden, false, 'manual Retry button is visible after repeated boot failure')
+  assert.strictEqual(manualRetry.retry.disabled, false, 'manual Retry button is enabled before user click')
+  manualRetry.retry.listeners.click[0]()
+  assert.deepStrictEqual(manualRetry.replacedUrls, ['/?session=a%2Fb%26c%3Dd&__dsh_pwa_retry=1'])
+
+  // 3. Pre-mount pendingNotificationSession fallback via sessionId
+  const pendingDirect = bootInject({ search: '' })
+  for (const fn of [...(pendingDirect.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: 'notif-99', url: '/' } })
+  }
+  for (const fn of [...(pendingDirect.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-2"' } })
+  }
+  assert.deepStrictEqual(pendingDirect.replacedUrls, ['/?session=notif-99&__dsh_pwa_retry=1'])
+
+  // 3b. Newer pre-mount notification click overrides older cold-start URL session on reload and manual retry
+  const newerOnReload = bootInject({ search: '?session=prev-1' })
+  for (const fn of [...(newerOnReload.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: 'sess-77', url: '/?session=sess-77' } })
+  }
+  for (const fn of [...(newerOnReload.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-2b"' } })
+  }
+  assert.deepStrictEqual(
+    newerOnReload.replacedUrls,
+    ['/?session=sess-77&__dsh_pwa_retry=1'],
+    'newer notification click overrides older URL session on shell-updated reload'
+  )
+
+  const newerOnManual = bootInject({ search: '?session=prev-1' })
+  for (const fn of [...(newerOnManual.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: 'sess-77', url: '/?session=sess-77' } })
+  }
+  const slowTimer = newerOnManual.timers.find((timer) => timer.ms === 12000 && !timer.cleared)
+  assert.ok(slowTimer, '12s slow timer is armed')
+  newerOnManual.advanceClock(12_000)
+  slowTimer.fn()
+  assert.strictEqual(newerOnManual.retry.hidden, false, 'Retry button is visible after 12s slow timer')
+  assert.strictEqual(newerOnManual.retry.disabled, false, 'Retry button is enabled after 12s slow timer')
+  newerOnManual.retry.listeners.click[0]()
+  assert.deepStrictEqual(
+    newerOnManual.replacedUrls,
+    ['/?session=sess-77&__dsh_pwa_retry=1'],
+    'newer notification click overrides older URL session on manual retry'
+  )
+
+  // 3c. Notification click without a session still preserves the original cold-start URL session
+  const emptyNotifKeepUrl = bootInject({ search: '?session=prev-1' })
+  for (const fn of [...(emptyNotifKeepUrl.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: null, url: '/' } })
+  }
+  for (const fn of [...(emptyNotifKeepUrl.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-2c"' } })
+  }
+  assert.deepStrictEqual(
+    emptyNotifKeepUrl.replacedUrls,
+    ['/?session=prev-1&__dsh_pwa_retry=1'],
+    'notification click without session preserves original cold-start URL session'
+  )
+
+  // 4. Pre-mount pendingNotificationSession fallback via url query string
+  const pendingUrl = bootInject({ search: '' })
+  for (const fn of [...(pendingUrl.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: null, url: '/?session=from%2Furl#top' } })
+  }
+  for (const fn of [...(pendingUrl.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-3"' } })
+  }
+  assert.deepStrictEqual(pendingUrl.replacedUrls, ['/?session=from%2Furl&__dsh_pwa_retry=1'])
+
+  // 5. Post-mount idle home reload does NOT resurrect pendingNotificationSession
+  const postMount = bootInject({ search: '' })
+  const homeEl = postMount.makeEl('div')
+  homeEl.setAttribute('data-mobile-nav', 'home')
+  postMount.root.appendChild(homeEl)
+  postMount.doc.querySelector = (sel) => (sel === '[data-mobile-nav="home"]' ? homeEl : null)
+  for (const fn of [...(postMount.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-notification-click', sessionId: 'stale-notif', url: '/' } })
+  }
+  for (const fn of [...(postMount.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-5"' } })
+  }
+  assert.deepStrictEqual(postMount.replacedUrls, ['/?__dsh_pwa_retry=1'])
+
+  // 6. Empty session, missing session, and non-root pathname stay /?__dsh_pwa_retry=1
+  for (const opts of [
+    { pathname: '/', search: '?session=' },
+    { pathname: '/', search: '?session=%20' },
+    { pathname: '/', search: '' },
+    { pathname: '/lan-gate/pwa-handoff', search: '?session=sess-42' },
+  ]) {
+    const fx = bootInject(opts)
+    for (const fn of [...(fx.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-shell-updated', etag: 'W/"new-4"' } })
+    }
+    assert.deepStrictEqual(fx.replacedUrls, ['/?__dsh_pwa_retry=1'], `fallback for ${opts.pathname}${opts.search}`)
+  }
+
+  // 7. authLost still redirects to '/' even when ?session=sess-42 is present
+  const authLostFx = bootInject({ search: '?session=sess-42' })
+  authLostFx.sessionStorageStub.setItem('dsh_auth_lost_redirect_at', String(authLostFx.now() - 1000))
+  for (const fn of [...(authLostFx.swListeners.message || [])]) {
+    fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  }
+  authLostFx.retry.listeners.click[0]()
+  assert.deepStrictEqual(authLostFx.replacedUrls, ['/'], 'authLost manual retry still navigates to /')
+})
+
+test('inject.js + direct-client.js: direct ICE 401 and signaling 403 auth-lost strip session from manual and entry-failure retries', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const iceUtilsSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'ice-url-utils.cjs'), 'utf8')
+  const directSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  }
+
+  class MinimalRTCPeerConnection {
+    constructor() {
+      this.iceGatheringState = 'complete'
+      this.connectionState = 'new'
+      this.iceConnectionState = 'new'
+      this.localDescription = { type: 'offer', sdp: 'v=0\r\na=candidate:1 1 UDP 2122252543 192.168.1.2 50000 typ host\r\n' }
+    }
+    createDataChannel() {
+      return { readyState: 'connecting', send() {}, close() {} }
+    }
+    async createOffer() { return this.localDescription }
+    async setLocalDescription(desc) { this.localDescription = desc }
+    async setRemoteDescription() {}
+    close() {}
+  }
+
+  const runDirectAuthLost = async ({ mode, trigger }) => {
+    const fx = createLandscapeBootFixture({ desktop: false, readyState: 'loading', serviceWorker: true })
+    fx.win.location.pathname = '/'
+    fx.win.location.search = '?session=B'
+    fx.win.__DSH_PWA__ = {
+      lang: 'en',
+      hosted: { direct: true, stunServers: ['stun:stun.example:3478'] },
+    }
+    fx.win.RTCPeerConnection = MinimalRTCPeerConnection
+    fx.win.AbortController = globalThis.AbortController
+    fx.win.fetch = async (url) => {
+      const u = String(url)
+      if (u === '/pwa/direct/ice') {
+        if (mode === 'ice-401') return new Response('{}', { status: 401 })
+        return new Response(JSON.stringify({ iceServers: [{ urls: ['stun:stun.example:3478'] }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (u === '/pwa/direct/signal') {
+        return new Response('{}', { status: 403 })
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    fx.sandbox.RTCPeerConnection = MinimalRTCPeerConnection
+    fx.sandbox.AbortController = globalThis.AbortController
+    fx.sandbox.fetch = (...args) => fx.win.fetch(...args)
+    fx.sandbox.Response = Response
+    fx.sandbox.Promise = Promise
+
+    const ctx = vm.createContext(fx.sandbox)
+    vm.runInContext(injectSrc, ctx, { filename: 'inject.js' })
+    vm.runInContext(inlineSrc, ctx, { filename: 'boot-shell.js' })
+    fx.doc.readyState = 'interactive'
+    for (const fn of [...(fx.docListeners.readystatechange || [])]) fn()
+
+    // Buffer a notification before auth-lost arrives from direct-client.js.
+    for (const fn of [...(fx.swListeners.message || [])]) {
+      fn({ data: { type: 'dsh-pwa-notification-click', sessionId: 'B', url: '/?session=B' } })
+    }
+
+    vm.runInContext(iceUtilsSrc, ctx, { filename: 'ice-url-utils.cjs' })
+    vm.runInContext(directSrc, ctx, { filename: 'direct-client.js' })
+    await flushMicrotasks()
+
+    assert.strictEqual(fx.win.__DSH_PWA__.authLost, true, `${mode} sets window.__DSH_PWA__.authLost = true`)
+
+    if (trigger === 'manual') {
+      const slowTimer = fx.timers.find((timer) => timer.ms === 12000 && !timer.cleared)
+      assert.ok(slowTimer, '12s slow timer is armed')
+      fx.advanceClock(12_000)
+      slowTimer.fn()
+      assert.strictEqual(fx.retry.hidden, false, 'Retry button is visible')
+      assert.strictEqual(fx.retry.disabled, false, 'Retry button is enabled')
+      fx.retry.listeners.click[0]()
+      return fx.replacedUrls
+    }
+
+    const scriptEl = fx.makeEl('script')
+    scriptEl.type = 'module'
+    scriptEl.src = 'https://d.example/assets/index-deadbeef.js'
+    const prevQuerySelector = fx.doc.querySelector
+    fx.doc.querySelector = (sel) => (sel === 'script[type="module"][src]' ? scriptEl : prevQuerySelector(sel))
+    for (const fn of [...(fx.winListeners.error || [])]) fn({ target: scriptEl })
+    return fx.replacedUrls
+  }
+
+  assert.deepStrictEqual(
+    await runDirectAuthLost({ mode: 'ice-401', trigger: 'manual' }),
+    ['/?__dsh_pwa_retry=1'],
+    'direct ICE 401 strips session on manual retry'
+  )
+  assert.deepStrictEqual(
+    await runDirectAuthLost({ mode: 'ice-401', trigger: 'entry' }),
+    ['/?__dsh_pwa_retry=2'],
+    'direct ICE 401 strips session on entry failure retry'
+  )
+  assert.deepStrictEqual(
+    await runDirectAuthLost({ mode: 'signal-403', trigger: 'manual' }),
+    ['/?__dsh_pwa_retry=1'],
+    'direct signal 403 strips session on manual retry'
+  )
+  assert.deepStrictEqual(
+    await runDirectAuthLost({ mode: 'signal-403', trigger: 'entry' }),
+    ['/?__dsh_pwa_retry=2'],
+    'direct signal 403 strips session on entry failure retry'
+  )
 })

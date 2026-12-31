@@ -300,6 +300,7 @@
           sessionListPrefetch = null
           if (window.__DSH_PWA__) {
             window.__DSH_PWA__.pendingNotificationSession = null
+            window.__DSH_PWA__.pendingRouteSession = null
             window.__DSH_PWA__.authLost = true
           }
           reportPwaDiag('sw-auth-lost', '')
@@ -899,9 +900,96 @@
     return window.location && /(?:^\?|&)__dsh_pwa_retry=(?:1|2)(?:&|$)/.test(window.location.search)
   }
 
+  function extractSessionFromSearch(rawSearch) {
+    if (typeof rawSearch !== 'string' || !rawSearch) return ''
+    var query = rawSearch.charAt(0) === '?' ? rawSearch.slice(1) : rawSearch
+    if (!query) return ''
+    try {
+      if (typeof URLSearchParams === 'function') {
+        var val = new URLSearchParams(query).get('session')
+        return typeof val === 'string' && val.trim() !== '' ? val : ''
+      }
+    } catch (e) {}
+    try {
+      if (typeof URL === 'function') {
+        var parsed = new URL('http://local/?' + query)
+        if (parsed.searchParams && typeof parsed.searchParams.get === 'function') {
+          var uval = parsed.searchParams.get('session')
+          return typeof uval === 'string' && uval.trim() !== '' ? uval : ''
+        }
+      }
+    } catch (e) {}
+    var parts = query.split('&')
+    for (var i = 0; i < parts.length; i += 1) {
+      var part = parts[i]
+      if (!part) continue
+      var eq = part.indexOf('=')
+      var rawKey = eq >= 0 ? part.slice(0, eq) : part
+      var key
+      try { key = decodeURIComponent(rawKey.replace(/\+/g, ' ')) } catch (e) { continue }
+      if (key !== 'session') continue
+      var rawVal = eq >= 0 ? part.slice(eq + 1) : ''
+      try {
+        var decoded = decodeURIComponent(rawVal.replace(/\+/g, ' '))
+        return decoded.trim() !== '' ? decoded : ''
+      } catch (e) {
+        return rawVal.trim() !== '' ? rawVal : ''
+      }
+    }
+    return ''
+  }
+
+  function extractSessionFromUrl(rawUrl) {
+    if (typeof rawUrl !== 'string' || rawUrl.charAt(0) !== '/' || rawUrl.charAt(1) === '/') return ''
+    var hashIdx = rawUrl.indexOf('#')
+    var clean = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl
+    var qIdx = clean.indexOf('?')
+    if (qIdx < 0) return ''
+    var pathname = clean.slice(0, qIdx)
+    if (pathname !== '/') return ''
+    return extractSessionFromSearch(clean.slice(qIdx))
+  }
+
+  function extractPendingNotificationSession() {
+    var pending = window.__DSH_PWA__ && window.__DSH_PWA__.pendingNotificationSession
+    if (!pending || typeof pending !== 'object') return ''
+    if (typeof pending.sessionId === 'string' && pending.sessionId.trim() !== '') {
+      return pending.sessionId.trim()
+    }
+    if (typeof pending.url === 'string') {
+      return extractSessionFromUrl(pending.url)
+    }
+    return ''
+  }
+
+  function extractPendingRouteSession() {
+    var pending = window.__DSH_PWA__ && window.__DSH_PWA__.pendingRouteSession
+    return typeof pending === 'string' && pending.trim() !== '' ? pending.trim() : ''
+  }
+
+  function buildRetryTarget(search) {
+    var nextSearch = typeof search === 'string' && search ? search : retrySearch
+    if (isAuthLost()) return '/' + nextSearch
+    var session = ''
+    if (window.location && window.location.pathname === '/') {
+      if (!isRealUiMounted()) {
+        session = extractPendingNotificationSession()
+      }
+      if (!session) {
+        session = extractPendingRouteSession()
+      }
+      if (!session) {
+        session = extractSessionFromSearch(window.location.search)
+      }
+    }
+    if (!session) return '/' + nextSearch
+    var suffix = nextSearch.charAt(0) === '?' ? nextSearch.slice(1) : nextSearch
+    return '/?session=' + encodeURIComponent(session) + (suffix ? '&' + suffix : '')
+  }
+
   function retryFromNetwork(search) {
     if (!window.location || typeof window.location.replace !== 'function') return
-    var target = '/' + (search || retrySearch)
+    var target = buildRetryTarget(search)
     if (bootShell && bootShell.action && !authLost) {
       if (retryPending) {
         if (!isRetryNavigation()) return
