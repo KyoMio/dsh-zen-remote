@@ -5210,6 +5210,8 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   const stateFile = path.join(home, 'a-state.json')
   const identityA = ensurePeerIdentity(stateFile)
   const engineSocket = await openUdp()
+  const fenceSocket = await openUdp()
+  const fencePort = fenceSocket.address().port
   const peerEntries = []
   for (let i = 0; i < PEER_COUNT; i++) {
     const sock = await openUdp()
@@ -5246,6 +5248,90 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
     await manager.ready()
     peerEntries.push({ sock, gate, identity, manager })
   }
+  const peerPorts = new Set(peerEntries.map((peer) => peer.sock.address().port))
+  // Gate engineSocket only for peer ports so STUN traffic on stunListener.port
+  // remains unobstructed during outages, while preserving listenerCount('message').
+  const engineMessageListeners = new Map()
+  const recordMessageWrapper = (listener, wrapped) => {
+    let list = engineMessageListeners.get(listener)
+    if (!list) {
+      list = []
+      engineMessageListeners.set(listener, list)
+    }
+    list.push(wrapped)
+  }
+  const removeMessageWrapper = (listener, targetWrapped) => {
+    const list = engineMessageListeners.get(listener)
+    if (!list || list.length === 0) return null
+    let wrapped = null
+    if (targetWrapped) {
+      const idx = list.indexOf(targetWrapped)
+      if (idx >= 0) wrapped = list.splice(idx, 1)[0]
+    } else {
+      wrapped = list.pop()
+    }
+    if (list.length === 0) engineMessageListeners.delete(listener)
+    return wrapped
+  }
+  let dropPeers = false
+  const engineGate = {
+    get dropPeers() { return dropPeers },
+    set dropPeers(value) { dropPeers = Boolean(value) },
+    send(...args) {
+      const [, a1, a2, a3] = args
+      const hasOffsetAndLength = typeof a2 === 'number'
+      const targetPort = hasOffsetAndLength ? a3 : a1
+      const callback = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : undefined
+      if (dropPeers && peerPorts.has(targetPort)) {
+        if (typeof callback === 'function') callback(null)
+        return
+      }
+      return engineSocket.send(...args)
+    },
+    on(event, listener) {
+      if (event !== 'message') return engineSocket.on(event, listener)
+      const wrapped = (buf, rinfo) => {
+        if (rinfo.port === fencePort) return
+        if (dropPeers && peerPorts.has(rinfo.port)) return
+        listener(buf, rinfo)
+      }
+      recordMessageWrapper(listener, wrapped)
+      engineSocket.on('message', wrapped)
+      return engineGate
+    },
+    once(event, listener) {
+      if (event !== 'message') return engineSocket.once(event, listener)
+      const wrapped = (buf, rinfo) => {
+        if (rinfo.port === fencePort) return
+        if (dropPeers && peerPorts.has(rinfo.port)) return
+        removeMessageWrapper(listener, wrapped)
+        engineSocket.removeListener('message', wrapped)
+        listener(buf, rinfo)
+      }
+      recordMessageWrapper(listener, wrapped)
+      engineSocket.on('message', wrapped)
+      return engineGate
+    },
+    removeListener(event, listener) {
+      if (event !== 'message') return engineSocket.removeListener(event, listener)
+      const wrapped = removeMessageWrapper(listener)
+      engineSocket.removeListener('message', wrapped ?? listener)
+      return engineGate
+    },
+    off(event, listener) {
+      return engineGate.removeListener(event, listener)
+    },
+    listenerCount: (...args) => engineSocket.listenerCount(...args),
+    address: () => engineSocket.address(),
+    unref: () => engineSocket.unref(),
+    ref: () => engineSocket.ref(),
+    bind: (...args) => engineSocket.bind(...args),
+    close: (...args) => engineSocket.close(...args),
+    setRecvBufferSize: (...args) => engineSocket.setRecvBufferSize(...args),
+    setSendBufferSize: (...args) => engineSocket.setSendBufferSize(...args),
+    getRecvBufferSize: () => engineSocket.getRecvBufferSize(),
+    getSendBufferSize: () => engineSocket.getSendBufferSize(),
+  }
   gateway.welcome = authorizedWelcome({
     stun: { primaryPort: stunListener.port, altPort: null },
     peers: peerEntries.map((peer, index) => ({
@@ -5265,9 +5351,9 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
     relayHandler: () => undefined,
     relaySecret: () => 'test',
     serverName: () => 'node-A',
-    udpSocket: engineSocket,
+    udpSocket: engineGate,
     clock,
-    stunProbeTimeoutMs: 120,
+    stunProbeTimeoutMs: 500,
     directMaxRttMs: () => 0,
     punch: {
       punchIntervalMs: 10,
@@ -5289,9 +5375,11 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
     process.removeListener('warning', onWarning)
     const closing = peerEntries.map((peer) => waitClose(peer.sock))
     const engineClosing = waitClose(engineSocket)
+    const fenceClosing = waitClose(fenceSocket)
     for (const peer of peerEntries) peer.manager.close()
     engine.stop()
-    await Promise.all([...closing, engineClosing])
+    fenceSocket.close()
+    await Promise.all([...closing, engineClosing, fenceClosing])
     await stunListener.close()
     await gateway.close()
   })
@@ -5318,9 +5406,14 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
     () => engine.status().peers.filter((peer) => peer.path === 'lan').length === PEER_COUNT,
     'all 12 peers direct',
   )
+  const stunProbeLogs = () => logs.filter((line) => line.startsWith('peer engine: STUN probe →'))
   await waitFor(() => stunListener.packets.length >= 1, 'initial STUN probe')
   stunListener.replyNonce(stunListener.packets[0].parsed.nonce)
-  await waitFor(() => engineSocket.listenerCount('message') === 1, 'initial STUN probe settled')
+  await waitFor(
+    () => engineSocket.listenerCount('message') === 1
+      && (stunProbeLogs().length >= 1 || engine.status().stunProbeStatus === 'error'),
+    'initial STUN probe settled',
+  )
   const baselineMessages = engineSocket.listenerCount('message')
   const directPeers = new Set()
   const syncDirectPeersFromLogs = () => {
@@ -5352,16 +5445,60 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
     assert.ok(allDirect(), `${label} within 5000ms`)
   }
 
+  const setOutage = (active) => {
+    engineGate.dropPeers = active
+    for (const peer of peerEntries) peer.gate.dropAll = active
+  }
+  let fenceSeq = 0
+  const drainSocketLoopback = (sock) => new Promise((resolve, reject) => {
+    const token = Buffer.from(`zr-fence-${++fenceSeq}`)
+    const port = sock.address().port
+    const onMessage = (buf, rinfo) => {
+      if (rinfo.port === fencePort && buf.equals(token)) {
+        clearTimeout(timer)
+        sock.removeListener('message', onMessage)
+        resolve()
+      }
+    }
+    const timer = setTimeout(() => {
+      sock.removeListener('message', onMessage)
+      reject(new Error(`loopback fence datagram timed out on port ${port}`))
+    }, 2000)
+    sock.on('message', onMessage)
+    fenceSocket.send(token, port, '127.0.0.1', (err) => {
+      if (err) {
+        clearTimeout(timer)
+        sock.removeListener('message', onMessage)
+        reject(err)
+      }
+    })
+  })
+  const drainOutageQueues = async () => {
+    await Promise.all([
+      drainSocketLoopback(engineSocket),
+      ...peerEntries.map((peer) => drainSocketLoopback(peer.sock)),
+    ])
+  }
+
   // All 12 direct sessions lose keepalive in the same synchronous clock advance.
-  for (const peer of peerEntries) peer.gate.dropAll = true
-  await sleep(15)
+  setOutage(true)
+  await drainOutageQueues()
   const stunBeforeLoss = stunListener.packets.length
+  const stunLogsBeforeLoss = stunProbeLogs().length
+  const stunFailuresBeforeLoss = engine.status().punchCounters.stunFailures
   clock.advance(keepAliveMs)
   assert.equal(directLostCount(), PEER_COUNT, 'all 12 peers reported direct loss in one tick')
   assert.equal(engineSocket.listenerCount('message'), baselineMessages + 1, 'exactly one STUN probe listener attached')
   await waitFor(() => stunListener.packets.length === stunBeforeLoss + 1, 'coalesced loss STUN probe')
   stunListener.replyNonce(stunListener.packets.at(-1).parsed.nonce)
-  await waitFor(() => engineSocket.listenerCount('message') === baselineMessages, 'loss STUN probe settled')
+  await waitFor(
+    () => engineSocket.listenerCount('message') === baselineMessages
+      && (stunProbeLogs().length === stunLogsBeforeLoss + 1 || engine.status().stunProbeStatus === 'error'),
+    'loss STUN probe settled',
+  )
+  assert.equal(engine.status().stunProbeStatus, 'ok', 'loss STUN probe reply passed through engineGate')
+  assert.equal(engine.status().punchCounters.stunFailures, stunFailuresBeforeLoss, 'loss STUN probe recorded no failures during outage')
+  assert.match(stunProbeLogs().at(-1) ?? '', /reflexive=yes, status=ok/, 'loss STUN probe log confirmed reply during outage')
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(
     warnings.filter((warning) => warning.name === 'MaxListenersExceededWarning').length,
@@ -5371,11 +5508,11 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   assert.equal(stunListener.packets.length, stunBeforeLoss + 1, 'exactly one STUN probe for N simultaneous losses')
 
   // Second outage inside the 2.5s cooldown (loss < t=4500 vs last probe at t=2000) must stay silent.
-  for (const peer of peerEntries) peer.gate.dropAll = false
+  setOutage(false)
   clock.advance(100)
   await waitAllPeersDirectBothSides('all 12 peers re-established direct at t=2100')
-  for (const peer of peerEntries) peer.gate.dropAll = true
-  await sleep(15)
+  setOutage(true)
+  await drainOutageQueues()
   const lostBeforeSecond = directLostCount()
   const stunBeforeSecondLoss = stunListener.packets.length
   clock.advance(keepAliveMs)
@@ -5386,20 +5523,29 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   assert.equal(stunListener.packets.length, stunBeforeSecondLoss, 'no STUN probe during cooldown')
 
   // Re-establish, let the 2.5s cooldown expire past t=4500, then lose direct again.
-  for (const peer of peerEntries) peer.gate.dropAll = false
+  setOutage(false)
   clock.advance(100)
   await waitAllPeersDirectBothSides('all 12 peers re-established direct at t=4200')
   if (clock.now() < 4_500) clock.advance(4_500 - clock.now())
-  for (const peer of peerEntries) peer.gate.dropAll = true
-  await sleep(15)
+  setOutage(true)
+  await drainOutageQueues()
   const lostBeforeThird = directLostCount()
   const stunBeforeThirdLoss = stunListener.packets.length
+  const stunLogsBeforeThirdLoss = stunProbeLogs().length
+  const stunFailuresBeforeThirdLoss = engine.status().punchCounters.stunFailures
   clock.advance(keepAliveMs)
   assert.ok(directLostCount() >= lostBeforeThird + PEER_COUNT, 'all 12 peers lost direct after cooldown')
   assert.equal(engineSocket.listenerCount('message'), baselineMessages + 1, 'post-cooldown loss sends one STUN probe')
   await waitFor(() => stunListener.packets.length === stunBeforeThirdLoss + 1, 'STUN probe resumes after cooldown expires')
   stunListener.replyNonce(stunListener.packets.at(-1).parsed.nonce)
-  await waitFor(() => engineSocket.listenerCount('message') === baselineMessages, 'post-cooldown STUN probe settled')
+  await waitFor(
+    () => engineSocket.listenerCount('message') === baselineMessages
+      && (stunProbeLogs().length === stunLogsBeforeThirdLoss + 1 || engine.status().stunProbeStatus === 'error'),
+    'post-cooldown STUN probe settled',
+  )
+  assert.equal(engine.status().stunProbeStatus, 'ok', 'post-cooldown STUN probe reply passed through engineGate')
+  assert.equal(engine.status().punchCounters.stunFailures, stunFailuresBeforeThirdLoss, 'post-cooldown STUN probe recorded no failures during outage')
+  assert.match(stunProbeLogs().at(-1) ?? '', /reflexive=yes, status=ok/, 'post-cooldown STUN probe log confirmed reply during outage')
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(
     warnings.filter((warning) => warning.name === 'MaxListenersExceededWarning').length,
