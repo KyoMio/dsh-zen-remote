@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { generatePassword, hashPassword } from '../master-key.js';
 import { deriveHostedRouteId } from '../pwa-tunnel/domain.js';
 import {
-  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, RELAY_OPEN_LEASE_INDEX_DDL, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
   balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
@@ -225,6 +225,7 @@ export class SqliteStore implements GatewayStore {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SQLITE_SCHEMA);
     this.db.exec(RELAY_LEDGER_SCHEMA.join(';\n'));
+    this.db.exec(RELAY_OPEN_LEASE_INDEX_DDL);
     this.migrateUserColumns();
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id)');
     this.migrateNetworkColumns();

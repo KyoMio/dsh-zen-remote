@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { generatePassword, hashPassword } from '../master-key.js';
 import { deriveHostedRouteId } from '../pwa-tunnel/domain.js';
 import {
-  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, RELAY_OPEN_LEASE_INDEX_DDL, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
   balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
@@ -104,6 +104,8 @@ const HOSTED_ROUTE_BACKFILL_BATCH_SIZE = 500;
 const HOSTED_ROUTE_INDEX_LOCK_KEY = 1515279694;
 /** 管理查询索引创建的事务级咨询锁 key：多实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
 const ADMIN_QUERY_INDEX_LOCK_KEY = 1515279695;
+/** relay_byte_leases_open_owner_month 索引创建的事务级咨询锁 key：多实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
+const RELAY_OPEN_LEASE_INDEX_LOCK_KEY = 1515279696;
 
 const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `CREATE TABLE IF NOT EXISTS system_settings (
@@ -360,6 +362,10 @@ export class PgStore implements GatewayStore {
         'CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id)',
         [],
       );
+    });
+    await this.inTransaction(async (tx) => {
+      await tx('SELECT pg_advisory_xact_lock($1::bigint)', [RELAY_OPEN_LEASE_INDEX_LOCK_KEY]);
+      await tx(RELAY_OPEN_LEASE_INDEX_DDL, []);
     });
   }
 

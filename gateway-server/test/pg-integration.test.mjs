@@ -240,18 +240,46 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 
   test('relay_byte_leases partial covering index accelerates active balance queries on PostgreSQL', { timeout: 30_000 }, async (t) => {
-    const { rows: idxRows } = await store.query(
-      `SELECT indexname, indexdef
-         FROM pg_indexes
-        WHERE schemaname = current_schema()
-          AND tablename = 'relay_byte_leases'
-          AND indexname IN ('relay_byte_leases_owner_month', 'relay_byte_leases_open_owner_month')
-        ORDER BY indexname`,
+    // M4: independently verify index columns, order, covering column, and partial predicate via pg_index/pg_attribute
+    const { rows: metaRows } = await store.query(
+      `SELECT
+         i.relname AS indexname,
+         ARRAY(
+           SELECT a.attname::text
+             FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+             JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+            ORDER BY k.ord
+         ) AS columns,
+         pg_get_expr(ix.indpred, ix.indrelid) AS predicate
+       FROM pg_index ix
+       JOIN pg_class t ON t.oid = ix.indrelid
+       JOIN pg_class i ON i.oid = ix.indexrelid
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+       WHERE n.nspname = current_schema()
+         AND t.relname = 'relay_byte_leases'
+         AND i.relname IN ('relay_byte_leases_owner_month', 'relay_byte_leases_open_owner_month')
+       ORDER BY i.relname`,
     );
-    const byName = new Map(idxRows.map((r) => [r.indexname, r.indexdef]));
-    assert.ok(byName.has('relay_byte_leases_owner_month'), 'relay_byte_leases_owner_month must be preserved');
-    assert.ok(byName.has('relay_byte_leases_open_owner_month'), 'relay_byte_leases_open_owner_month must exist');
-    assert.match(byName.get('relay_byte_leases_open_owner_month'), /WHERE\s+\(?outstanding_bytes\s*>\s*0\)?/i);
+    const metaByName = new Map(metaRows.map((r) => [r.indexname, r]));
+    assert.ok(metaByName.has('relay_byte_leases_owner_month'), 'relay_byte_leases_owner_month must be preserved');
+    assert.deepEqual(
+      metaByName.get('relay_byte_leases_owner_month').columns,
+      ['owner_id', 'year_month'],
+      'relay_byte_leases_owner_month must preserve (owner_id, year_month)',
+    );
+    assert.equal(metaByName.get('relay_byte_leases_owner_month').predicate, null);
+
+    assert.ok(metaByName.has('relay_byte_leases_open_owner_month'), 'relay_byte_leases_open_owner_month must exist');
+    assert.deepEqual(
+      metaByName.get('relay_byte_leases_open_owner_month').columns,
+      ['owner_id', 'year_month', 'outstanding_bytes'],
+      'relay_byte_leases_open_owner_month must cover (owner_id, year_month, outstanding_bytes) in order',
+    );
+    assert.match(
+      String(metaByName.get('relay_byte_leases_open_owner_month').predicate ?? ''),
+      /^\(?outstanding_bytes\s*>\s*0\)?$/i,
+      'relay_byte_leases_open_owner_month must have partial predicate outstanding_bytes > 0',
+    );
 
     const group = await store.createUserGroup({
       code: `pgidx${randomBytes(3).toString('hex')}`,
@@ -267,7 +295,14 @@ function runTestChild(mode, schema, deadlineMs) {
       role: 'user',
       groupId: group.id,
     });
+    const otherOwner = await store.createUser({
+      email: `pg-lease-idx-other-${randomBytes(4).toString('hex')}@local`,
+      passwordHash: await hashPassword('pg-lease-idx-pass'),
+      role: 'user',
+      groupId: group.id,
+    });
     t.after(async () => {
+      await store.deleteUser(otherOwner.id).catch(() => {});
       await store.deleteUser(owner.id).catch(() => {});
       await store.deleteUserGroup(group.id).catch(() => {});
     });
@@ -278,9 +313,17 @@ function runTestChild(mode, schema, deadlineMs) {
       joinKeyEnc: enc('pg-idx-key'),
       maxPeers: 4,
     });
+    const otherNet = await store.createNetwork({
+      ownerId: otherOwner.id,
+      name: 'pg-lease-idx-other-net',
+      admissionMode: 'manual',
+      joinKeyEnc: enc('pg-idx-other-key'),
+      maxPeers: 4,
+    });
 
     const nowMs = Date.parse('2026-12-15T00:00:00.000Z');
     const yearMonth = '2026-12';
+    const prevYearMonth = '2026-11';
     await store.query(
       `INSERT INTO relay_byte_leases
          (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms, closed)
@@ -292,16 +335,18 @@ function runTestChild(mode, schema, deadlineMs) {
       `INSERT INTO relay_byte_leases
          (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms, closed)
        VALUES
+         ('pg-open-zero', 'relay-1', $1, $2, $3, 0, 0, 0, $4, 0),
          ('pg-open-1', 'relay-1', $1, $2, $3, 200000, 200000, 120000, $4, 0),
-         ('pg-open-2', 'relay-1', $1, $2, $3, 300000, 300000, 180000, $4, 0)`,
-      [net.id, owner.id, yearMonth, nowMs + 30_000],
+         ('pg-open-2', 'relay-1', $1, $2, $3, 300000, 300000, 180000, $4, 0),
+         ('pg-other-owner-1', 'relay-1', $5, $6, $3, 500000, 500000, 500000, $4, 0),
+         ('pg-prev-month-1', 'relay-1', $1, $2, $7, 400000, 400000, 400000, $4, 0)`,
+      [net.id, owner.id, yearMonth, nowMs + 30_000, otherNet.id, otherOwner.id, prevYearMonth],
     );
-    await store.query('ANALYZE relay_byte_leases');
 
-    const capturedSql = [];
+    const capturedQueries = [];
     await withRootClient(databaseUrlFor(ownedSchema, 'zr_pg_lease_idx_plan'), async (client) => {
       const spied = new PgStore(async (sql, params) => {
-        capturedSql.push(sql);
+        capturedQueries.push({ sql, params: params ?? [] });
         return client.query(sql, params);
       });
       const granted = await spied.reserveRelayLease(
@@ -316,16 +361,27 @@ function runTestChild(mode, schema, deadlineMs) {
       );
       assert.equal(Number(fullScan.rows[0].bytes), 400_000);
       assert.equal(totals.reservedBytes, 400_000);
+      assert.equal((await spied.getRelayLedgerTotals(otherOwner.id, yearMonth)).reservedBytes, 500_000);
+      assert.equal((await spied.getRelayLedgerTotals(owner.id, prevYearMonth)).reservedBytes, 400_000);
 
-      const reserveSumSql = capturedSql.find((sql) => sql.includes('SUM(outstanding_bytes)') && !sql.includes('control_bytes'));
-      const totalsSql = capturedSql.find((sql) => sql.includes('SUM(outstanding_bytes)') && sql.includes('control_bytes'));
-      assert.ok(reserveSumSql, 'PgStore.reserveRelayLease must execute SUM(outstanding_bytes) query');
-      assert.ok(totalsSql, 'PgStore.getRelayLedgerTotals must execute SUM(outstanding_bytes) subquery');
+      // Update planner stats and visibility map after all inserts so Index Only Scan has controlled all-visible pages.
+      await client.query('VACUUM ANALYZE relay_byte_leases');
+
+      const reserveSumQuery = capturedQueries.find((q) => q.sql.includes('SUM(outstanding_bytes)') && !q.sql.includes('control_bytes'));
+      const totalsQuery = capturedQueries.find((q) => q.sql.includes('SUM(outstanding_bytes)') && q.sql.includes('control_bytes'));
+      assert.ok(reserveSumQuery, 'PgStore.reserveRelayLease must execute SUM(outstanding_bytes) query');
+      assert.ok(totalsQuery, 'PgStore.getRelayLedgerTotals must execute SUM(outstanding_bytes) subquery');
 
       const collectIndexScans = (node, out = []) => {
         if (!node || typeof node !== 'object') return out;
         if (typeof node['Index Name'] === 'string') {
-          out.push({ nodeType: node['Node Type'], indexName: node['Index Name'] });
+          out.push({
+            nodeType: node['Node Type'],
+            indexName: node['Index Name'],
+            actualLoops: Number(node['Actual Loops'] ?? 0),
+            indexCond: typeof node['Index Cond'] === 'string' ? node['Index Cond'] : '',
+            heapFetches: typeof node['Heap Fetches'] === 'number' ? node['Heap Fetches'] : null,
+          });
         }
         if (Array.isArray(node.Plans)) {
           for (const child of node.Plans) collectIndexScans(child, out);
@@ -333,20 +389,99 @@ function runTestChild(mode, schema, deadlineMs) {
         return out;
       };
 
-      const reserveExplain = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${reserveSumSql}`, [owner.id, yearMonth]);
-      const reserveScans = collectIndexScans(reserveExplain.rows[0]['QUERY PLAN'][0].Plan);
-      assert.ok(
-        reserveScans.some((s) => s.indexName === 'relay_byte_leases_open_owner_month' && (s.nodeType === 'Index Scan' || s.nodeType === 'Index Only Scan')),
-        `reserveRelayLease SUM must use partial index relay_byte_leases_open_owner_month, got: ${JSON.stringify(reserveScans)}`,
-      );
+      const allowedIndexNodeTypes = new Set(['Index Only Scan', 'Index Scan', 'Bitmap Index Scan']);
+      const assertOpenLeaseIndexPlan = (scans, label) => {
+        const matched = scans.filter(
+          (s) =>
+            s.indexName === 'relay_byte_leases_open_owner_month' &&
+            allowedIndexNodeTypes.has(s.nodeType) &&
+            s.actualLoops >= 1 &&
+            /\bowner_id\b/i.test(s.indexCond) &&
+            /\byear_month\b/i.test(s.indexCond),
+        );
+        assert.ok(
+          matched.length >= 1,
+          `${label} must execute relay_byte_leases_open_owner_month with actualLoops>=1 and (owner_id, year_month) Index Cond, got: ${JSON.stringify(scans)}`,
+        );
+        for (const s of matched) {
+          if (s.nodeType === 'Index Only Scan') {
+            assert.equal(s.heapFetches, 0, `${label} Index Only Scan after VACUUM ANALYZE must have 0 Heap Fetches, got: ${JSON.stringify(s)}`);
+          }
+        }
+      };
 
-      const totalsExplain = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${totalsSql}`, [owner.id, yearMonth]);
+      const reserveExplain = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${reserveSumQuery.sql}`, reserveSumQuery.params);
+      const reserveScans = collectIndexScans(reserveExplain.rows[0]['QUERY PLAN'][0].Plan);
+      assertOpenLeaseIndexPlan(reserveScans, 'reserveRelayLease SUM');
+
+      const totalsExplain = await client.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${totalsQuery.sql}`, totalsQuery.params);
       const totalsScans = collectIndexScans(totalsExplain.rows[0]['QUERY PLAN'][0].Plan);
-      assert.ok(
-        totalsScans.some((s) => s.indexName === 'relay_byte_leases_open_owner_month' && (s.nodeType === 'Index Scan' || s.nodeType === 'Index Only Scan')),
-        `getRelayLedgerTotals reserved_bytes must use partial index relay_byte_leases_open_owner_month, got: ${JSON.stringify(totalsScans)}`,
-      );
+      assertOpenLeaseIndexPlan(totalsScans, 'getRelayLedgerTotals reserved_bytes');
     });
+  });
+
+  test('PgStore concurrent connect serializes relay_byte_leases_open_owner_month creation on legacy schema', { timeout: 30_000 }, async () => {
+    const legacySchema = await createOwnedSchema(rawUrl);
+    const appName = `zr_relay_idx_race_${randomBytes(4).toString('hex')}`;
+    let seedStore;
+    let raceStoreA;
+    let raceStoreB;
+    try {
+      seedStore = await PgStore.connect(databaseUrlFor(legacySchema, `${appName}_seed`));
+      await bounded('seedStore.close', TEARDOWN_STEP_MS, seedStore.close());
+      seedStore = undefined;
+
+      // Simulate an existing schema upgraded before relay_byte_leases_open_owner_month existed.
+      await withRootClient(rawUrl, async (c) => {
+        await c.query(`DROP INDEX IF EXISTS "${legacySchema}".relay_byte_leases_open_owner_month`);
+      });
+
+      const settled = await Promise.allSettled([
+        PgStore.connect(databaseUrlFor(legacySchema, `${appName}_a`)),
+        PgStore.connect(databaseUrlFor(legacySchema, `${appName}_b`)),
+      ]);
+      if (settled[0].status === 'fulfilled') raceStoreA = settled[0].value;
+      if (settled[1].status === 'fulfilled') raceStoreB = settled[1].value;
+      const failures = settled
+        .filter((r) => r.status === 'rejected')
+        .map((r) => `${r.reason?.code ?? 'error'}: ${r.reason?.message ?? r.reason}`);
+      assert.deepEqual(failures, [], 'concurrent PgStore.connect must serialize relay_byte_leases_open_owner_month creation without 23505');
+
+      const { rows } = await withRootClient(rawUrl, (c) =>
+        c.query(
+          `SELECT
+             ARRAY(
+               SELECT a.attname::text
+                 FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                 JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+                ORDER BY k.ord
+             ) AS columns,
+             pg_get_expr(ix.indpred, ix.indrelid) AS predicate
+           FROM pg_index ix
+           JOIN pg_class t ON t.oid = ix.indrelid
+           JOIN pg_class i ON i.oid = ix.indexrelid
+           JOIN pg_namespace n ON n.oid = t.relnamespace
+           WHERE n.nspname = $1
+             AND t.relname = 'relay_byte_leases'
+             AND i.relname = 'relay_byte_leases_open_owner_month'`,
+          [legacySchema],
+        ),
+      );
+      assert.equal(rows.length, 1, 'relay_byte_leases_open_owner_month must exist after concurrent connect');
+      assert.deepEqual(rows[0].columns, ['owner_id', 'year_month', 'outstanding_bytes']);
+      assert.match(String(rows[0].predicate ?? ''), /^\(?outstanding_bytes\s*>\s*0\)?$/i);
+    } finally {
+      if (raceStoreB !== undefined) {
+        await bounded('raceStoreB.close', TEARDOWN_STEP_MS, raceStoreB.close());
+      }
+      if (raceStoreA !== undefined) {
+        await bounded('raceStoreA.close', TEARDOWN_STEP_MS, raceStoreA.close());
+      }
+      if (seedStore !== undefined) {
+        await bounded('seedStore.close', TEARDOWN_STEP_MS, seedStore.close());
+      }
+      await bounded('drop relay race schema', TEARDOWN_STEP_MS, dropOwnedSchema(rawUrl, legacySchema));
+    }
   });
 
   after(async () => {
