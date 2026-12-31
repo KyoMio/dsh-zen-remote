@@ -3,6 +3,38 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 3.1.13（2027-01-01）
+
+### English
+
+#### Improved
+
+- **Cleaner desktop and mobile notifications.** Updated desktop sidebar notice cards with the Zen Remote badge and cleaner styling, kept global notices out of conversation composers, and switched mobile PWA alerts to floating top pills with dismiss and 7-day snooze options.
+- **Self-hosted gateway admin layout and performance.** Improved medium-width user table card layout in the admin console and sped up active relay lookup queries on SQLite and PostgreSQL.
+
+#### Fixed
+
+- **Mobile PWA cold-launch session recovery.** Opening a session from a push notification or deep link now preserves the target session across slow-loading retries, sign-in recovery, and refreshes before the workspace finishes loading.
+- **Mobile touch and zoom gestures.** Kept the zoom reset button in sync, handled interrupted touches (`touchcancel`) cleanly, and fixed pinch-zoom interception when two fingers start close together.
+- **Device name synchronization.** Serialized device-name updates over the relay connection and prevented reverted names from being dropped during reconnect recovery.
+- **Invite links and private IPv6 addresses.** Preserved explicit `?tls` parameters in invite links across version default differences, validated private IPv6 addresses properly during peer join, and returned clear gateway errors when pairing identity lookup fails.
+
+---
+
+### 中文
+
+#### 优化
+
+- **优化桌面端与手机端通知样式。** 桌面侧边栏通知新增 Zen Remote 标识并精简卡片视觉，全局提醒不再打扰会话输入框；手机 PWA 提示改为顶部悬浮胶囊，支持关闭与 7 天不再提醒。
+- **优化自建网关后台排版与查询速度。** 改善中等屏宽下的后台用户表卡片排版，并加快 SQLite 与 PostgreSQL 在高负载下的中转查询速度。
+
+#### 修复
+
+- **手机 PWA 冷启动目标会话保持。** 从推送通知或深链冷启动进入指定会话时，历经慢加载重试、重新鉴权或工作区尚未就绪前的刷新，均不再丢失目标会话。
+- **手机端触控与缩放手势修复。** 同步修复缩放重置按钮的显示时机与触控中断（`touchcancel`）恢复，并修正双指紧贴起手时的捏合缩放拦截异常。
+- **设备名称同步可靠性修复。** 串行化中继通道上的设备改名同步，修复恢复连接时将已回退设备名丢弃的问题。
+- **邀请链接与内网 IPv6 校验修复。** 在新旧版本默认设置不同时保留邀请链接中显式指定的 `?tls` 参数，修正配对加入时的内网 IPv6 地址校验，并在配对身份异常时返回准确的网关错误状态。
+
 ## 3.1.12（2026-12-30）
 
 ### English
