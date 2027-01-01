@@ -1733,6 +1733,11 @@
   var quotaLayoutObserver = null
   var quotaResizeObserver = null
   var quotaResizeObserved = []
+  var quotaLayoutRafId = null
+  var quotaLastAvoidConn = ''
+  var quotaLastAvoidUpdate = ''
+  var quotaLastTop = ''
+  var quotaLastRootOffset = null
   var quotaLastDesktopWidth = null
   var quotaMatchMedia = null
   var quotaMemoryDismissed = {}
@@ -2129,10 +2134,13 @@
   }
 
   function setRootQuotaOffset(offsetPx) {
+    var nextValue = offsetPx > 0 ? offsetPx + 'px' : '0px'
+    if (quotaLastRootOffset === nextValue) return
     try {
       var root = document.documentElement
       if (root && root.style && typeof root.style.setProperty === 'function') {
-        root.style.setProperty('--zr-quota-banner-offset', offsetPx > 0 ? offsetPx + 'px' : '0px')
+        root.style.setProperty('--zr-quota-banner-offset', nextValue)
+        quotaLastRootOffset = nextValue
       }
     } catch (e) {}
   }
@@ -2143,44 +2151,60 @@
     '[data-mobile-nav="compat-hard-wrap"]',
     '[data-mobile-nav="compat-pill"]',
     '[data-mobile-nav="compat-card"]',
-    '[data-mobile-nav="tablet-compat-wrap"]',
-    '[data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-soft-wrap"]',
-    '[data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-hard-wrap"]',
-    '[data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-pill"]',
-    '[data-mobile-nav="tablet-compat-wrap"] [data-mobile-nav="compat-card"]'
+    '[data-mobile-nav="tablet-compat-wrap"]'
   ]
+  var QUOTA_AVOID_COMBINED_SELECTOR = QUOTA_AVOID_SELECTORS.join(', ')
+  var QUOTA_RELEVANT_SELECTORS = [
+    '#dsh-zen-update-banner',
+    '[data-mobile-nav="session-conn-banner"]',
+    '[data-mobile-nav="home"]'
+  ].concat(QUOTA_AVOID_SELECTORS)
+  var QUOTA_RELEVANT_COMBINED_SELECTOR = QUOTA_RELEVANT_SELECTORS.join(', ')
+  var QUOTA_RELEVANT_MOBILE_NAV = {
+    'session-conn-banner': true,
+    home: true,
+    'conn-banner': true,
+    'compat-soft-wrap': true,
+    'compat-hard-wrap': true,
+    'compat-pill': true,
+    'compat-card': true,
+    'tablet-compat-wrap': true
+  }
 
-  function isQuotaAvoidElementVisible(el) {
-    if (!el) return false
+  function getVisibleQuotaAvoidRect(el) {
+    if (!el) return null
     try {
       var node = el
       while (node && node !== document.body && node !== document.documentElement) {
-        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return false
-        if (node.getAttribute && node.getAttribute('data-mobile-nav') === 'home' && node.getAttribute('data-view') === 'session') return false
-        if (node.hidden === true || (node.hasAttribute && node.hasAttribute('hidden'))) return false
+        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return null
+        if (node.getAttribute && node.getAttribute('data-mobile-nav') === 'home' && node.getAttribute('data-view') === 'session') return null
+        if (node.hidden === true || (node.hasAttribute && node.hasAttribute('hidden'))) return null
         node = node.parentNode || node.parentElement
       }
-      if (typeof el.getBoundingClientRect !== 'function') return false
+      if (typeof el.getBoundingClientRect !== 'function') return null
       var rect = el.getBoundingClientRect()
-      return Boolean(rect && rect.height > 0 && rect.width > 0 && rect.bottom > 0)
+      if (rect && rect.height > 0 && rect.width > 0 && rect.bottom > 0) return rect
+      return null
     } catch (e) {
-      return false
+      return null
     }
   }
 
-  function queryQuotaAvoidElements(selector) {
+  function queryQuotaAvoidElements() {
     var out = []
     try {
       if (typeof document.querySelectorAll === 'function') {
-        var list = document.querySelectorAll(selector)
+        var list = document.querySelectorAll(QUOTA_AVOID_COMBINED_SELECTOR)
         if (list) {
           for (var i = 0; i < list.length; i += 1) out.push(list[i])
         }
         return out
       }
       if (typeof document.querySelector === 'function') {
-        var one = document.querySelector(selector)
-        if (one) out.push(one)
+        for (var j = 0; j < QUOTA_AVOID_SELECTORS.length; j += 1) {
+          var one = document.querySelector(QUOTA_AVOID_SELECTORS[j])
+          if (one) out.push(one)
+        }
       }
     } catch (e) {}
     return out
@@ -2202,25 +2226,141 @@
   function collectQuotaAvoidElements() {
     var elements = []
     var maxBottom = 0
-    for (var i = 0; i < QUOTA_AVOID_SELECTORS.length; i += 1) {
-      var matches = queryQuotaAvoidElements(QUOTA_AVOID_SELECTORS[i])
-      for (var j = 0; j < matches.length; j += 1) {
-        var el = matches[j]
-        if (!el || elements.indexOf(el) !== -1) continue
-        elements.push(el)
-        if (!isQuotaAvoidElementVisible(el)) continue
-        try {
-          var rect = el.getBoundingClientRect()
-          if (rect && isFinite(rect.bottom) && rect.bottom > maxBottom) maxBottom = rect.bottom
-        } catch (e) {}
-      }
+    var matches = queryQuotaAvoidElements()
+    for (var i = 0; i < matches.length; i += 1) {
+      var el = matches[i]
+      if (!el || elements.indexOf(el) !== -1) continue
+      elements.push(el)
+      var rect = getVisibleQuotaAvoidRect(el)
+      if (!rect) continue
+      if (isFinite(rect.bottom) && rect.bottom > maxBottom) maxBottom = rect.bottom
     }
     var home = quotaHomeElement()
     if (home && elements.indexOf(home) === -1) elements.push(home)
     return { elements: elements, maxBottom: maxBottom }
   }
 
+  function cancelScheduledQuotaBannerLayout() {
+    if (quotaLayoutRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(quotaLayoutRafId) } catch (e) {}
+      }
+      quotaLayoutRafId = null
+    }
+  }
+
+  function scheduleQuotaBannerLayout() {
+    if (!quotaBannerEl || !quotaBannerEl.parentNode) return
+    if (typeof requestAnimationFrame === 'function') {
+      if (quotaLayoutRafId !== null) return
+      var flushedSync = false
+      var id = requestAnimationFrame(function () {
+        flushedSync = true
+        quotaLayoutRafId = null
+        syncQuotaBannerLayout()
+      })
+      if (!flushedSync) {
+        quotaLayoutRafId = id
+      }
+      return
+    }
+    syncQuotaBannerLayout()
+  }
+
+  function isQuotaTrackedNode(node) {
+    if (!node || node === quotaBannerEl) return false
+    return quotaResizeObserved.indexOf(node) !== -1
+  }
+
+  function nodeMatchesQuotaRelevant(node) {
+    if (!node) return false
+    if (typeof node.nodeType === 'number' && node.nodeType !== 1) return false
+    if (node.id === 'dsh-zen-update-banner') return true
+    try {
+      if (typeof node.getAttribute === 'function') {
+        var mnav = node.getAttribute('data-mobile-nav')
+        if (mnav && QUOTA_RELEVANT_MOBILE_NAV[mnav] === true) return true
+      }
+      if (typeof node.matches === 'function' && node.matches(QUOTA_RELEVANT_COMBINED_SELECTOR)) return true
+    } catch (e) {}
+    return false
+  }
+
+  function nodeHasChildElements(node) {
+    if (!node) return false
+    if (typeof node.childElementCount === 'number') return node.childElementCount > 0
+    return Boolean(node.children && node.children.length > 0)
+  }
+
+  function nodeContainsQuotaRelevant(node) {
+    if (!node) return false
+    if (typeof node.nodeType === 'number' && node.nodeType !== 1 && node.nodeType !== 11) return false
+    if (isQuotaTrackedNode(node) || nodeMatchesQuotaRelevant(node)) return true
+    if (!nodeHasChildElements(node) || typeof node.querySelector !== 'function') return false
+    try {
+      if (typeof document.querySelectorAll === 'function') {
+        return Boolean(node.querySelector(QUOTA_RELEVANT_COMBINED_SELECTOR))
+      }
+      for (var i = 0; i < QUOTA_RELEVANT_SELECTORS.length; i += 1) {
+        if (node.querySelector(QUOTA_RELEVANT_SELECTORS[i])) return true
+      }
+    } catch (e) {}
+    return false
+  }
+
+  function isAncestorOfTrackedQuotaNode(container) {
+    if (!container || container === document.body || container === document.documentElement) return false
+    for (var i = 0; i < quotaResizeObserved.length; i += 1) {
+      var tracked = quotaResizeObserved[i]
+      if (!tracked || tracked === quotaBannerEl) continue
+      if (typeof container.contains === 'function') {
+        try {
+          if (container.contains(tracked)) return true
+        } catch (e) {}
+      } else {
+        var cur = tracked.parentNode || tracked.parentElement
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          if (cur === container) return true
+          cur = cur.parentNode || cur.parentElement
+        }
+      }
+    }
+    return false
+  }
+
+  function isQuotaMutationRelevant(mutations) {
+    if (!mutations || Object.prototype.toString.call(mutations) !== '[object Array]' || mutations.length === 0) {
+      return true
+    }
+    for (var i = 0; i < mutations.length; i += 1) {
+      var rec = mutations[i]
+      if (!rec) continue
+      if (rec.type === 'attributes') {
+        if (rec.attributeName === 'data-mobile-nav') return true
+        if (isQuotaTrackedNode(rec.target) || nodeMatchesQuotaRelevant(rec.target)) return true
+        if (isAncestorOfTrackedQuotaNode(rec.target)) return true
+        if (rec.target && rec.target !== document.body && rec.target !== document.documentElement && nodeContainsQuotaRelevant(rec.target)) {
+          return true
+        }
+        continue
+      }
+      if (isQuotaTrackedNode(rec.target) || nodeMatchesQuotaRelevant(rec.target)) return true
+      if (rec.addedNodes && rec.addedNodes.length) {
+        for (var a = 0; a < rec.addedNodes.length; a += 1) {
+          if (nodeContainsQuotaRelevant(rec.addedNodes[a])) return true
+        }
+      }
+      if (rec.removedNodes && rec.removedNodes.length) {
+        for (var r = 0; r < rec.removedNodes.length; r += 1) {
+          if (nodeContainsQuotaRelevant(rec.removedNodes[r])) return true
+        }
+      }
+    }
+    return false
+  }
+
   function stopQuotaDomObserver() {
+    cancelScheduledQuotaBannerLayout()
     if (quotaLayoutObserver) {
       try { quotaLayoutObserver.disconnect() } catch (e) {}
       quotaLayoutObserver = null
@@ -2238,8 +2378,9 @@
   function startQuotaDomObserver() {
     if (quotaLayoutObserver || typeof MutationObserver !== 'function' || !document.body) return
     try {
-      quotaLayoutObserver = new MutationObserver(function () {
-        syncQuotaBannerLayout()
+      quotaLayoutObserver = new MutationObserver(function (mutations) {
+        if (!isQuotaMutationRelevant(mutations)) return
+        scheduleQuotaBannerLayout()
       })
       quotaLayoutObserver.observe(document.body, {
         childList: true,
@@ -2275,7 +2416,7 @@
       try { quotaResizeObserver.disconnect() } catch (e) {}
     }
     quotaResizeObserver = new ResizeObserver(function () {
-      syncQuotaBannerLayout()
+      scheduleQuotaBannerLayout()
     })
     quotaResizeObserved = desired.slice()
     try {
@@ -2284,36 +2425,50 @@
   }
 
   function syncQuotaBannerLayout() {
+    cancelScheduledQuotaBannerLayout()
     if (!quotaBannerEl || !quotaBannerEl.parentNode) {
       return
     }
     var connVisible = hasVisibleSessionConnBanner()
-    setOrRemoveBootAttr(quotaBannerEl, 'data-avoid-conn', connVisible ? '1' : '')
     var update = typeof document.getElementById === 'function' ? document.getElementById('dsh-zen-update-banner') : null
     var hasUpdate = Boolean(update && update.parentNode)
-    setOrRemoveBootAttr(quotaBannerEl, 'data-avoid-update', hasUpdate ? '1' : '')
-    var offset = connVisible ? 130 : QUOTA_FLOAT_BASE_TOP_PX
-    if (hasUpdate) {
-      var updateHeight = quotaElementHeight(update)
-      if (updateHeight > 0) offset += updateHeight + QUOTA_STACK_GAP_PX
-    }
+    var updateHeight = hasUpdate ? quotaElementHeight(update) : 0
     var avoid = collectQuotaAvoidElements()
+    var safeArea = avoid.maxBottom > 0 ? readQuotaCssPx('--mnav-sat') + readQuotaCssPx('--mnav-vvt') : 0
+    var bannerHeight = quotaElementHeight(quotaBannerEl)
+
+    var avoidConnValue = connVisible ? '1' : ''
+    var avoidUpdateValue = hasUpdate ? '1' : ''
+    var offset = connVisible ? 130 : QUOTA_FLOAT_BASE_TOP_PX
+    if (hasUpdate && updateHeight > 0) {
+      offset += updateHeight + QUOTA_STACK_GAP_PX
+    }
     if (avoid.maxBottom > 0) {
-      var safeArea = readQuotaCssPx('--mnav-sat') + readQuotaCssPx('--mnav-vvt')
       var avoidOffset = avoid.maxBottom + QUOTA_STACK_GAP_PX - safeArea
       if (avoidOffset > offset) offset = avoidOffset
     }
-    if (quotaBannerEl.style) {
-      quotaBannerEl.style.top = 'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + ' +
-        (Math.round(offset * 100) / 100) + 'px)'
-    }
-    var bannerHeight = quotaElementHeight(quotaBannerEl)
+    var nextTop = 'calc(var(--mnav-sat, env(safe-area-inset-top, 0px)) + var(--mnav-vvt, 0px) + ' +
+      (Math.round(offset * 100) / 100) + 'px)'
     var rootOffset = Math.max(0, Math.round((offset + bannerHeight + QUOTA_STACK_GAP_PX - 82) * 100) / 100)
+
+    if (quotaLastAvoidConn !== avoidConnValue) {
+      setOrRemoveBootAttr(quotaBannerEl, 'data-avoid-conn', avoidConnValue)
+      quotaLastAvoidConn = avoidConnValue
+    }
+    if (quotaLastAvoidUpdate !== avoidUpdateValue) {
+      setOrRemoveBootAttr(quotaBannerEl, 'data-avoid-update', avoidUpdateValue)
+      quotaLastAvoidUpdate = avoidUpdateValue
+    }
+    if (quotaBannerEl.style && quotaLastTop !== nextTop) {
+      quotaBannerEl.style.top = nextTop
+      quotaLastTop = nextTop
+    }
     setRootQuotaOffset(rootOffset)
     observeQuotaResize(update, avoid.elements)
   }
 
   function hideQuotaBanner() {
+    cancelScheduledQuotaBannerLayout()
     stopQuotaDomObserver()
     stopQuotaResizeObserver()
     if (quotaBannerEl && quotaBannerEl.parentNode) quotaBannerEl.remove()
@@ -2323,6 +2478,10 @@
     }
     quotaBannerEl = null
     quotaBannerSignature = ''
+    quotaLastAvoidConn = ''
+    quotaLastAvoidUpdate = ''
+    quotaLastTop = ''
+    quotaLastRootOffset = null
     setRootQuotaOffset(0)
     if (quotaBannerViewMounted) {
       quotaBannerViewMounted = false

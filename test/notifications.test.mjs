@@ -157,7 +157,7 @@ function createQuotaPwaFixture(options = {}) {
     }
     return node
   }
-  const matchesSelector = (node, selector) => {
+  const matchesSingleSelector = (node, selector) => {
     if (selector === '[aria-modal="true"]') return node.getAttribute?.('aria-modal') === 'true'
     const attrMatch = /^\[([a-z0-9-]+)="([^"]+)"\]$/.exec(selector)
     if (attrMatch) return node.getAttribute?.(attrMatch[1]) === attrMatch[2]
@@ -165,7 +165,24 @@ function createQuotaPwaFixture(options = {}) {
     if (idMatch) return node.id === idMatch[1]
     return false
   }
+  const matchesSelector = (node, selector) => {
+    if (selector.includes(',')) {
+      return selector.split(',').some((part) => matchesSingleSelector(node, part.trim()))
+    }
+    return matchesSingleSelector(node, selector.trim())
+  }
   const querySelectorIn = (rootNode, selector) => {
+    if (selector.includes(',')) {
+      const parts = selector.split(',').map((part) => part.trim()).filter(Boolean)
+      for (const child of rootNode.children) {
+        for (const part of parts) {
+          if (matchesSingleSelector(child, part)) return child
+        }
+        const nested = querySelectorIn(child, selector)
+        if (nested) return nested
+      }
+      return null
+    }
     const parts = selector.trim().split(/\s+/)
     if (parts.length === 2) {
       for (const child of rootNode.children) {
@@ -184,6 +201,23 @@ function createQuotaPwaFixture(options = {}) {
       if (nested) return nested
     }
     return null
+  }
+  const querySelectorAllIn = (rootNode, selector) => {
+    const out = []
+    const clauses = selector.split(',').map((part) => part.trim()).filter(Boolean)
+    const walk = (node) => {
+      for (const child of node.children) {
+        for (const clause of clauses) {
+          if (matchesSingleSelector(child, clause)) {
+            if (!out.includes(child)) out.push(child)
+            break
+          }
+        }
+        walk(child)
+      }
+    }
+    walk(rootNode)
+    return out
   }
   const findById = (node, id) => {
     if (node.id === id) return node
@@ -221,6 +255,7 @@ function createQuotaPwaFixture(options = {}) {
     createElement: (tag) => makeNode(tag),
     getElementById: (id) => findById(body, id) || findById(head, id),
     querySelector: (selector) => querySelectorIn(body, selector),
+    ...(options.withQuerySelectorAll ? { querySelectorAll: (selector) => querySelectorAllIn(body, selector) } : {}),
     addEventListener: (name, fn) => { (docListeners[name] ||= []).push(fn) },
     removeEventListener: (name, fn) => {
       docListeners[name] = (docListeners[name] || []).filter((entry) => entry !== fn)
@@ -340,10 +375,32 @@ function createQuotaPwaFixture(options = {}) {
     clearInterval: () => {},
     console,
   }
+  const rafQueue = []
+  const cancelledRafIds = []
+  let nextRafId = 1
+  if (options.withRaf) {
+    sandbox.requestAnimationFrame = (fn) => {
+      const id = nextRafId++
+      rafQueue.push({ id, fn, cancelled: false })
+      return id
+    }
+    sandbox.cancelAnimationFrame = (id) => {
+      cancelledRafIds.push(id)
+      const entry = rafQueue.find((item) => item.id === id)
+      if (entry) entry.cancelled = true
+    }
+  }
   sandbox.fetch = (...args) => win.fetch(...args)
   vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
   const flushAsync = async () => {
     for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  }
+  const flushRaf = async () => {
+    const batch = rafQueue.splice(0)
+    for (const entry of batch) {
+      if (!entry.cancelled) entry.fn()
+    }
+    await flushAsync()
   }
   const fireLoad = async () => {
     for (const fn of winListeners.load || []) fn()
@@ -359,9 +416,12 @@ function createQuotaPwaFixture(options = {}) {
     for (const fn of docListeners.visibilitychange || []) fn()
     await flushAsync()
   }
-  const notifyObservers = async () => {
+  const notifyObservers = async (records) => {
     for (const observer of observers) {
-      if (!observer.disconnected) observer.cb()
+      if (!observer.disconnected) {
+        if (records === undefined) observer.cb()
+        else observer.cb(records)
+      }
     }
     await flushAsync()
   }
@@ -413,10 +473,13 @@ function createQuotaPwaFixture(options = {}) {
     resizeObservers,
     pendingFetches,
     timers,
+    rafQueue,
+    cancelledRafIds,
     rootStyleProps,
     storageMap,
     makeNode,
     flushAsync,
+    flushRaf,
     fireLoad,
     fireWindow,
     fireVisibility,
@@ -2757,4 +2820,317 @@ test('pwa/inject.js floating quota capsule switches copy and signature on base -
   assert.ok(enEl)
   assert.equal(enEl.getAttribute('data-pool'), 'pack')
   assert.match(enEl.textContent, /Traffic pack almost used up \(96%\)/)
+})
+
+test('pwa/inject.js quota observer filters 500 unrelated streaming childList mutations with zero queries, style writes, or root offset writes', async () => {
+  const fx = createQuotaPwaFixture({
+    desktop: false,
+    origin: 'https://d.example',
+    withQuerySelectorAll: true,
+    withRaf: true,
+  })
+  const warningState = {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8200,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+  }
+  await fx.fireLoad()
+  await fx.respond(0, { relayQuotaState: warningState, relayQuotaActionOrigins: ['https://d.example'] })
+  const banner = fx.doc.getElementById('dsh-zen-quota-banner')
+  assert.ok(banner)
+  banner._rect = { top: 12, bottom: 78, height: 66, width: 300, left: 45, right: 345 }
+  await fx.notifyObservers()
+  await fx.flushRaf()
+
+  let qsaCalls = 0
+  let qsCalls = 0
+  let topWrites = 0
+  let rootOffsetWrites = 0
+  let bannerRectReads = 0
+  const origQsa = fx.doc.querySelectorAll
+  const origQs = fx.doc.querySelector
+  const origSetProp = fx.doc.documentElement.style.setProperty
+  const origBannerRect = banner.getBoundingClientRect.bind(banner)
+  let currentTop = banner.style.top
+  fx.doc.querySelectorAll = (selector) => {
+    qsaCalls += 1
+    return origQsa(selector)
+  }
+  fx.doc.querySelector = (selector) => {
+    qsCalls += 1
+    return origQs(selector)
+  }
+  fx.doc.documentElement.style.setProperty = (name, value) => {
+    if (name === '--zr-quota-banner-offset') rootOffsetWrites += 1
+    return origSetProp(name, value)
+  }
+  Object.defineProperty(banner.style, 'top', {
+    configurable: true,
+    enumerable: true,
+    get: () => currentTop,
+    set: (value) => {
+      topWrites += 1
+      currentTop = value
+    },
+  })
+  banner.getBoundingClientRect = () => {
+    bannerRectReads += 1
+    return origBannerRect()
+  }
+
+  const chatFeed = fx.makeNode('div')
+  chatFeed.className = 'chat-messages'
+  fx.root.appendChild(chatFeed)
+  for (let i = 0; i < 500; i += 1) {
+    const token = i % 2 === 0 ? { nodeType: 3, textContent: `chunk-${i}` } : fx.makeNode('span')
+    if (token.nodeType === undefined) {
+      token.nodeType = 1
+      token.textContent = `chunk-${i}`
+      chatFeed.appendChild(token)
+    }
+    await fx.notifyObservers([
+      { type: 'childList', target: chatFeed, addedNodes: [token], removedNodes: [] },
+    ])
+  }
+  await fx.notifyObservers([
+    { type: 'attributes', target: chatFeed, attributeName: 'data-state' },
+  ])
+
+  assert.equal(fx.rafQueue.length, 0, 'unrelated streaming mutations never schedule a layout frame')
+  assert.equal(qsaCalls, 0, 'unrelated streaming mutations trigger zero querySelectorAll scans')
+  assert.equal(qsCalls, 0, 'unrelated streaming mutations trigger zero querySelector scans')
+  assert.equal(topWrites, 0, 'unrelated streaming mutations trigger zero style.top writes')
+  assert.equal(rootOffsetWrites, 0, 'unrelated streaming mutations trigger zero root offset writes')
+  assert.equal(bannerRectReads, 0, 'unrelated streaming mutations trigger zero getBoundingClientRect reads')
+})
+
+test('pwa/inject.js quota observer coalesces same-frame mutations via rAF, uses one 6-selector querySelectorAll, measures each avoid element once, and cancels pending rAF on unmount', async () => {
+  const fx = createQuotaPwaFixture({
+    desktop: false,
+    origin: 'https://d.example',
+    withQuerySelectorAll: true,
+    withRaf: true,
+  })
+  const warningState = {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8200,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+  }
+  await fx.fireLoad()
+  await fx.respond(0, { relayQuotaState: warningState, relayQuotaActionOrigins: ['https://d.example'] })
+  const banner = fx.doc.getElementById('dsh-zen-quota-banner')
+  assert.ok(banner)
+  banner._rect = { top: 12, bottom: 78, height: 66, width: 300, left: 45, right: 345 }
+  await fx.notifyObservers()
+  await fx.flushRaf()
+
+  const qsaSelectors = []
+  const origQsa = fx.doc.querySelectorAll
+  fx.doc.querySelectorAll = (selector) => {
+    qsaSelectors.push(selector)
+    return origQsa(selector)
+  }
+
+  const compatWrap = fx.makeNode('div')
+  compatWrap.setAttribute('data-mobile-nav', 'tablet-compat-wrap')
+  const compatCard = fx.makeNode('div')
+  compatCard.setAttribute('data-mobile-nav', 'compat-card')
+  compatCard._rect = { top: 56, bottom: 180, height: 124, width: 340, left: 0, right: 340 }
+  let compatCardRectCalls = 0
+  const origCompatCardRect = compatCard.getBoundingClientRect.bind(compatCard)
+  compatCard.getBoundingClientRect = () => {
+    compatCardRectCalls += 1
+    return origCompatCardRect()
+  }
+  compatWrap.appendChild(compatCard)
+  fx.body.appendChild(compatWrap)
+
+  const connBanner = fx.makeNode('div')
+  connBanner.setAttribute('data-mobile-nav', 'conn-banner')
+  connBanner._rect = { top: 12, bottom: 48, height: 36, width: 220, left: 85, right: 305 }
+  let connBannerRectCalls = 0
+  const origConnBannerRect = connBanner.getBoundingClientRect.bind(connBanner)
+  connBanner.getBoundingClientRect = () => {
+    connBannerRectCalls += 1
+    return origConnBannerRect()
+  }
+  fx.body.appendChild(connBanner)
+
+  // Multiple relevant mutations + resize notifications in the same frame coalesce to one rAF
+  await fx.notifyObservers([
+    { type: 'childList', target: fx.body, addedNodes: [compatWrap], removedNodes: [] },
+  ])
+  await fx.notifyObservers([
+    { type: 'childList', target: fx.body, addedNodes: [connBanner], removedNodes: [] },
+  ])
+  await fx.notifyResizeObservers()
+  await fx.notifyResizeObservers()
+
+  assert.equal(fx.rafQueue.length, 1, 'same-frame relevant mutations and resize callbacks coalesce into one rAF')
+  assert.equal(qsaSelectors.length, 0, 'layout sync waits until the animation frame fires')
+
+  await fx.flushRaf()
+
+  assert.equal(qsaSelectors.length, 1, 'single combined querySelectorAll call per layout sync')
+  assert.equal(qsaSelectors[0].split(',').length, 6, 'combined avoid selector contains exactly 6 deduplicated base selectors')
+  assert.equal(qsaSelectors[0].includes('tablet-compat-wrap"] ['), false, 'redundant descendant selectors are removed')
+  assert.equal(connBannerRectCalls, 1, 'each visible avoid element is measured once via getBoundingClientRect')
+  assert.equal(compatCardRectCalls, 1, 'compat card is measured once via getBoundingClientRect')
+  assert.match(banner.style.top, /\+ 188px\)$/)
+  assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '180px')
+
+  // Unmounting before a scheduled rAF fires cancels the pending frame and preserves 0px root offset
+  compatCard._rect = { top: 56, bottom: 220, height: 164, width: 340, left: 0, right: 340 }
+  await fx.notifyResizeObservers()
+  assert.equal(fx.rafQueue.length, 1, 'resize schedules a pending rAF')
+  const scheduledId = fx.rafQueue[0].id
+  await fx.setDesktop(true)
+  assert.equal(fx.doc.getElementById('dsh-zen-quota-banner'), null)
+  assert.ok(fx.cancelledRafIds.includes(scheduledId), 'hideQuotaBanner cancels pending rAF handle')
+  assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '0px')
+
+  await fx.flushRaf()
+  assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '0px', 'cancelled rAF never overwrites root offset after unmount')
+})
+
+test('pwa/inject.js syncQuotaBannerLayout reads getBoundingClientRect before writing style.top, deduplicates unchanged writes, and reacts to attribute-only container visibility toggles', async () => {
+  const fx = createQuotaPwaFixture({
+    desktop: false,
+    origin: 'https://d.example',
+    withQuerySelectorAll: true,
+    withRaf: true,
+  })
+  const warningState = {
+    level: 'warning',
+    pct: 82,
+    usedBytes: 8200,
+    baseQuotaBytes: 10000,
+    packRemainingBytes: 0,
+    softThrottled: false,
+    hardStopped: false,
+  }
+  await fx.fireLoad()
+  await fx.respond(0, { relayQuotaState: warningState, relayQuotaActionOrigins: ['https://d.example'] })
+  const banner = fx.doc.getElementById('dsh-zen-quota-banner')
+  assert.ok(banner)
+  banner._rect = { top: 12, bottom: 78, height: 66, width: 300, left: 45, right: 345 }
+  await fx.notifyObservers()
+  await fx.flushRaf()
+
+  const events = []
+  let currentTop = banner.style.top
+  const origBannerRect = banner.getBoundingClientRect.bind(banner)
+  const origSetAttr = banner.setAttribute.bind(banner)
+  const origRemoveAttr = banner.removeAttribute.bind(banner)
+  const origSetProp = fx.doc.documentElement.style.setProperty
+  banner.getBoundingClientRect = () => {
+    events.push('read:banner-rect')
+    return origBannerRect()
+  }
+  Object.defineProperty(banner.style, 'top', {
+    configurable: true,
+    enumerable: true,
+    get: () => currentTop,
+    set: (value) => {
+      events.push('write:style-top')
+      currentTop = value
+    },
+  })
+  banner.setAttribute = (name, value) => {
+    if (name === 'data-avoid-conn' || name === 'data-avoid-update') events.push(`write:${name}`)
+    return origSetAttr(name, value)
+  }
+  banner.removeAttribute = (name) => {
+    if (name === 'data-avoid-conn' || name === 'data-avoid-update') events.push(`write:${name}`)
+    return origRemoveAttr(name)
+  }
+  fx.doc.documentElement.style.setProperty = (name, value) => {
+    if (name === '--zr-quota-banner-offset') events.push('write:root-offset')
+    return origSetProp(name, value)
+  }
+
+  // Trigger a real layout change and verify read-before-write ordering
+  const sessionConn = fx.makeNode('div')
+  sessionConn.setAttribute('data-mobile-nav', 'session-conn-banner')
+  sessionConn.setAttribute('aria-hidden', 'false')
+  fx.body.appendChild(sessionConn)
+  await fx.notifyObservers([
+    { type: 'childList', target: fx.body, addedNodes: [sessionConn], removedNodes: [] },
+  ])
+  await fx.flushRaf()
+
+  const readIdx = events.indexOf('read:banner-rect')
+  const topWriteIdx = events.indexOf('write:style-top')
+  const attrWriteIdx = events.indexOf('write:data-avoid-conn')
+  const rootWriteIdx = events.indexOf('write:root-offset')
+  assert.ok(readIdx >= 0, 'banner getBoundingClientRect is read')
+  assert.ok(topWriteIdx > readIdx, 'getBoundingClientRect is read strictly before style.top is written')
+  assert.ok(attrWriteIdx > readIdx, 'getBoundingClientRect is read strictly before data-avoid-conn is written')
+  assert.ok(rootWriteIdx > readIdx, 'getBoundingClientRect is read strictly before --zr-quota-banner-offset is written')
+  assert.match(banner.style.top, /\+ 130px\)$/)
+  assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '122px')
+
+  // Repeated sync with unchanged geometry performs zero redundant style/attribute/root writes
+  events.length = 0
+  await fx.notifyObservers([
+    { type: 'attributes', target: sessionConn, attributeName: 'data-state' },
+  ])
+  await fx.flushRaf()
+  assert.deepEqual(
+    events.filter((ev) => ev.startsWith('write:')),
+    [],
+    'unchanged layout values skip redundant style.top, data-avoid-*, and --zr-quota-banner-offset writes',
+  )
+
+  // Attribute-only visibility toggles on home and external ancestor containers restore baseline position
+  sessionConn.remove()
+  const home = fx.makeNode('div')
+  home.setAttribute('data-mobile-nav', 'home')
+  home.setAttribute('aria-hidden', 'false')
+  const homeConn = fx.makeNode('div')
+  homeConn.setAttribute('data-mobile-nav', 'conn-banner')
+  homeConn._rect = { top: 12, bottom: 52, height: 40, width: 220, left: 85, right: 305 }
+  home.appendChild(homeConn)
+  fx.body.appendChild(home)
+  await fx.notifyObservers([
+    { type: 'childList', target: fx.body, addedNodes: [home], removedNodes: [sessionConn] },
+  ])
+  await fx.flushRaf()
+  assert.match(banner.style.top, /\+ 60px\)$/)
+
+  home.setAttribute('aria-hidden', 'true')
+  await fx.notifyObservers([
+    { type: 'attributes', target: home, attributeName: 'aria-hidden' },
+  ])
+  await fx.flushRaf()
+  assert.match(banner.style.top, /\+ 12px\)$/, 'attribute-only aria-hidden toggle on home restores base +12px top')
+  assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '4px')
+
+  const extWrap = fx.makeNode('div')
+  const pill = fx.makeNode('button')
+  pill.setAttribute('data-mobile-nav', 'compat-pill')
+  pill._rect = { top: 56, bottom: 96, height: 40, width: 220, left: 85, right: 305 }
+  extWrap.appendChild(pill)
+  fx.body.appendChild(extWrap)
+  await fx.notifyObservers([
+    { type: 'childList', target: fx.body, addedNodes: [extWrap], removedNodes: [] },
+  ])
+  await fx.flushRaf()
+  assert.match(banner.style.top, /\+ 104px\)$/)
+
+  extWrap.setAttribute('hidden', '')
+  await fx.notifyObservers([
+    { type: 'attributes', target: extWrap, attributeName: 'hidden' },
+  ])
+  await fx.flushRaf()
+  assert.match(banner.style.top, /\+ 12px\)$/, 'attribute-only hidden toggle on external ancestor restores base +12px top')
+  assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '4px')
 })
