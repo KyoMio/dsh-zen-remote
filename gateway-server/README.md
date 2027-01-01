@@ -182,7 +182,7 @@ Configure **1 wildcard certificate** (recommended: covering both `zr.example.com
 2. **Create a virtual network**: choose the seat limit and admission policy. Select **Generate invite link** when you need a `zr-net://…` link. Manual-only networks always provide a link without a passphrase.
 3. **Share the link with your machines**: in each computer's `dsh-zen-remote` setup wizard, pick **Peer Node** and paste the link (for manual approval networks, approve pending machines from the network page).
 
-For plugin-side setup and E2EE transport details, see **Mode A: Peer Node Virtual Mesh (`peer`, Recommended)** in [../README.md](../README.md) and [../docs/remote-access.en.md](../docs/remote-access.en.md).
+For plugin-side setup and E2EE transport details, see **Connection and self-hosting options** and **How it works and security boundaries** in [../README.md](../README.md) and [../docs/remote-access.en.md](../docs/remote-access.en.md).
 
 ---
 
