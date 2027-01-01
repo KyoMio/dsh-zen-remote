@@ -2680,6 +2680,7 @@ test('direct-client.js fetches /pwa/direct/ice, keeps TURN credentials out of si
 test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/direct/signal drops client iceServers', async (t) => {
   const index = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href)
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const { writePeerNetwork } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href)
   const originalHandleSignal = HostedDirectBridge.prototype.handleSignal
   const captured = []
   HostedDirectBridge.prototype.handleSignal = async function (input) {
@@ -2695,6 +2696,51 @@ test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/di
   const previousHome = process.env.DSH_HOME
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-direct-wiring-'))
   process.env.DSH_HOME = home
+  const wsMagic = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+  const wsTextFrame = (obj) => {
+    const payload = Buffer.from(JSON.stringify(obj), 'utf8')
+    const hdr = payload.length < 126
+      ? Buffer.from([0x81, payload.length])
+      : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff])
+    return Buffer.concat([hdr, payload])
+  }
+  let peerWsSocket = null
+  const readyGw = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      ok: true,
+      data: {
+        enabled: true,
+        mode: 'gateway-tls',
+        status: 'ready',
+        routeId: 'route-ice-wire',
+        generation: 1,
+        fqdn: 'ice-wire.example.test',
+        publicUrl: 'https://ice-wire.example.test',
+      },
+    }))
+  })
+  readyGw.on('upgrade', (req, socket) => {
+    const accept = crypto.createHash('sha1').update(`${req.headers['sec-websocket-key']}${wsMagic}`).digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    peerWsSocket = socket
+    socket.write(wsTextFrame({ type: 'challenge', challengeHex: 'cc'.repeat(16) }))
+    let sentWelcome = false
+    socket.on('data', () => {
+      if (sentWelcome) return
+      sentWelcome = true
+      socket.write(wsTextFrame({
+        type: 'welcome',
+        status: 'authorized',
+        gatewayVersion: '0.2.14',
+        wireCompatLevel: 2,
+        peers: [],
+        hostedPwa: { mode: 'gateway-tls', status: 'ready', reason: null, tlsMode: 'native' },
+      }))
+    })
+  })
+  await new Promise((resolve) => readyGw.listen(0, '127.0.0.1', resolve))
+  const readyGwPort = readyGw.address().port
   const routes = []
   const effects = []
   const plugins = []
@@ -2734,9 +2780,20 @@ test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/di
   t.after(async () => {
     HostedDirectBridge.prototype.handleSignal = originalHandleSignal
     for (const stop of effects) stop()
+    if (peerWsSocket) peerWsSocket.destroy()
+    readyGw.closeAllConnections?.()
+    await new Promise((resolve) => readyGw.close(resolve))
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     fs.rmSync(home, { recursive: true, force: true })
+  })
+  writePeerNetwork(path.join(home, 'zen-remote-state.json'), {
+    gatewayWsUrl: `ws://127.0.0.1:${readyGwPort}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${readyGwPort}`,
+    networkId: 'aabb001122334455',
+    joinKey: 'jk-wire',
+    everAdmitted: true,
+    joinedAt: Date.now(),
   })
   index.apply(ctx, { role: 'peer' })
   const route = routes.find((r) => r.path === '/_dsh/zen-remote/hosted')
@@ -2747,17 +2804,21 @@ test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/di
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
     const iceServers = [{ urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u', credential: 'p' }]
-    const res = await request(server.address().port, {
-      method: 'POST',
-      path: route.path + '/direct-signal',
-      headers: { 'x-zen-remote-hosted-secret': gateway.config.hostedSecret },
-      body: {
-        deviceId: 'web',
-        offerSdp: 'v=0',
-        stunServers: ['stun:legacy.example.test:3478'],
-        iceServers,
-      },
-    })
+    let res
+    await waitFor(async () => {
+      res = await request(server.address().port, {
+        method: 'POST',
+        path: route.path + '/direct-signal',
+        headers: { 'x-zen-remote-hosted-secret': gateway.config.hostedSecret },
+        body: {
+          deviceId: 'web',
+          offerSdp: 'v=0',
+          stunServers: ['stun:legacy.example.test:3478'],
+          iceServers,
+        },
+      })
+      return res.status === 200
+    }, 'hosted direct bridge ready after welcome', 4000)
     assert.equal(res.status, 200)
     assert.equal(captured.length, 1)
     assert.equal('iceServers' in captured[0].input, false, 'client iceServers must not be forwarded to the bridge')

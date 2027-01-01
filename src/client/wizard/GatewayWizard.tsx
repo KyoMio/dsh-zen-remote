@@ -67,6 +67,7 @@ import {
   normalizePairingCode,
   normalizeValidWorkspaceRoots,
   resolveHostedPwaPresentation,
+  sanitizeHostedLoginUrl,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
   shouldShowRemoteEnvironments,
@@ -448,8 +449,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [hostedTicketFailed, setHostedTicketFailed] = useState(false)
   const [inlineHostedTicketFailed, setInlineHostedTicketFailed] = useState(false)
   const inlineTicketSeqRef = useRef(0)
+  const inlineMintScopeRef = useRef<string | null>(null)
+  const prevInlineScopeRef = useRef<string | null>(null)
   const modalTicketSeqRef = useRef(0)
   const activeOAuthNetworkRef = useRef<string | null>(null)
+  const [activeOAuthNetworkId, setActiveOAuthNetworkId] = useState<string | null>(null)
   const prevPeerNetworkIdRef = useRef<string | undefined>(undefined)
   const [advancedDetailsOpen, setAdvancedDetailsOpen] = useState(() => OFFICIAL_GATEWAY === '')
   const lanAutoVerifiedRef = useRef(false)
@@ -811,6 +815,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (modalOpen) return
     inlineTicketSeqRef.current += 1
     activeOAuthNetworkRef.current = null
+    setActiveOAuthNetworkId(null)
     setInlineHostedTicket(null)
     setInlineHostedTicketFailed(false)
     setDesktopPairBusy(false)
@@ -1264,15 +1269,27 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const hostedStatusNetworkId = hostedStatus === null
     ? null
     : (hostedStatus.networkId === undefined ? undefined : hostedStatus.networkId)
+  const overviewPeerNetworkId: string | null | undefined = viaGateway || peerView === undefined
+    ? undefined
+    : (peerView.configured === true && typeof peerView.networkId === 'string' && peerView.networkId !== ''
+        ? peerView.networkId
+        : null)
   const hostedPresentation = resolveHostedPwaPresentation({
     role: effectivePeer ? 'peer' : 'host',
     hostedStatus,
     hostedGuidance,
+    peerNetworkId: activeOAuthNetworkId ?? overviewPeerNetworkId,
   })
   const hostedOverviewReady = !effectivePeer
     || hostedStatusNetworkId === undefined
-    || (peerView?.networkId !== undefined && peerView.networkId !== '' && hostedStatusNetworkId === peerView.networkId)
+    || overviewPeerNetworkId === undefined
+    || (overviewPeerNetworkId !== null && hostedStatusNetworkId === overviewPeerNetworkId)
   const overviewReadyUrl = hostedOverviewReady ? hostedPresentation.readyUrl : null
+  const inlineHostedScopeKey = hostedPresentation.readyUrl === null
+    ? null
+    : `${activeOAuthNetworkId ?? peerView?.networkId ?? ''}|${hostedStatus?.networkId ?? ''}|${hostedStatus?.routeId ?? ''}|${hostedPresentation.readyUrl}`
+  const liveInlineScopeRef = useRef<string | null>(inlineHostedScopeKey)
+  liveInlineScopeRef.current = inlineHostedScopeKey
   const higherOverlayOpen = card !== undefined || (modalOpen && selfHostedAdvancedOpen)
   const activeHostedTicketModal = hostedTicketModal !== null
     && !higherOverlayOpen
@@ -2237,6 +2254,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const requestHostedTicket = async (scope?: {
     networkId?: string | null
     routeId?: string | null
+    readyUrl?: string | null
   }): Promise<
     | { kind: 'ok'; ticket: HostedSuccessTicket }
     | { kind: 'ignored' }
@@ -2267,9 +2285,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           const responseRouteId = typeof body.routeId === 'string' && body.routeId !== '' ? body.routeId : null
           if (scope?.networkId && responseNetId !== null && responseNetId !== scope.networkId) return { kind: 'ignored' }
           if (scope?.routeId && responseRouteId !== null && responseRouteId !== scope.routeId) return { kind: 'ignored' }
+          const safeLoginUrl = sanitizeHostedLoginUrl(body.loginUrl, scope?.readyUrl)
+          if (safeLoginUrl === null) return { kind: 'failed' }
           const ticket: HostedSuccessTicket = {
-            loginUrl: body.loginUrl,
-            qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 6, margin: 4 }),
+            loginUrl: safeLoginUrl,
+            qrDataUrl: qrPngDataUrl(safeLoginUrl, { scale: 6, margin: 4 }),
             expiresAt: body.expiresAt,
             ...(responseNetId !== null ? { networkId: responseNetId } : scope?.networkId ? { networkId: scope.networkId } : {}),
             ...(responseRouteId !== null ? { routeId: responseRouteId } : scope?.routeId ? { routeId: scope.routeId } : {}),
@@ -2290,6 +2310,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const mintHostedTicket = async (): Promise<void> => {
     if (higherOverlayOpen) return
     if (effectivePeer && hostedStatus === null) return
+    if (overviewReadyUrl === null) return
     const expectedNetId = effectivePeer ? (peerView?.networkId ?? null) : (hostedStatus?.networkId ?? null)
     if (effectivePeer && hostedStatus?.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedStatus.networkId !== expectedNetId)) return
     const expectedRouteId = hostedStatus?.routeId ?? null
@@ -2301,6 +2322,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const result = await requestHostedTicket({
       ...(scopeNetworkId !== undefined ? { networkId: scopeNetworkId } : {}),
       routeId: expectedRouteId,
+      readyUrl: overviewReadyUrl,
     })
     if (seq !== modalTicketSeqRef.current) return
     if (result.kind === 'failed') {
@@ -2322,10 +2344,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const handlePeerNetworkContextChange = useCallback((nextNetworkId: string | null): void => {
     if (activeOAuthNetworkRef.current !== nextNetworkId) {
       inlineTicketSeqRef.current += 1
+      inlineMintScopeRef.current = null
       modalTicketSeqRef.current += 1
       hostedWebPairSeqRef.current += 1
       hostedOverviewErrorSeqRef.current += 1
       activeOAuthNetworkRef.current = nextNetworkId
+      setActiveOAuthNetworkId(nextNetworkId)
       setInlineHostedTicket(null)
       setInlineHostedTicketFailed(false)
       hostedTicketCopy.reset()
@@ -2356,7 +2380,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setHostedWebPairBusy(false)
       setHostedWebPairFailed(false)
       if (activeOAuthNetworkRef.current === null) {
-        inlineTicketSeqRef.current += 1
+        if (inlineMintScopeRef.current !== liveInlineScopeRef.current) {
+          inlineTicketSeqRef.current += 1
+          inlineMintScopeRef.current = null
+        }
         setInlineHostedTicket(null)
         setInlineHostedTicketFailed(false)
       }
@@ -2364,6 +2391,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [peerView?.configured, peerView?.networkId, hostedTicketCopy.reset, hostedWebPairCopy.reset, hostedUrlCopy.reset])
 
   useEffect(() => {
+    const leftReady = inlineHostedScopeKey === null
+    const switchedFromReady = prevInlineScopeRef.current !== null && prevInlineScopeRef.current !== inlineHostedScopeKey
+    prevInlineScopeRef.current = inlineHostedScopeKey
+    if (leftReady || inlineMintScopeRef.current !== inlineHostedScopeKey) {
+      inlineTicketSeqRef.current += 1
+      inlineMintScopeRef.current = null
+    }
+    if (leftReady || switchedFromReady) {
+      setInlineHostedTicket(null)
+      setInlineHostedTicketFailed(false)
+    }
     modalTicketSeqRef.current += 1
     hostedWebPairSeqRef.current += 1
     hostedOverviewErrorSeqRef.current += 1
@@ -2375,7 +2413,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setHostedWebPair(null)
     setHostedWebPairBusy(false)
     setHostedWebPairFailed(false)
-  }, [peerView?.networkId, hostedStatus?.networkId, hostedStatus?.routeId, hostedStatus?.ready, hostedTicketCopy.reset, hostedWebPairCopy.reset, hostedUrlCopy.reset])
+  }, [
+    peerView?.networkId,
+    hostedStatus?.networkId,
+    hostedStatus?.routeId,
+    hostedStatus?.ready,
+    inlineHostedScopeKey,
+    hostedTicketCopy.reset,
+    hostedWebPairCopy.reset,
+    hostedUrlCopy.reset,
+  ])
 
   useEffect(() => {
     if (!higherOverlayOpen) return
@@ -2391,18 +2438,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [higherOverlayOpen, hostedTicketCopy.reset, hostedWebPairCopy.reset])
 
   const mintInlineHostedTicket = async (): Promise<void> => {
-    if (hostedStatus === null) return
+    if (hostedStatus === null || hostedPresentation.readyUrl === null || inlineHostedScopeKey === null) return
     const expectedNetId = activeOAuthNetworkRef.current ?? peerView?.networkId ?? null
     if (hostedStatus.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedStatus.networkId !== expectedNetId)) return
     const expectedRouteId = hostedStatus.routeId ?? null
     const scopeNetworkId = hostedStatus.networkId === undefined ? undefined : expectedNetId
+    const mintScopeKey = inlineHostedScopeKey
     const seq = ++inlineTicketSeqRef.current
+    inlineMintScopeRef.current = mintScopeKey
     setInlineHostedTicketFailed(false)
     const result = await requestHostedTicket({
       ...(scopeNetworkId !== undefined ? { networkId: scopeNetworkId } : {}),
       routeId: expectedRouteId,
+      readyUrl: hostedPresentation.readyUrl,
     })
-    if (seq !== inlineTicketSeqRef.current) return
+    if (seq !== inlineTicketSeqRef.current || liveInlineScopeRef.current !== mintScopeKey) return
     if (result.kind === 'failed') {
       setInlineHostedTicketFailed(true)
       return
@@ -3880,38 +3930,54 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           data-state={hostedPresentation.guidance?.status === 'misconfigured' ? 'fail' : 'pending'}
                         />
                         <span className="zr-wizard-lightName">
-                          {t(
-                            hostedPresentation.guidance?.status === 'misconfigured'
-                              ? 'wizard.peer.pwaMisconfiguredTitle'
-                              : hostedPresentation.guidance?.status === 'disabled'
-                                ? 'wizard.peer.pwaDisabledTitle'
-                                : 'wizard.peer.pwaNotConfiguredTitle',
-                          )}
+                          {t(hostedPresentation.guidanceTitleKey ?? 'wizard.peer.pwaNotConfiguredTitle')}
                         </span>
                       </div>
-                      <p className="zr-wizard-hint" style={{ margin: 0 }}>{t(hostedPresentation.guidanceReasonKey)}</p>
+                      <p className="zr-wizard-hint" style={{ margin: 0 }}>
+                        {hostedPresentation.guidanceReasonKey === 'wizard.peer.pwaGuideRouteLimitReached'
+                          && hostedPresentation.hostedRoutesUsed !== null
+                          && hostedPresentation.hostedRoutesLimit !== null
+                          ? t('wizard.peer.pwaGuideRouteLimitReachedWithCount', {
+                              used: String(hostedPresentation.hostedRoutesUsed),
+                              limit: String(hostedPresentation.hostedRoutesLimit),
+                            })
+                          : t(hostedPresentation.guidanceReasonKey)}
+                      </p>
                       {!viaGateway && statusFailed ? (
                         <p className="zr-wizard-hint" data-zen-remote="wizard-phone-degraded-note" role="status">
                           {t('wizard.overview.degradedPwaNote')}
                         </p>
                       ) : null}
                       <div className="zr-wizard-row">
-                        <a
-                          className="zr-wizard-btn zr-wizard-btnPrimary"
-                          href={hostedPresentation.tutorialUrl ?? t('wizard.peer.pwaTutorialUrl')}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          {t('wizard.peer.pwaOpenTutorial')}
-                        </a>
-                        {hostedPresentation.consoleUrl !== null ? (
+                        {hostedPresentation.showSelfHostedTutorial ? (
+                          <>
+                            <a
+                              className="zr-wizard-btn zr-wizard-btnPrimary"
+                              href={hostedPresentation.tutorialUrl ?? t('wizard.peer.pwaTutorialUrl')}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {t('wizard.peer.pwaOpenTutorial')}
+                            </a>
+                            {hostedPresentation.consoleUrl !== null ? (
+                              <a
+                                className="zr-wizard-btn"
+                                href={hostedPresentation.consoleUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {t('wizard.peer.pwaOpenGatewayConsole')}
+                              </a>
+                            ) : null}
+                          </>
+                        ) : hostedPresentation.consoleUrl !== null ? (
                           <a
-                            className="zr-wizard-btn"
+                            className="zr-wizard-btn zr-wizard-btnPrimary"
                             href={hostedPresentation.consoleUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                           >
-                            {t('wizard.peer.pwaOpenGatewayConsole')}
+                            {t('wizard.peer.pwaOpenConsole')}
                           </a>
                         ) : null}
                         {allDevices.length > 0 ? (

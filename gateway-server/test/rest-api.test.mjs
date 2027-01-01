@@ -1907,7 +1907,7 @@ describe('GC-6a Admin API Key 与 Bearer 双轨鉴权', () => {
     assert.equal(group.status, 200, `create group failed: ${JSON.stringify(group.json)}`);
     const groupId = group.json.data.id;
 
-    const futureExpiresAt = '2099-01-01T00:00:00.000Z';
+    const futureExpiresAt = new Date(Date.now() + 365 * 86_400_000).toISOString();
     const res = await api(handle.base, 'PATCH', `/api/v1/admin/users/${tenantId}`, {
       headers: { authorization: `Bearer ${apiKey}`, 'sec-fetch-site': 'cross-site' },
       origin: 'http://evil.example',

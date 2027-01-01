@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
 import {
+  sanitizeHostedReadyUrl,
   ticketMatchesReadyUrl,
   type GatewayHostedStatus,
   type HostedPwaPresentation,
@@ -142,7 +143,10 @@ export function PeerSuccess({
   const mintedScopeRef = useRef<string | null>(null)
   const hostedMatchesNetwork = hostedStatusNetworkId === undefined
     || (status.networkId !== undefined && status.networkId !== '' && hostedStatusNetworkId === status.networkId)
-  const readyUrl = hostedMatchesNetwork ? (hostedPresentation?.readyUrl ?? null) : null
+  const rawReadyUrl = hostedMatchesNetwork ? (hostedPresentation?.readyUrl ?? null) : null
+  const readyUrl = rawReadyUrl !== null && sanitizeHostedReadyUrl(rawReadyUrl) !== null
+    ? rawReadyUrl
+    : null
   const activeRouteId = hostedMatchesNetwork ? (hostedStatus?.routeId ?? null) : null
   const scopeKey = readyUrl === null ? null : `${status.networkId ?? ''}|${activeRouteId ?? ''}|${readyUrl}`
   const ticketMatches = ticketMatchesReadyUrl(hostedTicket, readyUrl, status.networkId, activeRouteId)
@@ -172,14 +176,12 @@ export function PeerSuccess({
   }, [ticketMatches, hostedTicket])
 
   useEffect(() => {
-    if (!hostedMatchesNetwork) {
+    if (!hostedMatchesNetwork || readyUrl === null || scopeKey === null) {
       mintedScopeRef.current = null
       return
     }
     if (
-      readyUrl === null
-      || scopeKey === null
-      || onMintHostedTicket === undefined
+      onMintHostedTicket === undefined
       || disabled === true
       || hostedTicketBusy === true
     ) {
@@ -204,8 +206,13 @@ export function PeerSuccess({
       return true
     }
   })()
+  const guidanceNetworkId = hostedPresentation?.guidance?.networkId
+  const hasExplicitGuidanceNetworkId = typeof guidanceNetworkId === 'string' && guidanceNetworkId !== ''
+  const guidanceMatchesNetwork = hasExplicitGuidanceNetworkId
+    ? (status.networkId !== undefined && status.networkId !== '' && guidanceNetworkId === status.networkId)
+    : (hostedMatchesNetwork || hostedStatusNetworkId === null)
   const guidanceApplicable = hostedPresentation?.guidanceReasonKey != null
-    && (hostedMatchesNetwork || hostedStatusNetworkId === null)
+    && guidanceMatchesNetwork
     && guidanceOriginMatches
   const effectiveGuidance = guidanceApplicable ? hostedPresentation : undefined
   const showIssuingHero = readyUrl === null
@@ -325,8 +332,36 @@ export function PeerSuccess({
         <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.success.issuingSubHint')}</p>
       </div>
     ) : effectiveGuidance?.guidanceReasonKey !== null && effectiveGuidance?.guidanceReasonKey !== undefined ? (
-      <div className="zr-wizard-notice" data-tone={effectiveGuidance.guidance?.status === 'misconfigured' ? 'warn' : undefined}>
-        <p style={{ margin: 0 }}>{t(effectiveGuidance.guidanceReasonKey)}</p>
+      <div
+        className="zr-wizard-notice zr-wizard-guidance"
+        data-zen-remote="pwa-hosted-guidance"
+        data-tone={effectiveGuidance.guidance?.status === 'misconfigured' ? 'warn' : undefined}
+      >
+        {effectiveGuidance.guidanceTitleKey !== null ? (
+          <strong>{t(effectiveGuidance.guidanceTitleKey)}</strong>
+        ) : null}
+        <p style={{ margin: 0 }}>
+          {effectiveGuidance.guidanceReasonKey === 'wizard.peer.pwaGuideRouteLimitReached'
+            && effectiveGuidance.hostedRoutesUsed !== null
+            && effectiveGuidance.hostedRoutesLimit !== null
+            ? t('wizard.peer.pwaGuideRouteLimitReachedWithCount', {
+                used: String(effectiveGuidance.hostedRoutesUsed),
+                limit: String(effectiveGuidance.hostedRoutesLimit),
+              })
+            : t(effectiveGuidance.guidanceReasonKey)}
+        </p>
+        {!effectiveGuidance.showSelfHostedTutorial && effectiveGuidance.consoleUrl !== null ? (
+          <div className="zr-wizard-row">
+            <a
+              className="zr-wizard-btn zr-wizard-btnPrimary"
+              href={effectiveGuidance.consoleUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t('wizard.peer.pwaOpenConsole')}
+            </a>
+          </div>
+        ) : null}
       </div>
     ) : null}
     <details className="zr-wizard-statusDetails">

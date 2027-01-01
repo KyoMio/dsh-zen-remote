@@ -1519,11 +1519,12 @@ function createComponentHarness(t, opts) {
     activeHooks = mainHooks
     return result
   }
-  const flushHooks = (hooks) => {
+  const flushHooks = (hooks, onRun) => {
     for (let i = 0; i < hooks.effects.length; i++) {
       if (!hooks.effects[i]?.shouldRun) continue
       hooks.effects[i].shouldRun = false
       hooks.cleanups[i]?.()
+      onRun?.()
       hooks.cleanups[i] = hooks.effects[i].fn()
     }
   }
@@ -1663,17 +1664,31 @@ function createComponentHarness(t, opts) {
   const renderCycle = () => {
     dirty = false
     tree = renderWithHooks(mainHooks, () => opts.render(mod))
-    flushHooks(mainHooks)
-    if (opts.child) {
+    if (opts.childEffectsBeforeParent === true && opts.child) {
       const childProps = opts.child.select(tree, { collectNodes, extraModules })
       if (childProps !== null && childProps !== undefined) {
         if (childHooks === null) childHooks = makeHooks()
         childTree = renderWithHooks(childHooks, () => opts.child.render(childProps, { extraModules }))
-        flushHooks(childHooks)
+        flushHooks(childHooks, opts.onEffectFlush ? () => opts.onEffectFlush('child') : undefined)
       } else if (childHooks !== null) {
         cleanupHooks(childHooks)
         childHooks = null
         childTree = null
+      }
+      flushHooks(mainHooks, opts.onEffectFlush ? () => opts.onEffectFlush('parent') : undefined)
+    } else {
+      flushHooks(mainHooks)
+      if (opts.child) {
+        const childProps = opts.child.select(tree, { collectNodes, extraModules })
+        if (childProps !== null && childProps !== undefined) {
+          if (childHooks === null) childHooks = makeHooks()
+          childTree = renderWithHooks(childHooks, () => opts.child.render(childProps, { extraModules }))
+          flushHooks(childHooks)
+        } else if (childHooks !== null) {
+          cleanupHooks(childHooks)
+          childHooks = null
+          childTree = null
+        }
       }
     }
     if (confirmDialogMod?.ConfirmDialogHost) {
@@ -6219,6 +6234,74 @@ test('D-P2-3: PeerSuccess renders disabled/unconfigured self-hosted guidance whe
   assert.equal(hOtherNet.textOf(hOtherNet.getTree()).includes('wizard.peer.pwaGuideDisabled'), false)
   assert.equal(hOtherNet.collectNodes(hOtherNet.getTree(), (n) => n.props?.['data-state'] === 'issuing').length, 1)
   hOtherNet.dispose()
+
+  // 5. hosted_route_limit_reached -> renders count message + primary console link, omits self-hosted tutorial
+  const hLimit = createComponentHarness(t, {
+    entry: './client/wizard/PeerSuccess.js',
+    fetch: async () => new Response('{}', { status: 200 }),
+    render: (mod) => mod.PeerSuccess({
+      t: (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k),
+      status: {
+        configured: true,
+        networkId: 'net-A',
+        nodeId: 'aa11bb22',
+        gatewayState: 'authorized',
+        gatewayOrigin: 'https://gw-a.example.test',
+        natType: 'cone',
+        publicAddr: null,
+        peers: [],
+      },
+      networkLabel: 'Gateway',
+      backLabel: 'Back',
+      onBack: () => {},
+      onDone: () => {},
+      hostedStatus: { enabled: true, ready: false, certLoaded: false, networkId: null },
+      hostedStatusNetworkId: null,
+      hostedPresentation: resolveHostedPwaPresentation({
+        role: 'peer',
+        hostedStatus: { enabled: true, ready: false, certLoaded: false, networkId: null },
+        hostedGuidance: {
+          status: 'disabled',
+          mode: 'tls-passthrough',
+          reason: 'hosted_route_limit_reached',
+          gatewayConsoleUrl: 'https://gw-a.example.test',
+          hostedRoutesUsed: 1,
+          hostedRoutesLimit: 1,
+        },
+      }),
+    }),
+  })
+  await hLimit.settle()
+  const limitText = hLimit.textOf(hLimit.getTree())
+  assert.ok(limitText.includes('wizard.peer.pwaRouteLimitTitle'))
+  assert.ok(limitText.includes('wizard.peer.pwaGuideRouteLimitReachedWithCount:{"used":"1","limit":"1"}'))
+  assert.ok(limitText.includes('wizard.peer.pwaOpenConsole'))
+  assert.equal(limitText.includes('wizard.peer.pwaOpenTutorial'), false)
+  assert.equal(hLimit.collectNodes(hLimit.getTree(), (n) => n.props?.['data-state'] === 'issuing').length, 0)
+  const limitLinks = hLimit.collectNodes(hLimit.getTree(), (n) => n.type === 'a')
+  assert.equal(limitLinks.length, 1)
+  assert.equal(limitLinks[0].props.href, 'https://gw-a.example.test')
+  hLimit.dispose()
+
+  // 6. disabled_by_user -> renders disabled-by-user guidance + primary console link, omits self-hosted tutorial
+  const hDisabledUser = mountSuccess({
+    hostedStatus: { enabled: true, ready: false, certLoaded: false, networkId: null },
+    hostedStatusNetworkId: null,
+    hostedGuidance: {
+      status: 'disabled',
+      mode: 'tls-passthrough',
+      reason: 'disabled_by_user',
+      gatewayConsoleUrl: 'https://gw-a.example.test',
+    },
+  })
+  await hDisabledUser.settle()
+  const disabledUserText = hDisabledUser.textOf(hDisabledUser.getTree())
+  assert.ok(disabledUserText.includes('wizard.peer.pwaDisabledByUserTitle'))
+  assert.ok(disabledUserText.includes('wizard.peer.pwaGuideDisabledByUser'))
+  assert.ok(disabledUserText.includes('wizard.peer.pwaOpenConsole'))
+  assert.equal(disabledUserText.includes('wizard.peer.pwaOpenTutorial'), false)
+  assert.equal(hDisabledUser.collectNodes(hDisabledUser.getTree(), (n) => n.props?.['data-state'] === 'issuing').length, 0)
+  hDisabledUser.dispose()
 })
 
 test('E-P2-1: GatewayWizard timeout >= 7s + real AbortSignal drop recovers pass via ?code= from real createVerificationManager', async (t) => {
@@ -11836,6 +11919,746 @@ test('SettingsSection renders all six relay quota states and filters quick links
   // 6. level ok clears the region
   await refresh({ ...baseQuota, level: 'ok', pct: 0, usedBytes: 0 }, false)
   assert.equal(pill(), undefined, 'level ok hides the quota region')
+})
+
+test('MF-5: PeerSuccess evaluates hostedStatus and hostedGuidance networkId independently in both directions', async (t) => {
+  const { resolveHostedPwaPresentation } = await import(new URL('../src/client-data/settings-form.ts', import.meta.url).href)
+
+  // 1. Active Network B + stale Network A ready hostedStatus + Network B limit/disabled guidance -> renders Network B guidance (NOT ready and NOT issuing)
+  for (const reason of ['hosted_route_limit_reached', 'disabled_by_user']) {
+    const hostedStatus = {
+      enabled: true,
+      ready: true,
+      certLoaded: true,
+      networkId: 'net-A',
+      routeId: 'route-A',
+      fqdn: 'd-neta.example.test',
+      publicUrl: 'https://d-neta.example.test',
+    }
+    const hostedGuidance = {
+      mode: 'tls-passthrough',
+      status: 'disabled',
+      reason,
+      tlsMode: null,
+      baseDomain: null,
+      suggestedBaseDomain: null,
+      tutorialUrl: null,
+      networkId: 'net-B',
+      gatewayConsoleUrl: 'https://gw.example.test',
+      hostedRoutesUsed: reason === 'hosted_route_limit_reached' ? 1 : null,
+      hostedRoutesLimit: reason === 'hosted_route_limit_reached' ? 1 : null,
+    }
+    const h = createComponentHarness(t, {
+      entry: './client/wizard/PeerSuccess.js',
+      fetch: async () => new Response('{}', { status: 200 }),
+      render: (mod) => mod.PeerSuccess({
+        t: (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k),
+        status: {
+          configured: true,
+          networkId: 'net-B',
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          gatewayOrigin: 'https://gw.example.test',
+          natType: 'cone',
+          publicAddr: null,
+          peers: [],
+        },
+        networkLabel: 'Network B',
+        backLabel: 'Back',
+        onBack: () => {},
+        onDone: () => {},
+        hostedStatus,
+        hostedStatusNetworkId: 'net-A',
+        hostedPresentation: resolveHostedPwaPresentation({
+          role: 'peer',
+          peerNetworkId: 'net-B',
+          hostedStatus,
+          hostedGuidance,
+        }),
+      }),
+    })
+    await h.settle()
+    const txt = h.textOf(h.getTree())
+    assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-state'] === 'ready').length, 0, 'stale net-A ready must never render on net-B')
+    assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-state'] === 'issuing').length, 0, 'net-B guidance must NOT be dropped in favor of issuing spinner')
+    assert.ok(
+      txt.includes(reason === 'hosted_route_limit_reached' ? 'wizard.peer.pwaGuideRouteLimitReachedWithCount' : 'wizard.peer.pwaGuideDisabledByUser'),
+      `expected net-B guidance for ${reason}`,
+    )
+    h.dispose()
+  }
+
+  // 2. Reverse direction: Active Network B + Network B ready hostedStatus + stale Network A disabled guidance -> renders Network B ready handoff
+  {
+    const hostedStatus = {
+      enabled: true,
+      ready: true,
+      certLoaded: true,
+      networkId: 'net-B',
+      routeId: 'route-B',
+      fqdn: 'd-netb.example.test',
+      publicUrl: 'https://d-netb.example.test',
+    }
+    const hostedGuidance = {
+      mode: 'tls-passthrough',
+      status: 'disabled',
+      reason: 'disabled_by_user',
+      tlsMode: null,
+      baseDomain: null,
+      suggestedBaseDomain: null,
+      tutorialUrl: null,
+      networkId: 'net-A',
+      gatewayConsoleUrl: 'https://gw.example.test',
+    }
+    const h = createComponentHarness(t, {
+      entry: './client/wizard/PeerSuccess.js',
+      fetch: async () => new Response('{}', { status: 200 }),
+      render: (mod) => mod.PeerSuccess({
+        t: (k) => k,
+        status: {
+          configured: true,
+          networkId: 'net-B',
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          gatewayOrigin: 'https://gw.example.test',
+          natType: 'cone',
+          publicAddr: null,
+          peers: [],
+        },
+        networkLabel: 'Network B',
+        backLabel: 'Back',
+        onBack: () => {},
+        onDone: () => {},
+        hostedStatus,
+        hostedStatusNetworkId: 'net-B',
+        hostedPresentation: resolveHostedPwaPresentation({
+          role: 'peer',
+          peerNetworkId: 'net-B',
+          hostedStatus,
+          hostedGuidance,
+        }),
+      }),
+    })
+    await h.settle()
+    assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-state'] === 'ready').length, 1, 'net-B ready must render despite stale net-A guidance')
+    assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'pwa-hosted-guidance').length, 0)
+    h.dispose()
+  }
+
+  // 3. Reverse direction (issuing): Active Network B + null hostedStatus + stale Network A guidance -> drops net-A guidance and renders issuing
+  {
+    const hostedStatus = { enabled: true, ready: false, certLoaded: false, networkId: null }
+    const hostedGuidance = {
+      mode: 'tls-passthrough',
+      status: 'disabled',
+      reason: 'hosted_route_limit_reached',
+      tlsMode: null,
+      baseDomain: null,
+      suggestedBaseDomain: null,
+      tutorialUrl: null,
+      networkId: 'net-A',
+      gatewayConsoleUrl: 'https://gw.example.test',
+      hostedRoutesUsed: 1,
+      hostedRoutesLimit: 1,
+    }
+    const h = createComponentHarness(t, {
+      entry: './client/wizard/PeerSuccess.js',
+      fetch: async () => new Response('{}', { status: 200 }),
+      render: (mod) => mod.PeerSuccess({
+        t: (k) => k,
+        status: {
+          configured: true,
+          networkId: 'net-B',
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          gatewayOrigin: 'https://gw.example.test',
+          natType: 'cone',
+          publicAddr: null,
+          peers: [],
+        },
+        networkLabel: 'Network B',
+        backLabel: 'Back',
+        onBack: () => {},
+        onDone: () => {},
+        hostedStatus,
+        hostedStatusNetworkId: null,
+        hostedPresentation: resolveHostedPwaPresentation({
+          role: 'peer',
+          peerNetworkId: 'net-B',
+          hostedStatus,
+          hostedGuidance,
+        }),
+      }),
+    })
+    await h.settle()
+    assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-state'] === 'issuing').length, 1)
+    assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'pwa-hosted-guidance').length, 0)
+    h.dispose()
+  }
+})
+
+test('MF-8 & MF-9: GatewayWizard + PeerSuccess clear inlineHostedTicket and reset mintedScopeRef on ready -> disabled -> ready, re-mint fresh ticket, and reject unsafe loginUrl/readyUrl', async (t) => {
+  let hostedPhase = 'ready'
+  let ticketCounter = 0
+  let nextLoginUrlOverride = null
+  let pendingTicketResolve = null
+  let holdNextTicket = false
+  let mintRequests = 0
+
+  const gwFetch = async (url) => {
+    const target = String(url)
+    if (target.endsWith('/wizard/status')) {
+      return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+    }
+    if (target.endsWith('/admin/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        gatewayReachable: true,
+        viaGateway: false,
+        gateway: {
+          devices: [],
+          hosted: hostedPhase === 'ready'
+            ? {
+                enabled: true,
+                ready: true,
+                networkId: 'net-A',
+                routeId: 'route-A',
+                fqdn: 'd-neta.example.test',
+                publicUrl: 'https://d-neta.example.test',
+              }
+            : { enabled: true, ready: false, networkId: null },
+        },
+        hostedGuidance: hostedPhase === 'ready'
+          ? {
+              mode: 'tls-passthrough',
+              status: 'ready',
+              reason: null,
+              tlsMode: null,
+              baseDomain: null,
+              suggestedBaseDomain: null,
+              tutorialUrl: null,
+              networkId: 'net-A',
+              gatewayConsoleUrl: 'https://gw.example.test',
+            }
+          : {
+              mode: 'tls-passthrough',
+              status: 'disabled',
+              reason: 'disabled_by_user',
+              tlsMode: null,
+              baseDomain: null,
+              suggestedBaseDomain: null,
+              tutorialUrl: null,
+              networkId: 'net-A',
+              gatewayConsoleUrl: 'https://gw.example.test',
+            },
+      }), { status: 200 })
+    }
+    if (target.endsWith('/client/peer/status')) {
+      return new Response(JSON.stringify({
+        configured: true,
+        nodeId: 'aa11bb22',
+        gatewayState: 'authorized',
+        networkId: 'net-A',
+        gatewayOrigin: 'https://gw.example.test',
+        peers: [],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/admin/hosted-ticket')) {
+      mintRequests += 1
+      if (holdNextTicket) {
+        holdNextTicket = false
+        return await new Promise((resolve) => { pendingTicketResolve = resolve })
+      }
+      ticketCounter += 1
+      const loginUrl = nextLoginUrlOverride ?? `https://d-neta.example.test/lan-gate/hosted/redeem?ticket=fresh-${ticketCounter}#v=${ticketCounter}`
+      nextLoginUrlOverride = null
+      return new Response(JSON.stringify({
+        ok: true,
+        loginUrl,
+        expiresAt: Date.now() + 60_000,
+        networkId: 'net-A',
+        routeId: 'route-A',
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+
+  const hGw = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: gwFetch,
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hGw.settle()
+  hGw.collectNodes(hGw.getTree(), (n) => n.type === 'button' && hGw.textOf(n) === 'wizard.peer.rejoin')[0].props.onClick()
+  await hGw.settle()
+
+  const getOAuthProps = () => hGw.collectNodes(
+    hGw.getTree(),
+    (n) => typeof n.type === 'function' && n.props?.onMintHostedTicket !== undefined && n.props?.onNetworkContextChange !== undefined,
+  )[0]?.props
+  assert.ok(getOAuthProps())
+  getOAuthProps().onNetworkContextChange('net-A')
+  await hGw.settle()
+
+  const hPeer = createComponentHarness(t, {
+    entry: './client/wizard/PeerSuccess.js',
+    fetch: gwFetch,
+    render: (mod) => {
+      const latest = getOAuthProps()
+      return mod.PeerSuccess({
+        t: (k) => k,
+        status: {
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: 'net-A',
+          gatewayOrigin: 'https://gw.example.test',
+          peers: [],
+        },
+        backLabel: 'back',
+        onBack: () => {},
+        onDone: () => {},
+        hostedStatus: latest.hostedStatus,
+        hostedStatusNetworkId: latest.hostedStatusNetworkId,
+        hostedPresentation: latest.hostedPresentation,
+        hostedTicket: latest.hostedTicket,
+        hostedTicketBusy: latest.hostedTicketBusy,
+        hostedTicketFailed: latest.hostedTicketFailed,
+        onMintHostedTicket: latest.onMintHostedTicket,
+      })
+    },
+  })
+  await hPeer.settle()
+  await hGw.settle()
+  await hPeer.settle()
+
+  // 1. Initial ready state auto-mints Ticket #1 with valid query & hash preserved
+  assert.equal(mintRequests, 1)
+  assert.ok(hPeer.textOf(hPeer.getTree()).includes('https://d-neta.example.test/lan-gate/hosted/redeem?ticket=fresh-1#v=1'))
+
+  // 2. Start a manual refresh that stays in-flight, then transition to disabled -> clears inlineHostedTicket & invalidates in-flight mint
+  holdNextTicket = true
+  const refreshBtn = hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'button' && hPeer.textOf(n) === 'wizard.peer.success.qrRefreshBtn')[0]
+  refreshBtn.props.onClick()
+  await hGw.settle()
+  assert.equal(mintRequests, 2)
+
+  hostedPhase = 'disabled'
+  hGw.runIntervals()
+  await hGw.settle()
+  await hPeer.settle()
+  assert.equal(getOAuthProps().hostedTicket, null, 'leaving ready must immediately clear inlineHostedTicket')
+  assert.ok(hPeer.textOf(hPeer.getTree()).includes('wizard.peer.pwaGuideDisabledByUser'))
+
+  // Resolve the invalidated in-flight mint after disabled -> must be discarded!
+  pendingTicketResolve(new Response(JSON.stringify({
+    ok: true,
+    loginUrl: 'https://d-neta.example.test/lan-gate/hosted/redeem?ticket=stale-inflight',
+    expiresAt: Date.now() + 60_000,
+    networkId: 'net-A',
+    routeId: 'route-A',
+  }), { status: 200 }))
+  await hGw.settle()
+  await hPeer.settle()
+  assert.equal(getOAuthProps().hostedTicket, null, 'stale in-flight mint resolving after disable must be ignored')
+
+  // 3. Re-enable same route -> mintedScopeRef reset allows automatic fresh Ticket #2 mint
+  hostedPhase = 'ready'
+  hGw.runIntervals()
+  await hGw.settle()
+  await hPeer.settle()
+  await hGw.settle()
+  await hPeer.settle()
+  assert.equal(mintRequests, 3, 'returning to ready on the same route must auto-mint a fresh ticket')
+  assert.ok(hPeer.textOf(hPeer.getTree()).includes('https://d-neta.example.test/lan-gate/hosted/redeem?ticket=fresh-2#v=2'))
+  assert.equal(hPeer.textOf(hPeer.getTree()).includes('fresh-1'), false, 'old invalidated ticket must not be displayed')
+
+  // 4. MF-9: GatewayWizard rejects javascript: / data: loginUrl returned by /admin/hosted-ticket
+  for (const badUrl of ['javascript:alert(1)', 'data:text/html,<script>alert(1)</script>']) {
+    nextLoginUrlOverride = badUrl
+    const btn = hPeer.collectNodes(
+      hPeer.getTree(),
+      (n) => n.type === 'button' && (hPeer.textOf(n) === 'wizard.peer.success.qrRefreshBtn' || hPeer.textOf(n) === 'wizard.peer.success.qrMintBtn'),
+    )[0]
+    btn.props.onClick()
+    await hGw.settle()
+    await hPeer.settle()
+    assert.equal(getOAuthProps().hostedTicketFailed, true, `GatewayWizard must reject unsafe loginUrl: ${badUrl}`)
+    assert.equal(hPeer.textOf(hPeer.getTree()).includes(badUrl), false)
+  }
+
+  hPeer.dispose()
+  hGw.dispose()
+
+  // 5. MF-9: PeerSuccess directly rejects poisoned javascript: readyUrl & loginUrl
+  const hUnsafe = createComponentHarness(t, {
+    entry: './client/wizard/PeerSuccess.js',
+    fetch: async () => new Response('{}', { status: 200 }),
+    render: (mod) => mod.PeerSuccess({
+      t: (k) => k,
+      status: {
+        configured: true,
+        nodeId: 'aa11bb22',
+        gatewayState: 'authorized',
+        networkId: 'net-A',
+        peers: [],
+      },
+      backLabel: 'back',
+      onBack: () => {},
+      onDone: () => {},
+      hostedStatus: { enabled: true, ready: true, networkId: 'net-A', routeId: 'route-A' },
+      hostedStatusNetworkId: 'net-A',
+      hostedPresentation: {
+        readyUrl: 'javascript:alert(1)',
+        readyMode: 'gateway-tls',
+        guidanceReasonKey: null,
+        guidanceTitleKey: null,
+        showSelfHostedTutorial: false,
+        hostedRoutesUsed: null,
+        hostedRoutesLimit: null,
+        guidance: null,
+        tutorialUrl: null,
+        consoleUrl: null,
+      },
+      hostedTicket: {
+        loginUrl: 'javascript:alert(1)',
+        qrDataUrl: 'data:image/png;base64,AA==',
+        expiresAt: Date.now() + 60_000,
+        networkId: 'net-A',
+        routeId: 'route-A',
+      },
+    }),
+  })
+  await hUnsafe.settle()
+  assert.equal(hUnsafe.collectNodes(hUnsafe.getTree(), (n) => n.props?.['data-state'] === 'ready').length, 0, 'PeerSuccess must reject javascript: readyUrl')
+  assert.equal(hUnsafe.textOf(hUnsafe.getTree()).includes('javascript:'), false)
+  hUnsafe.dispose()
+})
+
+test('R2 Item 5 (MF-5): GatewayWizard via-gateway preserves valid network-scoped guidance without peerView, while explicit left-network peerView hides stale guidance', async (t) => {
+  const peerConfig = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+    savedRoleIsClient: () => false,
+    savedRoleIsPeer: () => true,
+    rowRoleKnown: () => true,
+    rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+  }
+  const peerSnapshot = () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true })
+  const peerRoleSnapshot = { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } }
+
+  // 1. via-gateway: /client/peer/status is not polled (peerView stays undefined), valid guidance with networkId renders!
+  let viaPeerStatusCalls = 0
+  const hVia = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: false }), { status: 403 })
+      }
+      if (target.endsWith('/client/peer/status')) {
+        viaPeerStatusCalls += 1
+        return new Response(JSON.stringify({ ok: false }), { status: 403 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: true,
+          peerOverview: {
+            gatewayState: 'authorized',
+            peerCount: 1,
+            directCount: 1,
+            relayCount: 0,
+            mountedCount: 1,
+          },
+          gateway: { devices: [], hosted: { enabled: false, ready: false, networkId: null } },
+          hostedGuidance: {
+            mode: 'tls-passthrough',
+            status: 'disabled',
+            reason: 'hosted_route_limit_reached',
+            tlsMode: null,
+            baseDomain: null,
+            suggestedBaseDomain: null,
+            tutorialUrl: null,
+            networkId: 'net-via-A',
+            gatewayConsoleUrl: 'https://gw.example.test',
+            hostedRoutesUsed: 1,
+            hostedRoutesLimit: 1,
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k),
+      config: peerConfig,
+      snapshot: peerSnapshot,
+      roleSnapshot: peerRoleSnapshot,
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hVia.settle()
+  assert.equal(hVia.collectNodes(hVia.getTree(), (n) => n.props?.['data-zen-remote'] === 'pwa-hosted-guidance').length, 1, 'via-gateway must preserve valid guidance with networkId')
+  assert.ok(hVia.textOf(hVia.getTree()).includes('wizard.peer.pwaGuideRouteLimitReachedWithCount'))
+  const callsAfterVia = viaPeerStatusCalls
+  hVia.runIntervals()
+  await hVia.settle()
+  assert.equal(viaPeerStatusCalls, callsAfterVia, 'via-gateway must not poll local /client/peer/status once viaGateway is detected')
+  hVia.dispose()
+
+  // 2. Local view with explicit left-network (peerView loaded with configured: false, networkId: null): stale guidance with networkId MUST be hidden!
+  const hLeft = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: false,
+          nodeId: 'aa11bb22',
+          gatewayState: 'unconfigured',
+          networkId: null,
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { devices: [], hosted: { enabled: false, ready: false, networkId: null } },
+          hostedGuidance: {
+            mode: 'tls-passthrough',
+            status: 'disabled',
+            reason: 'disabled_by_user',
+            tlsMode: null,
+            baseDomain: null,
+            suggestedBaseDomain: null,
+            tutorialUrl: null,
+            networkId: 'net-stale-A',
+            gatewayConsoleUrl: 'https://gw.example.test',
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: peerConfig,
+      snapshot: peerSnapshot,
+      roleSnapshot: peerRoleSnapshot,
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await hLeft.settle()
+  assert.equal(hLeft.collectNodes(hLeft.getTree(), (n) => n.props?.['data-zen-remote'] === 'pwa-hosted-guidance').length, 0, 'explicit left-network must hide stale guidance with networkId')
+  hLeft.dispose()
+})
+
+test('R2 Item 7 (MF-8): mounted single-tree GatewayWizard + PeerSuccess with real React child-before-parent useEffect order preserves fresh ticket on ready -> disabled -> ready and direct network switch', async (t) => {
+  let hostedPhase = 'ready'
+  let currentNet = 'net-A'
+  let currentRoute = 'route-A'
+  let currentHost = 'd-neta.example.test'
+  let ticketCounter = 0
+  let mintRequests = 0
+  const events = []
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    extraEntries: ['./client/wizard/PeerSuccess.js'],
+    childEffectsBeforeParent: true,
+    onEffectFlush: (who) => { events.push(`effect:${who}`) },
+    child: {
+      select: (tree, { collectNodes }) => {
+        const oauth = collectNodes(
+          tree,
+          (n) => typeof n.type === 'function' && n.props?.onMintHostedTicket !== undefined && n.props?.onNetworkContextChange !== undefined,
+        )[0]
+        if (!oauth) return null
+        return oauth.props
+      },
+      render: (latest, { extraModules }) => {
+        const [peerMod] = extraModules
+        return peerMod.PeerSuccess({
+          t: (k) => k,
+          status: {
+            configured: true,
+            nodeId: 'aa11bb22',
+            gatewayState: 'authorized',
+            networkId: currentNet,
+            gatewayOrigin: 'https://gw.example.test',
+            peers: [],
+          },
+          backLabel: 'back',
+          onBack: () => {},
+          onDone: () => {},
+          hostedStatus: latest.hostedStatus,
+          hostedStatusNetworkId: latest.hostedStatusNetworkId,
+          hostedPresentation: latest.hostedPresentation,
+          hostedTicket: latest.hostedTicket,
+          hostedTicketBusy: latest.hostedTicketBusy,
+          hostedTicketFailed: latest.hostedTicketFailed,
+          onMintHostedTicket: () => {
+            events.push(`mint:${currentNet}`)
+            latest.onMintHostedTicket()
+          },
+        })
+      },
+    },
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: currentNet,
+          gatewayOrigin: 'https://gw.example.test',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: hostedPhase === 'ready'
+              ? {
+                  enabled: true,
+                  ready: true,
+                  networkId: currentNet,
+                  routeId: currentRoute,
+                  fqdn: currentHost,
+                  publicUrl: `https://${currentHost}`,
+                }
+              : { enabled: true, ready: false, networkId: null },
+          },
+          hostedGuidance: hostedPhase === 'ready'
+            ? {
+                mode: 'tls-passthrough',
+                status: 'ready',
+                reason: null,
+                tlsMode: null,
+                baseDomain: null,
+                suggestedBaseDomain: null,
+                tutorialUrl: null,
+                networkId: currentNet,
+                gatewayConsoleUrl: 'https://gw.example.test',
+              }
+            : {
+                mode: 'tls-passthrough',
+                status: 'disabled',
+                reason: 'disabled_by_user',
+                tlsMode: null,
+                baseDomain: null,
+                suggestedBaseDomain: null,
+                tutorialUrl: null,
+                networkId: currentNet,
+                gatewayConsoleUrl: 'https://gw.example.test',
+              },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        mintRequests += 1
+        ticketCounter += 1
+        return new Response(JSON.stringify({
+          ok: true,
+          loginUrl: `https://${currentHost}/lan-gate/hosted/redeem?ticket=fresh-${currentNet}-${ticketCounter}`,
+          expiresAt: Date.now() + 60_000,
+          networkId: currentNet,
+          routeId: currentRoute,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+
+  // Open wizard modal so parent GatewayWizard and child PeerSuccess mount together in one tree
+  await h.settle()
+  h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.peer.rejoin')[0].props.onClick()
+  await h.settle()
+
+  // 1. Initial ready state mints fresh-net-A-1 even when child effect runs before parent effect on the same commit
+  assert.equal(mintRequests, 1)
+  assert.ok(h.textOf(h.getChildTree()).includes('ticket=fresh-net-A-1'), 'initial ready ticket must survive child-before-parent effect order')
+
+  // 2. Transition ready -> disabled: clears inlineHostedTicket and shows disabled guidance
+  hostedPhase = 'disabled'
+  h.runIntervals()
+  await h.settle()
+  assert.equal(h.textOf(h.getChildTree()).includes('ticket=fresh-net-A-1'), false, 'disabled transition must clear ticket')
+  assert.ok(h.textOf(h.getChildTree()).includes('wizard.peer.pwaGuideDisabledByUser'))
+
+  // 3. Transition disabled -> ready: child PeerSuccess useEffect runs BEFORE parent GatewayWizard useEffect on the same commit!
+  events.length = 0
+  hostedPhase = 'ready'
+  h.runIntervals()
+  await h.settle()
+  const mintIdx = events.indexOf('mint:net-A')
+  const parentAfterMintIdx = events.indexOf('effect:parent', mintIdx + 1)
+  assert.ok(mintIdx >= 0, 'child PeerSuccess must trigger mint on recovery commit')
+  assert.ok(parentAfterMintIdx > mintIdx, `expected parent useEffect to run AFTER child mint on the same commit, got ${JSON.stringify(events)}`)
+  assert.equal(mintRequests, 2)
+  assert.ok(
+    h.textOf(h.getChildTree()).includes('ticket=fresh-net-A-2'),
+    'freshly minted recovery ticket must NOT be dropped when parent useEffect runs after child useEffect',
+  )
+
+  // 4. Direct switch ready(net-A) -> ready(net-B) in one commit without intermediate disabled frame
+  events.length = 0
+  currentNet = 'net-B'
+  currentRoute = 'route-B'
+  currentHost = 'd-netb.example.test'
+  h.runIntervals()
+  await h.settle()
+  assert.ok(events.includes('mint:net-B'), 'child PeerSuccess must trigger fresh mint for net-B')
+  assert.equal(mintRequests, 3)
+  assert.ok(
+    h.textOf(h.getChildTree()).includes('ticket=fresh-net-B-3'),
+    'fresh net-B ticket must survive child-before-parent effect order on direct ready(A) -> ready(B) switch',
+  )
+  assert.equal(h.textOf(h.getChildTree()).includes('fresh-net-A-2'), false, 'old net-A ticket must not remain')
+  h.dispose()
 })
 
 

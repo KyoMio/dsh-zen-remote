@@ -6,6 +6,8 @@ export { isOfficialGatewayHost }
 import {
   normalizeIceServerList,
   normalizeStunServerList,
+  parseNonNegativeSafeInt,
+  sanitizeHostedPublicUrl,
   type HostedIceServer,
   type HostedPwaGuidance,
   type HostedPwaTunnelMode,
@@ -21,6 +23,9 @@ export interface HostedAssignment {
   baseDomain?: string | null
   suggestedBaseDomain?: string | null
   tutorialUrl?: string | null
+  gatewayConsoleUrl?: string | null
+  hostedRoutesUsed?: number | null
+  hostedRoutesLimit?: number | null
   publicUrl?: string | null
   routeId?: string
   generation?: number
@@ -73,11 +78,14 @@ export interface HostedPwaManagerOptions {
   getLocalGatewayPort: () => number | null
   getHostedSecret: () => string
   allowedGatewayOrigin?: string
+  disallowedGatewayOrigin?: string
   allowedModes?: readonly HostedPwaTunnelMode[]
+  isActive?: () => boolean
   fetchImpl?: typeof fetch
   now?: () => number
   syncIntervalMs?: number
   pollIntervalMs?: number
+  clearRetryDelayMs?: number
   onAssignment?: (assignment: HostedAssignment) => void
   onGuidance?: (guidance: HostedPwaGuidance | null) => void
   locale?: () => 'zh' | 'en'
@@ -95,25 +103,37 @@ export interface HostedPwaManagerOptions {
 
 const DEFAULT_SYNC_INTERVAL_MS = 10 * 60_000
 const CERT_RENEW_BUFFER_MS = 14 * 24 * 3600_000
+const MAX_PENDING_CLEAR_RETRIES = 5
+const DEFAULT_CLEAR_RETRY_BASE_MS = 500
 
 type PeerRequestResult<T> =
   | { ok: true; data: T }
   | { ok: false; kind: 'network'; error: unknown }
   | { ok: false; kind: 'server_5xx'; status: number }
-  | { ok: false; kind: 'http_4xx'; status: number }
+  | { ok: false; kind: 'http_4xx'; status: number; errorCode?: string }
 
 export class HostedPwaManager {
   #timer: ReturnType<typeof setInterval> | null = null
   #retryTimer: ReturnType<typeof setTimeout> | null = null
+  #clearRetryTimer: ReturnType<typeof setTimeout> | null = null
   #retryDelayMs = 300
+  #clearRetryCount = 0
   #syncing: ReturnType<HostedPwaManagerOptions['getContext']> | null = null
+  #clearInFlight: Promise<boolean> | null = null
   #resync = false
   #stopped = false
+  #routeEpoch = 0
+  #pendingClear = false
+  #pendingDisabledAssignment: HostedAssignment | null = null
   #lastAssignment: HostedAssignment | null = null
   #lastCertId: string | null = null
   #lastAriId: string | null = null
+  #lastCertScope: { networkId: string; routeId: string; fqdn: string } | null = null
   #lastEdgeGeneration: number | undefined = undefined
   #loadedNetworkId: string | null = null
+  #loadedGatewayOrigin: string | null = null
+  #reloadingLocalRoute = false
+  #clearDeferredDuringReload = false
 
   constructor(private readonly opts: HostedPwaManagerOptions) {}
 
@@ -134,6 +154,48 @@ export class HostedPwaManager {
     return this.#lastAssignment
   }
 
+  get hasPendingClear(): boolean {
+    return this.#pendingClear
+  }
+
+  hasLocalRouteState(): boolean {
+    return this.#pendingClear
+      || this.#loadedNetworkId !== null
+      || this.#loadedGatewayOrigin !== null
+      || this.#lastAssignment?.enabled === true
+      || this.#clearInFlight !== null
+  }
+
+  #isContextAllowed(ctx: ReturnType<HostedPwaManagerOptions['getContext']>): boolean {
+    if (this.opts.isActive !== undefined && !this.opts.isActive()) return false
+    if (!ctx.gatewayOrigin || !ctx.networkId) return false
+    if (
+      this.opts.allowedGatewayOrigin !== undefined &&
+      !isOfficialGatewayOrigin(ctx.gatewayOrigin, this.opts.allowedGatewayOrigin)
+    ) {
+      return false
+    }
+    if (
+      this.opts.disallowedGatewayOrigin !== undefined &&
+      isOfficialGatewayOrigin(ctx.gatewayOrigin, this.opts.disallowedGatewayOrigin)
+    ) {
+      return false
+    }
+    return true
+  }
+
+  #matchesSameScope(ctx: ReturnType<HostedPwaManagerOptions['getContext']>, syncEpoch: number): boolean {
+    if (this.#stopped || this.#routeEpoch !== syncEpoch) return false
+    const latestCtx = this.opts.getContext()
+    return this.#isContextAllowed(latestCtx)
+      && latestCtx.networkId === ctx.networkId
+      && latestCtx.gatewayOrigin === ctx.gatewayOrigin
+  }
+
+  #matchesLiveContext(ctx: ReturnType<HostedPwaManagerOptions['getContext']>, syncEpoch: number): boolean {
+    return !this.#resync && this.#matchesSameScope(ctx, syncEpoch)
+  }
+
   start(): void {
     this.#stopped = false
     if (this.#timer !== null) return
@@ -144,9 +206,7 @@ export class HostedPwaManager {
     this.#timer.unref()
   }
 
-  stop(): void {
-    this.#stopped = true
-    this.#resync = false
+  pausePolling(): void {
     if (this.#timer !== null) {
       clearInterval(this.#timer)
       this.#timer = null
@@ -157,13 +217,97 @@ export class HostedPwaManager {
     }
   }
 
+  stop(): void {
+    this.#stopped = true
+    this.#resync = false
+    this.#routeEpoch += 1
+    this.#lastCertId = null
+    this.#lastAriId = null
+    this.#lastCertScope = null
+    this.#lastEdgeGeneration = undefined
+    this.#clearDeferredDuringReload = false
+    this.pausePolling()
+    this.#cancelClearRetryTimer()
+  }
+
+  relinquishLocalRoute(): void {
+    this.#cancelClearRetryTimer()
+    this.#pendingClear = false
+    this.#pendingDisabledAssignment = null
+    this.#loadedNetworkId = null
+    this.#loadedGatewayOrigin = null
+    this.#lastAssignment = null
+    this.#clearRetryCount = 0
+    this.#clearDeferredDuringReload = false
+    this.#lastCertId = null
+    this.#lastAriId = null
+    this.#lastCertScope = null
+    this.#lastEdgeGeneration = undefined
+  }
+
+  adoptPendingClear(options?: { scheduleRetry?: boolean }): void {
+    this.#pendingClear = true
+    this.#clearRetryCount = 0
+    if (options?.scheduleRetry === true) {
+      this.#stopped = false
+      this.#schedulePendingClearRetry()
+    }
+  }
+
   async syncNow(): Promise<HostedAssignment | null> {
     this.#stopped = false
-    return this.syncOnce()
+    return this.#runSync(true)
+  }
+
+  notifyLocalGatewayReady(): void {
+    if (this.#stopped || !this.#pendingClear) return
+    if (this.opts.isActive !== undefined && !this.opts.isActive()) return
+    this.#clearRetryCount = 0
+    this.#cancelClearRetryTimer()
+    this.#runPendingClear()
+  }
+
+  #cancelClearRetryTimer(): void {
+    if (this.#clearRetryTimer !== null) {
+      clearTimeout(this.#clearRetryTimer)
+      this.#clearRetryTimer = null
+    }
+  }
+
+  #runPendingClear(): void {
+    if (this.#stopped || !this.#pendingClear) return
+    if (this.opts.isActive !== undefined && !this.opts.isActive()) return
+    if (this.#reloadingLocalRoute) {
+      this.#clearDeferredDuringReload = true
+      return
+    }
+    if (this.#syncing !== null) {
+      this.#resync = true
+    }
+    void this.clearLocalRoute().then((ok) => {
+      if (!ok && this.#pendingClear && !this.#stopped) {
+        this.#schedulePendingClearRetry()
+      }
+    })
+  }
+
+  #schedulePendingClearRetry(): void {
+    if (this.#stopped || !this.#pendingClear || this.#clearRetryTimer !== null) return
+    if (this.opts.isActive !== undefined && !this.opts.isActive()) return
+    if (this.#clearRetryCount >= MAX_PENDING_CLEAR_RETRIES) return
+    const base = Math.max(10, this.opts.clearRetryDelayMs ?? DEFAULT_CLEAR_RETRY_BASE_MS)
+    const delay = Math.min(10_000, base * (2 ** this.#clearRetryCount))
+    this.#clearRetryCount += 1
+    this.#clearRetryTimer = setTimeout(() => {
+      this.#clearRetryTimer = null
+      this.#runPendingClear()
+    }, delay)
+    this.#clearRetryTimer.unref()
   }
 
   #scheduleRetry(): void {
     if (this.#stopped || this.#retryTimer !== null) return
+    if (this.opts.isActive !== undefined && !this.opts.isActive()) return
     const delay = this.#retryDelayMs
     this.#retryDelayMs = Math.min(30_000, this.#retryDelayMs * 2)
     this.#retryTimer = setTimeout(() => {
@@ -173,49 +317,120 @@ export class HostedPwaManager {
     this.#retryTimer.unref()
   }
 
-  async clearLocalRoute(): Promise<void> {
-    this.#lastAssignment = null
-    this.#loadedNetworkId = null
-    let gwPort = this.opts.getLocalGatewayPort()
-    if (gwPort === null) {
-      try {
-        const raw = JSON.parse(readFileSync(join(this.opts.dshHome, 'lan-gate-runtime.json'), 'utf8')) as { port?: unknown }
-        if (typeof raw.port === 'number' && Number.isInteger(raw.port) && raw.port > 0) gwPort = raw.port
-      } catch { /* ignore */ }
+  async clearLocalRoute(options?: { force?: boolean; pendingAssignment?: HostedAssignment | null }): Promise<boolean> {
+    const force = options?.force === true
+    if (!force && this.opts.isActive !== undefined && !this.opts.isActive()) {
+      return false
     }
-    if (gwPort === null) return
-    const doFetch = this.opts.fetchImpl ?? fetch
+    this.#routeEpoch += 1
+    this.#lastCertId = null
+    this.#lastAriId = null
+    this.#lastCertScope = null
+    this.#lastEdgeGeneration = undefined
+    if (force) {
+      this.#pendingDisabledAssignment = null
+    } else if (options?.pendingAssignment !== undefined) {
+      this.#pendingDisabledAssignment = options.pendingAssignment
+    }
+
+    if (this.#clearInFlight !== null) {
+      return this.#clearInFlight
+    }
+
+    const hadLoadedRoute = this.#pendingClear
+      || this.#loadedNetworkId !== null
+      || this.#loadedGatewayOrigin !== null
+      || this.#lastAssignment?.enabled === true
+    const clearOp = (async (): Promise<boolean> => {
+      let gwPort = this.opts.getLocalGatewayPort()
+      if (gwPort === null) {
+        try {
+          const raw = JSON.parse(readFileSync(join(this.opts.dshHome, 'lan-gate-runtime.json'), 'utf8')) as { port?: unknown }
+          if (typeof raw.port === 'number' && Number.isInteger(raw.port) && raw.port > 0) gwPort = raw.port
+        } catch { /* ignore */ }
+      }
+      if (gwPort === null) {
+        if (hadLoadedRoute) {
+          this.#pendingClear = true
+          return false
+        }
+        this.#lastAssignment = null
+        this.#loadedNetworkId = null
+        this.#loadedGatewayOrigin = null
+        this.#pendingClear = false
+        this.#pendingDisabledAssignment = null
+        this.#clearRetryCount = 0
+        this.#cancelClearRetryTimer()
+        return true
+      }
+      if (!force && this.opts.isActive !== undefined && !this.opts.isActive()) {
+        return false
+      }
+      const doFetch = this.opts.fetchImpl ?? fetch
+      try {
+        const res = await doFetch(`http://127.0.0.1:${gwPort}/lan-gate/hosted/reload-cert`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ clear: true }),
+          signal: AbortSignal.timeout(5_000),
+        })
+        if (!res.ok) {
+          if (hadLoadedRoute) this.#pendingClear = true
+          return false
+        }
+        this.#loadedNetworkId = null
+        this.#loadedGatewayOrigin = null
+        this.#lastAssignment = this.#pendingDisabledAssignment
+        this.#pendingDisabledAssignment = null
+        this.#pendingClear = false
+        this.#clearRetryCount = 0
+        this.#cancelClearRetryTimer()
+        return true
+      } catch {
+        if (hadLoadedRoute) this.#pendingClear = true
+        return false
+      }
+    })()
+
+    this.#clearInFlight = clearOp
     try {
-      await doFetch(`http://127.0.0.1:${gwPort}/lan-gate/hosted/reload-cert`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ clear: true }),
-        signal: AbortSignal.timeout(5_000),
-      })
-    } catch {
-      // Best-effort cleanup while local gateway restarts or stops
+      return await clearOp
+    } finally {
+      if (this.#clearInFlight === clearOp) {
+        this.#clearInFlight = null
+      }
+      if (this.#resync && !this.#stopped && this.#syncing === null) {
+        this.#resync = false
+        void this.syncOnce()
+      }
     }
   }
 
   async syncOnce(): Promise<HostedAssignment | null> {
+    return this.#runSync(false)
+  }
+
+  async #runSync(forceResync: boolean): Promise<HostedAssignment | null> {
     if (this.#stopped) return this.#lastAssignment
     const ctx = this.opts.getContext()
-    if (!ctx.gatewayOrigin || !ctx.networkId) return null
-    if (
-      this.opts.allowedGatewayOrigin !== undefined &&
-      !isOfficialGatewayOrigin(ctx.gatewayOrigin, this.opts.allowedGatewayOrigin)
-    ) {
-      return null
+    if (!this.#isContextAllowed(ctx) || !ctx.gatewayOrigin || !ctx.networkId) return null
+
+    if (this.#clearInFlight !== null && this.#syncing === null) {
+      this.#resync = true
+      return this.#lastAssignment
     }
 
     // A receiver can change while discovery or a lease request is in flight.
     // Serialize writes, but never lose the new route until the next 10 min poll.
     const active = this.#syncing
     if (active !== null) {
-      if (ctx.gatewayOrigin !== active.gatewayOrigin || ctx.networkId !== active.networkId ||
-          ctx.relayId !== active.relayId || ctx.generation !== active.generation) {
+      const contextChanged = ctx.gatewayOrigin !== active.gatewayOrigin
+        || ctx.networkId !== active.networkId
+        || ctx.relayId !== active.relayId
+        || ctx.generation !== active.generation
+      if (forceResync || contextChanged) {
         this.#resync = true
-        if (ctx.networkId !== active.networkId) {
+        if (ctx.networkId !== active.networkId || ctx.gatewayOrigin !== active.gatewayOrigin) {
           void this.clearLocalRoute()
         }
       }
@@ -227,66 +442,216 @@ export class HostedPwaManager {
     }
     this.#syncing = ctx
     try {
-      if (this.#loadedNetworkId !== null && this.#loadedNetworkId !== ctx.networkId) {
+      if (
+        (this.#loadedNetworkId !== null && this.#loadedNetworkId !== ctx.networkId)
+        || (this.#loadedGatewayOrigin !== null && this.#loadedGatewayOrigin !== ctx.gatewayOrigin)
+      ) {
         await this.clearLocalRoute()
       }
       if (this.#stopped || this.#resync) return this.#lastAssignment
+      const syncEpoch = this.#routeEpoch
       const assignmentRes = await this.#peerRequestResult<HostedAssignment>(ctx.gatewayOrigin, ctx.networkId, 'GET', '/api/v1/hosted-pwa/assignment')
-      if (this.#stopped || this.#resync) return this.#lastAssignment
+      if (!this.#matchesSameScope(ctx, syncEpoch)) return this.#lastAssignment
+      const defaultMode: HostedPwaTunnelMode =
+        this.opts.allowedModes !== undefined && this.opts.allowedModes.length === 1
+          ? this.opts.allowedModes[0]!
+          : 'tls-passthrough'
       if (!assignmentRes.ok) {
         if (assignmentRes.kind === 'network') throw assignmentRes.error
+        if (
+          assignmentRes.kind === 'http_4xx' &&
+          assignmentRes.status === 403 &&
+          assignmentRes.errorCode === 'HOSTED_ROUTE_LIMIT_REACHED'
+        ) {
+          const disabledAssignment: HostedAssignment = {
+            enabled: false,
+            mode: defaultMode,
+            status: 'disabled',
+            reason: 'hosted_route_limit_reached',
+            gatewayConsoleUrl: ctx.gatewayOrigin,
+            hostedRoutesUsed: null,
+            hostedRoutesLimit: null,
+            stunServers: [],
+          }
+          if (!this.#matchesSameScope(ctx, syncEpoch)) return this.#lastAssignment
+          const needsClear = this.#pendingClear
+            || this.#loadedNetworkId !== null
+            || this.#loadedGatewayOrigin !== null
+            || this.#lastAssignment?.enabled === true
+          if (needsClear) {
+            this.#pendingClear = true
+            this.#pendingDisabledAssignment = disabledAssignment
+          } else {
+            this.#lastAssignment = disabledAssignment
+            this.#pendingDisabledAssignment = null
+          }
+          this.opts.onAssignment?.(disabledAssignment)
+          this.opts.onGuidance?.({
+            mode: defaultMode,
+            status: 'disabled',
+            reason: 'hosted_route_limit_reached',
+            tlsMode: null,
+            baseDomain: null,
+            suggestedBaseDomain: null,
+            tutorialUrl: null,
+            networkId: ctx.networkId,
+            gatewayConsoleUrl: ctx.gatewayOrigin,
+            fqdn: null,
+            publicUrl: null,
+            hostedRoutesUsed: null,
+            hostedRoutesLimit: null,
+            updatedAt: (this.opts.now ?? Date.now)(),
+          })
+          if (needsClear && !this.#stopped) {
+            const clearOk = await this.clearLocalRoute({ pendingAssignment: disabledAssignment })
+            if (!clearOk && this.#pendingClear && !this.#stopped) {
+              this.#schedulePendingClearRetry()
+            }
+          }
+          this.#retryDelayMs = 300
+          return disabledAssignment
+        }
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         this.#scheduleRetry()
         return null
       }
       const assignment = assignmentRes.data
-      const resolvedMode: HostedPwaTunnelMode = assignment.mode === 'gateway-tls' ? 'gateway-tls' : 'tls-passthrough'
+      const resolvedMode: HostedPwaTunnelMode =
+        assignment.mode === 'gateway-tls'
+          ? 'gateway-tls'
+          : assignment.mode === 'tls-passthrough'
+            ? 'tls-passthrough'
+            : (!assignment.enabled ? defaultMode : 'tls-passthrough')
       if (this.opts.allowedModes !== undefined && !this.opts.allowedModes.includes(resolvedMode)) {
         return null
       }
       const stunServers = normalizeStunServerList(assignment.stunServers)
       const iceServers = normalizeIceServerList(assignment.iceServers)
+      const hostedRoutesUsed = parseNonNegativeSafeInt(assignment.hostedRoutesUsed)
+      const hostedRoutesLimit = parseNonNegativeSafeInt(assignment.hostedRoutesLimit)
+      const gatewayConsoleUrl =
+        typeof assignment.gatewayConsoleUrl === 'string' && assignment.gatewayConsoleUrl.trim() !== ''
+          ? assignment.gatewayConsoleUrl.trim()
+          : ctx.gatewayOrigin
+      const hasExplicitPublicUrl = typeof assignment.publicUrl === 'string' && assignment.publicUrl.trim() !== ''
+      const safePublicUrl = hasExplicitPublicUrl
+        ? sanitizeHostedPublicUrl(assignment.publicUrl)
+        : (typeof assignment.fqdn === 'string' && assignment.fqdn.trim() !== ''
+            ? sanitizeHostedPublicUrl(`https://${assignment.fqdn.trim()}`)
+            : null)
       const normalizedAssignment: HostedAssignment = { ...assignment, stunServers }
       if (iceServers.length > 0) normalizedAssignment.iceServers = iceServers
       else delete normalizedAssignment.iceServers
+
+      if (!assignment.enabled || !assignment.routeId || !assignment.fqdn) {
+        if (!this.#matchesSameScope(ctx, syncEpoch)) return this.#lastAssignment
+        const needsClear = this.#pendingClear
+          || this.#loadedNetworkId !== null
+          || this.#loadedGatewayOrigin !== null
+          || this.#lastAssignment?.enabled === true
+        if (needsClear) {
+          this.#pendingClear = true
+          this.#pendingDisabledAssignment = normalizedAssignment
+        } else {
+          this.#lastAssignment = normalizedAssignment
+          this.#pendingDisabledAssignment = null
+        }
+        this.opts.onAssignment?.(normalizedAssignment)
+        this.opts.onGuidance?.({
+          mode: resolvedMode,
+          status: assignment.status ?? 'disabled',
+          reason: assignment.reason ?? null,
+          tlsMode: assignment.tlsMode ?? null,
+          baseDomain: assignment.baseDomain ?? null,
+          suggestedBaseDomain: assignment.suggestedBaseDomain ?? null,
+          tutorialUrl: assignment.tutorialUrl ?? null,
+          networkId: ctx.networkId,
+          gatewayConsoleUrl,
+          fqdn: assignment.fqdn ?? null,
+          publicUrl: safePublicUrl,
+          hostedRoutesUsed,
+          hostedRoutesLimit,
+          updatedAt: (this.opts.now ?? Date.now)(),
+        })
+        if (needsClear && !this.#stopped) {
+          const clearOk = await this.clearLocalRoute({ pendingAssignment: normalizedAssignment })
+          if (!clearOk && this.#pendingClear && !this.#stopped) {
+            this.#schedulePendingClearRetry()
+          }
+        }
+        this.#retryDelayMs = 300
+        return normalizedAssignment
+      }
+
+      if (hasExplicitPublicUrl && safePublicUrl === null) {
+        this.opts.onLog?.('hosted manager rejected invalid assignment publicUrl scheme')
+        return null
+      }
+      if (resolvedMode === 'gateway-tls' && safePublicUrl === null) {
+        this.opts.onLog?.('hosted manager rejected invalid gateway-tls public entry URL')
+        return null
+      }
+
+      if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
+      this.#pendingDisabledAssignment = null
       this.#lastAssignment = normalizedAssignment
       this.opts.onAssignment?.(normalizedAssignment)
       this.opts.onGuidance?.({
         mode: resolvedMode,
-        status: assignment.status ?? (assignment.enabled ? 'ready' : 'disabled'),
+        status: assignment.status ?? 'ready',
         reason: assignment.reason ?? null,
         tlsMode: assignment.tlsMode ?? null,
         baseDomain: assignment.baseDomain ?? null,
         suggestedBaseDomain: assignment.suggestedBaseDomain ?? null,
         tutorialUrl: assignment.tutorialUrl ?? null,
-        fqdn: assignment.fqdn ?? null,
-        publicUrl: assignment.publicUrl ?? (assignment.fqdn ? `https://${assignment.fqdn}` : null),
+        networkId: ctx.networkId,
+        gatewayConsoleUrl,
+        fqdn: assignment.fqdn,
+        publicUrl: safePublicUrl,
+        hostedRoutesUsed,
+        hostedRoutesLimit,
         updatedAt: (this.opts.now ?? Date.now)(),
       })
 
-      if (!assignment.enabled || !assignment.routeId || !assignment.fqdn) {
-        return normalizedAssignment
-      }
-
       if (resolvedMode === 'gateway-tls') {
-        const publicUrl = (typeof assignment.publicUrl === 'string' && assignment.publicUrl !== '')
-          ? assignment.publicUrl
-          : `https://${assignment.fqdn}`
-        const latestCtx = this.opts.getContext()
-        if (this.#stopped || this.#resync || latestCtx.networkId !== ctx.networkId || latestCtx.gatewayOrigin !== ctx.gatewayOrigin) {
+        const publicUrl = safePublicUrl!
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) {
           return this.#lastAssignment
         }
-        await this.#reloadGatewayCert({
-          mode: 'gateway-tls',
-          networkId: ctx.networkId,
-          routeId: assignment.routeId,
-          fqdn: assignment.fqdn,
-          publicUrl,
-          statusUrl: assignment.statusUrl ?? '',
-          stunServers,
-          iceServers,
-          vapidSubject: typeof assignment.vapidSubject === 'string' ? assignment.vapidSubject : '',
-        })
-        this.#loadedNetworkId = ctx.networkId
+        this.#reloadingLocalRoute = true
+        let reloadSucceeded = false
+        try {
+          await this.#reloadGatewayCert({
+            mode: 'gateway-tls',
+            networkId: ctx.networkId,
+            routeId: assignment.routeId,
+            fqdn: assignment.fqdn,
+            publicUrl,
+            statusUrl: assignment.statusUrl ?? '',
+            stunServers,
+            iceServers,
+            vapidSubject: typeof assignment.vapidSubject === 'string' ? assignment.vapidSubject : '',
+          })
+          reloadSucceeded = true
+        } finally {
+          this.#reloadingLocalRoute = false
+          if (reloadSucceeded && !this.#stopped) {
+            this.#loadedNetworkId = ctx.networkId
+            this.#loadedGatewayOrigin = ctx.gatewayOrigin
+            this.#pendingClear = false
+            this.#clearRetryCount = 0
+            this.#clearDeferredDuringReload = false
+            this.#cancelClearRetryTimer()
+          } else if (!reloadSucceeded && this.#pendingClear && !this.#stopped) {
+            if (this.#clearDeferredDuringReload) {
+              this.#clearDeferredDuringReload = false
+              this.#runPendingClear()
+            } else {
+              this.#schedulePendingClearRetry()
+            }
+          }
+        }
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         const readinessRes = await this.#peerRequestResult<unknown>(
           ctx.gatewayOrigin,
           ctx.networkId,
@@ -297,7 +662,7 @@ export class HostedPwaManager {
             generation: typeof assignment.generation === 'number' && Number.isInteger(assignment.generation) ? assignment.generation : 1,
           },
         )
-        if (this.#stopped || this.#resync) return this.#lastAssignment
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         if (!readinessRes.ok) {
           if (readinessRes.kind === 'network') throw readinessRes.error
           this.#scheduleRetry()
@@ -320,7 +685,7 @@ export class HostedPwaManager {
           homeRelayId: ctx.relayId,
           ...(typeof ctx.generation === 'number' ? { generation: ctx.generation } : {}),
         })
-        if (this.#stopped || this.#resync) return this.#lastAssignment
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         if (!leaseRes.ok) {
           if (leaseRes.kind === 'network') throw leaseRes.error
           this.#scheduleRetry()
@@ -331,15 +696,37 @@ export class HostedPwaManager {
           return null
         }
       }
+      if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
       if (typeof ctx.generation === 'number') {
         this.#lastEdgeGeneration = ctx.generation
       }
 
+      if (
+        this.#lastCertScope !== null
+        && (
+          this.#lastCertScope.networkId !== ctx.networkId
+          || this.#lastCertScope.routeId !== assignment.routeId
+          || this.#lastCertScope.fqdn !== assignment.fqdn
+        )
+      ) {
+        this.#lastCertId = null
+        this.#lastAriId = null
+        this.#lastCertScope = null
+      }
+
       const material = ensureHostedKeyMaterial(this.opts.dshHome)
-      let certPem = loadCertMatchingFqdn(material, assignment.fqdn)
+      let certPem = loadCertMatchingFqdn(material, assignment.fqdn, {
+        networkId: ctx.networkId,
+        routeId: assignment.routeId,
+      })
       if (certPem !== null) {
         if (this.#lastCertId === null && material.certId !== null) this.#lastCertId = material.certId
         if (this.#lastAriId === null && material.ariId !== null) this.#lastAriId = material.ariId
+        this.#lastCertScope = { networkId: ctx.networkId, routeId: assignment.routeId, fqdn: assignment.fqdn }
+      } else {
+        this.#lastCertId = null
+        this.#lastAriId = null
+        this.#lastCertScope = null
       }
       let needsOrder = certPem === null
 
@@ -348,6 +735,7 @@ export class HostedPwaManager {
       }
       if (!needsOrder && this.#lastCertId !== null) {
         const ari = await this.#checkRenewalInfo(ctx.gatewayOrigin, ctx.networkId, this.#lastCertId)
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         if (ari?.renewNow) needsOrder = true
       }
 
@@ -370,6 +758,7 @@ export class HostedPwaManager {
             ...(this.#lastAriId !== null ? { replacesAriId: this.#lastAriId } : {}),
           },
         )
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         if (!orderRes.ok && orderRes.kind === 'network') {
           throw orderRes.error
         }
@@ -378,12 +767,14 @@ export class HostedPwaManager {
         const pollMs = Math.max(10, this.opts.pollIntervalMs ?? 1500)
         for (let attempt = 0; order && order.status !== 'ready' && order.status !== 'failed' && attempt < 20; attempt += 1) {
           await new Promise((r) => setTimeout(r, pollMs))
+          if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
           const poll = await this.#peerRequestResult<{ order: HostedCertOrder }>(
             ctx.gatewayOrigin,
             ctx.networkId,
             'GET',
             `/api/v1/hosted-pwa/certificate-orders/${encodeURIComponent(order.orderId)}`,
           )
+          if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
           if (!poll.ok) {
             if (poll.kind === 'network') throw poll.error
             if (poll.kind === 'http_4xx') certTerminalFailure = true
@@ -392,14 +783,18 @@ export class HostedPwaManager {
           }
           order = poll.data.order
         }
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         const issuedPem = order?.status === 'ready' ? (order.certChainPem || order.certPem) : null
         const ariId = order ? (order.ariId ?? order.ariCertId ?? null) : null
         if (order?.status === 'ready' && issuedPem) {
           certPem = issuedPem
           this.#lastCertId = order.certId
           this.#lastAriId = ariId
+          this.#lastCertScope = { networkId: ctx.networkId, routeId: assignment.routeId, fqdn: assignment.fqdn }
           writeFileAtomic0600(material.certPath, certPem)
           writeFileAtomic0600(material.metaPath, JSON.stringify({
+            networkId: ctx.networkId,
+            routeId: assignment.routeId,
             fqdn: assignment.fqdn,
             certId: order.certId,
             ariId,
@@ -411,22 +806,43 @@ export class HostedPwaManager {
       }
 
       if (certPem !== null) {
-        const latestCtx = this.opts.getContext()
-        if (this.#stopped || this.#resync || latestCtx.networkId !== ctx.networkId || latestCtx.gatewayOrigin !== ctx.gatewayOrigin) {
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) {
           return this.#lastAssignment
         }
-        await this.#reloadGatewayCert({
-          keyPem: material.keyPem,
-          certPem,
-          networkId: ctx.networkId,
-          routeId: assignment.routeId,
-          fqdn: assignment.fqdn,
-          statusUrl: assignment.statusUrl ?? '',
-          stunServers,
-          iceServers,
-          vapidSubject: typeof assignment.vapidSubject === 'string' ? assignment.vapidSubject : '',
-        })
-        this.#loadedNetworkId = ctx.networkId
+        this.#reloadingLocalRoute = true
+        let reloadSucceeded = false
+        try {
+          await this.#reloadGatewayCert({
+            keyPem: material.keyPem,
+            certPem,
+            networkId: ctx.networkId,
+            routeId: assignment.routeId,
+            fqdn: assignment.fqdn,
+            statusUrl: assignment.statusUrl ?? '',
+            stunServers,
+            iceServers,
+            vapidSubject: typeof assignment.vapidSubject === 'string' ? assignment.vapidSubject : '',
+          })
+          reloadSucceeded = true
+        } finally {
+          this.#reloadingLocalRoute = false
+          if (reloadSucceeded && !this.#stopped) {
+            this.#loadedNetworkId = ctx.networkId
+            this.#loadedGatewayOrigin = ctx.gatewayOrigin
+            this.#pendingClear = false
+            this.#clearRetryCount = 0
+            this.#clearDeferredDuringReload = false
+            this.#cancelClearRetryTimer()
+          } else if (!reloadSucceeded && this.#pendingClear && !this.#stopped) {
+            if (this.#clearDeferredDuringReload) {
+              this.#clearDeferredDuringReload = false
+              this.#runPendingClear()
+            } else {
+              this.#schedulePendingClearRetry()
+            }
+          }
+        }
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         const readinessRes = await this.#peerRequestResult<unknown>(
           ctx.gatewayOrigin,
           ctx.networkId,
@@ -438,7 +854,7 @@ export class HostedPwaManager {
             ...(this.#lastAriId !== null ? { certAriId: this.#lastAriId } : {}),
           },
         )
-        if (this.#stopped || this.#resync) return this.#lastAssignment
+        if (!this.#matchesLiveContext(ctx, syncEpoch)) return this.#lastAssignment
         if (!readinessRes.ok) {
           if (readinessRes.kind === 'network') throw readinessRes.error
           this.#scheduleRetry()
@@ -451,11 +867,14 @@ export class HostedPwaManager {
       return normalizedAssignment
     } catch (err) {
       this.opts.onLog?.(`hosted manager sync failed: ${err instanceof Error ? err.message : String(err)}`)
+      if (this.#pendingClear && !this.#stopped) {
+        this.#schedulePendingClearRetry()
+      }
       this.#scheduleRetry()
       return null
     } finally {
       this.#syncing = null
-      if (this.#resync && !this.#stopped) {
+      if (this.#resync && !this.#stopped && this.#clearInFlight === null) {
         this.#resync = false
         void this.syncOnce()
       }
@@ -535,6 +954,9 @@ export class HostedPwaManager {
     iceServers: HostedIceServer[]
     vapidSubject: string
   }): Promise<void> {
+    if (this.#stopped || (this.opts.isActive !== undefined && !this.opts.isActive())) {
+      return
+    }
     let gwPort = this.opts.getLocalGatewayPort()
     if (gwPort === null) {
       try {
@@ -609,7 +1031,19 @@ export class HostedPwaManager {
         this.#emitTelemetryError('gateway_unavailable', res.status)
         return { ok: false, kind: 'server_5xx', status: res.status }
       }
-      return { ok: false, kind: 'http_4xx', status: res.status }
+      let errorCode: string | undefined
+      try {
+        const errBody = (await res.json()) as { error?: { code?: unknown }; code?: unknown } | null
+        const rawCode = errBody && typeof errBody === 'object'
+          ? (typeof errBody.error?.code === 'string'
+              ? errBody.error.code
+              : typeof errBody.code === 'string'
+                ? errBody.code
+                : undefined)
+          : undefined
+        if (rawCode !== undefined && rawCode !== '') errorCode = rawCode
+      } catch {}
+      return { ok: false, kind: 'http_4xx', status: res.status, ...(errorCode !== undefined ? { errorCode } : {}) }
     }
     let parsed: ({ ok?: boolean; data?: T } & T) | null
     try {

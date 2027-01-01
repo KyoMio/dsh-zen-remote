@@ -201,6 +201,7 @@ export interface PeerEngineOptions {
   onHostedReceiveReady?: (edge: { origin: string; generation: number }) => void
   onHostedGuidance?: (guidance: HostedPwaGuidance | null) => void
   onHostedUpdated?: () => void
+  onNetworkIdentityChange?: (next: { gatewayOrigin: string; networkId: string }) => void
   onLeave?: () => void
   onTelemetryError?: (ev: {
     subsystem: 'peer_ws' | 'peer_punch' | 'peer_relay'
@@ -685,7 +686,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     setMuxPeerName: (nodeId, name) => mux?.setPeerName(nodeId, name),
     updateVirtualName: (nodeId, name) => options.relayPool.updateVirtualName(nodeId, name),
     resetActiveSession,
-    onHostedGuidance: (guidance) => options.onHostedGuidance?.(guidance),
+    onHostedGuidance: (guidance) => options.onHostedGuidance?.(
+      guidance === null
+        ? null
+        : { ...guidance, networkId: guidance.networkId ?? networkId },
+    ),
     onHostedUpdated: () => options.onHostedUpdated?.(),
     onTelemetryError: (event) => options.onTelemetryError?.(event),
     log,
@@ -807,6 +812,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (parsed === null) return { ok: false, code: 'invalid-invite' }
       if (joinPermit !== undefined && (parsed.joinKey !== undefined || !/^[A-Za-z0-9_-]{43}$/.test(joinPermit))) return { ok: false, code: 'invalid-permit' }
       const existing = readPeerNetwork(stateFile)
+      const prevMemoryNetworkId = networkId
       const sameNet = existing?.networkId === parsed.networkId
       const allowEdge = isEdgeRelayAllowed(parsed.httpOrigin)
       const nextPreferred = joinOptions?.preferredRelayId !== undefined
@@ -838,6 +844,17 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       edgeRelay.setPreferredRelay(resolvedPreferred)
       capFromGateway = sameNet ? (existing?.peerDirectMaxRttMsFromGateway ?? null) : null
       networkId = parsed.networkId
+      const prevOrigin = existing?.gatewayHttpOrigin !== undefined
+        ? sanitizeConsoleOrigin(existing.gatewayHttpOrigin)?.toLowerCase() ?? null
+        : null
+      const nextOrigin = sanitizeConsoleOrigin(parsed.httpOrigin)?.toLowerCase() ?? null
+      const prevNetId = existing?.networkId ?? prevMemoryNetworkId
+      const identityChanged =
+        (prevNetId !== null && prevNetId !== parsed.networkId)
+        || (prevOrigin !== null && nextOrigin !== null && prevOrigin !== nextOrigin)
+      if (identityChanged) {
+        options.onNetworkIdentityChange?.({ gatewayOrigin: parsed.httpOrigin, networkId: parsed.networkId })
+      }
       wsSession.prepareJoinOrResume()
       const manager = buildPunch()
       if (manager !== null) await manager.ready()

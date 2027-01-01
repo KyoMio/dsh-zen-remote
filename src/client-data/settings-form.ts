@@ -2253,26 +2253,134 @@ export type HostedPwaGuidanceReasonKey =
   | 'wizard.peer.pwaGuideCertMissingWildcard'
   | 'wizard.peer.pwaGuideCertWildcardMismatch'
   | 'wizard.peer.pwaGuideHttpPublicUrl'
+  | 'wizard.peer.pwaGuideRouteLimitReached'
+  | 'wizard.peer.pwaGuideDisabledByUser'
   | 'wizard.peer.pwaGuideDisabled'
+
+type HostedPwaGuidanceTitleKey =
+  | 'wizard.peer.pwaMisconfiguredTitle'
+  | 'wizard.peer.pwaRouteLimitTitle'
+  | 'wizard.peer.pwaDisabledByUserTitle'
+  | 'wizard.peer.pwaDisabledTitle'
+  | 'wizard.peer.pwaNotConfiguredTitle'
 
 export interface HostedPwaPresentation {
   readyUrl: string | null
   readyMode: HostedPwaTunnelMode | null
   guidanceReasonKey: HostedPwaGuidanceReasonKey | null
+  guidanceTitleKey: HostedPwaGuidanceTitleKey | null
+  showSelfHostedTutorial: boolean
+  hostedRoutesUsed: number | null
+  hostedRoutesLimit: number | null
   guidance: HostedPwaGuidance | null
   tutorialUrl: string | null
   consoleUrl: string | null
 }
 
-function safeExternalHttpUrl(raw: string | null | undefined): string | null {
-  if (typeof raw !== 'string' || raw.trim() === '') return null
+function nonNegativeSafeIntOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function defaultGuidanceTitleKey(status: string): HostedPwaGuidanceTitleKey {
+  if (status === 'misconfigured') return 'wizard.peer.pwaMisconfiguredTitle'
+  if (status === 'disabled') return 'wizard.peer.pwaDisabledTitle'
+  return 'wizard.peer.pwaNotConfiguredTitle'
+}
+
+function classifyHostedPwaGuidance(guidance: HostedPwaGuidance): {
+  guidanceReasonKey: HostedPwaGuidanceReasonKey
+  guidanceTitleKey: HostedPwaGuidanceTitleKey
+  showSelfHostedTutorial: boolean
+} {
+  if (guidance.reason === 'hosted_route_limit_reached') {
+    return {
+      guidanceReasonKey: 'wizard.peer.pwaGuideRouteLimitReached',
+      guidanceTitleKey: 'wizard.peer.pwaRouteLimitTitle',
+      showSelfHostedTutorial: false,
+    }
+  }
+  if (guidance.reason === 'disabled_by_user') {
+    return {
+      guidanceReasonKey: 'wizard.peer.pwaGuideDisabledByUser',
+      guidanceTitleKey: 'wizard.peer.pwaDisabledByUserTitle',
+      showSelfHostedTutorial: false,
+    }
+  }
+  const titleKey = defaultGuidanceTitleKey(guidance.status)
+  if (guidance.status === 'unconfigured_external' || guidance.reason === 'external_domain_required') {
+    return {
+      guidanceReasonKey: 'wizard.peer.pwaGuideExternalUnconfigured',
+      guidanceTitleKey: titleKey,
+      showSelfHostedTutorial: true,
+    }
+  }
+  if (guidance.reason === 'cert_missing_wildcard') {
+    return {
+      guidanceReasonKey: 'wizard.peer.pwaGuideCertMissingWildcard',
+      guidanceTitleKey: titleKey,
+      showSelfHostedTutorial: true,
+    }
+  }
+  if (guidance.reason === 'cert_wildcard_mismatch') {
+    return {
+      guidanceReasonKey: 'wizard.peer.pwaGuideCertWildcardMismatch',
+      guidanceTitleKey: titleKey,
+      showSelfHostedTutorial: true,
+    }
+  }
+  if (guidance.reason === 'http_public_url') {
+    return {
+      guidanceReasonKey: 'wizard.peer.pwaGuideHttpPublicUrl',
+      guidanceTitleKey: titleKey,
+      showSelfHostedTutorial: true,
+    }
+  }
+  return {
+    guidanceReasonKey: 'wizard.peer.pwaGuideDisabled',
+    guidanceTitleKey: titleKey,
+    showSelfHostedTutorial: true,
+  }
+}
+
+function parseSafeHttpUrl(raw: string | null | undefined): URL | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed === '' || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null
   try {
-    const parsed = new URL(raw.trim())
+    const parsed = new URL(trimmed)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
-    return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+    if (!parsed.hostname) return null
+    if (parsed.username !== '' || parsed.password !== '') return null
+    return parsed
   } catch {
     return null
   }
+}
+
+function safeExternalHttpUrl(raw: string | null | undefined): string | null {
+  const parsed = parseSafeHttpUrl(raw)
+  if (parsed === null) return null
+  return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+}
+
+export function sanitizeHostedReadyUrl(raw: string | null | undefined): string | null {
+  const parsed = parseSafeHttpUrl(raw)
+  if (parsed === null) return null
+  if (parsed.search !== '' || parsed.hash !== '') return null
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/`
+}
+
+export function sanitizeHostedLoginUrl(
+  rawLoginUrl: unknown,
+  readyUrl: string | null | undefined,
+): string | null {
+  if (typeof rawLoginUrl !== 'string') return null
+  const trimmed = rawLoginUrl.trim()
+  const loginParsed = parseSafeHttpUrl(trimmed)
+  const readyParsed = parseSafeHttpUrl(readyUrl)
+  if (loginParsed === null || readyParsed === null) return null
+  if (loginParsed.origin.toLowerCase() !== readyParsed.origin.toLowerCase()) return null
+  return trimmed
 }
 
 export interface HostedSuccessTicket {
@@ -2302,66 +2410,103 @@ export function ticketMatchesReadyUrl(
   ) {
     return false
   }
-  try {
-    return new URL(ticket.loginUrl).origin.toLowerCase() === new URL(readyUrl).origin.toLowerCase()
-  } catch {
-    return ticket.loginUrl.startsWith(readyUrl)
+  return sanitizeHostedLoginUrl(ticket.loginUrl, readyUrl) !== null
+}
+
+function resolveSafeHostedEntryUrl(hs: GatewayHostedStatus | null | undefined): string | null {
+  if (hs === null || hs === undefined) return null
+  const hasPublicUrl = typeof hs.publicUrl === 'string' && hs.publicUrl.trim() !== ''
+  if (hasPublicUrl) {
+    return sanitizeHostedReadyUrl(hs.publicUrl)
   }
+  if (typeof hs.fqdn !== 'string' || hs.fqdn.trim() === '') return null
+  const rawFqdn = hs.fqdn.trim()
+  if (/[/?#\\@\s\u0000-\u001f\u007f]/.test(rawFqdn)) return null
+  if (/^[a-z][a-z0-9+.-]*:(?!\d+$)/i.test(rawFqdn)) return null
+  const parsed = parseSafeHttpUrl(`https://${rawFqdn}`)
+  if (parsed === null || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return null
+  return `${parsed.origin}/`
 }
 
 export function resolveHostedPwaPresentation(input: {
   role: 'host' | 'peer' | 'client' | string | undefined
   hostedStatus: GatewayHostedStatus | null | undefined
   hostedGuidance: HostedPwaGuidance | null | undefined
+  peerNetworkId?: string | null | undefined
 }): HostedPwaPresentation {
   const hs = input.hostedStatus
   const guidance = input.hostedGuidance ?? null
-  const isReady = hs?.enabled === true
+  const peerNetId = typeof input.peerNetworkId === 'string' && input.peerNetworkId !== ''
+    ? input.peerNetworkId
+    : null
+  const statusNetId = typeof hs?.networkId === 'string' && hs.networkId !== ''
+    ? hs.networkId
+    : null
+  const statusMatchesNetwork = input.role !== 'peer'
+    || statusNetId === null
+    || input.peerNetworkId === undefined
+    || (peerNetId !== null && statusNetId === peerNetId)
+  const guidanceNetId = typeof guidance?.networkId === 'string' && guidance.networkId !== ''
+    ? guidance.networkId
+    : null
+  const guidanceMatchesNetwork = input.role !== 'peer'
+    || guidance === null
+    || guidanceNetId === null
+    || input.peerNetworkId === undefined
+    || (peerNetId !== null && guidanceNetId === peerNetId)
+  const effectiveGuidance = guidanceMatchesNetwork ? guidance : null
+  const guidanceOverridesReady = input.role === 'peer'
+    && effectiveGuidance !== null
+    && effectiveGuidance.status !== 'ready'
+    && (effectiveGuidance.reason === 'hosted_route_limit_reached' || effectiveGuidance.reason === 'disabled_by_user')
+  const candidateReadyUrl = statusMatchesNetwork
+    && !guidanceOverridesReady
+    && hs?.enabled === true
     && (hs.ready === true || hs.certLoaded === true)
-    && ((typeof hs.publicUrl === 'string' && hs.publicUrl !== '') || (typeof hs.fqdn === 'string' && hs.fqdn !== ''))
-  if (isReady) {
-    const baseRaw = (typeof hs.publicUrl === 'string' && hs.publicUrl !== '')
-      ? hs.publicUrl
-      : `https://${hs.fqdn}`
-    const readyUrl = `${baseRaw.replace(/\/+$/, '')}/`
-    const readyMode: HostedPwaTunnelMode = hs.mode === 'gateway-tls' || guidance?.mode === 'gateway-tls'
+    ? resolveSafeHostedEntryUrl(hs)
+    : null
+  if (candidateReadyUrl !== null) {
+    const readyMode: HostedPwaTunnelMode = hs?.mode === 'gateway-tls' || effectiveGuidance?.mode === 'gateway-tls'
       ? 'gateway-tls'
       : 'tls-passthrough'
     return {
-      readyUrl,
+      readyUrl: candidateReadyUrl,
       readyMode,
       guidanceReasonKey: null,
-      guidance,
-      tutorialUrl: safeExternalHttpUrl(guidance?.tutorialUrl),
-      consoleUrl: safeExternalHttpUrl(guidance?.gatewayConsoleUrl),
+      guidanceTitleKey: null,
+      showSelfHostedTutorial: false,
+      hostedRoutesUsed: null,
+      hostedRoutesLimit: null,
+      guidance: effectiveGuidance,
+      tutorialUrl: safeExternalHttpUrl(effectiveGuidance?.tutorialUrl),
+      consoleUrl: safeExternalHttpUrl(effectiveGuidance?.gatewayConsoleUrl),
     }
   }
-  if (input.role !== 'peer' || guidance === null || guidance.status === 'ready') {
+  if (input.role !== 'peer' || effectiveGuidance === null || effectiveGuidance.status === 'ready') {
     return {
       readyUrl: null,
       readyMode: null,
       guidanceReasonKey: null,
+      guidanceTitleKey: null,
+      showSelfHostedTutorial: false,
+      hostedRoutesUsed: null,
+      hostedRoutesLimit: null,
       guidance: null,
       tutorialUrl: null,
       consoleUrl: null,
     }
   }
-  let guidanceReasonKey: HostedPwaGuidanceReasonKey = 'wizard.peer.pwaGuideDisabled'
-  if (guidance.status === 'unconfigured_external' || guidance.reason === 'external_domain_required') {
-    guidanceReasonKey = 'wizard.peer.pwaGuideExternalUnconfigured'
-  } else if (guidance.reason === 'cert_missing_wildcard') {
-    guidanceReasonKey = 'wizard.peer.pwaGuideCertMissingWildcard'
-  } else if (guidance.reason === 'cert_wildcard_mismatch') {
-    guidanceReasonKey = 'wizard.peer.pwaGuideCertWildcardMismatch'
-  } else if (guidance.reason === 'http_public_url') {
-    guidanceReasonKey = 'wizard.peer.pwaGuideHttpPublicUrl'
-  }
+  const classified = classifyHostedPwaGuidance(effectiveGuidance)
   return {
     readyUrl: null,
     readyMode: null,
-    guidanceReasonKey,
-    guidance,
-    tutorialUrl: safeExternalHttpUrl(guidance.tutorialUrl),
-    consoleUrl: safeExternalHttpUrl(guidance.gatewayConsoleUrl),
+    guidanceReasonKey: classified.guidanceReasonKey,
+    guidanceTitleKey: classified.guidanceTitleKey,
+    showSelfHostedTutorial: classified.showSelfHostedTutorial,
+    hostedRoutesUsed: nonNegativeSafeIntOrNull(effectiveGuidance.hostedRoutesUsed),
+    hostedRoutesLimit: nonNegativeSafeIntOrNull(effectiveGuidance.hostedRoutesLimit),
+    guidance: effectiveGuidance,
+    tutorialUrl: safeExternalHttpUrl(effectiveGuidance.tutorialUrl),
+    consoleUrl: safeExternalHttpUrl(effectiveGuidance.gatewayConsoleUrl),
   }
 }

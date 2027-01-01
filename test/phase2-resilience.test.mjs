@@ -89,6 +89,8 @@ test('HostedPwaManager: stop->start resumes, seeds ARI metadata from disk, renew
   const mat = ensureHostedKeyMaterial(home)
   fs.writeFileSync(mat.certPath, certPem, { mode: 0o600 })
   fs.writeFileSync(mat.metaPath, JSON.stringify({
+    networkId: '1122334455667788aabbccddeeff0011',
+    routeId: 'route-1',
     fqdn,
     certId: 'cert-saved-1',
     ariId: 'ari-saved-1',

@@ -33,10 +33,33 @@ interface SharedIceUrlUtils {
 const loadCjs = createRequire(import.meta.url)
 const iceUrlUtils = loadCjs('../../pwa/ice-url-utils.cjs') as SharedIceUrlUtils
 
+export function parseNonNegativeSafeInt(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null
+}
+
+export function sanitizeHostedPublicUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed === '' || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (!parsed.hostname) return null
+    if (parsed.username !== '' || parsed.password !== '') return null
+    if (parsed.search !== '' || parsed.hash !== '') return null
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+  } catch {
+    return null
+  }
+}
+
 export function parseHostedPwaGuidance(raw: unknown): HostedPwaGuidance | null {
   if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return null
   const obj = raw as Record<string, unknown>
   if (typeof obj['status'] !== 'string') return null
+  const networkId = typeof obj['networkId'] === 'string' && obj['networkId'].trim() !== ''
+    ? obj['networkId'].trim()
+    : null
   return {
     mode: obj['mode'] === 'gateway-tls' ? 'gateway-tls' : 'tls-passthrough',
     status: obj['status'],
@@ -45,8 +68,11 @@ export function parseHostedPwaGuidance(raw: unknown): HostedPwaGuidance | null {
     baseDomain: typeof obj['baseDomain'] === 'string' ? obj['baseDomain'] : null,
     suggestedBaseDomain: typeof obj['suggestedBaseDomain'] === 'string' ? obj['suggestedBaseDomain'] : null,
     tutorialUrl: typeof obj['tutorialUrl'] === 'string' ? obj['tutorialUrl'] : null,
+    networkId,
     fqdn: typeof obj['fqdn'] === 'string' ? obj['fqdn'] : null,
-    publicUrl: typeof obj['publicUrl'] === 'string' ? obj['publicUrl'] : null,
+    publicUrl: sanitizeHostedPublicUrl(obj['publicUrl']),
+    hostedRoutesUsed: parseNonNegativeSafeInt(obj['hostedRoutesUsed']),
+    hostedRoutesLimit: parseNonNegativeSafeInt(obj['hostedRoutesLimit']),
     updatedAt: Date.now(),
   }
 }
