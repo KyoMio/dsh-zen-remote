@@ -1250,6 +1250,8 @@ test('MF-2 & MF-3: index wiring revokes active/negotiating WebRTC direct session
   assert.equal(activeDirectSessions, 0)
 
   // 6. MF-3 bidirectional direct switch between two HostedPwaManager instances sharing one local gateway
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const sharedIdentity = generatePeerIdentity()
   const officialOrigin = 'https://official-switch.example.test'
   const selfOrigin = 'https://self-switch.example.test'
   const sharedGwCalls = []
@@ -1259,7 +1261,7 @@ test('MF-2 & MF-3: index wiring revokes active/negotiating WebRTC direct session
 
   const makeSharedManager = (kind) => new HostedPwaManager({
     dshHome: home,
-    identity: { nodeId: 'aabbccdd', publicKeyHex: '00'.repeat(32), privateKeyHex: '11'.repeat(32) },
+    identity: sharedIdentity,
     getContext: () => ({ gatewayOrigin: ctxOrigin, networkId: ctxNetId, relayId: null, generation: undefined }),
     getLocalGatewayPort: () => mockLanPort,
     getHostedSecret: () => 'sec',
