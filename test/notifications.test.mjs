@@ -474,7 +474,10 @@ function createQuotaPwaFixture(options = {}) {
       }
       return true
     }
-    return obs.options.childList !== false
+    if (rec.type === 'childList') {
+      return obs.options.childList === true
+    }
+    return false
   }
   const notifyObservers = async (records) => {
     for (const observer of observers) {
@@ -543,6 +546,7 @@ function createQuotaPwaFixture(options = {}) {
     pendingFetches,
     timers,
     rafQueue,
+    getPendingRafs: () => rafQueue.filter((entry) => !entry.cancelled),
     cancelledRafIds,
     navigations,
     rootStyleProps,
@@ -3049,7 +3053,7 @@ test('pwa/inject.js quota observer coalesces same-frame mutations via rAF, uses 
   await fx.notifyResizeObservers()
   await fx.notifyResizeObservers()
 
-  assert.equal(fx.rafQueue.length, 1, 'same-frame relevant mutations and resize callbacks coalesce into one rAF')
+  assert.equal(fx.getPendingRafs().length, 1, 'same-frame relevant mutations and resize callbacks coalesce into one rAF')
   assert.equal(qsaSelectors.length, 0, 'layout sync waits until the animation frame fires')
 
   await fx.flushRaf()
@@ -3065,8 +3069,8 @@ test('pwa/inject.js quota observer coalesces same-frame mutations via rAF, uses 
   // Unmounting before a scheduled rAF fires cancels the pending frame and preserves 0px root offset
   compatCard._rect = { top: 56, bottom: 220, height: 164, width: 340, left: 0, right: 340 }
   await fx.notifyResizeObservers()
-  assert.equal(fx.rafQueue.length, 1, 'resize schedules a pending rAF')
-  const scheduledId = fx.rafQueue[0].id
+  assert.equal(fx.getPendingRafs().length, 1, 'resize schedules a pending rAF')
+  const scheduledId = fx.getPendingRafs()[0].id
   await fx.setDesktop(true)
   assert.equal(fx.doc.getElementById('dsh-zen-quota-banner'), null)
   assert.ok(fx.cancelledRafIds.includes(scheduledId), 'hideQuotaBanner cancels pending rAF handle')
@@ -3164,7 +3168,7 @@ test('pwa/inject.js syncQuotaBannerLayout reads getBoundingClientRect before wri
   await fx.notifyObservers([
     { type: 'attributes', target: sessionConn, attributeName: 'data-state' },
   ])
-  assert.equal(fx.rafQueue.length, 1, 'relevant data-state mutation schedules a layout frame')
+  assert.equal(fx.getPendingRafs().length, 1, 'relevant data-state mutation schedules a layout frame')
   await fx.flushRaf()
   fx.doc.querySelectorAll = origDedupQsa
   assert.equal(dedupQsaCalls, 1, 'deduplication test proves syncQuotaBannerLayout actually queried avoid elements')
@@ -3276,7 +3280,7 @@ test('pwa/inject.js updates quota banner in the same frame when compat-card subt
       { type: 'childList', target: compatList, addedNodes: [item2], removedNodes: [] },
     ])
     assert.equal(
-      fx.rafQueue.length,
+      fx.getPendingRafs().length,
       1,
       `compat-list childList schedules rAF in microtask (withoutResizeObserver=${withoutResizeObserver})`,
     )
@@ -3304,7 +3308,7 @@ test('pwa/inject.js updates quota banner in the same frame when compat-card subt
         },
       })
       await fx.notifyResizeObservers()
-      assert.equal(fx.rafQueue.length, 1)
+      assert.equal(fx.getPendingRafs().length, 1)
       await fx.flushRaf()
       assert.equal(topWrites, 0, 'post-rAF ResizeObserver frame skips redundant style.top writes')
     }
@@ -3315,7 +3319,7 @@ test('pwa/inject.js updates quota banner in the same frame when compat-card subt
     await fx.notifyObservers([
       { type: 'childList', target: compatList, addedNodes: [], removedNodes: [item2] },
     ])
-    assert.equal(fx.rafQueue.length, 1)
+    assert.equal(fx.getPendingRafs().length, 1)
     await fx.flushRaf()
     assert.match(banner.style.top, /\+ 188px\)$/)
     assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '180px')
@@ -3452,6 +3456,12 @@ test('pwa/inject.js pending shell watcher does not bypass quota filtering during
   await runStreamingBurst('update-banner-visible')
 
   // Relevant session-conn-banner change still updates updateBanner and schedules quota layout
+  qsaCalls = 0
+  qsCalls = 0
+  topWrites = 0
+  rootOffsetWrites = 0
+  bannerRectReads = 0
+  fx.resetElementQsCalls()
   const sessionConn = fx.makeNode('div')
   sessionConn.setAttribute('data-mobile-nav', 'session-conn-banner')
   fx.root.appendChild(sessionConn)
@@ -3459,14 +3469,48 @@ test('pwa/inject.js pending shell watcher does not bypass quota filtering during
     { type: 'childList', target: fx.root, addedNodes: [sessionConn], removedNodes: [] },
   ])
   assert.equal(updateBanner.getAttribute('data-avoid-conn'), '1', 'update banner still avoids session-conn-banner')
-  assert.equal(fx.rafQueue.length, 1, 'quota banner schedules rAF for session-conn-banner')
+  assert.equal(
+    fx.getPendingRafs().length,
+    1,
+    'quota banner keeps one uncancelled rAF for session-conn-banner without synchronous bypass',
+  )
+  assert.equal(qsaCalls, 0, 'pre-rAF: zero full-document avoid querySelectorAll calls')
+  assert.equal(bannerRectReads, 0, 'pre-rAF: zero quota banner geometry reads')
+  assert.equal(topWrites, 0, 'pre-rAF: zero quota banner style.top writes')
+  assert.equal(rootOffsetWrites, 0, 'pre-rAF: zero root offset writes')
   await fx.flushRaf()
+  assert.equal(qsaCalls, 1, 'post-rAF: single full-document avoid querySelectorAll call')
+  assert.equal(bannerRectReads, 1, 'post-rAF: quota banner geometry read executed in rAF')
+  assert.equal(banner.getAttribute('data-avoid-conn'), '1', 'post-rAF: quota banner avoids session-conn-banner')
+  assert.match(banner.style.top, /\+ 178px\)$/, 'post-rAF: quota banner top shifts to 178px with session-conn-banner + update banner')
+  assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '170px', 'post-rAF: root offset shifts to 170px')
+
+  qsaCalls = 0
+  qsCalls = 0
+  topWrites = 0
+  rootOffsetWrites = 0
+  bannerRectReads = 0
+  fx.resetElementQsCalls()
   sessionConn.remove()
   await fx.notifyObservers([
     { type: 'childList', target: fx.root, addedNodes: [], removedNodes: [sessionConn] },
   ])
   assert.equal(updateBanner.getAttribute('data-avoid-conn'), null)
+  assert.equal(
+    fx.getPendingRafs().length,
+    1,
+    'quota banner keeps one uncancelled rAF when session-conn-banner is removed',
+  )
+  assert.equal(qsaCalls, 0, 'pre-rAF removal: zero full-document avoid querySelectorAll calls')
+  assert.equal(bannerRectReads, 0, 'pre-rAF removal: zero quota banner geometry reads')
+  assert.equal(topWrites, 0, 'pre-rAF removal: zero quota banner style.top writes')
+  assert.equal(rootOffsetWrites, 0, 'pre-rAF removal: zero root offset writes')
   await fx.flushRaf()
+  assert.equal(qsaCalls, 1, 'post-rAF removal: single full-document avoid querySelectorAll call')
+  assert.equal(bannerRectReads, 1, 'post-rAF removal: quota banner geometry read executed in rAF')
+  assert.equal(banner.getAttribute('data-avoid-conn'), null, 'post-rAF removal: quota banner clears data-avoid-conn')
+  assert.match(banner.style.top, /\+ 60px\)$/, 'post-rAF removal: quota banner top restores to 60px')
+  assert.equal(fx.rootStyleProps.get('--zr-quota-banner-offset'), '52px', 'post-rAF removal: root offset restores to 52px')
 
   // Phase 2: click "Later" ("稍后") -> banner hides, pending shell observer stays alive, streaming still 0 queries
   const dismissBtn = updateBanner.children.find((child) => child.getAttribute('data-act') === 'dismiss')
