@@ -136,7 +136,7 @@ Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` fo
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.13"        // for local development: "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.14"        // for local development: "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
