@@ -3442,6 +3442,7 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
         monthlyRelayQuotaBytes: 1024 * 1024,
       });
 
+      const futureExpiresAt = new Date(Date.now() + 365 * 86_400_000).toISOString();
       const tenants = [];
       for (let i = 0; i < 8; i++) {
         const expired = i % 2 === 1;
@@ -3450,7 +3451,7 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
           passwordHash: TENANT_HASH,
           role: 'user',
           groupId: proGroup.id,
-          groupExpiresAt: expired ? '2020-01-01T00:00:00.000Z' : '2099-01-01T00:00:00.000Z',
+          groupExpiresAt: expired ? '2020-01-01T00:00:00.000Z' : futureExpiresAt,
         });
         tenants.push(u);
         onlineByUser.set(u.id, i + 1);
