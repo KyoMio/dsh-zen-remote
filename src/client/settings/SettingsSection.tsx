@@ -48,6 +48,7 @@ import {
   normalizePairingCode,
   relayQuotaCopyParts,
   resolveHostedPwaPresentation,
+  sanitizeHostedLoginUrl,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
   shouldShowRemoteEnvironments,
@@ -676,11 +677,6 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     : 'soft'
   const clientRole = config.savedRoleIsClient()
   const peerRole = config.savedRoleIsPeer()
-  const hostedPresentation = resolveHostedPwaPresentation({
-    role: peerRole ? 'peer' : clientRole ? 'client' : 'host',
-    hostedStatus: hostedGateway,
-    hostedGuidance: adminBody?.hostedGuidance,
-  })
 
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
   const peerViewRef = useRef<PeerStatusView | undefined>(peerView)
@@ -733,6 +729,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     immediate: true,
   })
 
+  const hostedPresentation = resolveHostedPwaPresentation({
+    role: peerRole ? 'peer' : clientRole ? 'client' : 'host',
+    hostedStatus: hostedGateway,
+    hostedGuidance: adminBody?.hostedGuidance,
+    peerNetworkId: peerView?.networkId ?? null,
+  })
   const hostedMatchesPeer = !peerRole
     || hostedGateway?.networkId === undefined
     || (peerView?.networkId !== undefined && peerView.networkId !== '' && hostedGateway.networkId === peerView.networkId)
@@ -975,7 +977,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     enabled: clientCountingDown || (statusPoll === 'admin' && (pairingShown || hasPendingHosted || hasActiveHostedTicket)),
   })
 
-  useVisibilityPolling(loadStatus, hostedGateway?.enabled === true ? 2500 : null, {
+  const adminStatusIntervalMs = hostedGateway?.enabled === true
+    ? 2500
+    : peerRole
+      ? 5000
+      : null
+  useVisibilityPolling(loadStatus, adminStatusIntervalMs, {
     enabled: statusPoll === 'admin',
     scope: peerRole ? 'peer' : 'host',
   })
@@ -2437,6 +2444,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     const expectedNetId = peerRole ? (peerView?.networkId ?? null) : (hostedGateway?.networkId ?? null)
                     if (peerRole && hostedGateway?.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedGateway.networkId !== expectedNetId)) return
                     const expectedRouteId = hostedGateway?.routeId ?? null
+                    const expectedReadyUrl = effectiveHostedReadyUrl
                     const scopeNetworkId = hostedGateway?.networkId === undefined ? undefined : expectedNetId
                     const seq = ++hostedTicketSeqRef.current
                     setHostedTicketBusy(true)
@@ -2469,10 +2477,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                           const responseRouteId = typeof body.routeId === 'string' && body.routeId !== '' ? body.routeId : null
                           if (expectedNetId && responseNetId !== null && responseNetId !== expectedNetId) return
                           if (expectedRouteId && responseRouteId !== null && responseRouteId !== expectedRouteId) return
+                          const safeLoginUrl = sanitizeHostedLoginUrl(body.loginUrl, expectedReadyUrl)
+                          if (safeLoginUrl === null) {
+                            setHostedTicketFailed(true)
+                            return
+                          }
                           hostedTicketCopy.reset()
                           setHostedTicketBox({
-                            loginUrl: body.loginUrl,
-                            qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 5, margin: 3 }),
+                            loginUrl: safeLoginUrl,
+                            qrDataUrl: qrPngDataUrl(safeLoginUrl, { scale: 5, margin: 3 }),
                             expiresAt: body.expiresAt,
                             ...(responseNetId !== null ? { networkId: responseNetId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
                             ...(responseRouteId !== null ? { routeId: responseRouteId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
@@ -2547,27 +2560,58 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             <>
               {hostedPresentation.guidanceReasonKey !== null && (
                 <div className="zr-settings-version-pill" data-zen-remote="pwa-hosted-guidance">
-                  <span>{t(hostedPresentation.guidanceReasonKey)}</span>
-                  <div className="zr-settings-version-actions">
-                    <a
-                      className="zr-settings-version-link"
-                      href={hostedPresentation.tutorialUrl ?? t('wizard.peer.pwaTutorialUrl')}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      {t('wizard.peer.pwaOpenTutorial')}
-                    </a>
-                    {hostedPresentation.consoleUrl !== null && (
-                      <a
-                        className="zr-settings-version-link"
-                        href={hostedPresentation.consoleUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        {t('wizard.peer.pwaOpenGatewayConsole')}
-                      </a>
+                  <div>
+                    {hostedPresentation.guidanceTitleKey !== null && (
+                      <strong style={{ display: 'block', marginBottom: 2 }}>
+                        {t(hostedPresentation.guidanceTitleKey)}
+                      </strong>
                     )}
+                    <span>
+                      {hostedPresentation.guidanceReasonKey === 'wizard.peer.pwaGuideRouteLimitReached'
+                        && hostedPresentation.hostedRoutesUsed !== null
+                        && hostedPresentation.hostedRoutesLimit !== null
+                        ? t('wizard.peer.pwaGuideRouteLimitReachedWithCount', {
+                            used: String(hostedPresentation.hostedRoutesUsed),
+                            limit: String(hostedPresentation.hostedRoutesLimit),
+                          })
+                        : t(hostedPresentation.guidanceReasonKey)}
+                    </span>
                   </div>
+                  {(hostedPresentation.showSelfHostedTutorial || hostedPresentation.consoleUrl !== null) && (
+                    <div className="zr-settings-version-actions">
+                      {hostedPresentation.showSelfHostedTutorial ? (
+                        <>
+                          <a
+                            className="zr-settings-version-link"
+                            href={hostedPresentation.tutorialUrl ?? t('wizard.peer.pwaTutorialUrl')}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('wizard.peer.pwaOpenTutorial')}
+                          </a>
+                          {hostedPresentation.consoleUrl !== null && (
+                            <a
+                              className="zr-settings-version-link"
+                              href={hostedPresentation.consoleUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {t('wizard.peer.pwaOpenGatewayConsole')}
+                            </a>
+                          )}
+                        </>
+                      ) : hostedPresentation.consoleUrl !== null ? (
+                        <a
+                          className="zr-settings-version-link"
+                          href={hostedPresentation.consoleUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t('wizard.peer.pwaOpenConsole')}
+                        </a>
+                      ) : null}
+                    </div>
+                  )}
                 </div>
               )}
               {!peerRole ? (

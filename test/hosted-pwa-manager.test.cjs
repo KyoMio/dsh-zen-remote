@@ -10,6 +10,7 @@ const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
 const { createCleanupStack, closeServerGracefully } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const CSR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')).href
 const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href
@@ -1166,4 +1167,1414 @@ test('HostedPwaManager exhaustive failure-mode matrix: (network throw | json abo
       }
     }
   }
+})
+
+test('HostedPwaManager: handles hosted_route_limit_reached, disabled_by_user teardown, and legacy 403 HOSTED_ROUTE_LIMIT_REACHED without retry storms', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { parseHostedPwaGuidance } = await import(GUIDANCE_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  const parsedCounts = parseHostedPwaGuidance({
+    mode: 'tls-passthrough',
+    status: 'disabled',
+    reason: 'hosted_route_limit_reached',
+    hostedRoutesUsed: 2,
+    hostedRoutesLimit: 1,
+  })
+  assert.equal(parsedCounts.hostedRoutesUsed, 2)
+  assert.equal(parsedCounts.hostedRoutesLimit, 1)
+
+  const parsedInvalidCounts = parseHostedPwaGuidance({
+    mode: 'tls-passthrough',
+    status: 'disabled',
+    reason: 'hosted_route_limit_reached',
+    hostedRoutesUsed: -1,
+    hostedRoutesLimit: 1.5,
+  })
+  assert.equal(parsedInvalidCounts.hostedRoutesUsed, null)
+  assert.equal(parsedInvalidCounts.hostedRoutesLimit, null)
+
+  const origSetTimeout = globalThis.setTimeout
+
+  // 1. 200 { enabled: false, reason: 'hosted_route_limit_reached', hostedRoutesUsed: 1, hostedRoutesLimit: 1 } -> 1 request, 0 retries, emits counts + console URL
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-limit-200-'))
+    cleanup.rmTempDir(home)
+    let assignmentCalls = 0
+    const reloadCalls = []
+    const guidances = []
+    const retryDelays = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-limit', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31234,
+      getHostedSecret: () => 'sec',
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalls.push(JSON.parse(init.body))
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          assignmentCalls += 1
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: false,
+              status: 'disabled',
+              reason: 'hosted_route_limit_reached',
+              hostedRoutesUsed: 1,
+              hostedRoutesLimit: 1,
+              gatewayConsoleUrl: 'https://gw.example.test/networks/net-limit',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    const mockTimer = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
+      if (typeof delay === 'number' && delay >= 300) retryDelays.push(delay)
+      return origSetTimeout(fn, delay, ...args)
+    })
+    try {
+      const out = await mgr.syncOnce()
+      assert.equal(assignmentCalls, 1)
+      assert.deepEqual(retryDelays, [], '200 hosted_route_limit_reached must schedule zero retries')
+      assert.equal(reloadCalls.length, 0, 'no prior route was loaded so reload-cert clear is unnecessary')
+      assert.equal(out?.enabled, false)
+      assert.equal(out?.reason, 'hosted_route_limit_reached')
+      assert.equal(guidances.length, 1)
+      assert.equal(guidances[0].status, 'disabled')
+      assert.equal(guidances[0].reason, 'hosted_route_limit_reached')
+      assert.equal(guidances[0].hostedRoutesUsed, 1)
+      assert.equal(guidances[0].hostedRoutesLimit, 1)
+      assert.equal(guidances[0].gatewayConsoleUrl, 'https://gw.example.test/networks/net-limit')
+    } finally {
+      mgr.stop()
+      mockTimer.mock.restore()
+    }
+  }
+
+  // 2. Active route -> 200 { enabled: false, reason: 'disabled_by_user' } clears local route once, preserves disabled assignment, schedules zero retries
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-disabled-user-'))
+    cleanup.rmTempDir(home)
+    let phase = 'enabled'
+    const reloadCalls = []
+    const guidances = []
+    const retryDelays = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-user', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31235,
+      getHostedSecret: () => 'sec',
+      allowedModes: ['gateway-tls'],
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalls.push(JSON.parse(init.body))
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          if (phase === 'enabled') {
+            return Response.json({
+              ok: true,
+              data: {
+                enabled: true,
+                mode: 'gateway-tls',
+                routeId: 'route-active-1',
+                generation: 1,
+                fqdn: 'dev.gw.example.test',
+                publicUrl: 'https://dev.gw.example.test',
+              },
+            })
+          }
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: false,
+              reason: 'disabled_by_user',
+              gatewayConsoleUrl: 'https://gw.example.test',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    const mockTimer = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
+      if (typeof delay === 'number' && delay >= 300) retryDelays.push(delay)
+      return origSetTimeout(fn, delay, ...args)
+    })
+    try {
+      const first = await mgr.syncOnce()
+      assert.equal(first?.enabled, true)
+      assert.equal(reloadCalls.length, 1)
+      assert.equal(reloadCalls[0].routeId, 'route-active-1')
+
+      phase = 'disabled'
+      const second = await mgr.syncOnce()
+      assert.equal(second?.enabled, false)
+      assert.equal(second?.reason, 'disabled_by_user')
+      assert.equal(mgr.assignment?.enabled, false)
+      assert.equal(mgr.assignment?.reason, 'disabled_by_user')
+      assert.equal(reloadCalls.length, 2, 'disabling an active route must clear local route immediately')
+      assert.deepEqual(reloadCalls[1], { clear: true })
+      assert.deepEqual(retryDelays, [])
+      assert.equal(guidances.at(-1)?.status, 'disabled')
+      assert.equal(guidances.at(-1)?.reason, 'disabled_by_user')
+      assert.equal(guidances.at(-1)?.gatewayConsoleUrl, 'https://gw.example.test')
+
+      // Repeated disabled sync is idempotent and does not spam clearLocalRoute()
+      await mgr.syncOnce()
+      assert.equal(reloadCalls.length, 2)
+      assert.deepEqual(retryDelays, [])
+    } finally {
+      mgr.stop()
+      mockTimer.mock.restore()
+    }
+  }
+
+  // 3. Legacy 403 HOSTED_ROUTE_LIMIT_REACHED -> 1 request, 0 retries, clears active route, emits guidance (while other 403s still retry)
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-legacy-403-'))
+    cleanup.rmTempDir(home)
+    let mode = 'enabled'
+    let assignmentCalls = 0
+    const reloadCalls = []
+    const guidances = []
+    const retryDelays = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://legacy-gw.example.test', networkId: 'net-legacy', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31236,
+      getHostedSecret: () => 'sec',
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalls.push(JSON.parse(init.body))
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          assignmentCalls += 1
+          if (mode === 'enabled') {
+            return Response.json({
+              ok: true,
+              data: {
+                enabled: true,
+                mode: 'gateway-tls',
+                routeId: 'route-legacy-1',
+                generation: 1,
+                fqdn: 'dev.legacy-gw.example.test',
+                publicUrl: 'https://dev.legacy-gw.example.test',
+              },
+            })
+          }
+          if (mode === 'limit-403') {
+            return Response.json(
+              { ok: false, error: { code: 'HOSTED_ROUTE_LIMIT_REACHED', message: 'limit reached' } },
+              { status: 403 },
+            )
+          }
+          return Response.json(
+            { ok: false, error: { code: 'FORBIDDEN_OTHER' } },
+            { status: 403 },
+          )
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    const mockTimer = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
+      if (typeof delay === 'number' && delay >= 300) retryDelays.push(delay)
+      return origSetTimeout(fn, delay, ...args)
+    })
+    try {
+      await mgr.syncOnce()
+      assert.equal(reloadCalls.length, 1)
+
+      mode = 'limit-403'
+      assignmentCalls = 0
+      const limitOut = await mgr.syncOnce()
+      assert.equal(assignmentCalls, 1)
+      assert.deepEqual(retryDelays, [], 'legacy 403 HOSTED_ROUTE_LIMIT_REACHED must stop retry storm')
+      assert.equal(reloadCalls.length, 2)
+      assert.deepEqual(reloadCalls[1], { clear: true })
+      assert.equal(limitOut?.enabled, false)
+      assert.equal(limitOut?.reason, 'hosted_route_limit_reached')
+      assert.equal(guidances.at(-1)?.status, 'disabled')
+      assert.equal(guidances.at(-1)?.reason, 'hosted_route_limit_reached')
+      assert.equal(guidances.at(-1)?.gatewayConsoleUrl, 'https://legacy-gw.example.test')
+      assert.equal(guidances.at(-1)?.hostedRoutesUsed, null)
+      assert.equal(guidances.at(-1)?.hostedRoutesLimit, null)
+
+      mode = 'other-403'
+      const otherOut = await mgr.syncOnce()
+      assert.equal(otherOut, null)
+      assert.ok(retryDelays.includes(300), 'unrelated 403 responses keep retry backoff behavior')
+    } finally {
+      mgr.stop()
+      mockTimer.mock.restore()
+    }
+  }
+})
+
+test('MF-1: same-network syncNow() mid-fetch and during clear coalesces into a trailing resync', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  // 1. limit -> restore mid-fetch on identical (gatewayOrigin, networkId, relayId, generation)
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf1-limit-restore-'))
+    cleanup.rmTempDir(home)
+    const firstFetchGate = Promise.withResolvers()
+    const firstFetchStarted = Promise.withResolvers()
+    let assignmentCalls = 0
+    const reloadCalls = []
+    const guidances = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-1', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31301,
+      getHostedSecret: () => 'sec',
+      allowedModes: ['gateway-tls'],
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalls.push(JSON.parse(init.body))
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          assignmentCalls += 1
+          if (assignmentCalls === 1) {
+            firstFetchStarted.resolve()
+            await firstFetchGate.promise
+            return Response.json({
+              ok: true,
+              data: {
+                enabled: false,
+                mode: 'gateway-tls',
+                status: 'disabled',
+                reason: 'hosted_route_limit_reached',
+                hostedRoutesUsed: 1,
+                hostedRoutesLimit: 1,
+              },
+            })
+          }
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'gateway-tls',
+              status: 'ready',
+              routeId: 'route-restored',
+              generation: 2,
+              fqdn: 'dev.gw.example.test',
+              publicUrl: 'https://dev.gw.example.test',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    const p1 = mgr.syncOnce()
+    await firstFetchStarted.promise
+    // Multiple same-network syncNow() calls coalesce into one trailing resync.
+    await mgr.syncNow()
+    await mgr.syncNow()
+    firstFetchGate.resolve()
+    await p1
+    await waitFor(() => reloadCalls.length === 1 && mgr.assignment?.enabled === true, 'restored route reload')
+
+    assert.equal(assignmentCalls, 2, 'coalesced trailing sync must run exactly once')
+    assert.equal(reloadCalls[0].routeId, 'route-restored')
+    assert.equal(guidances.at(-1)?.status, 'ready')
+    assert.equal(guidances.at(-1)?.networkId, 'net-1')
+  }
+
+  // 2. ready -> disabled mid-fetch: stale ready response is not applied; trailing sync clears active route
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf1-ready-disabled-'))
+    cleanup.rmTempDir(home)
+    const secondFetchGate = Promise.withResolvers()
+    const secondFetchStarted = Promise.withResolvers()
+    let assignmentCalls = 0
+    const reloadCalls = []
+    const guidances = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-2', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31302,
+      getHostedSecret: () => 'sec',
+      allowedModes: ['gateway-tls'],
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalls.push(JSON.parse(init.body))
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          assignmentCalls += 1
+          if (assignmentCalls === 1) {
+            return Response.json({
+              ok: true,
+              data: {
+                enabled: true,
+                mode: 'gateway-tls',
+                status: 'ready',
+                routeId: 'route-initial',
+                generation: 1,
+                fqdn: 'dev2.gw.example.test',
+                publicUrl: 'https://dev2.gw.example.test',
+              },
+            })
+          }
+          if (assignmentCalls === 2) {
+            secondFetchStarted.resolve()
+            await secondFetchGate.promise
+            return Response.json({
+              ok: true,
+              data: {
+                enabled: true,
+                mode: 'gateway-tls',
+                status: 'ready',
+                routeId: 'route-stale',
+                generation: 2,
+                fqdn: 'dev2.gw.example.test',
+                publicUrl: 'https://dev2.gw.example.test',
+              },
+            })
+          }
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: false,
+              mode: 'gateway-tls',
+              status: 'disabled',
+              reason: 'disabled_by_user',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    await mgr.syncOnce()
+    assert.equal(reloadCalls.length, 1)
+
+    const p2 = mgr.syncOnce()
+    await secondFetchStarted.promise
+    await mgr.syncNow()
+    secondFetchGate.resolve()
+    await p2
+    await waitFor(() => reloadCalls.length === 2 && mgr.assignment?.enabled === false, 'trailing disabled clear')
+
+    assert.equal(assignmentCalls, 3)
+    assert.deepEqual(reloadCalls[1], { clear: true })
+    assert.equal(reloadCalls.some((c) => c.routeId === 'route-stale'), false, 'stale mid-fetch ready response must not reload')
+    assert.equal(guidances.at(-1)?.reason, 'disabled_by_user')
+  }
+
+  // 3. restore during clear (both inside disabled sync and during standalone clearLocalRoute)
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf1-restore-clear-'))
+    cleanup.rmTempDir(home)
+    let clearGate = null
+    let clearStarted = null
+    let phase = 'enabled'
+    const reloadCalls = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-3', relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31303,
+      getHostedSecret: () => 'sec',
+      allowedModes: ['gateway-tls'],
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          const body = JSON.parse(init.body)
+          if (body.clear === true && clearGate !== null) {
+            clearStarted.resolve()
+            await clearGate.promise
+          }
+          reloadCalls.push(body)
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          if (phase === 'disabled') {
+            return Response.json({
+              ok: true,
+              data: { enabled: false, mode: 'gateway-tls', status: 'disabled', reason: 'disabled_by_user' },
+            })
+          }
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'gateway-tls',
+              status: 'ready',
+              routeId: 'route-clear-test',
+              generation: 3,
+              fqdn: 'dev3.gw.example.test',
+              publicUrl: 'https://dev3.gw.example.test',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    await mgr.syncOnce()
+    assert.equal(reloadCalls.length, 1)
+
+    // 3a: syncNow() arrives while disabled sync is awaiting clearLocalRoute()
+    phase = 'disabled'
+    clearGate = Promise.withResolvers()
+    clearStarted = Promise.withResolvers()
+    const pDisable = mgr.syncOnce()
+    await clearStarted.promise
+    phase = 'enabled'
+    await mgr.syncNow()
+    clearGate.resolve()
+    await pDisable
+    await waitFor(() => reloadCalls.length === 3 && mgr.assignment?.enabled === true, 'restore after in-sync clear')
+    assert.deepEqual(reloadCalls[1], { clear: true })
+    assert.equal(reloadCalls[2].routeId, 'route-clear-test')
+
+    // 3b: syncNow() arrives during standalone clearLocalRoute()
+    clearGate = Promise.withResolvers()
+    clearStarted = Promise.withResolvers()
+    const pStandaloneClear = mgr.clearLocalRoute()
+    await clearStarted.promise
+    await mgr.syncNow()
+    clearGate.resolve()
+    await pStandaloneClear
+    await waitFor(() => reloadCalls.length === 5 && mgr.assignment?.enabled === true, 'restore after standalone clear')
+    assert.deepEqual(reloadCalls[3], { clear: true })
+    assert.equal(reloadCalls[4].routeId, 'route-clear-test')
+  }
+})
+
+test('MF-3/MF-4/MF-5/MF-6/MF-9: active guard, failed clear bounded retry, ARI isolation, in-flight cert epoch, and publicUrl scheme guard', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { ensureHostedKeyMaterial } = await import(CSR_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  // MF-3: inactive manager guard blocks delayed timer & local gateway mutation
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf3-guard-'))
+    cleanup.rmTempDir(home)
+    let isActive = true
+    let gatewayOrigin = 'https://self.example.test'
+    let assignmentCalls = 0
+    const reloadCalls = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin, networkId: 'net-a', relayId: null, generation: undefined }),
+      getLocalGatewayPort: () => 31310,
+      getHostedSecret: () => 'sec',
+      disallowedGatewayOrigin: 'https://official.example.test',
+      allowedModes: ['gateway-tls'],
+      isActive: () => isActive,
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalls.push(JSON.parse(init.body))
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          assignmentCalls += 1
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'gateway-tls',
+              routeId: 'r-self',
+              generation: 1,
+              fqdn: 'self.example.test',
+              publicUrl: 'https://self.example.test',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    await mgr.syncOnce()
+    assert.equal(reloadCalls.length, 1)
+
+    // Switch active manager & gateway origin; inactive manager must neither fetch nor clear local gateway.
+    isActive = false
+    gatewayOrigin = 'https://official.example.test'
+    assert.equal(await mgr.syncOnce(), null)
+    assert.equal(await mgr.clearLocalRoute(), false)
+    assert.equal(assignmentCalls, 1)
+    assert.equal(reloadCalls.length, 1)
+
+    // Explicit handoff force clear still works cleanly when orchestrated by coordinator.
+    assert.equal(await mgr.clearLocalRoute({ force: true }), true)
+    assert.equal(reloadCalls.length, 2)
+    assert.deepEqual(reloadCalls[1], { clear: true })
+  }
+
+  // MF-4: failed clearLocalRoute() retains pendingClear, publishes guidance immediately, retries clear-only with bounded cap, recovers on notifyLocalGatewayReady()
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf4-clear-retry-'))
+    cleanup.rmTempDir(home)
+    let phase = 'enabled'
+    let clearShouldFail = true
+    let assignmentCalls = 0
+    let clearCalls = 0
+    const guidances = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-clear', relayId: null, generation: undefined }),
+      getLocalGatewayPort: () => 31311,
+      getHostedSecret: () => 'sec',
+      allowedModes: ['gateway-tls'],
+      clearRetryDelayMs: 15,
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          const body = JSON.parse(init.body)
+          if (body.clear === true) {
+            clearCalls += 1
+            if (clearShouldFail) return Response.json({ ok: false }, { status: 500 })
+          }
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          assignmentCalls += 1
+          if (phase === 'enabled') {
+            return Response.json({
+              ok: true,
+              data: {
+                enabled: true,
+                mode: 'gateway-tls',
+                routeId: 'r-clear',
+                generation: 1,
+                fqdn: 'dev.gw.example.test',
+                publicUrl: 'https://dev.gw.example.test',
+              },
+            })
+          }
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: false,
+              mode: 'gateway-tls',
+              status: 'disabled',
+              reason: 'disabled_by_user',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    await mgr.syncOnce()
+    assert.equal(assignmentCalls, 1)
+
+    phase = 'disabled'
+    await mgr.syncOnce()
+    // Immediate guidance published despite clear failure.
+    assert.equal(guidances.at(-1)?.reason, 'disabled_by_user')
+    assert.equal(guidances.at(-1)?.networkId, 'net-clear')
+    assert.equal(mgr.hasPendingClear, true, 'failed clear must retain pendingClear')
+    assert.equal(mgr.assignment?.enabled, true, 'failed clear must not prematurely clear #lastAssignment')
+    assert.equal(assignmentCalls, 2, 'must not trigger assignment retry storm')
+
+    // Wait for bounded clear-only retries to complete (1 initial + 5 bounded retries = 6).
+    await waitFor(() => clearCalls >= 6, 'bounded clear retries', 2500)
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(clearCalls, 6, 'clear retries must be bounded (1 initial + 5 retries)')
+    assert.equal(assignmentCalls, 2, 'bounded clear retries must NEVER re-fetch assignment')
+    assert.equal(mgr.hasPendingClear, true)
+
+    // Local gateway recovers -> notifyLocalGatewayReady() clears pending route.
+    clearShouldFail = false
+    mgr.notifyLocalGatewayReady()
+    await waitFor(() => !mgr.hasPendingClear, 'pendingClear resolved on gateway recovery', 2500)
+    assert.equal(clearCalls, 7)
+    assert.equal(mgr.assignment?.enabled, false)
+    assert.equal(mgr.assignment?.reason, 'disabled_by_user')
+    assert.equal(assignmentCalls, 2)
+  }
+
+  // MF-5: mid-request network switch suppresses stale Network A guidance emission
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf5-stale-emit-'))
+    cleanup.rmTempDir(home)
+    let currentNet = 'net-A'
+    const gate = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    const guidances = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: currentNet, relayId: null, generation: undefined }),
+      getLocalGatewayPort: () => 31312,
+      getHostedSecret: () => 'sec',
+      allowedModes: ['gateway-tls'],
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url) => {
+        const u = new URL(url)
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          started.resolve()
+          await gate.promise
+          return Response.json({
+            ok: true,
+            data: { enabled: false, mode: 'gateway-tls', status: 'disabled', reason: 'disabled_by_user' },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    const p = mgr.syncOnce()
+    await started.promise
+    currentNet = 'net-B'
+    gate.resolve()
+    await p
+    assert.equal(guidances.length, 0, 'stale Network A guidance must not emit after context switched to Network B')
+  }
+
+  // MF-6: Network A -> disabled -> Network B does NOT leak replacesAriId; in-flight issuance after clear does not write back
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf6-ari-'))
+    cleanup.rmTempDir(home)
+    const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf6-certs-'))
+    cleanup.rmTempDir(certTemp)
+    const identity = generatePeerIdentity()
+    const origPubKey = identity.publicKeyHex
+    const origPrivKey = identity.privateKeyHex
+    const fqdnA = 'd-neta.example.test'
+    const fqdnB = 'd-netb.example.test'
+    const certPemA = makeTestCert(certTemp, fqdnA)
+    const certPemB = makeTestCert(certTemp, fqdnB)
+
+    let currentNet = 'net-A'
+    let netAEnabled = true
+    const orderBodies = []
+    const reloadCalls = []
+    let blockOrder = null
+    let orderStarted = null
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity,
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: currentNet, relayId: 'edge-1', generation: 1 }),
+      getLocalGatewayPort: () => 31313,
+      getHostedSecret: () => 'sec',
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          reloadCalls.push(JSON.parse(init.body))
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          if (currentNet === 'net-A' && !netAEnabled) {
+            return Response.json({ ok: true, data: { enabled: false, status: 'disabled', reason: 'disabled_by_user' } })
+          }
+          const isA = currentNet === 'net-A'
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              routeId: isA ? 'route-A' : 'route-B',
+              generation: 1,
+              fqdn: isA ? fqdnA : fqdnB,
+              homeRelayId: 'edge-1',
+            },
+          })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/certificate-orders') {
+          const body = JSON.parse(init.body)
+          orderBodies.push({ net: currentNet, body })
+          if (blockOrder !== null) {
+            orderStarted.resolve()
+            await blockOrder.promise
+          }
+          const isA = body.routeId === 'route-A'
+          return Response.json({
+            ok: true,
+            data: {
+              order: {
+                orderId: isA ? 'ord-A' : 'ord-B',
+                routeId: body.routeId,
+                fqdn: isA ? fqdnA : fqdnB,
+                status: 'ready',
+                certId: isA ? 'cert-A' : 'cert-B',
+                certPem: isA ? certPemA : certPemB,
+                ariCertId: isA ? 'ari-A' : 'ari-B',
+                expiresAt: Date.now() + 60 * 86400_000,
+                error: null,
+              },
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    // 1. Network A issues cert with ari-A
+    await mgr.syncOnce()
+    assert.equal(orderBodies.length, 1)
+    assert.equal(orderBodies[0].body.replacesAriId, undefined)
+    assert.equal(ensureHostedKeyMaterial(home).networkId, 'net-A')
+    assert.equal(ensureHostedKeyMaterial(home).routeId, 'route-A')
+
+    // 2. Network A -> disabled -> clears local route and resets ARI state
+    netAEnabled = false
+    await mgr.syncOnce()
+    assert.equal(identity.publicKeyHex, origPubKey, 'node Ed25519 identity must be preserved')
+    assert.equal(identity.privateKeyHex, origPrivKey)
+
+    // 3. Switch to Network B -> must NOT send Network A's replacesAriId
+    currentNet = 'net-B'
+    await mgr.syncOnce()
+    assert.equal(orderBodies.length, 2)
+    assert.equal(orderBodies[1].net, 'net-B')
+    assert.equal(orderBodies[1].body.replacesAriId, undefined, 'Network B must NEVER send Network A replacesAriId')
+    assert.equal(ensureHostedKeyMaterial(home).networkId, 'net-B')
+    assert.equal(ensureHostedKeyMaterial(home).routeId, 'route-B')
+
+    // 4. In-flight cert issuance for Network C interrupted by clearLocalRoute() must NOT write back
+    currentNet = 'net-C'
+    await mgr.clearLocalRoute()
+    const matBeforeInFlight = ensureHostedKeyMaterial(home)
+    const reloadCountBefore = reloadCalls.length
+    blockOrder = Promise.withResolvers()
+    orderStarted = Promise.withResolvers()
+    const pIssuing = mgr.syncOnce()
+    await orderStarted.promise
+    await mgr.clearLocalRoute()
+    blockOrder.resolve()
+    await pIssuing
+    assert.equal(ensureHostedKeyMaterial(home).networkId, matBeforeInFlight.networkId, 'stale in-flight cert order after clear must not overwrite cert-meta.json')
+    assert.equal(reloadCalls.filter((c) => c.networkId === 'net-C').length, 0, 'stale in-flight cert order after clear must not reload-cert')
+    assert.ok(reloadCalls.length === reloadCountBefore + 1, 'only the explicit clearLocalRoute call should hit reload-cert')
+  }
+
+  // MF-9: HostedPwaManager rejects javascript:/data: publicUrl without calling reload-cert
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-mf9-mgr-url-'))
+    cleanup.rmTempDir(home)
+    const reloadCalls = []
+    for (const badUrl of ['javascript:alert(1)', 'data:text/html,<script>alert(1)</script>']) {
+      const mgr = new HostedPwaManager({
+        dshHome: home,
+        identity: generatePeerIdentity(),
+        getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-url', relayId: null, generation: undefined }),
+        getLocalGatewayPort: () => 31314,
+        getHostedSecret: () => 'sec',
+        allowedModes: ['gateway-tls'],
+        fetchImpl: async (url, init) => {
+          const u = new URL(url)
+          if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+            reloadCalls.push(JSON.parse(init.body))
+            return Response.json({ ok: true })
+          }
+          if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+            return Response.json({
+              ok: true,
+              data: {
+                enabled: true,
+                mode: 'gateway-tls',
+                routeId: 'r-bad',
+                generation: 1,
+                fqdn: 'dev.gw.example.test',
+                publicUrl: badUrl,
+              },
+            })
+          }
+          return Response.json({ ok: true })
+        },
+      })
+      cleanup.add(() => mgr.stop())
+      const out = await mgr.syncOnce()
+      assert.equal(out, null, `invalid publicUrl ${badUrl} must be rejected`)
+    }
+    assert.equal(reloadCalls.length, 0, 'poisoned publicUrl must never reach local reload-cert')
+  }
+})
+
+test('R2 Item 1 (MF-1/MF-4): pending-clear retry completing before in-flight recovery assignment resolves triggers trailing sync and loads restored route', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-r2-item1-'))
+  cleanup.rmTempDir(home)
+  let phase = 'enabled'
+  let failClear = true
+  let assignmentCalls = 0
+  let clearSucceeded = 0
+  const reloadCalls = []
+  const guidances = []
+  const recoveryStarted = Promise.withResolvers()
+  const recoveryGate = Promise.withResolvers()
+
+  const mgr = new HostedPwaManager({
+    dshHome: home,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-r2-1', relayId: null, generation: undefined }),
+    getLocalGatewayPort: () => 31401,
+    getHostedSecret: () => 'sec',
+    allowedModes: ['gateway-tls'],
+    clearRetryDelayMs: 20,
+    onGuidance: (g) => guidances.push(g),
+    fetchImpl: async (url, init) => {
+      const u = new URL(url)
+      if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+        const body = JSON.parse(init.body)
+        if (body.clear === true) {
+          if (failClear) return Response.json({ ok: false }, { status: 500 })
+          reloadCalls.push(body)
+          clearSucceeded += 1
+          return Response.json({ ok: true })
+        }
+        reloadCalls.push(body)
+        return Response.json({ ok: true })
+      }
+      if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+        assignmentCalls += 1
+        if (phase === 'disabled') {
+          return Response.json({
+            ok: true,
+            data: { enabled: false, mode: 'gateway-tls', status: 'disabled', reason: 'disabled_by_user' },
+          })
+        }
+        if (phase === 'recovering') {
+          if (assignmentCalls === 3) {
+            recoveryStarted.resolve()
+            await recoveryGate.promise
+          }
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'gateway-tls',
+              status: 'ready',
+              routeId: 'route-restored',
+              generation: 2,
+              fqdn: 'restored.gw.example.test',
+              publicUrl: 'https://restored.gw.example.test',
+            },
+          })
+        }
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'gateway-tls',
+            status: 'ready',
+            routeId: 'route-initial',
+            generation: 1,
+            fqdn: 'init.gw.example.test',
+            publicUrl: 'https://init.gw.example.test',
+          },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  cleanup.add(() => mgr.stop())
+
+  // 1. Load initial route
+  await mgr.syncOnce()
+  assert.equal(reloadCalls.length, 1)
+  assert.equal(reloadCalls[0].routeId, 'route-initial')
+
+  // 2. Disable arrives, clear fails with 500 -> enters pending-clear timer
+  phase = 'disabled'
+  await mgr.syncOnce()
+  assert.equal(mgr.hasPendingClear, true)
+
+  // 3. Recovery WS triggers syncNow() (in-flight assignment fetch), then pending-clear retry completes BEFORE fetch resolves
+  phase = 'recovering'
+  const pRecover = mgr.syncNow()
+  await recoveryStarted.promise
+  failClear = false
+  await waitFor(() => clearSucceeded === 1 && !mgr.hasPendingClear, 'pending-clear retry must finish before recovery response resolves', 2000)
+
+  // 4. Now release the invalidated in-flight recovery response -> trailing sync must run and load route-restored
+  recoveryGate.resolve()
+  await pRecover
+  await waitFor(() => reloadCalls.some((c) => c.routeId === 'route-restored') && mgr.assignment?.enabled === true, 'trailing sync loads restored route', 2000)
+
+  assert.equal(clearSucceeded, 1)
+  assert.ok(assignmentCalls >= 4, `expected trailing assignment fetch after invalidated recovery, got ${assignmentCalls}`)
+  assert.equal(reloadCalls.at(-1)?.routeId, 'route-restored')
+  assert.equal(guidances.at(-1)?.status, 'ready')
+})
+
+test('R2 Item 2 (MF-2/MF-4): disabled and limit guidance emit immediately before clearLocalRoute resolves, even when recovery arrives mid-clear', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  for (const mode of ['disabled_by_user', 'limit_403']) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), `zr-r2-item2-${mode}-`))
+    cleanup.rmTempDir(home)
+    let phase = 'enabled'
+    let clearGate = null
+    let clearStarted = null
+    const reloadCalls = []
+    const guidances = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-r2-2', relayId: null, generation: undefined }),
+      getLocalGatewayPort: () => 31402,
+      getHostedSecret: () => 'sec',
+      allowedModes: ['gateway-tls'],
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          const body = JSON.parse(init.body)
+          if (body.clear === true && clearGate !== null) {
+            clearStarted.resolve()
+            await clearGate.promise
+          }
+          reloadCalls.push(body)
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          if (phase === 'disabled') {
+            if (mode === 'limit_403') {
+              return Response.json({ ok: false, error: { code: 'HOSTED_ROUTE_LIMIT_REACHED' } }, { status: 403 })
+            }
+            return Response.json({
+              ok: true,
+              data: { enabled: false, mode: 'gateway-tls', status: 'disabled', reason: 'disabled_by_user' },
+            })
+          }
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'gateway-tls',
+              status: 'ready',
+              routeId: 'route-item2',
+              generation: 1,
+              fqdn: 'item2.gw.example.test',
+              publicUrl: 'https://item2.gw.example.test',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    await mgr.syncOnce()
+    assert.deepEqual(guidances.map((g) => g.status), ['ready'])
+
+    phase = 'disabled'
+    clearGate = Promise.withResolvers()
+    clearStarted = Promise.withResolvers()
+    const pDisable = mgr.syncOnce()
+    await clearStarted.promise
+
+    // Before clearLocalRoute resolves, disabled guidance must ALREADY have been emitted!
+    assert.deepEqual(
+      guidances.map((g) => g.status),
+      ['ready', 'disabled'],
+      `${mode}: onGuidance must emit disabled immediately BEFORE clearLocalRoute resolves`,
+    )
+    assert.equal(
+      guidances[1].reason,
+      mode === 'limit_403' ? 'hosted_route_limit_reached' : 'disabled_by_user',
+    )
+
+    // Recovery arrives mid-clear
+    phase = 'enabled'
+    await mgr.syncNow()
+    clearGate.resolve()
+    await pDisable
+    await waitFor(() => reloadCalls.length === 3 && guidances.length === 3, `${mode}: trailing restore after mid-clear recovery`, 2000)
+
+    assert.deepEqual(guidances.map((g) => g.status), ['ready', 'disabled', 'ready'])
+    assert.deepEqual(reloadCalls[1], { clear: true })
+    assert.equal(reloadCalls[2].routeId, 'route-item2')
+  }
+})
+
+test('R2 Item 6 (MF-6): legacy cert-meta.json missing networkId/routeId is rejected when scope is expected, and stop() resets all 4 cert/generation fields', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { ensureHostedKeyMaterial, loadCertMatchingFqdn } = await import(CSR_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-r2-item6-'))
+  cleanup.rmTempDir(home)
+  const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-r2-item6-cert-'))
+  cleanup.rmTempDir(certTemp)
+  const fqdn = 'shared.example.test'
+  const certPem = makeTestCert(certTemp, fqdn)
+
+  // 1. Direct unit checks on loadCertMatchingFqdn with legacy metadata missing networkId/routeId
+  const mat = ensureHostedKeyMaterial(home)
+  fs.writeFileSync(mat.certPath, certPem)
+  fs.writeFileSync(mat.metaPath, JSON.stringify({ fqdn, certId: 'cert-legacy', ariId: 'ari-legacy' }))
+  const legacyNoScope = ensureHostedKeyMaterial(home)
+  assert.equal(loadCertMatchingFqdn(legacyNoScope, fqdn), certPem, 'FQDN-only check without expectedScope still works')
+  assert.equal(loadCertMatchingFqdn(legacyNoScope, fqdn, { networkId: 'net-A', routeId: 'route-A' }), null, 'legacy meta missing networkId & routeId must be rejected')
+  assert.equal(loadCertMatchingFqdn({ certPem, fqdn, networkId: 'net-A', routeId: null }, fqdn, { networkId: 'net-A', routeId: 'route-A' }), null, 'matching networkId + missing routeId must be rejected')
+  assert.equal(loadCertMatchingFqdn({ certPem, fqdn, networkId: null, routeId: 'route-A' }, fqdn, { networkId: 'net-A', routeId: 'route-A' }), null, 'missing networkId + matching routeId must be rejected')
+  assert.equal(loadCertMatchingFqdn({ certPem, fqdn, networkId: 'net-A', routeId: 'route-A' }, fqdn, { networkId: 'net-A', routeId: 'route-A' }), certPem, 'matching networkId & routeId accepted')
+
+  // 2. End-to-end HostedPwaManager rejects legacy cert-meta.json (forces fresh cert order), and stop() resets #lastCertId, #lastAriId, #lastCertScope, #lastEdgeGeneration
+  let generation = 1
+  const orderBodies = []
+  const renewalPaths = []
+  const leaseBodies = []
+  const mgr = new HostedPwaManager({
+    dshHome: home,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-A', relayId: 'edge-1', generation }),
+    getLocalGatewayPort: () => 31406,
+    getHostedSecret: () => 'sec',
+    fetchImpl: async (url, init) => {
+      const u = new URL(url)
+      if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+        return Response.json({ ok: true })
+      }
+      if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'tls-passthrough',
+            routeId: 'route-A',
+            generation: 1,
+            fqdn,
+            homeRelayId: 'edge-1',
+            leaseUntil: Date.now() + 3600_000,
+          },
+        })
+      }
+      if (u.pathname.endsWith('/leases')) {
+        leaseBodies.push(JSON.parse(init.body))
+        return Response.json({ ok: true })
+      }
+      if (u.pathname === '/api/v1/hosted-pwa/certificate-orders') {
+        orderBodies.push(JSON.parse(init.body))
+        return Response.json({
+          ok: true,
+          data: {
+            order: {
+              orderId: `ord-${orderBodies.length}`,
+              routeId: 'route-A',
+              fqdn,
+              status: 'ready',
+              certId: `cert-${orderBodies.length}`,
+              certPem,
+              ariCertId: `ari-${orderBodies.length}`,
+              expiresAt: Date.now() + 60 * 86400_000,
+              error: null,
+            },
+          },
+        })
+      }
+      if (u.pathname.endsWith('/renewal-info')) {
+        renewalPaths.push(u.pathname)
+        return Response.json({
+          ok: true,
+          data: { renewalInfo: { suggestedWindow: { start: new Date(Date.now() + 30 * 86400_000).toISOString(), end: new Date(Date.now() + 31 * 86400_000).toISOString() } } },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  cleanup.add(() => mgr.stop())
+
+  // Legacy cert-meta.json without networkId/routeId must NOT be reused -> triggers fresh order #1
+  await mgr.syncOnce()
+  assert.equal(orderBodies.length, 1, 'legacy cert-meta.json without networkId/routeId must force fresh cert issuance')
+  assert.equal(orderBodies[0].replacesAriId, undefined)
+  assert.equal(leaseBodies.length, 0)
+
+  // Call stop() -> must reset #lastCertId, #lastAriId, #lastCertScope, #lastEdgeGeneration
+  mgr.stop()
+
+  // Strip certId from disk metadata (keeping valid networkId/routeId/cert) and bump generation to 2
+  // If stop() did NOT reset #lastEdgeGeneration, generation 1 -> 2 would trigger a lease POST even though homeRelayId === relayId!
+  // If stop() did NOT reset #lastCertId, renewal-info for cert-1 would still fire!
+  generation = 2
+  fs.writeFileSync(mat.metaPath, JSON.stringify({ networkId: 'net-A', routeId: 'route-A', fqdn }))
+  await mgr.syncNow()
+  assert.equal(leaseBodies.length, 0, 'stop() must reset #lastEdgeGeneration so no spurious lease POST fires on restart')
+  assert.equal(renewalPaths.length, 0, 'stop() must reset #lastCertId so no stale renewal-info fires on restart')
+  assert.equal(orderBodies.length, 1)
+
+  // Stop again and delete disk cert -> fresh order #2 must NOT send stale replacesAriId ('ari-1')
+  mgr.stop()
+  fs.rmSync(mat.certPath, { force: true })
+  await mgr.syncNow()
+  assert.equal(orderBodies.length, 2)
+  assert.equal(orderBodies[1].replacesAriId, undefined, 'stop() must reset #lastAriId so restarted sync does not leak stale replacesAriId')
+})
+
+test('R3-1 (MF-1/MF-2/MF-4): same-context recovery syncNow() while disabled or 403 limit response is in flight must not swallow disabled revocation or clear', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  for (const mode of ['disabled_by_user', 'limit_403']) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), `zr-r3-1-${mode}-`))
+    cleanup.rmTempDir(home)
+    let phase = 'enabled'
+    let disableFetchStarted = null
+    let disableFetchGate = null
+    const guidances = []
+    const reloadCalls = []
+
+    const mgr = new HostedPwaManager({
+      dshHome: home,
+      identity: generatePeerIdentity(),
+      getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-r3-1', relayId: null, generation: undefined }),
+      getLocalGatewayPort: () => 31411,
+      getHostedSecret: () => 'sec',
+      allowedModes: ['gateway-tls'],
+      onGuidance: (g) => guidances.push(g),
+      fetchImpl: async (url, init) => {
+        const u = new URL(url)
+        if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+          const body = JSON.parse(init.body)
+          reloadCalls.push(body)
+          return Response.json({ ok: true })
+        }
+        if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+          if (phase === 'disabled') {
+            const gate = disableFetchGate
+            disableFetchStarted?.resolve()
+            if (gate !== null) {
+              disableFetchGate = null
+              await gate.promise
+            }
+            if (mode === 'limit_403') {
+              return Response.json({ ok: false, error: { code: 'HOSTED_ROUTE_LIMIT_REACHED' } }, { status: 403 })
+            }
+            return Response.json({
+              ok: true,
+              data: { enabled: false, mode: 'gateway-tls', status: 'disabled', reason: 'disabled_by_user' },
+            })
+          }
+          return Response.json({
+            ok: true,
+            data: {
+              enabled: true,
+              mode: 'gateway-tls',
+              status: 'ready',
+              routeId: 'route-r3-1',
+              generation: 1,
+              fqdn: 'r3-1.gw.example.test',
+              publicUrl: 'https://r3-1.gw.example.test',
+            },
+          })
+        }
+        return Response.json({ ok: true })
+      },
+    })
+    cleanup.add(() => mgr.stop())
+
+    await mgr.syncOnce()
+    assert.deepEqual(guidances.map((g) => g.status), ['ready'])
+
+    // Hold disabled/403 assignment response in flight, then arrive with same-context recovery syncNow()
+    phase = 'disabled'
+    disableFetchStarted = Promise.withResolvers()
+    const currentGate = Promise.withResolvers()
+    disableFetchGate = currentGate
+    const pDisable = mgr.syncOnce()
+    await disableFetchStarted.promise
+
+    phase = 'enabled'
+    await mgr.syncNow()
+
+    // Release the in-flight disabled/403 response -> must STILL emit disabled, clear local route, then trail-sync back to ready!
+    currentGate.resolve()
+    await pDisable
+    await waitFor(() => guidances.length === 3 && reloadCalls.length === 3, `${mode}: ready -> disabled -> ready`, 2000)
+
+    assert.deepEqual(
+      guidances.map((g) => g.status),
+      ['ready', 'disabled', 'ready'],
+      `${mode}: same-context recovery must not swallow confirmed disabled revocation`,
+    )
+    assert.deepEqual(reloadCalls[1], { clear: true })
+    assert.equal(reloadCalls[2].routeId, 'route-r3-1')
+  }
+})
+
+test('R3-4 (MF-3/MF-4): adopted pending clear keeps retrying while new route B awaits lease or fails reload, and never clobbers B once reload succeeds', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { ensureHostedKeyMaterial } = await import(CSR_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
+
+  // Subcase A: adopted pending clear fires while B awaits slow POST /leases -> clears stale A before lease finishes, then trailing sync loads B
+  const homeA = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-r3-4a-'))
+  cleanup.rmTempDir(homeA)
+  const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-r3-4-cert-'))
+  cleanup.rmTempDir(certTemp)
+  const fqdnB = 'route-b.example.test'
+  const certPemB = makeTestCert(certTemp, fqdnB)
+  const matA = ensureHostedKeyMaterial(homeA)
+  fs.writeFileSync(matA.certPath, certPemB)
+  fs.writeFileSync(matA.metaPath, JSON.stringify({ networkId: 'net-B', routeId: 'route-B', fqdn: fqdnB, certId: 'cert-b', ariId: null }))
+
+  let leaseGate = Promise.withResolvers()
+  let leaseStarted = Promise.withResolvers()
+  let holdFirstLease = true
+  const eventsA = []
+  const mgrA = new HostedPwaManager({
+    dshHome: homeA,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://official.example.test', networkId: 'net-B', relayId: 'edge-new', generation: 1 }),
+    getLocalGatewayPort: () => 31414,
+    getHostedSecret: () => 'sec',
+    clearRetryDelayMs: 30,
+    fetchImpl: async (url, init) => {
+      const u = new URL(url)
+      if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+        const body = JSON.parse(init.body)
+        eventsA.push(body)
+        return Response.json({ ok: true })
+      }
+      if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'tls-passthrough',
+            routeId: 'route-B',
+            generation: 1,
+            fqdn: fqdnB,
+            homeRelayId: 'edge-old',
+            leaseUntil: Date.now() + 3600_000,
+          },
+        })
+      }
+      if (u.pathname.endsWith('/leases')) {
+        if (holdFirstLease) {
+          holdFirstLease = false
+          leaseStarted.resolve()
+          await leaseGate.promise
+        }
+        return Response.json({ ok: true })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  cleanup.add(() => mgrA.stop())
+
+  mgrA.adoptPendingClear({ scheduleRetry: true })
+  const syncP = mgrA.syncNow()
+  await leaseStarted.promise
+  await waitFor(() => eventsA.some((e) => e.clear === true) && !mgrA.hasPendingClear, 'pending clear retry must still fire while lease-B is blocked', 2000)
+
+  leaseGate.resolve()
+  await syncP
+  await waitFor(() => eventsA.some((e) => e.routeId === 'route-B'), 'trailing sync loads route-B after stale clear settles', 2000)
+  assert.equal(eventsA[0].clear, true)
+  assert.equal(eventsA.at(-1).routeId, 'route-B')
+
+  // Subcase B: clear retry firing mid-reload of B is deferred and cancelled when B reload succeeds (never clobbers B)
+  const homeB = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-r3-4b-'))
+  cleanup.rmTempDir(homeB)
+  const reloadGate = Promise.withResolvers()
+  const reloadStarted = Promise.withResolvers()
+  const eventsB = []
+  const mgrB = new HostedPwaManager({
+    dshHome: homeB,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://self.example.test', networkId: 'net-B2', relayId: null, generation: undefined }),
+    getLocalGatewayPort: () => 31415,
+    getHostedSecret: () => 'sec',
+    allowedModes: ['gateway-tls'],
+    clearRetryDelayMs: 25,
+    fetchImpl: async (url, init) => {
+      const u = new URL(url)
+      if (u.hostname === '127.0.0.1' && u.pathname === '/lan-gate/hosted/reload-cert') {
+        const body = JSON.parse(init.body)
+        if (body.routeId === 'route-B2') {
+          reloadStarted.resolve()
+          await reloadGate.promise
+        }
+        eventsB.push(body)
+        return Response.json({ ok: true })
+      }
+      if (u.pathname === '/api/v1/hosted-pwa/assignment') {
+        return Response.json({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'gateway-tls',
+            status: 'ready',
+            routeId: 'route-B2',
+            generation: 1,
+            fqdn: 'b2.self.example.test',
+            publicUrl: 'https://b2.self.example.test',
+          },
+        })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  cleanup.add(() => mgrB.stop())
+
+  mgrB.adoptPendingClear({ scheduleRetry: true })
+  const syncB = mgrB.syncNow()
+  await reloadStarted.promise
+  // Wait longer than clearRetryDelayMs (25ms) so timer fires DURING B's reload
+  await new Promise((r) => setTimeout(r, 80))
+  reloadGate.resolve()
+  await syncB
+  await new Promise((r) => setTimeout(r, 80))
+
+  assert.equal(mgrB.hasPendingClear, false)
+  assert.deepEqual(eventsB.map((e) => e.routeId || 'clear'), ['route-B2'], 'deferred clear retry must NOT clobber route-B2 after reload succeeds')
 })

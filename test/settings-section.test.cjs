@@ -466,3 +466,205 @@ test('SettingsSection: hosted URL & ticket copy handle failure, retry, network-s
   tree = render()
   assert.equal(copyErrorHints().length, 0, 'switching from net-A to net-B clears stale hostedUrlCopy error')
 })
+
+test('MF-7 & MF-9: SettingsSection keeps 5000ms peer admin-status polling when hosted gateway is disabled, recovers automatically, and rejects non-HTTP(S)/cross-origin loginUrl', async (t) => {
+  const {
+    createHookRuntime,
+    findAll,
+    findOne,
+    loadClientModule,
+    makeJsxRuntime,
+    textOf,
+  } = await import('./helpers/client-bundle-harness.mjs')
+  const { ZenRemoteSettingsForm } = await import('../src/client-data/settings-form.ts')
+  const { zh } = await import('../src/client/locales.ts')
+
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedFetch = globalThis.fetch
+  let runtime = null
+  let form = null
+  t.after(() => {
+    form?.dispose()
+    runtime?.cleanup()
+    if (savedDocument) Object.defineProperty(globalThis, 'document', savedDocument)
+    else delete globalThis.document
+    globalThis.fetch = savedFetch
+  })
+
+  Object.defineProperty(globalThis, 'document', {
+    value: {
+      visibilityState: 'visible',
+      body: { appendChild(n) { return n }, removeChild(n) { return n } },
+      activeElement: null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    configurable: true,
+    writable: true,
+  })
+
+  let hostedEnabled = false
+  let adminStatusFetches = 0
+  let nextTicketLoginUrl = 'javascript:alert(1)'
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target.endsWith('/admin/status')) {
+      adminStatusFetches += 1
+      return new Response(JSON.stringify({
+        ok: true,
+        gatewayReachable: true,
+        viaGateway: false,
+        gateway: {
+          devices: [],
+          hosted: hostedEnabled
+            ? {
+                enabled: true,
+                ready: true,
+                networkId: 'net-recover',
+                routeId: 'route-recover',
+                fqdn: 'd-recover.example.test',
+                publicUrl: 'https://d-recover.example.test',
+              }
+            : { enabled: false, ready: false, networkId: null },
+        },
+        hostedGuidance: hostedEnabled
+          ? {
+              mode: 'gateway-tls',
+              status: 'ready',
+              reason: null,
+              tlsMode: 'native',
+              baseDomain: 'example.test',
+              suggestedBaseDomain: null,
+              tutorialUrl: null,
+              networkId: 'net-recover',
+              gatewayConsoleUrl: 'https://gw.example.test',
+            }
+          : {
+              mode: 'gateway-tls',
+              status: 'disabled',
+              reason: 'disabled_by_user',
+              tlsMode: null,
+              baseDomain: null,
+              suggestedBaseDomain: null,
+              tutorialUrl: null,
+              networkId: 'net-recover',
+              gatewayConsoleUrl: 'https://gw.example.test',
+            },
+        config: { values: { role: 'peer' }, sources: {} },
+      }), { status: 200 })
+    }
+    if (target.endsWith('/client/peer/status')) {
+      return new Response(JSON.stringify({
+        configured: true,
+        nodeId: 'n1',
+        gatewayState: 'authorized',
+        networkId: 'net-recover',
+        gatewayOrigin: 'https://gw.example.test',
+        peers: [],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/admin/hosted-ticket')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        loginUrl: nextTicketLoginUrl,
+        expiresAt: Date.now() + 60_000,
+        networkId: 'net-recover',
+        routeId: 'route-recover',
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 })
+  }
+
+  runtime = createHookRuntime({ expand: new Set(['SettingsSectionPage']) })
+  const intervals = new Map()
+  let nextIntervalId = 1
+  const win = {
+    setInterval: (fn, delay) => {
+      const id = nextIntervalId++
+      intervals.set(id, { fn, delay })
+      return id
+    },
+    clearInterval: (id) => { intervals.delete(id) },
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    confirm: () => true,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    location: { reload() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  const mod = loadClientModule('./client/settings/SettingsSection.js', {
+    react: runtime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': {
+      Button: 'Button',
+      Switch: 'Switch',
+      SettingsValueField: 'SettingsValueField',
+      SettingsForm: 'SettingsForm',
+    },
+  }, win)
+
+  const rowValue = { role: 'peer' }
+  form = new ZenRemoteSettingsForm({
+    getSnapshot: () => ({ status: 'ready', value: rowValue, base: {}, user: rowValue, revision: 1, writable: true }),
+    subscribe: () => () => {},
+    mutate: async () => true,
+  })
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'peer', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const render = () => runtime.render(() => {
+    const rootEl = mod.SettingsSection({
+      view: 'full',
+      runtime: { status: 'ready', writable: true },
+      config: form,
+      shares,
+      t: (key) => zh[key] ?? key,
+    })
+    return rootEl.type(rootEl.props)
+  })
+
+  await runtime.settle(render, 10)
+  let tree = render()
+  assert.ok(findOne(tree, (n) => n.props?.['data-zen-remote'] === 'pwa-hosted-guidance'), 'initial disabled guidance renders')
+  assert.equal(findAll(tree, (n) => n.props?.['data-zen-remote'] === 'settings-hosted-ready').length, 0)
+  const delaysBefore = [...intervals.values()].map((i) => i.delay)
+  assert.ok(delaysBefore.filter((d) => d === 5000).length >= 2, 'peer SettingsSection must keep 5000ms admin-status polling alongside 5000ms peer-status polling when hosted gateway is disabled')
+
+  // Flip backend to recovered ready state and tick intervals -> must recover without manual reload
+  hostedEnabled = true
+  const fetchesBeforeTick = adminStatusFetches
+  for (const { fn } of [...intervals.values()]) fn()
+  await runtime.settle(render, 12)
+  tree = render()
+  assert.ok(adminStatusFetches > fetchesBeforeTick, 'admin status polling tick must re-fetch /admin/status')
+  assert.ok(findOne(tree, (n) => n.props?.['data-zen-remote'] === 'settings-hosted-ready'), 'SettingsSection must automatically show ready state on recovery')
+  assert.ok([...intervals.values()].some((i) => i.delay === 2500), 'polling accelerates to 2500ms once hosted gateway is enabled')
+
+  // MF-9: poisoned loginUrl (javascript:, data:, cross-origin) rejected; valid HTTPS ticket URL accepted
+  const isBtn = (n) => (n.type === 'button' || n.type === 'Button') && typeof n.props?.onClick === 'function'
+  const mintBtn = () => findOne(tree, (n) => isBtn(n) && textOf(n) === zh['wizard.peer.pwaDirectQr'])
+  for (const badUrl of [
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'https://evil.example.test/lan-gate/hosted/redeem?ticket=bad',
+  ]) {
+    nextTicketLoginUrl = badUrl
+    mintBtn().props.onClick()
+    await runtime.settle(render, 10)
+    tree = render()
+    assert.equal(findAll(tree, (n) => n.props?.['data-zen-remote'] === 'settings-hosted-ticket').length, 0, `must reject unsafe loginUrl: ${badUrl}`)
+  }
+
+  nextTicketLoginUrl = 'https://d-recover.example.test/lan-gate/hosted/redeem?ticket=valid-1#frag=ok'
+  mintBtn().props.onClick()
+  await runtime.settle(render, 10)
+  tree = render()
+  const ticketBox = findOne(tree, (n) => n.props?.['data-zen-remote'] === 'settings-hosted-ticket')
+  assert.ok(ticketBox, 'valid HTTPS ticket URL must render settings-hosted-ticket')
+  assert.ok(textOf(ticketBox).includes(nextTicketLoginUrl))
+})

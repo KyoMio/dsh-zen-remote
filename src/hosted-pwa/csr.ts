@@ -90,6 +90,8 @@ export interface HostedCertKeyMaterial {
   metaPath: string
   keyPem: string
   certPem: string | null
+  networkId: string | null
+  routeId: string | null
   fqdn: string | null
   certId: string | null
   ariId: string | null
@@ -124,6 +126,8 @@ export function ensureHostedKeyMaterial(dshHome: string): HostedCertKeyMaterial 
   }
 
   let certPem: string | null = null
+  let networkId: string | null = null
+  let routeId: string | null = null
   let fqdn: string | null = null
   let certId: string | null = null
   let ariId: string | null = null
@@ -136,26 +140,47 @@ export function ensureHostedKeyMaterial(dshHome: string): HostedCertKeyMaterial 
   if (existsSync(metaPath)) {
     try {
       const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+        networkId?: unknown
+        routeId?: unknown
         fqdn?: unknown
         certId?: unknown
         ariId?: unknown
       }
+      if (typeof meta.networkId === 'string' && meta.networkId !== '') networkId = meta.networkId
+      if (typeof meta.routeId === 'string' && meta.routeId !== '') routeId = meta.routeId
       if (typeof meta.fqdn === 'string') fqdn = meta.fqdn
       if (typeof meta.certId === 'string') certId = meta.certId
       if (typeof meta.ariId === 'string') ariId = meta.ariId
     } catch { /* ignore */ }
   }
-  return { dir, keyPath, certPath, metaPath, keyPem, certPem, fqdn, certId, ariId }
+  return { dir, keyPath, certPath, metaPath, keyPem, certPem, networkId, routeId, fqdn, certId, ariId }
 }
 
 export function loadCertMatchingFqdn(
-  material: Pick<HostedCertKeyMaterial, 'certPem' | 'fqdn'>,
+  material: Pick<HostedCertKeyMaterial, 'certPem' | 'fqdn'> & Partial<Pick<HostedCertKeyMaterial, 'networkId' | 'routeId'>>,
   expectedFqdn: string,
+  expectedScope?: { networkId?: string | null; routeId?: string | null },
 ): string | null {
   const expected = expectedFqdn.trim().toLowerCase()
   if (!expected) return null
   if (material.certPem === null || material.fqdn === null) return null
   if (material.fqdn.trim().toLowerCase() !== expected) return null
+  if (
+    expectedScope?.networkId !== undefined
+    && expectedScope.networkId !== null
+    && expectedScope.networkId !== ''
+    && material.networkId !== expectedScope.networkId
+  ) {
+    return null
+  }
+  if (
+    expectedScope?.routeId !== undefined
+    && expectedScope.routeId !== null
+    && expectedScope.routeId !== ''
+    && material.routeId !== expectedScope.routeId
+  ) {
+    return null
+  }
   try {
     const cert = new X509Certificate(material.certPem)
     if (cert.checkHost(expected) === undefined) return null

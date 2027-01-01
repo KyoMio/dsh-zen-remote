@@ -8,8 +8,11 @@ export interface HostedPwaGuidance {
   baseDomain: string | null
   suggestedBaseDomain: string | null
   tutorialUrl: string | null
+  networkId?: string | null
   gatewayConsoleUrl?: string | null
   fqdn?: string | null
   publicUrl?: string | null
+  hostedRoutesUsed?: number | null
+  hostedRoutesLimit?: number | null
   updatedAt?: number
 }

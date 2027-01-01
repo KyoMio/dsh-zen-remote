@@ -1184,6 +1184,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedDirectSignal: ((body: HostedDirectSignalRequest) => Promise<HostedDirectSignalResponse>) | undefined
   let servingHostedDirectRevoke: ((deviceId?: string) => void) | undefined
   let servingHostedVapidSubject: (() => string | undefined) | undefined
+  let notifyHostedGatewayReady: (() => void) | undefined
   let oauthVapidSubject: string | undefined
   let confirmedOAuthVapid: string | undefined
   let possibleAppliedOAuthVapidKeys = new Set<string>()
@@ -1509,6 +1510,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           oauthVapidWritePending = false
         }
         void syncServingVapidSubject?.()
+        notifyHostedGatewayReady?.()
       },
       enumerable: false,
     })
@@ -2306,7 +2308,14 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       },
       getDshVersion: () => resolveDshVersion(dshVersionContext),
       getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(dshVersionContext), reflectNow),
-      getHostedGuidance: () => currentHostedGuidance,
+      getHostedGuidance: () => {
+        if (currentHostedGuidance === null) return null
+        const curNet = servingPeerEngine?.hostedContext?.().networkId ?? null
+        if (curNet !== null && currentHostedGuidance.networkId && currentHostedGuidance.networkId !== curNet) {
+          return null
+        }
+        return currentHostedGuidance
+      },
       getPeerStatus: () => servingPeerEngine?.status(),
       getVapidSubjectStatus: () => classifyVapidSubject({
         ...vapidStatusConfig(),
@@ -2918,10 +2927,32 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     let selfHostedManager: HostedPwaManager | undefined
     let hostedDirectBridge: HostedDirectBridge | undefined
     let peerRowDisposed = false
+    let hostedHandoffChain: Promise<void> = Promise.resolve()
+    let hostedHandoffInFlight = 0
+    let hostedReadyActive = false
+    let activeHostedNetworkId: string | null = null
+    let activeHostedOrigin: string | null = null
+    const normalizeHostedOrigin = (raw: string | null | undefined): string | null => {
+      if (typeof raw !== 'string') return null
+      const sanitized = sanitizeConsoleOrigin(raw)
+      return sanitized === null ? null : sanitized.toLowerCase()
+    }
+    const currentPeerOriginAndNetwork = (): { origin: string | null; networkId: string | null } => {
+      const ctxNow = peerEngine?.hostedContext?.()
+      const stored = readPeerNetwork(clientStateFile)
+      return {
+        origin: ctxNow?.gatewayOrigin ?? stored?.gatewayHttpOrigin ?? null,
+        networkId: ctxNow?.networkId ?? stored?.networkId ?? null,
+      }
+    }
+    const revokeHostedSessions = (): void => {
+      hostedSplice?.reset()
+      hostedDirectBridge?.revokeAllDevices()
+    }
     const syncPeerGatewayControl = (): void => {
       if (peerRowDisposed || effective.values.role !== 'peer') return
       const currentValues = resolveConfig(config, readFileConfig(), process.env).values
-      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
+      const { origin: curOrigin } = currentPeerOriginAndNetwork()
       const isOfficialNow = isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)
       const selfHostedReadyNow = !isOfficialNow && currentHostedGuidance?.status === 'ready'
       if (isOfficialNow || selfHostedReadyNow || hasExplicitLocalIngress(currentValues)) {
@@ -2931,32 +2962,217 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       }
     }
     const activeHostedManager = (): HostedPwaManager | undefined => {
-      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
+      const { origin: curOrigin } = currentPeerOriginAndNetwork()
+      if (curOrigin === null) return undefined
       return isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN) ? hostedManager : selfHostedManager
     }
-    const applySelfHostedGuidance = (guidance: HostedPwaGuidance | null): void => {
-      if (peerRowDisposed) return
-      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
-      if (curOrigin === null || isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
+    const resolveSameOriginConsoleUrl = (candidate: string | null | undefined, baseOrigin: string): string | null => {
+      const fallback = sanitizeConsoleOrigin(baseOrigin)
+      if (typeof candidate !== 'string' || candidate.trim() === '' || fallback === null) return fallback
+      try {
+        const parsed = new URL(candidate.trim())
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback
+        if (parsed.origin.toLowerCase() !== fallback.toLowerCase()) return fallback
+        return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+      } catch {
+        return fallback
+      }
+    }
+    const clearStaleGuidanceFor = (curOrigin: string | null, curNetworkId: string | null): boolean => {
+      const prevNetworkId = currentHostedGuidance?.networkId ?? activeHostedNetworkId
+      const prevOrigin = activeHostedOrigin ?? normalizeHostedOrigin(currentHostedGuidance?.gatewayConsoleUrl)
+      const curNormalizedOrigin = normalizeHostedOrigin(curOrigin)
+      const networkMismatch = curNetworkId !== null
+        && prevNetworkId !== null
+        && prevNetworkId !== ''
+        && prevNetworkId !== curNetworkId
+      const originMismatch = curNormalizedOrigin !== null
+        && prevOrigin !== null
+        && prevOrigin !== curNormalizedOrigin
+      if (networkMismatch || originMismatch) {
         currentHostedGuidance = null
+        hostedReadyActive = false
+        activeHostedNetworkId = null
+        activeHostedOrigin = null
+        revokeHostedSessions()
+        return true
+      }
+      return false
+    }
+    const handoffFromInactiveManager = (
+      inactive: HostedPwaManager | undefined,
+      expectedActive: HostedPwaManager | undefined,
+      expectedNetworkId: string | null,
+      onAfterCleanup?: () => void,
+    ): void => {
+      const needsClear = inactive?.hasLocalRouteState() === true
+      inactive?.stop()
+      if (!needsClear) {
+        if (onAfterCleanup !== undefined) {
+          hostedHandoffInFlight += 1
+          hostedHandoffChain = hostedHandoffChain
+            .then(() => {
+              if (peerRowDisposed) return
+              const latest = currentPeerOriginAndNetwork()
+              if (expectedActive !== undefined && activeHostedManager() !== expectedActive) return
+              if (expectedNetworkId !== null && latest.networkId !== expectedNetworkId) return
+              onAfterCleanup()
+            })
+            .catch(() => {})
+            .finally(() => { hostedHandoffInFlight -= 1 })
+        }
         return
       }
-      const wasReady = currentHostedGuidance?.status === 'ready'
+      hostedReadyActive = false
+      revokeHostedSessions()
+      hostedHandoffInFlight += 1
+      hostedHandoffChain = hostedHandoffChain
+        .then(async () => {
+          if (peerRowDisposed) return
+          let clearFailed = false
+          if (inactive?.hasLocalRouteState()) {
+            const cleared = await inactive.clearLocalRoute({ force: true }).catch(() => false)
+            if (!cleared) clearFailed = true
+          }
+          if (peerRowDisposed) return
+          const currentActive = activeHostedManager()
+          if (clearFailed && currentActive !== undefined) {
+            if (currentActive !== inactive) {
+              inactive?.relinquishLocalRoute()
+            }
+            currentActive.adoptPendingClear({ scheduleRetry: true })
+          }
+          const latest = currentPeerOriginAndNetwork()
+          if (expectedActive !== undefined && currentActive !== expectedActive) return
+          if (expectedNetworkId !== null && latest.networkId !== expectedNetworkId) return
+          onAfterCleanup?.()
+        })
+        .catch(() => {})
+        .finally(() => { hostedHandoffInFlight -= 1 })
+    }
+    const applyOfficialHostedGuidance = (guidance: HostedPwaGuidance | null): void => {
+      if (peerRowDisposed) return
+      const { origin: curOrigin, networkId: curNetworkId } = currentPeerOriginAndNetwork()
+      if (curOrigin === null || !isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
+        return
+      }
+      if (
+        guidance !== null
+        && guidance.networkId !== undefined
+        && guidance.networkId !== null
+        && guidance.networkId !== ''
+        && curNetworkId !== null
+        && guidance.networkId !== curNetworkId
+      ) {
+        return
+      }
+      const prevNetworkId = currentHostedGuidance?.networkId ?? activeHostedNetworkId
+      const prevOrigin = activeHostedOrigin ?? normalizeHostedOrigin(currentHostedGuidance?.gatewayConsoleUrl)
+      const curNormalizedOrigin = normalizeHostedOrigin(curOrigin)
       currentHostedGuidance = guidance === null
         ? null
         : {
             ...guidance,
-            gatewayConsoleUrl: sanitizeConsoleOrigin(curOrigin),
+            networkId: guidance.networkId ?? curNetworkId,
+            gatewayConsoleUrl: resolveSameOriginConsoleUrl(guidance.gatewayConsoleUrl, curOrigin),
           }
       const nextReady = guidance !== null && guidance.status === 'ready'
-      if (nextReady) {
-        if (!wasReady) hostedSplice?.reset()
-        syncPeerGatewayControl()
-        selfHostedManager?.start()
+      const switchedNetwork = prevNetworkId !== null && curNetworkId !== null && prevNetworkId !== curNetworkId
+      const switchedOrigin = prevOrigin !== null && curNormalizedOrigin !== null && prevOrigin !== curNormalizedOrigin
+      hostedReadyActive = nextReady && curNetworkId !== null && curNormalizedOrigin !== null
+      activeHostedNetworkId = nextReady ? curNetworkId : null
+      activeHostedOrigin = nextReady ? curNormalizedOrigin : null
+      if (!nextReady || switchedNetwork || switchedOrigin) {
+        revokeHostedSessions()
+      }
+    }
+    const applySelfHostedGuidance = (
+      guidance: HostedPwaGuidance | null,
+      options?: { syncAfterReady?: boolean },
+    ): void => {
+      if (peerRowDisposed) return
+      const { origin: curOrigin, networkId: curNetworkId } = currentPeerOriginAndNetwork()
+      if (curOrigin === null) {
+        currentHostedGuidance = null
+        hostedReadyActive = false
+        activeHostedNetworkId = null
+        activeHostedOrigin = null
+        revokeHostedSessions()
         return
       }
-      selfHostedManager?.stop()
-      if (wasReady) hostedSplice?.reset()
+      if (isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
+        clearStaleGuidanceFor(curOrigin, curNetworkId)
+        handoffFromInactiveManager(selfHostedManager, hostedManager, curNetworkId)
+        return
+      }
+      if (
+        guidance !== null
+        && guidance.networkId !== undefined
+        && guidance.networkId !== null
+        && guidance.networkId !== ''
+        && curNetworkId !== null
+        && guidance.networkId !== curNetworkId
+      ) {
+        return
+      }
+      const prevNetworkId = currentHostedGuidance?.networkId ?? activeHostedNetworkId
+      const prevOrigin = activeHostedOrigin ?? normalizeHostedOrigin(currentHostedGuidance?.gatewayConsoleUrl)
+      const curNormalizedOrigin = normalizeHostedOrigin(curOrigin)
+      const wasReady = hostedReadyActive && currentHostedGuidance?.status === 'ready'
+      const officialNeedsHandoff = hostedManager?.hasLocalRouteState() === true
+      hostedManager?.stop()
+      currentHostedGuidance = guidance === null
+        ? null
+        : {
+            ...guidance,
+            networkId: guidance.networkId ?? curNetworkId,
+            gatewayConsoleUrl: resolveSameOriginConsoleUrl(guidance.gatewayConsoleUrl, curOrigin),
+          }
+      const nextReady = guidance !== null && guidance.status === 'ready'
+      const switchedNetwork = prevNetworkId !== null && curNetworkId !== null && prevNetworkId !== curNetworkId
+      const switchedOrigin = prevOrigin !== null && curNormalizedOrigin !== null && prevOrigin !== curNormalizedOrigin
+      if (nextReady) {
+        if (!wasReady || switchedNetwork || switchedOrigin) {
+          revokeHostedSessions()
+        }
+        const activateSelfHosted = (): void => {
+          if (currentHostedGuidance?.status !== 'ready') return
+          const latest = currentPeerOriginAndNetwork()
+          if (latest.networkId !== curNetworkId || normalizeHostedOrigin(latest.origin) !== curNormalizedOrigin) return
+          hostedReadyActive = curNetworkId !== null && curNormalizedOrigin !== null
+          activeHostedNetworkId = curNetworkId
+          activeHostedOrigin = curNormalizedOrigin
+          syncPeerGatewayControl()
+          selfHostedManager?.start()
+          if (options?.syncAfterReady === true) {
+            void selfHostedManager?.syncNow().catch(() => {})
+          }
+        }
+        if (officialNeedsHandoff || hostedHandoffInFlight > 0) {
+          hostedReadyActive = false
+          activeHostedNetworkId = null
+          activeHostedOrigin = null
+          handoffFromInactiveManager(hostedManager, selfHostedManager, curNetworkId, activateSelfHosted)
+        } else {
+          activateSelfHosted()
+        }
+        return
+      }
+      hostedReadyActive = false
+      activeHostedNetworkId = null
+      activeHostedOrigin = null
+      if (selfHostedManager?.hasPendingClear === true) {
+        selfHostedManager.pausePolling()
+      } else {
+        selfHostedManager?.stop()
+      }
+      revokeHostedSessions()
+      if (officialNeedsHandoff) {
+        handoffFromInactiveManager(hostedManager, selfHostedManager, curNetworkId, () => {
+          syncPeerGatewayControl()
+        })
+        return
+      }
       syncPeerGatewayControl()
     }
     const peerEngine: PeerEngine | undefined = effective.values.role === 'peer'
@@ -2978,39 +3194,83 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           edgeRelayOrigin: OFFICIAL_PAIRING_ORIGIN,
           onHostedFrame: (bytes) => { hostedSplice?.handleFrame(bytes) },
           onHostedReceiveReady: () => {
-            const curOrigin = engine.hostedContext?.().gatewayOrigin ?? null
+            if (peerRowDisposed) return
+            const { origin: curOrigin, networkId: curNetworkId } = currentPeerOriginAndNetwork()
             if (!isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
               hostedManager?.stop()
-              void hostedManager?.clearLocalRoute().catch(() => {})
-              hostedSplice?.reset()
+              if (hostedManager?.hasLocalRouteState() === true && selfHostedManager?.hasLocalRouteState() !== true) {
+                revokeHostedSessions()
+                handoffFromInactiveManager(hostedManager, selfHostedManager, curNetworkId)
+              }
               return
             }
-            hostedSplice?.reset()
-            gatewayControl?.ensureStarted({ hosted: true })
-            hostedManager?.start()
-            void hostedManager?.syncOnce().catch(() => {})
+            clearStaleGuidanceFor(curOrigin, curNetworkId)
+            const startOfficial = (): void => {
+              hostedSplice?.reset()
+              gatewayControl?.ensureStarted({ hosted: true })
+              hostedManager?.start()
+              void hostedManager?.syncNow().catch(() => {})
+            }
+            handoffFromInactiveManager(selfHostedManager, hostedManager, curNetworkId, startOfficial)
           },
           onHostedGuidance: (guidance) => {
             if (peerRowDisposed) return
-            applySelfHostedGuidance(guidance)
-            if (guidance !== null && guidance.status === 'ready' && currentHostedGuidance !== null) {
-              void selfHostedManager?.syncNow().catch(() => {})
-            }
+            applySelfHostedGuidance(guidance, { syncAfterReady: true })
           },
           onHostedUpdated: () => {
             if (peerRowDisposed) return
-            const mgr = activeHostedManager()
-            const curOrigin = engine.hostedContext?.().gatewayOrigin ?? null
-            if (curOrigin === null || mgr === undefined) return
+            const { origin: curOrigin, networkId: curNetworkId } = currentPeerOriginAndNetwork()
+            if (curOrigin === null) return
+            const isOfficialNow = isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)
+            clearStaleGuidanceFor(curOrigin, curNetworkId)
+            const mgr = isOfficialNow ? hostedManager : selfHostedManager
+            const inactive = isOfficialNow ? selfHostedManager : hostedManager
+            if (mgr === undefined) return
+            if (inactive?.hasLocalRouteState() === true || hostedHandoffInFlight > 0) {
+              handoffFromInactiveManager(inactive, mgr, curNetworkId, () => {
+                void mgr.syncNow().catch(() => {})
+              })
+              return
+            }
+            inactive?.stop()
             void mgr.syncNow().catch(() => {})
+          },
+          onNetworkIdentityChange: ({ gatewayOrigin: nextOrigin, networkId: nextNetworkId }) => {
+            if (peerRowDisposed) return
+            const curOrigin = nextOrigin || currentPeerOriginAndNetwork().origin
+            const curNetworkId = nextNetworkId || currentPeerOriginAndNetwork().networkId
+            const isOfficialNow = isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)
+            const cleared = clearStaleGuidanceFor(curOrigin, curNetworkId)
+            const activeMgr = isOfficialNow ? hostedManager : selfHostedManager
+            const inactiveMgr = isOfficialNow ? selfHostedManager : hostedManager
+            if (inactiveMgr?.hasLocalRouteState() === true) {
+              handoffFromInactiveManager(inactiveMgr, activeMgr, curNetworkId)
+            } else {
+              inactiveMgr?.stop()
+            }
+            if (cleared && activeMgr?.hasLocalRouteState() === true) {
+              handoffFromInactiveManager(activeMgr, activeMgr, curNetworkId)
+            }
           },
           onLeave: () => {
             currentHostedGuidance = null
+            hostedReadyActive = false
+            activeHostedNetworkId = null
+            activeHostedOrigin = null
             hostedManager?.stop()
             selfHostedManager?.stop()
-            void hostedManager?.clearLocalRoute().catch(() => {})
-            void selfHostedManager?.clearLocalRoute().catch(() => {})
-            hostedSplice?.reset()
+            revokeHostedSessions()
+            hostedHandoffChain = hostedHandoffChain
+              .then(async () => {
+                if (peerRowDisposed) return
+                if (hostedManager?.hasLocalRouteState()) {
+                  await hostedManager.clearLocalRoute({ force: true }).catch(() => {})
+                }
+                if (selfHostedManager?.hasLocalRouteState()) {
+                  await selfHostedManager.clearLocalRoute({ force: true }).catch(() => {})
+                }
+              })
+              .catch(() => {})
             syncPeerGatewayControl()
           },
           onTelemetryError: (ev) => {
@@ -3040,7 +3300,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getLocalGatewayPort: () => servingHostedGatewayPort?.() ?? null,
               getHostedSecret: () => servingHostedSecret ?? '',
               allowedGatewayOrigin: OFFICIAL_PAIRING_ORIGIN,
+              isActive: () => !peerRowDisposed && activeHostedManager() === hostedManager,
               locale: resolveActiveLang,
+              onGuidance: (guidance) => {
+                applyOfficialHostedGuidance(guidance)
+              },
               onTelemetryError: (ev) => {
                 telemetryClient.recordError(ev)
               },
@@ -3054,7 +3318,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getContext: () => engine.hostedContext?.() ?? { gatewayOrigin: null, networkId: null, relayId: null, generation: undefined },
               getLocalGatewayPort: () => servingHostedGatewayPort?.() ?? null,
               getHostedSecret: () => servingHostedSecret ?? '',
+              disallowedGatewayOrigin: OFFICIAL_PAIRING_ORIGIN,
               allowedModes: ['gateway-tls'],
+              isActive: () => !peerRowDisposed && activeHostedManager() === selfHostedManager,
               locale: resolveActiveLang,
               onGuidance: (guidance) => {
                 applySelfHostedGuidance(guidance)
@@ -3080,13 +3346,35 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                 ring.push('warn', 'hosted-direct: %s', line)
               },
             })
-            servingHostedGrantRedeemer = (grant, routeId) => activeHostedManager()!.redeemGrant(grant, routeId)
-            servingHostedDirectSignal = (body) => hostedDirectBridge!.handleSignal(body)
+            servingHostedGrantRedeemer = (grant, routeId) => {
+              const mgr = activeHostedManager() ?? selfHostedManager ?? hostedManager
+              if (mgr === undefined) return Promise.resolve({ ok: false, reason: 'not-ready' })
+              return mgr.redeemGrant(grant, routeId)
+            }
+            servingHostedDirectSignal = (body) => {
+              const { origin: curOrigin, networkId: curNetworkId } = currentPeerOriginAndNetwork()
+              const normalizedCurOrigin = normalizeHostedOrigin(curOrigin)
+              if (
+                !hostedReadyActive
+                || currentHostedGuidance?.status !== 'ready'
+                || curNetworkId === null
+                || activeHostedNetworkId !== curNetworkId
+                || normalizedCurOrigin === null
+                || activeHostedOrigin !== normalizedCurOrigin
+              ) {
+                return Promise.resolve({ ok: false, reason: 'hosted-disabled' })
+              }
+              return hostedDirectBridge!.handleSignal(body)
+            }
             servingHostedDirectRevoke = (deviceId) => {
               if (deviceId) hostedDirectBridge?.revokeDevice(deviceId)
               else hostedDirectBridge?.revokeAllDevices()
             }
             servingHostedVapidSubject = () => activeHostedManager()?.assignment?.vapidSubject
+            notifyHostedGatewayReady = () => {
+              if (peerRowDisposed) return
+              activeHostedManager()?.notifyLocalGatewayReady()
+            }
             return engine
           } catch (error) {
             peerIdentityError = 'state-file-unreadable'
@@ -3110,8 +3398,13 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // mounts, its WS link and its punch sockets all belong to this row.
     ctx.effect(() => () => {
       peerRowDisposed = true
-      if (servingPeerEngine === peerEngine) servingPeerEngine = undefined
+      if (servingPeerEngine === peerEngine) {
+        servingPeerEngine = undefined
+        notifyHostedGatewayReady = undefined
+      }
       currentHostedGuidance = null
+      hostedReadyActive = false
+      activeHostedNetworkId = null
       hostedDirectBridge?.close()
       hostedManager?.stop()
       selfHostedManager?.stop()
