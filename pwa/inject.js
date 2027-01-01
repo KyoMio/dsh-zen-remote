@@ -1648,7 +1648,6 @@
     if (updateBanner && updateBanner.parentNode) {
       setOrRemoveBootAttr(updateBanner, 'data-avoid-conn', hasVisibleSessionConnBanner() ? '1' : '')
     }
-    syncQuotaBannerLayout()
   }
 
   function hideUpdateBanner() {
@@ -1661,12 +1660,14 @@
     if (!isNonDesktop || isDesktopWidth() || authLost) return
     if (updateBanner && updateBanner.parentNode) {
       syncUpdateBannerLayout()
+      syncQuotaBannerLayout()
       return
     }
     var existing = typeof document.getElementById === 'function' ? document.getElementById('dsh-zen-update-banner') : null
     if (existing) {
       updateBanner = existing
       syncUpdateBannerLayout()
+      syncQuotaBannerLayout()
       return
     }
     if (!document.body || typeof document.createElement !== 'function') return
@@ -1713,6 +1714,7 @@
     document.body.appendChild(el)
     updateBanner = el
     syncUpdateBannerLayout()
+    syncQuotaBannerLayout()
   }
 
   var QUOTA_STATUS_PATH = '/_dsh/zen-remote/client/remote-status'
@@ -1733,6 +1735,7 @@
   var quotaLayoutObserver = null
   var quotaResizeObserver = null
   var quotaResizeObserved = []
+  var quotaTrackedElements = []
   var quotaLayoutRafId = null
   var quotaLastAvoidConn = ''
   var quotaLastAvoidUpdate = ''
@@ -2160,6 +2163,15 @@
     '[data-mobile-nav="home"]'
   ].concat(QUOTA_AVOID_SELECTORS)
   var QUOTA_RELEVANT_COMBINED_SELECTOR = QUOTA_RELEVANT_SELECTORS.join(', ')
+  var QUOTA_AVOID_SUBTREE_MOBILE_NAV = {
+    'session-conn-banner': true,
+    'conn-banner': true,
+    'compat-soft-wrap': true,
+    'compat-hard-wrap': true,
+    'compat-pill': true,
+    'compat-card': true,
+    'tablet-compat-wrap': true
+  }
   var QUOTA_RELEVANT_MOBILE_NAV = {
     'session-conn-banner': true,
     home: true,
@@ -2269,7 +2281,23 @@
 
   function isQuotaTrackedNode(node) {
     if (!node || node === quotaBannerEl) return false
-    return quotaResizeObserved.indexOf(node) !== -1
+    return quotaTrackedElements.indexOf(node) !== -1 || quotaResizeObserved.indexOf(node) !== -1
+  }
+
+  function isInsideQuotaAvoidSubtree(node) {
+    var cur = node
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (cur === quotaBannerEl) return false
+      if (cur.id === 'dsh-zen-update-banner') return true
+      try {
+        if (typeof cur.getAttribute === 'function') {
+          var mnav = cur.getAttribute('data-mobile-nav')
+          if (mnav && QUOTA_AVOID_SUBTREE_MOBILE_NAV[mnav] === true) return true
+        }
+      } catch (e) {}
+      cur = cur.parentNode || cur.parentElement
+    }
+    return false
   }
 
   function nodeMatchesQuotaRelevant(node) {
@@ -2310,8 +2338,9 @@
 
   function isAncestorOfTrackedQuotaNode(container) {
     if (!container || container === document.body || container === document.documentElement) return false
-    for (var i = 0; i < quotaResizeObserved.length; i += 1) {
-      var tracked = quotaResizeObserved[i]
+    var trackedList = quotaTrackedElements.length ? quotaTrackedElements : quotaResizeObserved
+    for (var i = 0; i < trackedList.length; i += 1) {
+      var tracked = trackedList[i]
       if (!tracked || tracked === quotaBannerEl) continue
       if (typeof container.contains === 'function') {
         try {
@@ -2337,14 +2366,13 @@
       if (!rec) continue
       if (rec.type === 'attributes') {
         if (rec.attributeName === 'data-mobile-nav') return true
-        if (isQuotaTrackedNode(rec.target) || nodeMatchesQuotaRelevant(rec.target)) return true
-        if (isAncestorOfTrackedQuotaNode(rec.target)) return true
-        if (rec.target && rec.target !== document.body && rec.target !== document.documentElement && nodeContainsQuotaRelevant(rec.target)) {
+        if (isQuotaTrackedNode(rec.target) || nodeMatchesQuotaRelevant(rec.target) || isInsideQuotaAvoidSubtree(rec.target)) return true
+        if ((rec.attributeName === 'aria-hidden' || rec.attributeName === 'hidden') && isAncestorOfTrackedQuotaNode(rec.target)) {
           return true
         }
         continue
       }
-      if (isQuotaTrackedNode(rec.target) || nodeMatchesQuotaRelevant(rec.target)) return true
+      if (isQuotaTrackedNode(rec.target) || nodeMatchesQuotaRelevant(rec.target) || isInsideQuotaAvoidSubtree(rec.target)) return true
       if (rec.addedNodes && rec.addedNodes.length) {
         for (var a = 0; a < rec.addedNodes.length; a += 1) {
           if (nodeContainsQuotaRelevant(rec.addedNodes[a])) return true
@@ -2464,6 +2492,13 @@
       quotaLastTop = nextTop
     }
     setRootQuotaOffset(rootOffset)
+    var tracked = []
+    if (update && update.parentNode) tracked.push(update)
+    for (var ti = 0; ti < avoid.elements.length; ti += 1) {
+      var tel = avoid.elements[ti]
+      if (tel && tracked.indexOf(tel) === -1) tracked.push(tel)
+    }
+    quotaTrackedElements = tracked
     observeQuotaResize(update, avoid.elements)
   }
 
@@ -2471,6 +2506,7 @@
     cancelScheduledQuotaBannerLayout()
     stopQuotaDomObserver()
     stopQuotaResizeObserver()
+    quotaTrackedElements = []
     if (quotaBannerEl && quotaBannerEl.parentNode) quotaBannerEl.remove()
     else if (typeof document.getElementById === 'function') {
       var old = document.getElementById('dsh-zen-quota-banner')
@@ -2881,6 +2917,78 @@
     }
   }
 
+  var PENDING_SHELL_RELEVANT_MOBILE_NAV = {
+    home: true,
+    'home-loading': true,
+    'home-row': true,
+    'home-empty': true,
+    'session-conn-banner': true
+  }
+  var PENDING_SHELL_RELEVANT_SELECTORS = [
+    '[data-mobile-nav="home"]',
+    '[data-mobile-nav="home-loading"]',
+    '[data-mobile-nav="home-row"]',
+    '[data-mobile-nav="home-empty"]',
+    '[data-mobile-nav="session-conn-banner"]'
+  ]
+  var PENDING_SHELL_RELEVANT_COMBINED_SELECTOR = PENDING_SHELL_RELEVANT_SELECTORS.join(', ')
+
+  function nodeMatchesPendingShellRelevant(node) {
+    if (!node) return false
+    if (typeof node.nodeType === 'number' && node.nodeType !== 1) return false
+    try {
+      if (typeof node.getAttribute === 'function') {
+        var mnav = node.getAttribute('data-mobile-nav')
+        if (mnav && PENDING_SHELL_RELEVANT_MOBILE_NAV[mnav] === true) return true
+      }
+      if (typeof node.matches === 'function' && node.matches(PENDING_SHELL_RELEVANT_COMBINED_SELECTOR)) return true
+    } catch (e) {}
+    return false
+  }
+
+  function nodeContainsPendingShellRelevant(node) {
+    if (!node) return false
+    if (typeof node.nodeType === 'number' && node.nodeType !== 1 && node.nodeType !== 11) return false
+    if (nodeMatchesPendingShellRelevant(node)) return true
+    if (!nodeHasChildElements(node) || typeof node.querySelector !== 'function') return false
+    try {
+      if (typeof document.querySelectorAll === 'function') {
+        return Boolean(node.querySelector(PENDING_SHELL_RELEVANT_COMBINED_SELECTOR))
+      }
+      for (var i = 0; i < PENDING_SHELL_RELEVANT_SELECTORS.length; i += 1) {
+        if (node.querySelector(PENDING_SHELL_RELEVANT_SELECTORS[i])) return true
+      }
+    } catch (e) {}
+    return false
+  }
+
+  function isPendingShellMutationRelevant(mutations) {
+    if (!mutations || Object.prototype.toString.call(mutations) !== '[object Array]' || mutations.length === 0) {
+      return true
+    }
+    for (var i = 0; i < mutations.length; i += 1) {
+      var rec = mutations[i]
+      if (!rec) continue
+      if (rec.type === 'attributes') {
+        if (rec.attributeName === 'data-mobile-nav') return true
+        if (nodeMatchesPendingShellRelevant(rec.target)) return true
+        continue
+      }
+      if (nodeMatchesPendingShellRelevant(rec.target)) return true
+      if (rec.addedNodes && rec.addedNodes.length) {
+        for (var a = 0; a < rec.addedNodes.length; a += 1) {
+          if (nodeContainsPendingShellRelevant(rec.addedNodes[a])) return true
+        }
+      }
+      if (rec.removedNodes && rec.removedNodes.length) {
+        for (var r = 0; r < rec.removedNodes.length; r += 1) {
+          if (nodeContainsPendingShellRelevant(rec.removedNodes[r])) return true
+        }
+      }
+    }
+    return false
+  }
+
   function startPendingShellWatcher() {
     if (pendingShellWatcher) return
     pendingShellWatcher = true
@@ -2888,7 +2996,10 @@
       try {
         var root = typeof document !== 'undefined' && typeof document.getElementById === 'function' ? document.getElementById('root') : null
         if (root) {
-          var observer = new MutationObserver(maybeReloadPendingShell)
+          var observer = new MutationObserver(function (mutations) {
+            if (!isPendingShellMutationRelevant(mutations)) return
+            maybeReloadPendingShell()
+          })
           observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-hidden', 'aria-busy', 'data-mobile-nav'] })
           pendingShellObserver = observer
         }
