@@ -652,7 +652,8 @@ function renderHarness(input) {
   const sessionsSnapshot = input.sessions ?? { ids: [], byId: {}, phase: 'ready' }
   const workspacesSnapshot = {
     items: input.workspaces ?? [],
-    archivedSessionIds: [],
+    archivedSessionIds: input.archivedSessionIds ?? [],
+    ...(input.deletingSessionIds !== undefined ? { deletingSessionIds: input.deletingSessionIds } : {}),
     pinnedSessionIds: [],
     state: 'idle',
     phase: input.workspacesPhase ?? 'ready',
@@ -3702,5 +3703,60 @@ test('0.4.0-alpha.2 client index mobile-home slot injects openSettingsDirect wir
     else Object.defineProperty(globalThis, 'document', prevDocument)
     if (prevLocation === undefined) delete globalThis.location
     else Object.defineProperty(globalThis, 'location', prevLocation)
+  }
+})
+
+test('MobileHome filters deletingSessionIds symmetrically with archivedSessionIds and stays compatible when omitted', () => {
+  const srv = SERVER_IDS.online
+  const wsDeletingId = `zr~${srv}~ws-del`
+  const wsActiveId = `zr~${srv}~ws-active`
+  const sDelId = `zr~${srv}~s-del`
+  const sKeepId = `zr~${srv}~s-keep`
+
+  const workspaces = [
+    WS_ITEM(wsDeletingId, 'mac-mini · Deleting WS', [sDelId]),
+    WS_ITEM(wsActiveId, 'mac-mini · Active WS', [sKeepId]),
+  ]
+  const sessions = {
+    ids: [sDelId, sKeepId],
+    byId: {
+      [sDelId]: SESSION_ROW(sDelId, 'Deleting Session', 200),
+      [sKeepId]: SESSION_ROW(sKeepId, 'Active Session', 100),
+    },
+    phase: 'ready',
+  }
+
+  // 1) DSH >= 0.4.1-alpha.2: deletingSessionIds hides the deleting session row and its deleting-only remote workspace.
+  const withDeleting = renderHarness({
+    workspaces,
+    sessions,
+    deletingSessionIds: [sDelId],
+    remoteStatusBody: statusView(),
+  })
+  try {
+    const tree = withDeleting.render()
+    assert.deepEqual(homeRowTitles(tree), ['Active Session'], 'deleting session must be hidden while active session stays visible')
+
+    // Open the workspace filter sheet and verify the deleting-only remote workspace is hidden.
+    findOne(tree, byMobileNav('ws-switch')).props.onClick()
+    const sheetTree = withDeleting.render()
+    const filterItems = findAll(sheetTree, byMobileNav('home-sheet-item')).map((el) => textOf(el))
+    assert.equal(filterItems.some((txt) => txt.includes('Deleting WS')), false, 'deleting-only remote workspace must be hidden from filter')
+    assert.equal(filterItems.some((txt) => txt.includes('Active WS')), true, 'active remote workspace stays visible in filter')
+  } finally {
+    withDeleting.cleanup()
+  }
+
+  // 2) DSH < 0.4.1-alpha.2: deletingSessionIds omitted (undefined) renders both sessions and workspaces without error.
+  const withoutDeleting = renderHarness({
+    workspaces,
+    sessions,
+    remoteStatusBody: statusView(),
+  })
+  try {
+    const tree = withoutDeleting.render()
+    assert.deepEqual(homeRowTitles(tree), ['Deleting Session', 'Active Session'])
+  } finally {
+    withoutDeleting.cleanup()
   }
 })

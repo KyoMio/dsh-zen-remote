@@ -926,6 +926,7 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'workspace/unpinSession',
     'workspace/archiveSession',
     'workspace/unarchiveSession',
+    'workspace/deleteSession',
     'workspace/insertSessionBefore',
     'goals/edit',
     'goals/create',

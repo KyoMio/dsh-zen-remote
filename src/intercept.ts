@@ -281,6 +281,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'workspace/unpinSession': ['request.sessionId'],
   'workspace/archiveSession': ['request.sessionId'],
   'workspace/unarchiveSession': ['request.sessionId'],
+  'workspace/deleteSession': ['request.sessionId'],
   'workspace/insertSessionBefore': ['request.workspaceId', 'request.sessionId'],
   'session/search': [],
   'session/searchStream': [],
@@ -1391,6 +1392,10 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
   if (endpoint === 'workspace/archiveSession' || endpoint === 'workspace/unarchiveSession') {
     if (!isPlainObject(value)) return value
     return { ...value, archivedSessionIds: mapStrings(value.archivedSessionIds, virtualize) }
+  }
+  if (endpoint === 'workspace/deleteSession') {
+    if (!isPlainObject(value)) return value
+    return { ...value, deletedSessionIds: mapStrings(value.deletedSessionIds, virtualize) }
   }
   if (endpoint === 'session/projections') {
     if (!isPlainObject(value) || !isPlainObject(value.values)) return value
@@ -6901,6 +6906,21 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           rememberVirtualSessionId(newSessionId)
           summarySync.noteForwardedSessionIds([newSessionId])
         }
+      } else if (endpoint === 'workspace/deleteSession') {
+        const deletedIds = isPlainObject(restored) && Array.isArray(restored.deletedSessionIds)
+          ? restored.deletedSessionIds.filter((id): id is string => typeof id === 'string' && id !== '')
+          : []
+        if (deletedIds.length > 0) {
+          for (const rawId of deletedIds) {
+            bumpSessionInvalidationEpoch(serverId, rawId)
+            historyCache?.deleteSessionFamily(serverId, rawId)
+          }
+        } else {
+          for (const parts of targetIds) {
+            bumpSessionInvalidationEpoch(parts.serverId, parts.id)
+            historyCache?.deleteSessionFamily(parts.serverId, parts.id)
+          }
+        }
       }
       return { ok: true, value: rewrittenValue }
     } catch (error) {
@@ -8896,6 +8916,23 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         const result = (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
         return observeRpcResult(result, () => {
           removeLocalSession(sessionId, 'delete')
+        })
+      }
+      if (endpoint === 'workspace/deleteSession') {
+        const reqObj = isPlainObject(args) && isPlainObject(args.request) ? args.request : args
+        const sessionId = isPlainObject(reqObj) ? sessionItemId(reqObj) : undefined
+        const result = (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
+        return observeRpcResult(result, (res) => {
+          const deletedIds = isPlainObject(res.value) && Array.isArray(res.value.deletedSessionIds)
+            ? res.value.deletedSessionIds.filter((id): id is string => typeof id === 'string' && id !== '')
+            : []
+          if (deletedIds.length > 0) {
+            for (const id of deletedIds) {
+              removeLocalSession(id, 'delete')
+            }
+          } else {
+            removeLocalSession(sessionId, 'delete')
+          }
         })
       }
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)

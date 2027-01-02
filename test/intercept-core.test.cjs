@@ -658,6 +658,7 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
   assert.deepEqual(serverTable['terminal/watch'], ['sessionId'])
   assert.deepEqual(serverTable['userQuestions/holdTimeout'], ['agentId'])
   assert.deepEqual(serverTable['userQuestions/watchTimeout'], ['agentId'])
+  assert.deepEqual(serverTable['workspace/deleteSession'], ['request.sessionId'])
   // Every field either table names is one of the known field types — a typo
   // on either side fails here instead of silently matching itself.
   const KNOWN = new Set([
@@ -4743,4 +4744,110 @@ test('0.4.0-alpha.2 session/searchStream: invalidates archived cache when worksp
   assert.deepEqual(await searchRemoteIds('only'), [toVirtual(SERVER_ID, 'A')])
   assert.equal(wsOpenCount, openBeforeFirstClose + 1, 'aborting last workspace/follow invalidates cache synchronously')
   await wsIter2.return()
+})
+
+test('workspace/deleteSession routes remote delete, virtualizes deletedSessionIds, invalidates cache, and refuses offline', async () => {
+  assert.deepEqual(CLIENT_METHOD_FIELDS['workspace/deleteSession'], ['request.sessionId'])
+  assert.equal(isRemoteWrite('workspace/deleteSession'), true)
+
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const historyCache = createSessionHistoryCache()
+  const deletedFamilies = []
+  const origDeleteFamily = historyCache.deleteSessionFamily.bind(historyCache)
+  historyCache.deleteSessionFamily = (serverId, sessionId) => {
+    deletedFamilies.push([serverId, sessionId])
+    return origDeleteFamily(serverId, sessionId)
+  }
+
+  const handle = installIntercept({
+    raw: gateway,
+    relay,
+    getServerId: () => SERVER_ID,
+    historyCache,
+    lang: 'zh',
+  })
+  relay.invokes.length = 0
+  const mainVirtual = toVirtual(SERVER_ID, 's-main')
+  const childVirtual = toVirtual(SERVER_ID, 's-child')
+  const sidechatVirtual = toVirtual(SERVER_ID, 's-sidechat')
+
+  // Seed history cache with a page for the main session so we observe real eviction.
+  relay.invokeValue = {
+    records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'seed' } } }],
+    hasMore: false,
+    cursor: 10,
+  }
+  const seeded = await gateway.rpcBridge(
+    'session/events',
+    { args: { request: { address: { kind: 'session', sessionId: mainVirtual }, beforeSeq: 2, throughSeq: 10, maxMessages: 20 } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(seeded.ok, true)
+  assert.equal(handle.historyCacheStats().pageCount, 1)
+
+  // Remote delete restores request.sessionId, virtualizes deletedSessionIds, and invalidates all deleted IDs.
+  relay.invokeValue = { deletedSessionIds: ['s-main', 's-child', 's-sidechat'] }
+  const res = await gateway.rpcBridge(
+    'workspace/deleteSession',
+    { args: { request: { sessionId: mainVirtual } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(res, {
+    ok: true,
+    value: { deletedSessionIds: [mainVirtual, childVirtual, sidechatVirtual] },
+  })
+  const lastInvoke = relay.invokes.at(-1)
+  assert.equal(lastInvoke.namespace, 'workspace')
+  assert.equal(lastInvoke.method, 'deleteSession')
+  assert.deepEqual(lastInvoke.args, { request: { sessionId: 's-main' } })
+  assert.deepEqual(deletedFamilies, [
+    [SERVER_ID, 's-main'],
+    [SERVER_ID, 's-child'],
+    [SERVER_ID, 's-sidechat'],
+  ])
+  assert.equal(handle.historyCacheStats().pageCount, 0, 'deleted remote session page must be evicted from historyCache')
+
+  // Fallback to targetIds when remote returns empty deletedSessionIds.
+  deletedFamilies.length = 0
+  relay.invokeValue = { deletedSessionIds: [] }
+  const fallbackRes = await gateway.rpcBridge(
+    'workspace/deleteSession',
+    { args: { request: { sessionId: mainVirtual } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(fallbackRes, { ok: true, value: { deletedSessionIds: [] } })
+  assert.deepEqual(deletedFamilies, [[SERVER_ID, 's-main']])
+
+  // Offline remote peer returns remote-offline (never falls back to local host / session/not-found).
+  relay.transition('offline')
+  const invokesBeforeOffline = relay.invokes.length
+  const localCallsBeforeOffline = gateway.rpcCalls.length
+  const offlineRes = await gateway.rpcBridge(
+    'workspace/deleteSession',
+    { args: { request: { sessionId: mainVirtual } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(offlineRes.ok, false)
+  assert.equal(offlineRes.error.code, 'remote-offline')
+  assert.equal(relay.invokes.length, invokesBeforeOffline)
+  assert.equal(gateway.rpcCalls.length, localCallsBeforeOffline)
+
+  // Local session delete passes through to local gateway and never hits relay.
+  const localRes = await gateway.rpcBridge(
+    'workspace/deleteSession',
+    { args: { request: { sessionId: 'local-s1' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localRes.ok, true)
+  assert.equal(gateway.rpcCalls.length, localCallsBeforeOffline + 1)
+  assert.equal(gateway.rpcCalls.at(-1).endpoint, 'workspace/deleteSession')
+  assert.equal(relay.invokes.length, invokesBeforeOffline)
+
+  handle.uninstall()
 })

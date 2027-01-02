@@ -392,3 +392,112 @@ test('pinned remote workspace stays visible with only a blank session while unpi
   await cleanup.run()
   assert.equal(winListeners.size, 0, 'LIFO cleanup must remove window listener before restoring globals')
 })
+
+test('deletingIds hides deleting-only remote workspaces and remains backward-compatible when omitted', async (t) => {
+  const srv = 'c0ffee12'
+  const deletingWsId = `zr~${srv}~deleting-only`
+  const mixedWsId = `zr~${srv}~mixed`
+  const workspaces = [
+    { workspaceId: 'local-deleting', sessionIds: ['local-s-del'] },
+    { workspaceId: deletingWsId, sessionIds: [`zr~${srv}~s-del`] },
+    { workspaceId: mixedWsId, sessionIds: [`zr~${srv}~s-del`, `zr~${srv}~s-live`] },
+  ]
+  const sessionsById = {
+    'local-s-del': { blank: false },
+    [`zr~${srv}~s-del`]: { blank: false },
+    [`zr~${srv}~s-live`]: { blank: false },
+  }
+
+  // Omitting deletingIds (DSH < 0.4.1-alpha.2) keeps both remote workspaces visible with no error.
+  const withoutDeleting = hiddenRemoteWorkspaceIds(workspaces, {
+    archivedIds: [],
+    sessionsById,
+  })
+  assert.equal(withoutDeleting.has(deletingWsId), false)
+  assert.equal(withoutDeleting.has(mixedWsId), false)
+  assert.equal(hasActiveRemoteSession(workspaces[1], { archivedIds: [], sessionsById }), true)
+
+  // Providing deletingIds hides deleting-only remote workspace while keeping local and mixed workspaces visible.
+  const withDeleting = hiddenRemoteWorkspaceIds(workspaces, {
+    archivedIds: [],
+    deletingIds: ['local-s-del', `zr~${srv}~s-del`],
+    sessionsById,
+  })
+  assert.equal(withDeleting.has('local-deleting'), false, 'local workspace stays visible')
+  assert.equal(withDeleting.has(deletingWsId), true, 'deleting-only remote workspace is hidden')
+  assert.equal(withDeleting.has(mixedWsId), false, 'remote workspace with another active session stays visible')
+  assert.equal(
+    hasActiveRemoteSession(workspaces[1], {
+      archivedIds: [],
+      deletingIds: [`zr~${srv}~s-del`],
+      sessionsById,
+    }),
+    false,
+  )
+
+  // Sidebar effect forwards optional wsSnap.deletingSessionIds and handles undefined cleanly.
+  const cleanup = createCleanupStack(t)
+  const body = makeElement('body')
+  const tree = body.appendChild(makeElement('div', { role: 'tree' }))
+  const delSection = tree.appendChild(makeElement('div'))
+  const delRow = delSection.appendChild(makeElement('div', { role: 'treeitem', 'data-row-key': `workspace:${deletingWsId}` }))
+  const mixedSection = tree.appendChild(makeElement('div'))
+  const mixedRow = mixedSection.appendChild(makeElement('div', { role: 'treeitem', 'data-row-key': `workspace:${mixedWsId}` }))
+
+  const winListeners = new Map()
+  cleanup.add(patchGlobals({
+    document: { body, querySelectorAll: (sel) => body.querySelectorAll(sel) },
+    window: {
+      addEventListener: (ev, fn) => { winListeners.set(ev, fn) },
+      removeEventListener: (ev) => { winListeners.delete(ev) },
+    },
+  }))
+
+  let wsSnap = {
+    items: workspaces,
+    archivedSessionIds: [],
+  }
+  const wsListeners = new Set()
+  const cleanups = []
+  cleanup.add(() => {
+    for (const stop of cleanups) stop()
+  })
+  const ctx = {
+    get: (name) => {
+      if (name === 'workspaces') {
+        return {
+          list: {
+            getSnapshot: () => wsSnap,
+            subscribe: (fn) => { wsListeners.add(fn); return () => { wsListeners.delete(fn) } },
+          },
+        }
+      }
+      if (name === 'sessions') {
+        return { list: { getSnapshot: () => ({ byId: sessionsById }), subscribe: () => () => {} } }
+      }
+      return undefined
+    },
+    effect: (fn) => {
+      const stop = fn()
+      if (typeof stop === 'function') cleanups.push(stop)
+    },
+  }
+
+  installRemoteWorkspaceVisibility(ctx, {
+    probeRole: async () => 'client',
+    readConfig: async () => ({ hideInactiveRemoteWorkspaces: true }),
+  })
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(delRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), null, 'visible before deletingSessionIds is set')
+  assert.equal(mixedRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), null)
+
+  wsSnap = {
+    ...wsSnap,
+    deletingSessionIds: [`zr~${srv}~s-del`],
+  }
+  for (const fn of wsListeners) fn()
+  assert.equal(delRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), '1', 'hidden once sole session is deleting')
+  assert.equal(mixedRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), null, 'mixed workspace stays visible')
+
+  await cleanup.run()
+})
