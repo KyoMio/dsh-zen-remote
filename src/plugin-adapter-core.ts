@@ -203,6 +203,25 @@ export interface AdapterHooks {
   }
 }
 
+export interface BridgeAdapterDefinition {
+  plugin: string
+  versions: readonly string[]
+  routes: readonly AdapterRoute[]
+  surfaces?: Readonly<Record<string, string>>
+  surfaceExtractor?: AdapterSurfaceExtractor
+  backendFiles?: readonly string[]
+  defaultConsent?: boolean
+  viaGatewayRefusals?: readonly ViaGatewayRefusalRule[]
+  refusalTelemetry?: Readonly<Record<string, TelemetryErrorCode>>
+  client?: {
+    request?(ctx: AdapterRequestContext): AdapterVerdict
+    response?(ctx: AdapterResponseContext): unknown
+  }
+  server?: {
+    request?(ctx: AdapterRequestContext): AdapterVerdict
+  }
+}
+
 /** One adapter after validation: the route table, the digest the registry
  * entry carries, the registry-shaped declaration (server-scope routes —
  * an adapter is whole-machine data by definition), and the hooks. */
@@ -520,27 +539,64 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
   fail(`routes[${index}].requiresSurface`, 'must be a 16-hex surface digest or non-empty array of unique 16-hex digests')
 }
 
-/** Validate one adapter's route table and fold it, together with the
- * INSTALLED plugin version, into the registry-ready form.
- *
- * Route paths follow the cooperative declaration's rules verbatim (plain
- * absolute paths, off the host-owned `/_dsh/` and `/api` prefixes) — an
- * adapter must not be able to reach anything a declaration cannot. The
- * installed version must be listed EXACTLY (`versions` are what the
- * adapter was written against) — with ONE out (PB-19): a version outside
- * the list is admitted anyway when `options.surfaceDigest` — the wiring's
- * extraction of the INSTALLED build's wire surface — is a key of the
- * adapter's `surfaces` table; the registration then carries the installed
- * version with the usual route-table digest, so two machines on the same
- * unlisted-but-surface-identical release still agree. A miss refuses with
- * the digest and the table's size in the message, for the logs.
- * @throws with a field-naming message on any illegal shape.
- */
-export function normalizeAdapter(
-  input: unknown,
-  installedVersion: string,
-  options?: { surfaceDigest?: string; backendDigest?: string },
-): NormalizedAdapter {
+interface ValidatedAdapterShell {
+  readonly plugin: string
+  readonly versions: string[]
+  readonly routes: readonly unknown[]
+  readonly surfaces: Readonly<Record<string, string>> | undefined
+  readonly defaultConsent: boolean
+  readonly hooks: AdapterHooks
+}
+
+function validateAdapterHooks(input: Record<string, unknown>): AdapterHooks {
+  const hooks: AdapterHooks = {}
+  if (input.client !== undefined) {
+    if (!isPlainObject(input.client)) fail('client', 'expected an object')
+    for (const key of Object.keys(input.client)) {
+      if (key !== 'request' && key !== 'response') {
+        fail(`client.${key}`, 'unknown field (typo guard)')
+      }
+    }
+    const clientRequest = input.client.request
+    const clientResponse = input.client.response
+    if (clientRequest !== undefined && typeof clientRequest !== 'function') {
+      fail('client.request', 'must be a function')
+    }
+    if (clientResponse !== undefined && typeof clientResponse !== 'function') {
+      fail('client.response', 'must be a function')
+    }
+    if (typeof clientRequest === 'function' || typeof clientResponse === 'function') {
+      hooks.client = {
+        ...(typeof clientRequest === 'function'
+          ? { request: (ctx: AdapterRequestContext) => (clientRequest as (ctx: AdapterRequestContext) => AdapterVerdict)(ctx) }
+          : {}),
+        ...(typeof clientResponse === 'function'
+          ? { response: (ctx: AdapterResponseContext) => (clientResponse as (ctx: AdapterResponseContext) => unknown)(ctx) }
+          : {}),
+      }
+    }
+  }
+  if (input.server !== undefined) {
+    if (!isPlainObject(input.server)) fail('server', 'expected an object')
+    for (const key of Object.keys(input.server)) {
+      if (key !== 'request') {
+        fail(`server.${key}`, 'unknown field (typo guard)')
+      }
+    }
+    const serverRequest = input.server.request
+    if (serverRequest !== undefined && typeof serverRequest !== 'function') {
+      fail('server.request', 'must be a function')
+    }
+    if (typeof serverRequest === 'function') {
+      hooks.server = {
+        request: (ctx: AdapterRequestContext) => (serverRequest as (ctx: AdapterRequestContext) => AdapterVerdict)(ctx),
+      }
+    }
+  }
+  return hooks
+}
+
+function validateAdapterShell(input: unknown): ValidatedAdapterShell {
   if (!isPlainObject(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
     if (
@@ -567,33 +623,217 @@ export function normalizeAdapter(
   if (refusalTelemetry !== undefined) validateRefusalTelemetry(refusalTelemetry)
   validateSurfaceExtractor(input.surfaceExtractor)
   validateBackendFiles(input.backendFiles)
-  if (options?.backendDigest !== undefined && !HEX16_PATTERN.test(options.backendDigest)) {
-    fail('backendDigest', 'must be a 16-hex digest')
-  }
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
   }
-  if (!Array.isArray(versions) || versions.length === 0 || versions.some((v) => typeof v !== 'string' || v === '')) {
+  if (!Array.isArray(versions) || versions.length === 0 || versions.some((v) => typeof v !== 'string' || v.trim() === '')) {
     fail('versions', 'must be a non-empty array of version strings')
   }
-  // The surfaces table is validated whenever present, listed version or not
-  // (a malformed credential must not lurk until the one version that needs it).
+  let surfaces: Readonly<Record<string, string>> | undefined
   if (input.surfaces !== undefined) {
     if (!isPlainObject(input.surfaces)) fail('surfaces', 'expected an object (digest16 → remark)')
     for (const [key, value] of Object.entries(input.surfaces)) {
       if (!/^[0-9a-f]{16}$/u.test(key)) fail(`surfaces.${key}`, 'the key must be a 16-hex surface digest')
       if (typeof value !== 'string' || value === '') fail(`surfaces.${key}`, 'the remark must be a non-empty string')
     }
+    surfaces = input.surfaces as Record<string, string>
+  }
+  if (!Array.isArray(routes) || routes.length === 0) fail('routes', 'must be a non-empty array')
+  if (routes.length > MAX_ROUTES) fail('routes', `${routes.length} routes exceeds the ${MAX_ROUTES} cap`)
+  const hooks = validateAdapterHooks(input)
+  return {
+    plugin,
+    versions: [...versions] as string[],
+    routes,
+    surfaces,
+    defaultConsent: defaultConsent === true,
+    hooks,
+  }
+}
+
+function validateAndNormalizeAdapterRoute(route: unknown, index: number): NormalizedAdapterRoute {
+  if (!isPlainObject(route)) fail(`routes[${index}]`, 'expected an object')
+  for (const key of Object.keys(route)) {
+    if (
+      key !== 'path'
+      && key !== 'match'
+      && key !== 'methods'
+      && key !== 'maxBody'
+      && key !== 'stream'
+      && key !== 'upgrade'
+      && key !== 'locator'
+      && key !== 'local'
+      && key !== 'deny'
+      && key !== 'requiresSurface'
+    ) {
+      fail(`routes[${index}].${key}`, 'unknown field (typo guard)')
+    }
+  }
+  const requiresSurface = validateRequiresSurface((route as { requiresSurface?: unknown }).requiresSurface, index)
+  const { path, match, methods, maxBody, stream, upgrade, locator, local, deny } = route as unknown as AdapterRoute
+  if (typeof path !== 'string' || path === '' || !path.startsWith('/') || path.includes('?') || path.includes('#') || path.includes('..') || /\s/u.test(path)) {
+    fail(`routes[${index}].path`, `"${String(path)}" must be a plain absolute path`)
+  }
+  if (path.startsWith('/_dsh/') || path.startsWith('/api')) {
+    fail(`routes[${index}].path`, `"${path}" starts with a host-owned prefix (/_dsh/ or /api)`)
+  }
+  if (match !== 'exact' && match !== 'prefix') fail(`routes[${index}].match`, 'must be "exact" or "prefix"')
+  let normalizedMethods: string[]
+  if (methods === undefined) {
+    normalizedMethods = ['GET']
+  } else {
+    if (!Array.isArray(methods) || methods.length === 0) fail(`routes[${index}].methods`, 'must be a non-empty array of HTTP methods')
+    const upper: string[] = []
+    for (const entry of methods) {
+      if (typeof entry !== 'string' || !(BRIDGE_METHODS as readonly string[]).includes(entry)) {
+        fail(`routes[${index}].methods`, `${JSON.stringify(entry ?? null)} is not one of ${BRIDGE_METHODS.join(', ')}`)
+      }
+      if (!upper.includes(entry)) upper.push(entry)
+    }
+    upper.sort()
+    normalizedMethods = upper
+  }
+  const normalizedMaxBody = maxBody === undefined ? DEFAULT_ROUTE_BODY_BYTES : maxBody
+  if (typeof normalizedMaxBody !== 'number' || !Number.isInteger(normalizedMaxBody) || normalizedMaxBody <= 0 || normalizedMaxBody > MAX_ADAPTER_BODY_BYTES) {
+    fail(`routes[${index}].maxBody`, `must be a positive integer up to ${MAX_ADAPTER_BODY_BYTES}`)
+  }
+  const normalizedStream = stream === undefined ? false : stream
+  if (typeof normalizedStream !== 'boolean') fail(`routes[${index}].stream`, 'must be a boolean')
+  const normalizedUpgrade = upgrade === undefined ? false : upgrade
+  if (typeof normalizedUpgrade !== 'boolean') fail(`routes[${index}].upgrade`, 'must be a boolean')
+  if (normalizedUpgrade) {
+    if (normalizedStream) fail(`routes[${index}].upgrade`, 'cannot be combined with stream')
+    if (normalizedMethods.some((entry) => entry !== 'GET')) fail(`routes[${index}].upgrade`, 'upgrade routes are GET-only')
+  }
+  if (!isPlainObject(locator)) fail(`routes[${index}].locator`, 'expected an object')
+  let normalizedLocator: AdapterLocator
+  if (locator.in === 'query') {
+    if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
+      fail(`routes[${index}].locator.name`, 'must be a query parameter name')
+    }
+    normalizedLocator = { in: 'query', name: locator.name }
+  } else if (locator.in === 'path-segment') {
+    if (typeof locator.index !== 'number' || !Number.isInteger(locator.index) || locator.index < 0) {
+      fail(`routes[${index}].locator.index`, 'must be a non-negative integer')
+    }
+    if (match !== 'prefix') fail(`routes[${index}].locator`, 'path-segment locating needs a prefix route')
+    normalizedLocator = { in: 'path-segment', index: locator.index }
+  } else if (locator.in === 'json-body') {
+    if (!Array.isArray(locator.fields) || locator.fields.length === 0 || locator.fields.some((f) => typeof f !== 'string' || f === '')) {
+      fail(`routes[${index}].locator.fields`, 'must be a non-empty array of top-level field names')
+    }
+    normalizedLocator = { in: 'json-body', fields: [...locator.fields] }
+  } else if (locator.in === 'server') {
+    if (locator.from !== 'query' && locator.from !== 'header') {
+      fail(`routes[${index}].locator.from`, 'must be "query" or "header"')
+    }
+    if (locator.from === 'query') {
+      if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
+        fail(`routes[${index}].locator.name`, 'must be a query parameter name')
+      }
+    } else {
+      if (!isValidServerLocatorHeaderName(locator.name)) {
+        fail(`routes[${index}].locator.name`, `"${String(locator.name)}" must be a lowercase x-* header name not starting with x-zen-remote- or x-zr-`)
+      }
+      if (normalizedUpgrade) {
+        fail(`routes[${index}].locator`, 'server header locator cannot be combined with upgrade')
+      }
+    }
+    normalizedLocator = { in: 'server', from: locator.from, name: locator.name }
+  } else {
+    fail(`routes[${index}].locator.in`, 'must be "query", "path-segment", "json-body" or "server"')
+  }
+  if (local !== undefined && local !== true && local !== false) fail(`routes[${index}].local`, 'must be a boolean')
+  const normalizedLocal: boolean = local === true
+  if (deny !== undefined && typeof deny !== 'function') fail(`routes[${index}].deny`, 'must be a function or omitted')
+  return {
+    path,
+    match,
+    methods: normalizedMethods,
+    maxBody: normalizedMaxBody,
+    stream: normalizedStream,
+    upgrade: normalizedUpgrade,
+    locator: normalizedLocator,
+    local: normalizedLocal,
+    ...(requiresSurface !== undefined ? { requiresSurface } : {}),
+    ...(deny !== undefined && typeof deny === 'function' ? { deny: deny as AdapterRoute['deny'] } : {}),
+  }
+}
+
+export function validateAdapterDefinition(input: unknown): void {
+  const shell = validateAdapterShell(input)
+  const seenByPath = new Map<string, Set<string> | null>()
+  for (const [index, route] of shell.routes.entries()) {
+    const normalizedRoute = validateAndNormalizeAdapterRoute(route, index)
+    const existing = seenByPath.get(normalizedRoute.path)
+    if (normalizedRoute.requiresSurface === undefined) {
+      if (existing !== undefined) {
+        fail(`routes[${index}].path`, `duplicate path "${normalizedRoute.path}"`)
+      }
+      seenByPath.set(normalizedRoute.path, null)
+    } else {
+      if (existing === null) {
+        fail(`routes[${index}].path`, `duplicate path "${normalizedRoute.path}"`)
+      }
+      const digests = typeof normalizedRoute.requiresSurface === 'string'
+        ? [normalizedRoute.requiresSurface]
+        : normalizedRoute.requiresSurface
+      const surfaceSet = existing ?? new Set<string>()
+      for (const digest of digests) {
+        if (surfaceSet.has(digest)) {
+          fail(`routes[${index}].path`, `duplicate path "${normalizedRoute.path}"`)
+        }
+        surfaceSet.add(digest)
+      }
+      if (existing === undefined) seenByPath.set(normalizedRoute.path, surfaceSet)
+    }
+  }
+}
+
+export function assertValidRuntimeAdapter(
+  adapter: unknown,
+  existingAdapters: readonly AdapterRegistryEntry[],
+): BridgeAdapterDefinition {
+  validateAdapterDefinition(adapter)
+  if ((adapter as { defaultConsent?: unknown }).defaultConsent === true) {
+    throw new Error('runtime adapter: defaultConsent: true is forbidden for externally registered adapters')
+  }
+  assertValidAdapters([...existingAdapters, adapter as AdapterRegistryEntry])
+  return adapter as BridgeAdapterDefinition
+}
+
+/** Validate one adapter's route table and fold it, together with the
+ * INSTALLED plugin version, into the registry-ready form.
+ *
+ * Route paths follow the cooperative declaration's rules verbatim (plain
+ * absolute paths, off the host-owned `/_dsh/` and `/api` prefixes) — an
+ * adapter must not be able to reach anything a declaration cannot. The
+ * installed version must be listed EXACTLY (`versions` are what the
+ * adapter was written against) — with ONE out (PB-19): a version outside
+ * the list is admitted anyway when `options.surfaceDigest` — the wiring's
+ * extraction of the INSTALLED build's wire surface — is a key of the
+ * adapter's `surfaces` table; the registration then carries the installed
+ * version with the usual route-table digest, so two machines on the same
+ * unlisted-but-surface-identical release still agree. A miss refuses with
+ * the digest and the table's size in the message, for the logs.
+ * @throws with a field-naming message on any illegal shape.
+ */
+export function normalizeAdapter(
+  input: unknown,
+  installedVersion: string,
+  options?: { surfaceDigest?: string; backendDigest?: string },
+): NormalizedAdapter {
+  const shell = validateAdapterShell(input)
+  const { plugin, versions, routes, surfaces, defaultConsent, hooks } = shell
+  if (options?.backendDigest !== undefined && !HEX16_PATTERN.test(options.backendDigest)) {
+    fail('backendDigest', 'must be a 16-hex digest')
   }
   if (!versions.includes(installedVersion)) {
     const surfaceDigest = options?.surfaceDigest
-    const surfaces = input.surfaces as Record<string, string> | undefined
     if (!(surfaceDigest !== undefined && surfaces !== undefined && Object.hasOwn(surfaces, surfaceDigest))) {
       fail('versions', `installed version "${installedVersion}" is not among the adapter's versions (surface ${surfaceDigest ?? 'not computed'} vs ${surfaces === undefined ? 0 : Object.keys(surfaces).length} listed)`)
     }
   }
-  if (!Array.isArray(routes) || routes.length === 0) fail('routes', 'must be a non-empty array')
-  if (routes.length > MAX_ROUTES) fail('routes', `${routes.length} routes exceeds the ${MAX_ROUTES} cap`)
 
   // PB-27: the generation gate. A route carrying `requiresSurface` exists
   // only in the wire-surface generation that digest names; the INSTALLED
@@ -604,7 +844,7 @@ export function normalizeAdapter(
   // for listed versions too — otherwise every gated route would silently
   // drop and the generation they belong to would bridge half a surface:
   // refuse loudly instead (fail closed, no guessing).
-  const hasGatedRoutes = (routes as unknown[]).some((route) => isPlainObject(route) && route.requiresSurface !== undefined)
+  const hasGatedRoutes = routes.some((route) => isPlainObject(route) && route.requiresSurface !== undefined)
   const installedSurfaceDigest = options?.surfaceDigest
   if (hasGatedRoutes) {
     if (installedSurfaceDigest === undefined) {
@@ -613,120 +853,24 @@ export function normalizeAdapter(
     // Fail-closed whitelist closure: when an adapter carries both gated routes
     // and a surfaces table, a listed version whose extracted surface digest is
     // not whitelisted must fail rather than silently dropping gated routes.
-    if (input.surfaces !== undefined && !Object.hasOwn(input.surfaces, installedSurfaceDigest)) {
+    if (surfaces !== undefined && !Object.hasOwn(surfaces, installedSurfaceDigest)) {
       fail('surfaces', `installed surface digest "${installedSurfaceDigest}" is not whitelisted in the adapter's surfaces table`)
     }
   }
 
   const seen = new Set<string>()
   const normalized: NormalizedAdapterRoute[] = []
-  for (const [routeIndex, route] of (routes as unknown[]).entries()) {
-    const index = routeIndex
-    if (!isPlainObject(route)) fail(`routes[${index}]`, 'expected an object')
-    for (const key of Object.keys(route)) {
-      if (key !== 'path' && key !== 'match' && key !== 'methods' && key !== 'maxBody' && key !== 'stream' && key !== 'upgrade' && key !== 'locator' && key !== 'local' && key !== 'deny' && key !== 'requiresSurface') {
-        fail(`routes[${index}].${key}`, 'unknown field (typo guard)')
-      }
-    }
-    // The generation gate itself: validated before the drop decision so a
-    // malformed gate never hides behind a matching digest.
-    const requiresSurface = validateRequiresSurface((route as { requiresSurface?: unknown }).requiresSurface, index)
-    if (requiresSurface !== undefined && installedSurfaceDigest !== undefined) {
-      const matches = typeof requiresSurface === 'string'
-        ? requiresSurface === installedSurfaceDigest
-        : requiresSurface.includes(installedSurfaceDigest)
+  for (const [index, route] of routes.entries()) {
+    const normalizedRoute = validateAndNormalizeAdapterRoute(route, index)
+    if (normalizedRoute.requiresSurface !== undefined && installedSurfaceDigest !== undefined) {
+      const matches = typeof normalizedRoute.requiresSurface === 'string'
+        ? normalizedRoute.requiresSurface === installedSurfaceDigest
+        : normalizedRoute.requiresSurface.includes(installedSurfaceDigest)
       if (!matches) continue
     }
-    const { path, match, methods, maxBody, stream, upgrade, locator, local, deny } = route as unknown as AdapterRoute
-    if (typeof path !== 'string' || path === '' || !path.startsWith('/') || path.includes('?') || path.includes('#') || path.includes('..') || /\s/u.test(path)) {
-      fail(`routes[${index}].path`, `"${String(path)}" must be a plain absolute path`)
-    }
-    if (path.startsWith('/_dsh/') || path.startsWith('/api')) {
-      fail(`routes[${index}].path`, `"${path}" starts with a host-owned prefix (/_dsh/ or /api)`)
-    }
-    if (match !== 'exact' && match !== 'prefix') fail(`routes[${index}].match`, 'must be "exact" or "prefix"')
-    if (seen.has(path)) fail(`routes[${index}].path`, `duplicate path "${path}"`)
-    seen.add(path)
-    let normalizedMethods: string[]
-    if (methods === undefined) {
-      normalizedMethods = ['GET']
-    } else {
-      if (!Array.isArray(methods) || methods.length === 0) fail(`routes[${index}].methods`, 'must be a non-empty array of HTTP methods')
-      const upper: string[] = []
-      for (const entry of methods) {
-        if (typeof entry !== 'string' || !(BRIDGE_METHODS as readonly string[]).includes(entry)) {
-          fail(`routes[${index}].methods`, `${JSON.stringify(entry ?? null)} is not one of ${BRIDGE_METHODS.join(', ')}`)
-        }
-        if (!upper.includes(entry)) upper.push(entry)
-      }
-      upper.sort()
-      normalizedMethods = upper
-    }
-    const normalizedMaxBody = maxBody === undefined ? DEFAULT_ROUTE_BODY_BYTES : maxBody
-    if (typeof normalizedMaxBody !== 'number' || !Number.isInteger(normalizedMaxBody) || normalizedMaxBody <= 0 || normalizedMaxBody > MAX_ADAPTER_BODY_BYTES) {
-      fail(`routes[${index}].maxBody`, `must be a positive integer up to ${MAX_ADAPTER_BODY_BYTES}`)
-    }
-    const normalizedStream = stream === undefined ? false : stream
-    if (typeof normalizedStream !== 'boolean') fail(`routes[${index}].stream`, 'must be a boolean')
-    const normalizedUpgrade = upgrade === undefined ? false : upgrade
-    if (typeof normalizedUpgrade !== 'boolean') fail(`routes[${index}].upgrade`, 'must be a boolean')
-    if (normalizedUpgrade) {
-      if (normalizedStream) fail(`routes[${index}].upgrade`, 'cannot be combined with stream')
-      if (normalizedMethods.some((entry) => entry !== 'GET')) fail(`routes[${index}].upgrade`, 'upgrade routes are GET-only')
-    }
-    if (!isPlainObject(locator)) fail(`routes[${index}].locator`, 'expected an object')
-    let normalizedLocator: AdapterLocator
-    if (locator.in === 'query') {
-      if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
-        fail(`routes[${index}].locator.name`, 'must be a query parameter name')
-      }
-      normalizedLocator = { in: 'query', name: locator.name }
-    } else if (locator.in === 'path-segment') {
-      if (typeof locator.index !== 'number' || !Number.isInteger(locator.index) || locator.index < 0) {
-        fail(`routes[${index}].locator.index`, 'must be a non-negative integer')
-      }
-      if (match !== 'prefix') fail(`routes[${index}].locator`, 'path-segment locating needs a prefix route')
-      normalizedLocator = { in: 'path-segment', index: locator.index }
-    } else if (locator.in === 'json-body') {
-      if (!Array.isArray(locator.fields) || locator.fields.length === 0 || locator.fields.some((f) => typeof f !== 'string' || f === '')) {
-        fail(`routes[${index}].locator.fields`, 'must be a non-empty array of top-level field names')
-      }
-      normalizedLocator = { in: 'json-body', fields: [...locator.fields] }
-    } else if (locator.in === 'server') {
-      if (locator.from !== 'query' && locator.from !== 'header') {
-        fail(`routes[${index}].locator.from`, 'must be "query" or "header"')
-      }
-      if (locator.from === 'query') {
-        if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
-          fail(`routes[${index}].locator.name`, 'must be a query parameter name')
-        }
-      } else {
-        if (!isValidServerLocatorHeaderName(locator.name)) {
-          fail(`routes[${index}].locator.name`, `"${String(locator.name)}" must be a lowercase x-* header name not starting with x-zen-remote- or x-zr-`)
-        }
-        if (normalizedUpgrade) {
-          fail(`routes[${index}].locator`, 'server header locator cannot be combined with upgrade')
-        }
-      }
-      normalizedLocator = { in: 'server', from: locator.from, name: locator.name }
-    } else {
-      fail(`routes[${index}].locator.in`, 'must be "query", "path-segment", "json-body" or "server"')
-    }
-    if (local !== undefined && local !== true && local !== false) fail(`routes[${index}].local`, 'must be a boolean')
-    const normalizedLocal: boolean = local === true
-    if (deny !== undefined && typeof deny !== 'function') fail(`routes[${index}].deny`, 'must be a function or omitted')
-    normalized.push({
-      path,
-      match,
-      methods: normalizedMethods,
-      maxBody: normalizedMaxBody,
-      stream: normalizedStream,
-      upgrade: normalizedUpgrade,
-      locator: normalizedLocator,
-      local: normalizedLocal,
-      ...(requiresSurface !== undefined ? { requiresSurface } : {}),
-      ...(deny !== undefined && typeof deny === 'function' ? { deny: deny as AdapterRoute['deny'] } : {}),
-    })
+    if (seen.has(normalizedRoute.path)) fail(`routes[${index}].path`, `duplicate path "${normalizedRoute.path}"`)
+    seen.add(normalizedRoute.path)
+    normalized.push(normalizedRoute)
   }
   if (normalized.length === 0) fail('routes', 'no routes apply to the installed build')
   normalized.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
@@ -770,23 +914,7 @@ export function normalizeAdapter(
       : {}),
     ...(options?.backendDigest !== undefined ? { backendDigest: options.backendDigest } : {}),
   }
-  const hooks: AdapterHooks = {}
-  if (isPlainObject(input.client) || input.client === undefined) {
-    const client = input.client as AdapterHooks['client']
-    if (client !== undefined && (typeof client.request === 'function' || typeof client.response === 'function')) {
-      hooks.client = {
-        ...(typeof client.request === 'function' ? { request: (ctx) => client.request!(ctx) } : {}),
-        ...(typeof client.response === 'function' ? { response: (ctx) => client.response!(ctx) } : {}),
-      }
-    }
-  }
-  if (isPlainObject(input.server) || input.server === undefined) {
-    const server = input.server as AdapterHooks['server']
-    if (server !== undefined && typeof server.request === 'function') {
-      hooks.server = { request: (ctx) => server.request!(ctx) }
-    }
-  }
-  return { plugin, versions: [...versions] as string[], routes: normalized, digest, declaration, defaultConsent: defaultConsent === true, hooks }
+  return { plugin, versions, routes: normalized, digest, declaration, defaultConsent, hooks }
 }
 
 function hashAdapterRoutes(payload: { plugin: string; version?: string; routes: NormalizedAdapterRoute[] }): string {

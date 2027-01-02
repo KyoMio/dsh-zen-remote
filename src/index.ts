@@ -96,7 +96,14 @@ import { ADAPTERS } from './adapters/index.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
 import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
-import { createBridgeRegistry, compareBridges, pluginCompatFields } from './plugin-bridge.js'
+import {
+  PLUGIN_BRIDGE_API_VERSION,
+  PLUGIN_BRIDGE_CAPABILITIES,
+  compareBridges,
+  createBridgePolicyRegistry,
+  createBridgeRegistry,
+  pluginCompatFields,
+} from './plugin-bridge.js'
 import { createWizardHandler, WIZARD_ROUTE_PREFIX } from './wizard/routes.js'
 import type { WizardHandlerOptions } from './wizard/routes.js'
 import { createCaddyManager } from './wizard/caddy-process.js'
@@ -106,13 +113,21 @@ import { createCloudflaredManager, readTunnelTokenFile, tunnelTokenConfigured, w
 import { checkDomainOnCloudflare as runTunnelCheck, setupTunnel } from './wizard/tunnel-orchestrator.js'
 import { detectForwardedSource, parseProxyList } from './wizard/source-detect.js'
 import { createVerificationManager } from './wizard/verify.js'
-import type { BridgeDeclaration, BridgeRegistry, BridgeStatus, ServerPluginEntry, ZenRemoteService } from './plugin-bridge.js'
+import type {
+  BridgeDeclaration,
+  BridgeRegistry,
+  BridgeStatus,
+  PeerBridgeStatusSnapshot,
+  RemotePeerSnapshot,
+  ServerPluginEntry,
+  ZenRemoteService,
+} from './plugin-bridge.js'
 import { createPluginLoopback } from './plugin-loopback.js'
 import { createPluginTunnel } from './plugin-tunnel.js'
 import { resolveUpstreamTokenUrl } from './upstream-token.js'
 import { createLogRing, createPluginLog } from './log-ring.js'
 import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js'
-import { toVirtual } from './virtual-id.js'
+import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
 import { applyUnshadowedRowKeys, clearUnshadowedRowKeys, writeCliConfig } from './cli/config-writer.js'
 import { acquireCliIpcServer } from './cli/ipc-server.js'
 import type { CliIpcDelegate, CliRouteHandler } from './cli/ipc-server.js'
@@ -140,8 +155,15 @@ export type {
   BridgeRewriteFields,
   BridgeRewriteIds,
   BridgeRoute,
+  BridgeScope,
+  BridgeStatus,
+  PeerBridgeStatusSnapshot,
+  RemotePeerSnapshot,
+  RuntimeBridgeAdapter,
   ZenRemoteService,
+  ZenRemoteVirtualIdHelpers,
 } from './plugin-bridge.js'
+export type { BridgeAdapterDefinition } from './plugin-adapter-core.js'
 export {
   BRIDGE_SAFE_REQUEST_HEADERS,
   BRIDGE_SAFE_RESPONSE_HEADERS,
@@ -948,13 +970,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     warn: (text) => { logWarn('dsh-zen-remote plugin bridge: %s', text) },
   })
   bridgeRegistry = registry
-  try {
-    const service: ZenRemoteService = {
-      bridge: (declaration: BridgeDeclaration) => registry.register(declaration),
+  const policyRegistry = createBridgePolicyRegistry()
+  const peerBridgeListeners = new Set<{ readonly fn: () => void }>()
+  const emitPeerBridgeChange = (): void => {
+    for (const entry of [...peerBridgeListeners]) {
+      try {
+        entry.fn()
+      } catch (error) {
+        logWarn('dsh-zen-remote plugin bridge: onPeersChange listener failed: %s', message(error))
+      }
     }
-    ctx.provide('zenRemote', service)
-  } catch (error) {
-    logWarn('dsh-zen-remote: cannot provide the "zenRemote" service: %s', message(error))
   }
   let rowRelayPool: RelayPool | undefined
   const reconciler: AdapterReconciler = createAdapterReconciler({
@@ -965,8 +990,107 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     resolveBackendDigest: resolveAdapterBackendDigest,
     logInfo,
     logWarn,
+    onChange: () => {
+      rowRelayPool?.refreshHandshakes()
+      emitPeerBridgeChange()
+    },
   })
   reconciler.reconcileNow(true)
+  const listPeers = (plugin?: string): readonly RemotePeerSnapshot[] => {
+    if (rowRelayPool === undefined) return []
+    reconciler.reconcileNow()
+    const filterPlugin = typeof plugin === 'string' && plugin !== '' ? plugin : undefined
+    const localDecl = filterPlugin !== undefined ? registry.get(filterPlugin) : undefined
+    return rowRelayPool
+      .entries()
+      .filter(
+        (entry): entry is typeof entry & { serverId: string } =>
+          typeof entry.serverId === 'string' && entry.serverId !== '',
+      )
+      .sort((a, b) => {
+        if (a.displayName !== b.displayName) return a.displayName < b.displayName ? -1 : 1
+        return a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0
+      })
+      .map((entry): RemotePeerSnapshot => {
+        const online = entry.client.state === 'online'
+        const handshake = entry.client.handshakeInfo
+        const dshVersion =
+          typeof handshake?.dshVersion === 'string' && handshake.dshVersion !== ''
+            ? handshake.dshVersion
+            : undefined
+        const capabilities = Array.isArray(handshake?.capabilities) ? [...handshake.capabilities] : []
+        const bridge = localDecl !== undefined
+          ? compareBridges([localDecl], handshake?.plugins, online)[0]
+          : undefined
+        return {
+          serverId: entry.serverId,
+          displayName: entry.displayName,
+          online,
+          ...(dshVersion !== undefined ? { dshVersion } : {}),
+          capabilities,
+          ...(bridge !== undefined ? { bridge } : {}),
+        }
+      })
+  }
+  const getBridgeStatus = (plugin: string, serverId?: string): readonly PeerBridgeStatusSnapshot[] => {
+    if (rowRelayPool === undefined || typeof plugin !== 'string' || plugin === '') return []
+    reconciler.reconcileNow()
+    const localDecl = registry.get(plugin)
+    if (localDecl === undefined) return []
+    return rowRelayPool
+      .entries()
+      .filter(
+        (entry): entry is typeof entry & { serverId: string } =>
+          typeof entry.serverId === 'string'
+          && entry.serverId !== ''
+          && (serverId === undefined || entry.serverId === serverId),
+      )
+      .sort((a, b) => {
+        if (a.displayName !== b.displayName) return a.displayName < b.displayName ? -1 : 1
+        return a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0
+      })
+      .flatMap((entry): PeerBridgeStatusSnapshot[] => {
+        const online = entry.client.state === 'online'
+        const status = compareBridges([localDecl], entry.client.handshakeInfo?.plugins, online)[0]
+        if (status === undefined) return []
+        return [{
+          ...status,
+          serverId: entry.serverId,
+          displayName: entry.displayName,
+          online,
+        }]
+      })
+  }
+  const onPeersChange = (listener: () => void): (() => void) => {
+    if (typeof listener !== 'function') {
+      throw new TypeError('onPeersChange listener must be a function')
+    }
+    const entry = { fn: listener }
+    peerBridgeListeners.add(entry)
+    return () => {
+      peerBridgeListeners.delete(entry)
+    }
+  }
+  try {
+    const service: ZenRemoteService = {
+      bridge: (declaration: BridgeDeclaration) => registry.register(declaration),
+      apiVersion: PLUGIN_BRIDGE_API_VERSION,
+      capabilities: Object.freeze([...PLUGIN_BRIDGE_CAPABILITIES]),
+      listPeers,
+      getBridgeStatus,
+      onPeersChange,
+      virtualId: Object.freeze({
+        isVirtual: (value: unknown): value is string => isVirtual(value),
+        toVirtual,
+        fromVirtual,
+      }),
+      registerAdapter: (adapter) => reconciler.addAdapter(adapter),
+      registerPolicy: (evaluator) => policyRegistry.register(evaluator),
+    }
+    ctx.provide('zenRemote', service)
+  } catch (error) {
+    logWarn('dsh-zen-remote: cannot provide the "zenRemote" service: %s', message(error))
+  }
   ctx.effect(() => {
     let offConfigReload: (() => void) | undefined
     try {
@@ -980,10 +1104,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
     const offRegistryChange = registry.onChange(() => {
       rowRelayPool?.refreshHandshakes()
+      emitPeerBridgeChange()
     })
     return () => {
       offConfigReload?.()
       offRegistryChange()
+      peerBridgeListeners.clear()
       reconciler.dispose()
       if (bridgeRegistry === registry) bridgeRegistry = undefined
     }
@@ -1270,9 +1396,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       }
     }
     // Run before DSH's own webserver/request listener for browser QR login.
-    const adapterViaGatewayRefusals = collectViaGatewayRefusals(ADAPTERS)
     ctx.on('webserver/request', createRemoteConnectionGuard({
-      extraRefusals: adapterViaGatewayRefusals,
+      getExtraRefusals: () => collectViaGatewayRefusals(reconciler.getAllAdapterDefs()),
       admit: (req) => (guardAdmit !== undefined ? { ok: !('rejection' in guardAdmit(req)) } : { ok: false }),
       getWorkspaceManagePolicy,
       getExistingWorkspacePaths,
@@ -2563,8 +2688,14 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             getConsent: pluginConsent,
             loopback: pluginLoopback,
             getAdapters: () => reconciler.getAdapters(),
+            evaluatePolicy: (policyCtx) => policyRegistry.evaluate(policyCtx),
             tunnel: createPluginTunnel({
-              bridge: { registry, getConsent: pluginConsent, loopback: pluginLoopback },
+              bridge: {
+                registry,
+                getConsent: pluginConsent,
+                loopback: pluginLoopback,
+                evaluatePolicy: (policyCtx) => policyRegistry.evaluate(policyCtx),
+              },
               getTarget: getLoopbackTarget,
               isAccessible: (sessionId) => store.isAccessible(sessionId, parentIndex.parentOf),
               heartbeatMs: 15_000,
@@ -2790,6 +2921,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           }
         }
         interceptHandle?.notePoolEvent()
+        emitPeerBridgeChange()
       },
       onServerRemoved: ({ entryId, serverId, reason }) => {
         poolRingStates.delete(entryId)
@@ -2801,6 +2933,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         } else {
           interceptHandle?.notePoolEvent()
         }
+        emitPeerBridgeChange()
       },
     })
     rowRelayPool = relayPool
@@ -3756,7 +3889,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         telemetryClient.recordError({ subsystem: 'plugin_bridge', errorCode: 'shape_mismatch' })
         return
       }
-      const adapterRefusalTelemetry = collectRefusalTelemetry(ADAPTERS)
       const handle = installPluginRouteIntercept({
         webServer: raw,
         registry,
@@ -3791,7 +3923,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         onTelemetryRefusal: (reason) => {
           telemetryClient.recordError({
             subsystem: 'plugin_bridge',
-            errorCode: mapBridgeRefusalToTelemetryCode(reason, adapterRefusalTelemetry),
+            errorCode: mapBridgeRefusalToTelemetryCode(reason, collectRefusalTelemetry(reconciler.getAllAdapterDefs())),
           })
         },
       })

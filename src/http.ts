@@ -306,6 +306,7 @@ export interface WorkspaceManagePolicy {
 
 export interface RemoteConnectionGuardOptions {
   extraRefusals?: readonly ViaGatewayRefusalRule[]
+  getExtraRefusals?: () => readonly ViaGatewayRefusalRule[]
   admit?: (req: IncomingMessage) => { readonly ok: boolean }
   getWorkspaceManagePolicy?: () => WorkspaceManagePolicy
   getExistingWorkspacePaths?: (requestBody: Record<string, unknown>) => Promise<ReadonlySet<string> | null>
@@ -531,6 +532,15 @@ export function createRemoteConnectionGuard(
       if (matchesViaGatewayRefusal(rule, path, req.method)) {
         refuseViaGateway(res, rule.status ?? 403)
         return
+      }
+    }
+    const dynamicRefusals = options?.getExtraRefusals?.()
+    if (dynamicRefusals !== undefined) {
+      for (const rule of dynamicRefusals) {
+        if (matchesViaGatewayRefusal(rule, path, req.method)) {
+          refuseViaGateway(res, rule.status ?? 403)
+          return
+        }
       }
     }
     return next()

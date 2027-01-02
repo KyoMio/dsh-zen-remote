@@ -2,8 +2,12 @@ import { readFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { compareVersionDirection } from './compat-policy.js'
 import { isPlainObject } from './plain-object.js'
-import { adapterOwnsRegistryEntry, normalizeAdapter } from './plugin-adapter-core.js'
-import type { NormalizedAdapter } from './plugin-adapter-core.js'
+import {
+  adapterOwnsRegistryEntry,
+  assertValidRuntimeAdapter,
+  normalizeAdapter,
+} from './plugin-adapter-core.js'
+import type { BridgeAdapterDefinition, NormalizedAdapter } from './plugin-adapter-core.js'
 import type { BridgeRegistry } from './plugin-bridge.js'
 
 const DEFAULT_RECONCILE_INTERVAL_MS = 2_000
@@ -17,9 +21,21 @@ export interface LocalPluginSnapshot {
   stagedVersion?: string
 }
 
-export interface AdapterReconciler {
+export interface AdapterReconciler<
+  TAdapter extends {
+    plugin: string
+    versions: readonly string[]
+    routes: readonly { requiresSurface?: unknown }[]
+    surfaceExtractor?: unknown
+    backendFiles?: unknown
+    viaGatewayRefusals?: unknown
+    refusalTelemetry?: unknown
+  } = BridgeAdapterDefinition,
+> {
   reconcileNow(force?: boolean): boolean
   getAdapters(): readonly NormalizedAdapter[]
+  getAllAdapterDefs(): readonly TAdapter[]
+  addAdapter(adapter: TAdapter): () => void
   getLocalPlugins(): LocalPluginSnapshot[]
   getStagedVersion(plugin: string): string | undefined
   dispose(): void
@@ -283,6 +299,8 @@ export function createAdapterReconciler<
     routes: readonly { requiresSurface?: unknown }[]
     surfaceExtractor?: unknown
     backendFiles?: unknown
+    viaGatewayRefusals?: unknown
+    refusalTelemetry?: unknown
   },
 >(options: {
   readonly adapters: readonly TAdapter[]
@@ -301,9 +319,10 @@ export function createAdapterReconciler<
   ) => string | undefined
   readonly logInfo?: (format: string, ...args: unknown[]) => void
   readonly logWarn?: (format: string, ...args: unknown[]) => void
+  readonly onChange?: () => void
   readonly minIntervalMs?: number
   readonly now?: () => number
-}): AdapterReconciler {
+}): AdapterReconciler<TAdapter> {
   const {
     adapters,
     registry,
@@ -312,6 +331,7 @@ export function createAdapterReconciler<
     resolveBackendDigest,
     logInfo,
     logWarn,
+    onChange,
   } = options
   const minIntervalMs =
     options.minIntervalMs !== undefined && Number.isFinite(options.minIntervalMs) && options.minIntervalMs >= 0
@@ -319,6 +339,8 @@ export function createAdapterReconciler<
       : DEFAULT_RECONCILE_INTERVAL_MS
   const now = options.now ?? Date.now
 
+  const staticPluginNames = new Set(adapters.map((adapter) => adapter.plugin))
+  const dynamicAdapters: Array<{ readonly token: object; readonly adapter: TAdapter }> = []
   const slots = new Map<string, AdapterSlot>()
   for (const adapter of adapters) {
     slots.set(adapter.plugin, {})
@@ -330,6 +352,19 @@ export function createAdapterReconciler<
   const emitWarn = (text: string): void => {
     logWarn?.('dsh-zen-remote adapter: %s', text)
   }
+
+  const notifyChange = (): void => {
+    try {
+      onChange?.()
+    } catch (error) {
+      emitWarn(`onChange listener failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const getAllAdapterDefs = (): readonly TAdapter[] => [
+    ...adapters,
+    ...dynamicAdapters.map((entry) => entry.adapter),
+  ]
 
   const clearRunning = (slot: AdapterSlot, pluginName: string): boolean => {
     if (slot.running === undefined) return false
@@ -348,7 +383,8 @@ export function createAdapterReconciler<
       return false
     }
     lastReconcileAt = ts
-    if (adapters.length === 0) return false
+    const allAdapters = getAllAdapterDefs()
+    if (allAdapters.length === 0) return false
 
     const holder = getContext()
     const packages = readServiceSafely(holder, 'pluginPackages') as PluginPackagesServiceLike | undefined
@@ -357,7 +393,7 @@ export function createAdapterReconciler<
     const latestResolution = readLatestResolution(packages)
 
     let changed = false
-    for (const adapter of adapters) {
+    for (const adapter of allAdapters) {
       const slot = slots.get(adapter.plugin) ?? (() => {
         const created: AdapterSlot = {}
         slots.set(adapter.plugin, created)
@@ -496,11 +532,41 @@ export function createAdapterReconciler<
     return changed
   }
 
+  const addAdapter = (adapter: TAdapter): (() => void) => {
+    if (disposed) {
+      throw new Error('runtime adapter: adapter reconciler is disposed')
+    }
+    const validated = assertValidRuntimeAdapter(adapter, getAllAdapterDefs()) as unknown as TAdapter
+    const token = {}
+    dynamicAdapters.push({ token, adapter: validated })
+    if (!slots.has(validated.plugin)) {
+      slots.set(validated.plugin, {})
+    }
+    reconcileNow(true)
+    notifyChange()
+    let entryDisposed = false
+    return () => {
+      if (entryDisposed) return
+      entryDisposed = true
+      const idx = dynamicAdapters.findIndex((entry) => entry.token === token)
+      if (idx === -1) return
+      dynamicAdapters.splice(idx, 1)
+      const slot = slots.get(validated.plugin)
+      if (slot !== undefined) {
+        clearRunning(slot, validated.plugin)
+        if (!staticPluginNames.has(validated.plugin)) {
+          slots.delete(validated.plugin)
+        }
+      }
+      notifyChange()
+    }
+  }
+
   return {
     reconcileNow,
     getAdapters(): readonly NormalizedAdapter[] {
       const live: NormalizedAdapter[] = []
-      for (const adapter of adapters) {
+      for (const adapter of getAllAdapterDefs()) {
         const running = slots.get(adapter.plugin)?.running
         if (running !== undefined && adapterOwnsRegistryEntry(running, registry.get(running.plugin))) {
           live.push(running)
@@ -508,6 +574,8 @@ export function createAdapterReconciler<
       }
       return live
     },
+    getAllAdapterDefs,
+    addAdapter,
     getLocalPlugins(): LocalPluginSnapshot[] {
       return registry.list().map((declaration) => {
         const slot = slots.get(declaration.plugin)
@@ -537,10 +605,16 @@ export function createAdapterReconciler<
     dispose(): void {
       if (disposed) return
       disposed = true
+      dynamicAdapters.length = 0
       for (const [pluginName, slot] of slots.entries()) {
         clearRunning(slot, pluginName)
         slot.stagedVersion = undefined
         slot.lastOutcomeKey = undefined
+      }
+      for (const pluginName of [...slots.keys()]) {
+        if (!staticPluginNames.has(pluginName)) {
+          slots.delete(pluginName)
+        }
       }
     },
   }

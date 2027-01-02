@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { compareVersionDirection, olderSideOfDirection, sameMajorMinorTrack } from './compat-policy.js'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 import { isPlainObject } from './plain-object.js'
+import type { BridgeAdapterDefinition } from './plugin-adapter-core.js'
 
 /** Where a bridged route's caller supplies the session id. `'session'` — the
  * data is scoped to one session, forwarded after the server checks the share.
@@ -734,6 +735,31 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
   return { plugin, version, routes: normalizedRoutes, digest }
 }
 
+export type RuntimeBridgeAdapter = Omit<BridgeAdapterDefinition, 'defaultConsent'> & {
+  readonly defaultConsent?: false
+}
+
+export interface RemotePeerSnapshot {
+  readonly serverId: string
+  readonly displayName: string
+  readonly online: boolean
+  readonly dshVersion?: string
+  readonly capabilities: readonly string[]
+  readonly bridge?: BridgeStatus
+}
+
+export interface PeerBridgeStatusSnapshot extends BridgeStatus {
+  readonly serverId: string
+  readonly displayName: string
+  readonly online: boolean
+}
+
+export interface ZenRemoteVirtualIdHelpers {
+  isVirtual(value: unknown): value is string
+  toVirtual(serverId: string, id: string): string
+  fromVirtual(value: unknown): { serverId: string; id: string } | undefined
+}
+
 /** The service provided on the row context as `zenRemote`, both roles. Other
  * plugins reach it with `ctx.inject(['zenRemote'], (c) => …)`; when
  * zen-remote is not installed the inject never fires, so dependents need no
@@ -744,6 +770,14 @@ export interface ZenRemoteService {
    * declaration (nothing is registered); on success returns the dispose that
    * removes exactly this registration. */
   bridge(declaration: BridgeDeclaration): () => void
+  readonly apiVersion: number
+  readonly capabilities: readonly string[]
+  listPeers(plugin?: string): readonly RemotePeerSnapshot[]
+  getBridgeStatus(plugin: string, serverId?: string): readonly PeerBridgeStatusSnapshot[]
+  onPeersChange(listener: () => void): () => void
+  readonly virtualId: ZenRemoteVirtualIdHelpers
+  registerAdapter(adapter: RuntimeBridgeAdapter): () => void
+  registerPolicy(evaluator: BridgePolicyEvaluator): () => void
 }
 
 /** How `register` reports a same-plugin overwrite. Injectable so tests (and
