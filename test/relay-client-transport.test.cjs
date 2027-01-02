@@ -251,3 +251,64 @@ test('transport.fetchSessionSnapshot: caches 404 unsupported downgrade without f
   assert.equal(calls, 1)
   assert.equal(ctx.state, 'online')
 })
+
+test('transport.invoke: preserves validated remainingSessionIds on workspace/session-delete-failed and drops invalid or unrelated arrays', async () => {
+  const mkTransport = (body) => {
+    const ctx = makeDeps({
+      fetchImpl: async () => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }),
+    })
+    return createRelayTransport(ctx.deps)
+  }
+
+  const tValid = mkTransport({
+    ok: false,
+    error: {
+      code: 'workspace/session-delete-failed',
+      message: 'partial delete failure',
+      details: { sessionId: 's-main', remainingSessionIds: ['s-child', 's-sidechat'] },
+    },
+  })
+  await assert.rejects(
+    () => tValid.invoke('workspace', 'deleteSession', { request: { sessionId: 's-main' } }),
+    (err) => {
+      assert.equal(err instanceof RelayError, true)
+      assert.equal(err.code, 'workspace/session-delete-failed')
+      assert.deepEqual(err.details, { sessionId: 's-main', remainingSessionIds: ['s-child', 's-sidechat'] })
+      return true
+    },
+  )
+
+  const tInvalidArray = mkTransport({
+    ok: false,
+    error: {
+      code: 'workspace/session-delete-failed',
+      message: 'bad array',
+      details: { sessionId: 's-main', remainingSessionIds: ['s-child', 42] },
+    },
+  })
+  await assert.rejects(
+    () => tInvalidArray.invoke('workspace', 'deleteSession', { request: { sessionId: 's-main' } }),
+    (err) => {
+      assert.equal(err instanceof RelayError, true)
+      assert.deepEqual(err.details, { sessionId: 's-main' })
+      return true
+    },
+  )
+
+  const tUnrelatedCode = mkTransport({
+    ok: false,
+    error: {
+      code: 'workspace/other-error',
+      message: 'unrelated',
+      details: { sessionId: 's-main', remainingSessionIds: ['s-child'] },
+    },
+  })
+  await assert.rejects(
+    () => tUnrelatedCode.invoke('workspace', 'deleteSession', { request: { sessionId: 's-main' } }),
+    (err) => {
+      assert.equal(err instanceof RelayError, true)
+      assert.deepEqual(err.details, { sessionId: 's-main' })
+      return true
+    },
+  )
+})

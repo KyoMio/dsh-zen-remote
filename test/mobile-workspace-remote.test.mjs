@@ -3760,3 +3760,66 @@ test('MobileHome filters deletingSessionIds symmetrically with archivedSessionId
     withoutDeleting.cleanup()
   }
 })
+
+test('MobileHome same-mount cached fallback keeps deletingSessionIds hidden across awaitingRemoteWorkspace and pending phases, then restores on delete failure', () => {
+  const srv = SERVER_IDS.online
+  const wsRemoteId = `zr~${srv}~ws-shared`
+  const sDelId = `zr~${srv}~s-del`
+  const sKeepId = `zr~${srv}~s-keep`
+
+  const harness = renderHarness({
+    selected: wsRemoteId,
+    cachedSessions: [
+      { id: sDelId, displayTitle: 'Deleting Session', updatedAt: 200, workspaceIds: [wsRemoteId] },
+      { id: sKeepId, displayTitle: 'Active Session', updatedAt: 100, workspaceIds: [wsRemoteId] },
+    ],
+    workspaces: [WS_ITEM(wsRemoteId, 'mac-mini · Shared WS', [sDelId, sKeepId])],
+    sessions: {
+      ids: [sDelId, sKeepId],
+      byId: {
+        [sDelId]: SESSION_ROW(sDelId, 'Deleting Session', 200),
+        [sKeepId]: SESSION_ROW(sKeepId, 'Active Session', 100),
+      },
+      phase: 'ready',
+    },
+    deletingSessionIds: [],
+    remoteStatusBody: statusView(),
+  })
+  try {
+    // 1) Initial live list shows both sessions.
+    assert.deepEqual(homeRowTitles(harness.render()), ['Deleting Session', 'Active Session'])
+
+    // 2) Marking sDelId as deleting hides it from the live list in the same mount.
+    harness.workspacesSnapshot.deletingSessionIds = [sDelId]
+    assert.deepEqual(homeRowTitles(harness.render()), ['Active Session'])
+
+    // 3) Remote workspace temporarily disappears -> awaitingRemoteWorkspace -> showCachedRows fallback
+    // must NOT bounce sDelId back from cachedAll.
+    harness.workspacesSnapshot.items = []
+    assert.deepEqual(
+      homeRowTitles(harness.render()),
+      ['Active Session'],
+      'deleting session must not bounce back during awaitingRemoteWorkspace cached fallback',
+    )
+
+    // 4) Sessions catalog enters pending -> useCached -> showCachedRows fallback must ALSO keep sDelId hidden.
+    harness.workspacesSnapshot.items = [WS_ITEM(wsRemoteId, 'mac-mini · Shared WS', [sDelId, sKeepId])]
+    harness.sessionsSnapshot.phase = 'pending'
+    assert.deepEqual(
+      homeRowTitles(harness.render()),
+      ['Active Session'],
+      'deleting session must not bounce back during sessions.phase === pending cached fallback',
+    )
+
+    // 5) Deletion fails and sDelId is removed from deletingSessionIds -> session restores cleanly.
+    harness.workspacesSnapshot.deletingSessionIds = []
+    harness.sessionsSnapshot.phase = 'ready'
+    assert.deepEqual(
+      homeRowTitles(harness.render()),
+      ['Deleting Session', 'Active Session'],
+      'failed delete removing id from deletingSessionIds must restore the row',
+    )
+  } finally {
+    harness.cleanup()
+  }
+})

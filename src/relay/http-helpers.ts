@@ -326,7 +326,16 @@ export function evaluateKnownCursor(frame: unknown, knownCursor: unknown): Known
   return { mode: 'full', snapshot: frame }
 }
 
-function errorOf(error: unknown): { code: string; message?: string; details?: Record<string, unknown> } {
+const MAX_DETAIL_STRING_ARRAY_ITEMS = 256
+
+export interface ErrorEnvelopeOptions {
+  readonly allowStringArrayKeys?: ReadonlySet<string>
+}
+
+function errorOf(
+  error: unknown,
+  options?: ErrorEnvelopeOptions,
+): { code: string; message?: string; details?: Record<string, unknown> } {
   const code =
     error !== null && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
       ? (error as { code: string }).code
@@ -336,10 +345,18 @@ function errorOf(error: unknown): { code: string; message?: string; details?: Re
   const text = error instanceof Error ? error.message : String(error)
   const raw = (error as { details?: unknown }).details
   const details: Record<string, unknown> = {}
+  const allowStringArrayKeys = options?.allowStringArrayKeys
   if (isPlainObject(raw)) {
     for (const [key, value] of Object.entries(raw).slice(0, 16)) {
       if (typeof value === 'string') details[key] = value.slice(0, MAX_MESSAGE_CHARS)
       else if (typeof value === 'number' || typeof value === 'boolean' || value === null) details[key] = value
+      else if (
+        allowStringArrayKeys?.has(key) === true &&
+        Array.isArray(value) &&
+        value.every((item): item is string => typeof item === 'string' && item !== '')
+      ) {
+        details[key] = value.slice(0, MAX_DETAIL_STRING_ARRAY_ITEMS).map((item) => item.slice(0, MAX_MESSAGE_CHARS))
+      }
     }
   }
   const out: { code: string; message?: string; details?: Record<string, unknown> } = {
@@ -350,8 +367,11 @@ function errorOf(error: unknown): { code: string; message?: string; details?: Re
   return out
 }
 
-export function errorEnvelopeOf(error: unknown): { ok: false; error: Record<string, unknown> } {
-  const { code, message, details } = errorOf(error)
+export function errorEnvelopeOf(
+  error: unknown,
+  options?: ErrorEnvelopeOptions,
+): { ok: false; error: Record<string, unknown> } {
+  const { code, message, details } = errorOf(error, options)
   const inner: Record<string, unknown> = message === undefined ? { code } : { code, message }
   if (details !== undefined) inner.details = details
   return { ok: false, error: inner }

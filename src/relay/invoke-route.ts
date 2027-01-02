@@ -43,6 +43,8 @@ const FORGE_TO_WORKTREE_UI_METHODS: ReadonlySet<string> = new Set([
   'continueInProject',
 ])
 
+const DELETE_SESSION_ERROR_ARRAY_KEYS: ReadonlySet<string> = new Set(['remainingSessionIds'])
+
 export type WorkspaceFilesWireStyle = 'path' | 'location'
 
 export const gatewayWorkspaceFilesStyle = new WeakMap<object, WorkspaceFilesWireStyle>()
@@ -885,7 +887,11 @@ export function createInvokeRouteHandler(options: InvokeRouteHandlerOptions): Re
         await sendCompressedJson(req, res, 200, env)
         return
       }
-      await sendCompressedJson(req, res, 200, errorEnvelopeOf(error))
+      const envOptions =
+        namespace === 'workspace' && method === 'deleteSession'
+          ? { allowStringArrayKeys: DELETE_SESSION_ERROR_ARRAY_KEYS }
+          : undefined
+      await sendCompressedJson(req, res, 200, errorEnvelopeOf(error, envOptions))
     } finally {
       res.off('close', onClientGone)
       releaseInvokeSlot()

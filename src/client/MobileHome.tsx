@@ -1124,22 +1124,25 @@ export function MobileHome({
   const showCachedRows = useCached || (awaitingRemoteWorkspace && cachedAll.length > 0)
   const displayRows = useMemo(() => {
     if (showCachedRows) {
-      return filterCachedSessionRows(cachedAll, selected).map((c) => {
-        const out: {
-          id: SessionId
-          displayTitle: string
-          updatedAt: number
-          dot?: StateDotState
-          status?: string
-        } = {
-          id: c.id,
-          displayTitle: c.displayTitle,
-          updatedAt: c.updatedAt,
-        }
-        if (c.dot !== undefined) out.dot = c.dot
-        if (c.statusText !== undefined) out.status = c.statusText
-        return out
-      })
+      const deleting = new Set(deletingSessionIds)
+      return filterCachedSessionRows(cachedAll, selected)
+        .filter((c) => !deleting.has(c.id))
+        .map((c) => {
+          const out: {
+            id: SessionId
+            displayTitle: string
+            updatedAt: number
+            dot?: StateDotState
+            status?: string
+          } = {
+            id: c.id,
+            displayTitle: c.displayTitle,
+            updatedAt: c.updatedAt,
+          }
+          if (c.dot !== undefined) out.dot = c.dot
+          if (c.statusText !== undefined) out.status = c.statusText
+          return out
+        })
     }
     return rows.map((row) => {
       const dot = dotState(row, pending.has(row.id))
@@ -1159,7 +1162,7 @@ export function MobileHome({
       if (status !== undefined) out.status = status
       return out
     })
-  }, [showCachedRows, cachedAll, selected, rows, pending, t])
+  }, [showCachedRows, cachedAll, selected, deletingSessionIds, rows, pending, t])
 
   // The session header's back button (session scope) cannot hold this
   // store directly — a handle mounts under exactly one scope, and this one

@@ -152,9 +152,18 @@ export function infoString(value: unknown): string | undefined {
 function detailsOf(error: Record<string, unknown>): Record<string, unknown> | undefined {
   const raw = error.details
   if (!isRecord(raw)) return undefined
+  const code = typeof error.code === 'string' ? error.code : undefined
   const out: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(raw)) {
     if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || value === null) out[key] = value
+    else if (
+      code === 'workspace/session-delete-failed' &&
+      key === 'remainingSessionIds' &&
+      Array.isArray(value) &&
+      value.every((item): item is string => typeof item === 'string' && item !== '')
+    ) {
+      out[key] = [...value]
+    }
   }
   return Object.keys(out).length > 0 ? out : undefined
 }

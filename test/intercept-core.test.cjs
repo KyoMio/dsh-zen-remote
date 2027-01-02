@@ -4837,17 +4837,445 @@ test('workspace/deleteSession routes remote delete, virtualizes deletedSessionId
   assert.equal(relay.invokes.length, invokesBeforeOffline)
   assert.equal(gateway.rpcCalls.length, localCallsBeforeOffline)
 
-  // Local session delete passes through to local gateway and never hits relay.
-  const localRes = await gateway.rpcBridge(
-    'workspace/deleteSession',
-    { args: { request: { sessionId: 'local-s1' } } },
-    undefined,
-    undefined,
-  )
-  assert.equal(localRes.ok, true)
-  assert.equal(gateway.rpcCalls.length, localCallsBeforeOffline + 1)
-  assert.equal(gateway.rpcCalls.at(-1).endpoint, 'workspace/deleteSession')
-  assert.equal(relay.invokes.length, invokesBeforeOffline)
-
+  // Local session delete passes through to local gateway and cleans local parent+child session dir state.
+  // Use a dedicated gateway with controllable workspace/follow stream so isDisjointRemotePath flips false -> true
+  // ONLY when local workspace/deleteSession removes local-main & local-child from localSessionDirsById.
   handle.uninstall()
+  const localAc = new AbortController()
+  const localGw = new FakeTypertGateway({
+    rpc: {
+      'session/list': {
+        ok: true,
+        value: {
+          items: [
+            { sessionId: 'local-main', cwd: '/tmp/local-del-parent' },
+            { sessionId: 'local-child', origin: 'subagent', parentSessionId: 'local-main', cwd: '/tmp/local-del-child' },
+          ],
+        },
+      },
+      'workspace/deleteSession': {
+        ok: true,
+        value: { deletedSessionIds: ['local-main', 'local-child'] },
+      },
+    },
+  })
+  const localWsGate = createGate(localAc.signal)
+  localGw.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    localGw.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return localWsGate.iterable
+  }
+  const localRelay = createControllableRelay({
+    invokeValues: { 'session/list': { items: [] } },
+  })
+  const localHandle = installIntercept({
+    raw: localGw,
+    relay: localRelay,
+    getServerId: () => SERVER_ID,
+    historyCache: false,
+    lang: 'zh',
+  })
+  try {
+    const wsFollow = await localGw.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, localAc.signal)
+    const wsFollowIt = wsFollow[Symbol.asyncIterator]()
+    const wsDrain = (async () => { for await (const _f of { [Symbol.asyncIterator]: () => wsFollowIt }) {} })()
+    localWsGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+    await waitFor(() => localRelay.streams.some((s) => s.namespace === 'workspace' && s.method === 'follow'))
+    const remoteWs = localRelay.streams.find((s) => s.namespace === 'workspace' && s.method === 'follow')
+    remoteWs.gate.push({
+      type: 'baseline',
+      value: {
+        items: [
+          { workspaceId: 'rw-parent', title: 'P', path: '/tmp/local-del-parent', sessionIds: [] },
+          { workspaceId: 'rw-child', title: 'C', path: '/tmp/local-del-child', sessionIds: [] },
+        ],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+    })
+    await waitFor(() => localHandle.isDisjointRemotePath('/tmp/local-del-parent/a.txt') === true)
+
+    await localGw.rpcBridge('session/list', { args: {} }, undefined, undefined)
+    assert.equal(localHandle.isDisjointRemotePath('/tmp/local-del-parent/a.txt'), false, 'seeded local parent cwd must be tracked before delete')
+    assert.equal(localHandle.isDisjointRemotePath('/tmp/local-del-child/a.txt'), false, 'seeded local child cwd must be tracked before delete')
+
+    const invokesBeforeLocalDelete = localRelay.invokes.length
+    const localRes = await localGw.rpcBridge(
+      'workspace/deleteSession',
+      { args: { request: { sessionId: 'local-main' } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(localRes.ok, true)
+    assert.equal(localGw.rpcCalls.at(-1).endpoint, 'workspace/deleteSession')
+    assert.equal(localRelay.invokes.length, invokesBeforeLocalDelete)
+    assert.equal(localHandle.isDisjointRemotePath('/tmp/local-del-parent/a.txt'), true, 'local workspace/deleteSession must remove local parent cwd tracking')
+    assert.equal(localHandle.isDisjointRemotePath('/tmp/local-del-child/a.txt'), true, 'local workspace/deleteSession must remove local child cwd tracking')
+
+    localAc.abort()
+    await Promise.allSettled([wsDrain])
+  } finally {
+    localAc.abort()
+    localHandle.uninstall()
+  }
+})
+
+test('workspace/deleteSession remote purge blocks in-flight session/list, session/events, and session/follow backfills while preserving ordinary forks and other servers', async () => {
+  const SERVER_B = '9911aabb'
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [] } } },
+  })
+  const relayA = createFakeRelay()
+  const relayB = createFakeRelay()
+  relayB.handshakeInfo = { relayProtocol: 1, serverId: SERVER_B, serverName: 'Server B', dshVersion: '0.0.0', fingerprints: {} }
+  const historyCache = createSessionHistoryCache()
+
+  const poolEntries = [
+    { entryId: 'e-a', serverId: SERVER_ID, displayName: 'Server A', client: relayA },
+    { entryId: 'e-b', serverId: SERVER_B, displayName: 'Server B', client: relayB },
+  ]
+  const pool = {
+    entries: () => poolEntries,
+    getByServerId: (sid) => poolEntries.find((e) => e.serverId === sid),
+  }
+  const handle = installIntercept({
+    raw: gateway,
+    pool,
+    historyCache,
+    lang: 'zh',
+  })
+  try {
+    const mainV = toVirtual(SERVER_ID, 's-main')
+    const sideV = toVirtual(SERVER_ID, 's-sidechat')
+    const forkV = toVirtual(SERVER_ID, 's-fork')
+    const otherMainV = toVirtual(SERVER_B, 's-main')
+
+    // Seed remoteSessionCwds for main, child, sidechat, ordinary fork (server A), and s-main on server B.
+    relayA.invokeValues['session/list'] = {
+      items: [
+        { sessionId: 's-main', cwd: '/srvA/main' },
+        { sessionId: 's-child', origin: 'subagent', parentSessionId: 's-main', cwd: '/srvA/child' },
+        { sessionId: 's-sidechat', origin: 'side', parentSessionId: 's-main', cwd: '/srvA/sidechat' },
+        { sessionId: 's-fork', parentSessionId: 's-main', cwd: '/srvA/fork' },
+      ],
+    }
+    relayB.invokeValues['session/list'] = {
+      items: [{ sessionId: 's-main', cwd: '/srvB/main' }],
+    }
+    await gateway.rpcBridge('session/list', { args: {} }, undefined, undefined)
+    assert.equal(handle.resolveRemoteFileScope('/srvA/main/a.txt')?.serverId, SERVER_ID)
+    assert.equal(handle.resolveRemoteFileScope('/srvA/child/a.txt')?.serverId, SERVER_ID)
+    assert.equal(handle.resolveRemoteFileScope('/srvA/sidechat/a.txt')?.serverId, SERVER_ID)
+    assert.equal(handle.resolveRemoteFileScope('/srvA/fork/a.txt')?.serverId, SERVER_ID)
+    assert.equal(handle.resolveRemoteFileScope('/srvB/main/a.txt')?.serverId, SERVER_B)
+
+    // Stage deferred in-flight session/list, session/events, and session/follow for s-sidechat.
+    let resolveList
+    let resolveEvents
+    const origInvokeA = relayA.invoke.bind(relayA)
+    relayA.invoke = async (ns, method, args, sig) => {
+      if (ns === 'session' && method === 'list') {
+        return new Promise((resolve) => { resolveList = resolve })
+      }
+      if (ns === 'session' && method === 'events') {
+        return new Promise((resolve) => { resolveEvents = resolve })
+      }
+      return origInvokeA(ns, method, args, sig)
+    }
+    let followAborted = false
+    let releaseFollowSnapshot
+    relayA.openStream = (ns, method, _args, sig) => {
+      if (ns === 'session' && method === 'follow') {
+        sig?.addEventListener('abort', () => { followAborted = true }, { once: true })
+        return (async function* () {
+          await new Promise((resolve) => {
+            releaseFollowSnapshot = resolve
+            sig?.addEventListener('abort', resolve, { once: true })
+          })
+          yield {
+            type: 'snapshot',
+            header: { id: 's-sidechat', origin: 'side', parentSessionId: 's-main', cwd: '/srvA/sidechat' },
+            records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'late' } } }],
+            cursor: 1,
+            hasMore: false,
+          }
+        })()
+      }
+      return (async function* () {})()
+    }
+
+    const inFlightList = gateway.rpcBridge('session/list', { args: {} }, undefined, undefined)
+    const inFlightEvents = gateway.rpcBridge(
+      'session/events',
+      { args: { request: { address: { kind: 'session', sessionId: mainV }, beforeSeq: 2, throughSeq: 10, maxMessages: 20 } } },
+      undefined,
+      undefined,
+    )
+    const followStream = await gateway.wireStream.open(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: sideV } } } },
+      undefined,
+      undefined,
+      undefined,
+    )
+    const followDrain = drained(followStream)
+    await waitFor(() => resolveList !== undefined && resolveEvents !== undefined && releaseFollowSnapshot !== undefined)
+
+    // Complete remote delete while list, events, and sidechat follow are all in flight.
+    relayA.invokeValues['workspace/deleteSession'] = { deletedSessionIds: ['s-main', 's-child', 's-sidechat'] }
+    const delRes = await gateway.rpcBridge(
+      'workspace/deleteSession',
+      { args: { request: { sessionId: mainV } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(delRes.ok, true)
+    assert.equal(followAborted, true, 'in-flight sidechat session/follow must be aborted on parent delete')
+
+    // Now release all late responses.
+    releaseFollowSnapshot()
+    resolveEvents({
+      records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'late-page' } } }],
+      hasMore: false,
+      cursor: 10,
+    })
+    resolveList({
+      items: [
+        { sessionId: 's-main', cwd: '/srvA/main' },
+        { sessionId: 's-child', origin: 'subagent', parentSessionId: 's-main', cwd: '/srvA/child' },
+        { sessionId: 's-sidechat', origin: 'side', parentSessionId: 's-main', cwd: '/srvA/sidechat' },
+        { sessionId: 's-fork', parentSessionId: 's-main', cwd: '/srvA/fork' },
+      ],
+    })
+
+    const [listRes, , followFrames] = await Promise.all([inFlightList, inFlightEvents, followDrain])
+    assert.equal(followFrames.length, 0, 'aborted/purged sidechat follow must not emit late snapshot')
+    assert.equal(handle.historyCacheStats().pageCount, 0, 'in-flight session/events must not write back to historyCache after delete')
+    assert.equal(handle.historyCacheStats().snapshotCount, 0, 'late follow snapshot must not write back to historyCache after delete')
+
+    const listedIds = listRes.value.items.map((item) => item.sessionId)
+    assert.equal(listedIds.includes(mainV), false, 'late session/list must filter deleted main')
+    assert.equal(listedIds.includes(toVirtual(SERVER_ID, 's-child')), false, 'late session/list must filter deleted child')
+    assert.equal(listedIds.includes(sideV), false, 'late session/list must filter deleted sidechat')
+    assert.equal(listedIds.includes(forkV), true, 'ordinary fork must be preserved')
+    assert.equal(listedIds.includes(otherMainV), true, 'other server session with same raw id must be preserved')
+
+    // Verify remoteSessionCwds cleanup is server-isolated and preserves ordinary fork.
+    assert.equal(handle.resolveRemoteFileScope('/srvA/main/a.txt'), undefined)
+    assert.equal(handle.resolveRemoteFileScope('/srvA/child/a.txt'), undefined)
+    assert.equal(handle.resolveRemoteFileScope('/srvA/sidechat/a.txt'), undefined)
+    assert.equal(handle.resolveRemoteFileScope('/srvA/fork/a.txt')?.serverId, SERVER_ID)
+    assert.equal(handle.resolveRemoteFileScope('/srvB/main/a.txt')?.serverId, SERVER_B)
+  } finally {
+    handle.uninstall()
+  }
+})
+
+test('workspace/deleteSession on retained workspace clears merger sessionHome, updates inventory, and emits virtualized api-session/removed in single-relay and pool modes', async () => {
+  // rewriteRemoteEventFrame must virtualize single-arg api-session/removed and reject malformed shapes.
+  assert.deepEqual(
+    rewriteRemoteEventFrame({ type: 'emit', event: 'api-session/removed', args: ['s1'] }, SERVER_ID),
+    { type: 'emit', event: 'api-session/removed', args: [toVirtual(SERVER_ID, 's1')] },
+  )
+  assert.equal(rewriteRemoteEventFrame({ type: 'emit', event: 'api-session/removed', args: [''] }, SERVER_ID), null)
+  assert.equal(rewriteRemoteEventFrame({ type: 'emit', event: 'api-session/removed', args: ['s1', 'extra'] }, SERVER_ID), null)
+
+  for (const mode of ['single', 'pool']) {
+    for (const order of ['rpc-first', 'upsert-first']) {
+      const ac = new AbortController()
+      const gateway = new FakeTypertGateway()
+      const localWsGate = createGate(ac.signal)
+      const localEvGate = createGate(ac.signal)
+      gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+        gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+        return endpoint === '$events' ? localEvGate.iterable : localWsGate.iterable
+      }
+      const relay = createControllableRelay({
+        invokeValues: {
+          'workspace/deleteSession': { deletedSessionIds: ['s1', 's1-side'] },
+          'session/list': { items: [] },
+        },
+      })
+      const inventoryHistory = []
+      const createSessionInventorySlot = () => ({
+        replace: (ids) => { inventoryHistory.push([...ids].sort()) },
+        dispose: () => {},
+      })
+      const poolEntries = [{ entryId: 'e1', serverId: SERVER_ID, displayName: 'Srv', client: relay }]
+      const handle = installIntercept({
+        raw: gateway,
+        ...(mode === 'pool'
+          ? { pool: { entries: () => poolEntries, getByServerId: (sid) => poolEntries.find((e) => e.serverId === sid) } }
+          : { relay, getServerId: () => SERVER_ID }),
+        createSessionInventorySlot,
+        historyCache: false,
+      })
+      try {
+        const wsStream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, ac.signal)
+        const evStream = await gateway.wireStream.open('$events', { args: {} }, undefined, undefined, ac.signal)
+        const wsIt = wsStream[Symbol.asyncIterator]()
+        const evIt = evStream[Symbol.asyncIterator]()
+
+        const wsFrames = []
+        const evFrames = []
+        const pumpWs = (async () => { for await (const f of { [Symbol.asyncIterator]: () => wsIt }) wsFrames.push(f) })()
+        const pumpEv = (async () => { for await (const f of { [Symbol.asyncIterator]: () => evIt }) evFrames.push(f) })()
+
+        localWsGate.push({
+          type: 'baseline',
+          value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] },
+        })
+        localEvGate.push({ type: 'ready' })
+        await waitFor(() => relay.streams.some((s) => s.namespace === 'workspace' && s.method === 'follow'))
+        const remoteWs = relay.streams.find((s) => s.namespace === 'workspace' && s.method === 'follow')
+        remoteWs.gate.push({
+          type: 'baseline',
+          value: {
+            items: [remoteWorkspace('w-1', '保留工作区', ['s1', 's2'])],
+            archivedSessionIds: [],
+            pinnedSessionIds: [],
+          },
+        })
+        await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.sessionIds?.length === 2))
+        assert.deepEqual(inventoryHistory.at(-1), ['s1', 's2'], `${mode}/${order}: initial inventory`)
+
+        const deleteTarget = toVirtual(SERVER_ID, 's1')
+        if (order === 'upsert-first') {
+          remoteWs.gate.push({ type: 'upsert', workspace: remoteWorkspace('w-1', '保留工作区', ['s2']) })
+          await flushAsync()
+          const del = await gateway.rpcBridge('workspace/deleteSession', { args: { request: { sessionId: deleteTarget } } }, undefined, undefined)
+          assert.equal(del.ok, true)
+        } else {
+          const del = await gateway.rpcBridge('workspace/deleteSession', { args: { request: { sessionId: deleteTarget } } }, undefined, undefined)
+          assert.equal(del.ok, true)
+          remoteWs.gate.push({ type: 'upsert', workspace: remoteWorkspace('w-1', '保留工作区', ['s2']) })
+        }
+
+        await waitFor(() => {
+          const lastUpsert = [...wsFrames].reverse().find((f) => f.type === 'upsert')
+          return (
+            lastUpsert !== undefined &&
+            lastUpsert.workspace.sessionIds.length === 1 &&
+            lastUpsert.workspace.sessionIds[0] === toVirtual(SERVER_ID, 's2')
+          )
+        })
+        assert.deepEqual(inventoryHistory.at(-1), ['s2'], `${mode}/${order}: inventory must drop deleted s1`)
+
+        await waitFor(() => {
+          const removedIds = evFrames
+            .filter((f) => f.type === 'emit' && f.event === 'api-session/removed')
+            .map((f) => f.args[0])
+          return removedIds.includes(toVirtual(SERVER_ID, 's1')) && removedIds.includes(toVirtual(SERVER_ID, 's1-side'))
+        })
+
+        ac.abort()
+        await Promise.allSettled([pumpWs, pumpEv])
+      } finally {
+        ac.abort()
+        handle.uninstall()
+      }
+    }
+  }
+})
+
+test('workspace/deleteSession error contract: virtualizes sessionId/remainingSessionIds, purges cache on session/not-found, and preserves cache on busy/unsupported/partial-failure', async () => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const historyCache = createSessionHistoryCache()
+  const handle = installIntercept({
+    raw: gateway,
+    relay,
+    getServerId: () => SERVER_ID,
+    historyCache,
+    lang: 'zh',
+  })
+  try {
+    const mainV = toVirtual(SERVER_ID, 's-main')
+    const childV = toVirtual(SERVER_ID, 's-child')
+    const sideV = toVirtual(SERVER_ID, 's-sidechat')
+
+    const seedPage = async () => {
+      relay.invokeThrow = undefined
+      relay.invokeValue = {
+        records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'cached' } } }],
+        hasMore: false,
+        cursor: 10,
+      }
+      const seeded = await gateway.rpcBridge(
+        'session/events',
+        { args: { request: { address: { kind: 'session', sessionId: mainV }, beforeSeq: 2, throughSeq: 10, maxMessages: 20 } } },
+        undefined,
+        undefined,
+      )
+      assert.equal(seeded.ok, true)
+      assert.equal(handle.historyCacheStats().pageCount, 1)
+    }
+
+    await seedPage()
+
+    // 1) workspace/session-delete-failed: virtualizes sessionId & remainingSessionIds, does NOT unconditionally purge cache.
+    relay.invokeThrow = new RelayError('workspace/session-delete-failed', 'partial delete failed', 200, undefined, {
+      sessionId: 's-main',
+      remainingSessionIds: ['s-child', 's-sidechat'],
+    })
+    const failedRes = await gateway.rpcBridge(
+      'workspace/deleteSession',
+      { args: { request: { sessionId: mainV } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(failedRes.ok, false)
+    assert.equal(failedRes.error.code, 'workspace/session-delete-failed')
+    assert.deepEqual(failedRes.error.details, {
+      sessionId: mainV,
+      remainingSessionIds: [childV, sideV],
+    })
+    assert.equal(handle.historyCacheStats().pageCount, 1, 'partial failure must not unconditionally purge historyCache')
+
+    // 2) workspace/session-delete-busy: virtualizes sessionId, does NOT purge cache.
+    relay.invokeThrow = new RelayError('workspace/session-delete-busy', 'session busy', 200, undefined, {
+      sessionId: 's-main',
+    })
+    const busyRes = await gateway.rpcBridge(
+      'workspace/deleteSession',
+      { args: { request: { sessionId: mainV } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(busyRes.ok, false)
+    assert.equal(busyRes.error.code, 'workspace/session-delete-busy')
+    assert.deepEqual(busyRes.error.details, { sessionId: mainV })
+    assert.equal(handle.historyCacheStats().pageCount, 1, 'busy error must not purge historyCache')
+
+    // 3) session/delete-unsupported: virtualizes sessionId, does NOT purge cache.
+    relay.invokeThrow = new RelayError('session/delete-unsupported', 'unsupported', 200, undefined, {
+      sessionId: 's-main',
+    })
+    const unsupportedRes = await gateway.rpcBridge(
+      'workspace/deleteSession',
+      { args: { request: { sessionId: mainV } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(unsupportedRes.ok, false)
+    assert.equal(unsupportedRes.error.code, 'session/delete-unsupported')
+    assert.deepEqual(unsupportedRes.error.details, { sessionId: mainV })
+    assert.equal(handle.historyCacheStats().pageCount, 1, 'unsupported error must not purge historyCache')
+
+    // 4) session/not-found: virtualizes sessionId AND purges historyCache.
+    relay.invokeThrow = new RelayError('session/not-found', 'not found', 200, undefined, {
+      sessionId: 's-main',
+    })
+    const notFoundRes = await gateway.rpcBridge(
+      'workspace/deleteSession',
+      { args: { request: { sessionId: mainV } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(notFoundRes.ok, false)
+    assert.equal(notFoundRes.error.code, 'session/not-found')
+    assert.deepEqual(notFoundRes.error.details, { sessionId: mainV })
+    assert.equal(handle.historyCacheStats().pageCount, 0, 'session/not-found on deleteSession must purge historyCache')
+  } finally {
+    handle.uninstall()
+  }
 })

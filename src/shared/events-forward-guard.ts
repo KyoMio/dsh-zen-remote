@@ -120,6 +120,15 @@ export function parseForwardableSessionEmit(frame: Record<string, unknown>): For
       }),
     }
   }
+  if (event === 'api-session/removed') {
+    if (args.length !== 1 || !isEventId(args[0])) return null
+    const sessionId = args[0]
+    return {
+      sessionId,
+      buildFrame: () => ({ type: 'emit', event, args: [sessionId] }),
+      buildVirtualFrame: (virtualize) => ({ type: 'emit', event, args: [virtualize(sessionId)] }),
+    }
+  }
   if (args.length !== 2 || !isEventId(args[0])) return null
   const sessionId = args[0]
   const value = args[1]
