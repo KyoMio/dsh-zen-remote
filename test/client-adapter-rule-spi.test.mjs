@@ -624,3 +624,62 @@ test('registry dispose cleans up mounted dynamic styles, stamps, notes, and WS g
   registry.dispose()
   assert.throws(() => registry.registerRule(runtimeX), /disposed/)
 })
+
+test('registerRule validates invalid shapes with domain errors and freezes cloned fetchBlockRules against post-registration mutation', async (t) => {
+  const { createClientRuleRegistry } = await import('../src/client/client-rule-registry.ts?' + Math.random())
+  const { installRemoteApiFetch, setRemoteSessionProbeForTests } = await import('../src/client/remote-fetch.ts?' + Math.random())
+
+  const registry = createClientRuleRegistry([])
+  assert.throws(() => registry.registerRule(null), /client adapter rules: every rule must be an object/)
+  assert.throws(
+    () => registry.registerRule({ plugin: 'bad-block-type', fetchBlockRules: 123 }),
+    /client adapter rules: "bad-block-type" fetchBlockRules must be an array/,
+  )
+  assert.throws(
+    () => registry.registerRule({ plugin: 'bad-block-entry', fetchBlockRules: [null] }),
+    /client adapter rules: "bad-block-entry" fetchBlockRules entries need matchPath and refusalBody functions/,
+  )
+
+  const callerRule = makeRuntimeRuleX()
+  const dispose = registry.registerRule(callerRule)
+  t.after(() => {
+    dispose()
+    setRemoteSessionProbeForTests(undefined)
+  })
+
+  // Mutating caller-owned rule, fetchBlockRules entry, and unbridgedNote must not affect stored rule.
+  callerRule.fetchBlockRules[0].matchPath = () => false
+  callerRule.fetchBlockRules.push({
+    matchPath: () => true,
+    refusalBody: () => '{}',
+  })
+  callerRule.unbridgedNote.cssVar = '--zr-hijacked'
+
+  const stored = registry.getRules().find((r) => r.plugin === 'runtime-plugin-x')
+  assert.ok(stored !== undefined)
+  assert.equal(Object.isFrozen(stored), true)
+  assert.equal(Object.isFrozen(stored.fetchBlockRules), true)
+  assert.equal(Object.isFrozen(stored.fetchBlockRules[0]), true)
+  assert.equal(Object.isFrozen(stored.unbridgedNote), true)
+  assert.equal(stored.fetchBlockRules.length, 1)
+  assert.equal(stored.unbridgedNote.cssVar, '--zr-plugin-x-note')
+
+  setRemoteSessionProbeForTests(() => true)
+  let forwarded = 0
+  const fetchHost = {
+    location: { href: BASE_HREF },
+    fetch: async () => {
+      forwarded += 1
+      return new Response('ok', { status: 200 })
+    },
+  }
+  const uninstall = installRemoteApiFetch(fetchHost, {
+    getAdapterRules: () => registry.getRules(),
+    shouldAnnotateLocal: () => true,
+  })
+  t.after(() => uninstall())
+
+  const blocked = await fetchHost.fetch('/plugin-x/local/secret')
+  assert.equal(blocked.status, 503)
+  assert.equal(forwarded, 0, 'post-registration mutation of caller fetchBlockRules[0].matchPath must not bypass blocking')
+})

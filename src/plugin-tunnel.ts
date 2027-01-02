@@ -105,6 +105,9 @@ export async function validatePluginCall(
   if (adapterTailShapeViolation(asAdapterRoute(route), coords.routePath)) {
     return { ok: false, status: 400, code: 'bad-request' }
   }
+  if (coords.upgrade !== true && coords.method !== undefined && !routeMethodsOf(route).includes(coords.method)) {
+    return { ok: false, status: 405, code: 'method-undeclared' }
+  }
   let params: URLSearchParams
   try {
     params = new URLSearchParams(coords.rawQuery)
@@ -113,9 +116,11 @@ export async function validatePluginCall(
   }
   const locator = routeLocatorOf(route)
   let sessionId: string
+  let locatedIds: string[] = []
   let bufferedBody: Buffer | undefined
   if (locator.in === 'server') {
     if (route.scope !== 'server') return { ok: false, status: 400, code: 'bad-request' }
+    if (locator.from === 'query') params.delete(locator.name)
     sessionId = ''
   } else if (locator.in === 'query') {
     const ids = params.getAll(locator.name)
@@ -123,6 +128,7 @@ export async function validatePluginCall(
     if (queryId === undefined || queryId === '') return { ok: false, status: 400, code: 'bad-query' }
     if (!isAccessible(queryId)) return { ok: false, status: 403, code: 'not-shared' }
     sessionId = queryId
+    locatedIds = [queryId]
   } else if (locator.in === 'json-body' && readJsonBody === undefined && routeUpgradesOf(route)) {
     sessionId = ''
   } else {
@@ -140,6 +146,7 @@ export async function validatePluginCall(
     for (const hit of hits) {
       if (!isAccessible(hit.value)) return { ok: false, status: 403, code: 'not-shared' }
     }
+    locatedIds = hits.map((hit) => hit.value)
     sessionId = hits[0].value
   }
   if (route.scope === 'server') {
@@ -151,19 +158,34 @@ export async function validatePluginCall(
     }
     if (consent[coords.pluginName] !== true) return { ok: false, status: 403, code: 'consent-off' }
   }
-  const policyVerdict = evaluateBridgePolicy(bridge.evaluatePolicy, {
-    plugin: declaration.plugin,
-    version: declaration.version,
-    scope: route.scope,
-    method: coords.method ?? 'GET',
-    path: coords.routePath,
-    ...(sessionId !== '' ? { sessionId } : {}),
-    device: device ?? '',
-    adapted: declaration.adapterCompat === true,
-    upgrade: coords.upgrade === true,
-  })
-  if (!policyVerdict.allow) {
-    return { ok: false, status: 403, code: policyVerdict.reason }
+  if (coords.upgrade === true && !routeUpgradesOf(route)) {
+    return { ok: false, status: 404, code: 'route-undeclared' }
+  }
+  if (bridge.evaluatePolicy !== undefined) {
+    const distinctIds = [...new Set(locatedIds)]
+    const baseCtx = {
+      plugin: declaration.plugin,
+      version: declaration.version,
+      scope: route.scope,
+      method: coords.method ?? 'GET',
+      path: coords.routePath,
+      device: device ?? '',
+      adapted: declaration.adapterCompat === true,
+      upgrade: coords.upgrade === true,
+    }
+    if (distinctIds.length > 0) {
+      for (const sid of distinctIds) {
+        const policyVerdict = evaluateBridgePolicy(bridge.evaluatePolicy, { ...baseCtx, sessionId: sid })
+        if (!policyVerdict.allow) {
+          return { ok: false, status: 403, code: policyVerdict.reason }
+        }
+      }
+    } else {
+      const policyVerdict = evaluateBridgePolicy(bridge.evaluatePolicy, baseCtx)
+      if (!policyVerdict.allow) {
+        return { ok: false, status: 403, code: policyVerdict.reason }
+      }
+    }
   }
   return { ok: true, declaration, route, params, sessionId, normalizedQuery: params.toString(), ...(bufferedBody !== undefined ? { bufferedBody } : {}) }
 }
@@ -228,7 +250,12 @@ export function parseRfc6455FramesFromQueue(queue: ChunkedByteQueue): { frames: 
 
 export { encodeRfc6455Frame } from './rfc6455-frame-parser.js'
 
-function frameShareVerdict(route: NormalizedBridgeRoute, frame: Rfc6455Frame, isAccessible: (sessionId: string) => boolean): { ok: true } | { ok: false; status: number; code: string } {
+function frameShareVerdict(
+  tunnel: Tunnel,
+  frame: Rfc6455Frame,
+  isAccessible: (sessionId: string) => boolean,
+  evaluatePolicy: BridgePolicyEvaluator | undefined,
+): { ok: true } | { ok: false; status: number; code: string } {
   if (!frame.fin || frame.opcode === 0x0) return { ok: false, status: 400, code: 'bad-request' }
   if (frame.opcode === 0x8 || frame.opcode === 0x9 || frame.opcode === 0xA) return { ok: true }
   if (frame.opcode !== 0x1 && frame.opcode !== 0x2) return { ok: false, status: 400, code: 'bad-request' }
@@ -240,12 +267,38 @@ function frameShareVerdict(route: NormalizedBridgeRoute, frame: Rfc6455Frame, is
   }
   let hits
   try {
-    hits = locateAdapterIds(asAdapterRoute(route), route.path, new URLSearchParams(), parsed)
+    hits = locateAdapterIds(asAdapterRoute(tunnel.route), tunnel.route.path, new URLSearchParams(), parsed)
   } catch {
     return { ok: false, status: 400, code: 'bad-query' }
   }
   for (const hit of hits) {
     if (!isAccessible(hit.value)) return { ok: false, status: 403, code: 'not-shared' }
+  }
+  if (evaluatePolicy !== undefined) {
+    const distinctIds = [...new Set(hits.map((hit) => hit.value))]
+    const baseCtx = {
+      plugin: tunnel.declaration.plugin,
+      version: tunnel.declaration.version,
+      scope: tunnel.route.scope,
+      method: 'GET',
+      path: tunnel.route.path,
+      device: tunnel.device,
+      adapted: tunnel.declaration.adapterCompat === true,
+      upgrade: true,
+    }
+    if (distinctIds.length > 0) {
+      for (const sid of distinctIds) {
+        const verdict = evaluateBridgePolicy(evaluatePolicy, { ...baseCtx, sessionId: sid })
+        if (!verdict.allow) {
+          return { ok: false, status: 403, code: verdict.reason }
+        }
+      }
+    } else {
+      const verdict = evaluateBridgePolicy(evaluatePolicy, baseCtx)
+      if (!verdict.allow) {
+        return { ok: false, status: 403, code: verdict.reason }
+      }
+    }
   }
   return { ok: true }
 }
@@ -259,6 +312,7 @@ function cleanHeaderValue(value: unknown): string | undefined {
 
 interface Tunnel {
   device: string
+  declaration: NormalizedDeclaration
   upstream: Socket
   res: ServerResponse
   expectedSeq: number
@@ -342,7 +396,7 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
     if (parsed.violated) return { ok: false, status: 400, code: 'bad-request' }
     const verified: Buffer[] = []
     for (const frame of parsed.frames) {
-      const verdict = frameShareVerdict(tunnel.route, frame, isAccessible)
+      const verdict = frameShareVerdict(tunnel, frame, isAccessible, options.bridge.evaluatePolicy)
       if (!verdict.ok) return verdict
       verified.push(frame.raw)
     }
@@ -466,6 +520,7 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       const gated = routeUpgradesOf(validation.route) && routeLocatorOf(validation.route).in === 'json-body'
       const tunnel: Tunnel = {
         device,
+        declaration: validation.declaration,
         upstream,
         res,
         expectedSeq: 0,
@@ -485,8 +540,12 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       })
       res.write(Buffer.from(`${JSON.stringify({ type: 'open', tunnel: id })}\n`, 'utf8'))
 
+      const openLocator = routeLocatorOf(validation.route)
+      const excludedServerHeader =
+        openLocator.in === 'server' && openLocator.from === 'header' ? openLocator.name : undefined
       const extraRequestLines: string[] = []
       for (const name of routeRequestHeadersOf(validation.route)) {
+        if (excludedServerHeader !== undefined && name === excludedServerHeader) continue
         if (!isValidBridgeRequestHeaderName(name)) continue
         const value = sanitizeForwardedHeaderValue(coordOf(req, `x-zr-fwd-${name}`))
         if (value !== undefined) extraRequestLines.push(`${name}: ${value}`)

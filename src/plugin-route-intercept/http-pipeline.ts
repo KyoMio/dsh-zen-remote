@@ -41,10 +41,12 @@ const SAFE_RESPONSE_HEADER_SET: ReadonlySet<string> = new Set(BRIDGE_SAFE_RESPON
 export function extractDeclaredRequestHeaders(
   reqHeaders: Record<string, string | string[] | undefined>,
   declaredNames: readonly string[],
+  excludeHeader?: string,
 ): Record<string, string> | undefined {
   if (declaredNames.length === 0) return undefined
   let out: Record<string, string> | undefined
   for (const name of declaredNames) {
+    if (excludeHeader !== undefined && name === excludeHeader) continue
     if (!isValidBridgeRequestHeaderName(name)) continue
     const value = sanitizeForwardedHeaderValue(reqHeaders[name])
     if (value !== undefined) {

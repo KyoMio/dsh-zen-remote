@@ -351,7 +351,8 @@ function validateViaGatewayRefusalRule(rule: unknown, ruleIndex: number): ViaGat
       fail(`viaGatewayRefusals[${ruleIndex}].methods`, 'must be a non-empty array of HTTP methods')
     }
     methods = []
-    for (const entry of ruleMethods) {
+    for (let i = 0; i < ruleMethods.length; i += 1) {
+      const entry: unknown = ruleMethods[i]
       if (typeof entry !== 'string') {
         fail(`viaGatewayRefusals[${ruleIndex}].methods`, `${JSON.stringify(entry ?? null)} is not one of ${BRIDGE_METHODS.join(', ')}`)
       }
@@ -383,8 +384,8 @@ export function validateViaGatewayRefusals(value: unknown): ViaGatewayRefusalRul
     fail('viaGatewayRefusals', 'must be an array of refusal rules')
   }
   const rules: ViaGatewayRefusalRule[] = []
-  for (const [ruleIndex, rule] of value.entries()) {
-    rules.push(validateViaGatewayRefusalRule(rule, ruleIndex))
+  for (let ruleIndex = 0; ruleIndex < value.length; ruleIndex += 1) {
+    rules.push(validateViaGatewayRefusalRule(value[ruleIndex], ruleIndex))
   }
   return rules
 }
@@ -541,24 +542,39 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
 
 interface ValidatedAdapterShell {
   readonly plugin: string
-  readonly versions: string[]
+  readonly versions: readonly string[]
   readonly routes: readonly unknown[]
   readonly surfaces: Readonly<Record<string, string>> | undefined
+  readonly surfaceExtractor: AdapterSurfaceExtractor | undefined
+  readonly backendFiles: readonly string[] | undefined
+  readonly rawDefaultConsent: boolean | undefined
   readonly defaultConsent: boolean
+  readonly viaGatewayRefusals: readonly ViaGatewayRefusalRule[] | undefined
+  readonly refusalTelemetry: Readonly<Record<string, TelemetryErrorCode>> | undefined
   readonly hooks: AdapterHooks
+  readonly clientSnapshot: BridgeAdapterDefinition['client']
+  readonly serverSnapshot: BridgeAdapterDefinition['server']
 }
 
-function validateAdapterHooks(input: Record<string, unknown>): AdapterHooks {
+function validateAdapterHooks(
+  rawClient: unknown,
+  rawServer: unknown,
+): {
+  readonly hooks: AdapterHooks
+  readonly clientSnapshot: BridgeAdapterDefinition['client']
+  readonly serverSnapshot: BridgeAdapterDefinition['server']
+} {
   const hooks: AdapterHooks = {}
-  if (input.client !== undefined) {
-    if (!isPlainObject(input.client)) fail('client', 'expected an object')
-    for (const key of Object.keys(input.client)) {
+  let clientSnapshot: BridgeAdapterDefinition['client']
+  let serverSnapshot: BridgeAdapterDefinition['server']
+  if (rawClient !== undefined) {
+    if (!isPlainObject(rawClient)) fail('client', 'expected an object')
+    for (const key of Object.keys(rawClient)) {
       if (key !== 'request' && key !== 'response') {
         fail(`client.${key}`, 'unknown field (typo guard)')
       }
     }
-    const clientRequest = input.client.request
-    const clientResponse = input.client.response
+    const { request: clientRequest, response: clientResponse } = rawClient
     if (clientRequest !== undefined && typeof clientRequest !== 'function') {
       fail('client.request', 'must be a function')
     }
@@ -566,34 +582,42 @@ function validateAdapterHooks(input: Record<string, unknown>): AdapterHooks {
       fail('client.response', 'must be a function')
     }
     if (typeof clientRequest === 'function' || typeof clientResponse === 'function') {
+      const reqFn = typeof clientRequest === 'function'
+        ? (clientRequest as (ctx: AdapterRequestContext) => AdapterVerdict)
+        : undefined
+      const resFn = typeof clientResponse === 'function'
+        ? (clientResponse as (ctx: AdapterResponseContext) => unknown)
+        : undefined
       hooks.client = {
-        ...(typeof clientRequest === 'function'
-          ? { request: (ctx: AdapterRequestContext) => (clientRequest as (ctx: AdapterRequestContext) => AdapterVerdict)(ctx) }
-          : {}),
-        ...(typeof clientResponse === 'function'
-          ? { response: (ctx: AdapterResponseContext) => (clientResponse as (ctx: AdapterResponseContext) => unknown)(ctx) }
-          : {}),
+        ...(reqFn !== undefined ? { request: (ctx: AdapterRequestContext) => reqFn(ctx) } : {}),
+        ...(resFn !== undefined ? { response: (ctx: AdapterResponseContext) => resFn(ctx) } : {}),
       }
+      clientSnapshot = Object.freeze({
+        ...(reqFn !== undefined ? { request: reqFn } : {}),
+        ...(resFn !== undefined ? { response: resFn } : {}),
+      })
     }
   }
-  if (input.server !== undefined) {
-    if (!isPlainObject(input.server)) fail('server', 'expected an object')
-    for (const key of Object.keys(input.server)) {
+  if (rawServer !== undefined) {
+    if (!isPlainObject(rawServer)) fail('server', 'expected an object')
+    for (const key of Object.keys(rawServer)) {
       if (key !== 'request') {
         fail(`server.${key}`, 'unknown field (typo guard)')
       }
     }
-    const serverRequest = input.server.request
+    const { request: serverRequest } = rawServer
     if (serverRequest !== undefined && typeof serverRequest !== 'function') {
       fail('server.request', 'must be a function')
     }
     if (typeof serverRequest === 'function') {
+      const reqFn = serverRequest as (ctx: AdapterRequestContext) => AdapterVerdict
       hooks.server = {
-        request: (ctx: AdapterRequestContext) => (serverRequest as (ctx: AdapterRequestContext) => AdapterVerdict)(ctx),
+        request: (ctx: AdapterRequestContext) => reqFn(ctx),
       }
+      serverSnapshot = Object.freeze({ request: reqFn })
     }
   }
-  return hooks
+  return { hooks, clientSnapshot, serverSnapshot }
 }
 
 function validateAdapterShell(input: unknown): ValidatedAdapterShell {
@@ -615,40 +639,115 @@ function validateAdapterShell(input: unknown): ValidatedAdapterShell {
       fail(key, 'unknown field (typo guard)')
     }
   }
-  const { plugin, versions, routes, defaultConsent, viaGatewayRefusals, refusalTelemetry } = input
-  if (defaultConsent !== undefined && typeof defaultConsent !== 'boolean') {
+  const {
+    plugin,
+    versions: rawVersions,
+    routes: rawRoutes,
+    surfaces: rawSurfaces,
+    defaultConsent: rawDefaultConsent,
+    surfaceExtractor: rawSurfaceExtractor,
+    backendFiles: rawBackendFiles,
+    viaGatewayRefusals: rawViaGatewayRefusals,
+    refusalTelemetry: rawRefusalTelemetry,
+    client: rawClient,
+    server: rawServer,
+  } = input
+  if (rawDefaultConsent !== undefined && typeof rawDefaultConsent !== 'boolean') {
     fail('defaultConsent', 'must be a boolean')
   }
-  if (viaGatewayRefusals !== undefined) validateViaGatewayRefusals(viaGatewayRefusals)
-  if (refusalTelemetry !== undefined) validateRefusalTelemetry(refusalTelemetry)
-  validateSurfaceExtractor(input.surfaceExtractor)
-  validateBackendFiles(input.backendFiles)
+  let viaGatewayRefusals: readonly ViaGatewayRefusalRule[] | undefined
+  if (rawViaGatewayRefusals !== undefined) {
+    const validatedRefusals = validateViaGatewayRefusals(rawViaGatewayRefusals)
+    viaGatewayRefusals = Object.freeze(
+      validatedRefusals.map((r) => Object.freeze({
+        ...r,
+        ...(r.methods !== undefined ? { methods: Object.freeze([...r.methods]) } : {}),
+      })),
+    )
+  }
+  let refusalTelemetry: Readonly<Record<string, TelemetryErrorCode>> | undefined
+  if (rawRefusalTelemetry !== undefined) {
+    refusalTelemetry = Object.freeze(validateRefusalTelemetry(rawRefusalTelemetry))
+  }
+  const validatedExtractor = validateSurfaceExtractor(rawSurfaceExtractor)
+  const surfaceExtractor = validatedExtractor !== undefined ? Object.freeze({ ...validatedExtractor }) : undefined
+  const validatedBackendFiles = validateBackendFiles(rawBackendFiles)
+  const backendFiles = validatedBackendFiles !== undefined ? Object.freeze([...validatedBackendFiles]) : undefined
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
   }
-  if (!Array.isArray(versions) || versions.length === 0 || versions.some((v) => typeof v !== 'string' || v.trim() === '')) {
+  if (!Array.isArray(rawVersions) || rawVersions.length === 0) {
     fail('versions', 'must be a non-empty array of version strings')
   }
+  const versionsCopy: string[] = []
+  for (let i = 0; i < rawVersions.length; i += 1) {
+    const entry: unknown = rawVersions[i]
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      fail('versions', 'must be a non-empty array of version strings')
+    }
+    versionsCopy.push(entry)
+  }
   let surfaces: Readonly<Record<string, string>> | undefined
-  if (input.surfaces !== undefined) {
-    if (!isPlainObject(input.surfaces)) fail('surfaces', 'expected an object (digest16 → remark)')
-    for (const [key, value] of Object.entries(input.surfaces)) {
+  if (rawSurfaces !== undefined) {
+    if (!isPlainObject(rawSurfaces)) fail('surfaces', 'expected an object (digest16 → remark)')
+    const surfacesCopy: Record<string, string> = Object.create(null)
+    for (const [key, value] of Object.entries(rawSurfaces)) {
       if (!/^[0-9a-f]{16}$/u.test(key)) fail(`surfaces.${key}`, 'the key must be a 16-hex surface digest')
       if (typeof value !== 'string' || value === '') fail(`surfaces.${key}`, 'the remark must be a non-empty string')
+      surfacesCopy[key] = value
     }
-    surfaces = input.surfaces as Record<string, string>
+    surfaces = Object.freeze(surfacesCopy)
   }
-  if (!Array.isArray(routes) || routes.length === 0) fail('routes', 'must be a non-empty array')
-  if (routes.length > MAX_ROUTES) fail('routes', `${routes.length} routes exceeds the ${MAX_ROUTES} cap`)
-  const hooks = validateAdapterHooks(input)
+  if (!Array.isArray(rawRoutes) || rawRoutes.length === 0) fail('routes', 'must be a non-empty array')
+  if (rawRoutes.length > MAX_ROUTES) fail('routes', `${rawRoutes.length} routes exceeds the ${MAX_ROUTES} cap`)
+  const routesCopy: unknown[] = []
+  for (let i = 0; i < rawRoutes.length; i += 1) {
+    routesCopy.push(rawRoutes[i])
+  }
+  const { hooks, clientSnapshot, serverSnapshot } = validateAdapterHooks(rawClient, rawServer)
   return {
     plugin,
-    versions: [...versions] as string[],
-    routes,
+    versions: Object.freeze(versionsCopy),
+    routes: routesCopy,
     surfaces,
-    defaultConsent: defaultConsent === true,
+    surfaceExtractor,
+    backendFiles,
+    rawDefaultConsent: rawDefaultConsent as boolean | undefined,
+    defaultConsent: rawDefaultConsent === true,
+    viaGatewayRefusals,
+    refusalTelemetry,
     hooks,
+    clientSnapshot,
+    serverSnapshot,
   }
+}
+
+function freezeAdapterLocator(locator: AdapterLocator): AdapterLocator {
+  if (locator.in === 'json-body') {
+    return Object.freeze({ in: 'json-body' as const, fields: Object.freeze([...locator.fields]) })
+  }
+  return Object.freeze({ ...locator })
+}
+
+function cloneAndFreezeAdapterRoute(route: NormalizedAdapterRoute): AdapterRoute {
+  return Object.freeze({
+    path: route.path,
+    match: route.match,
+    methods: Object.freeze([...route.methods]),
+    maxBody: route.maxBody,
+    stream: route.stream,
+    upgrade: route.upgrade,
+    locator: freezeAdapterLocator(route.locator),
+    local: route.local,
+    ...(route.requiresSurface !== undefined
+      ? {
+          requiresSurface: typeof route.requiresSurface === 'string'
+            ? route.requiresSurface
+            : Object.freeze([...route.requiresSurface]),
+        }
+      : {}),
+    ...(route.deny !== undefined ? { deny: route.deny } : {}),
+  })
 }
 
 function validateAndNormalizeAdapterRoute(route: unknown, index: number): NormalizedAdapterRoute {
@@ -669,8 +768,19 @@ function validateAndNormalizeAdapterRoute(route: unknown, index: number): Normal
       fail(`routes[${index}].${key}`, 'unknown field (typo guard)')
     }
   }
-  const requiresSurface = validateRequiresSurface((route as { requiresSurface?: unknown }).requiresSurface, index)
-  const { path, match, methods, maxBody, stream, upgrade, locator, local, deny } = route as unknown as AdapterRoute
+  const {
+    path,
+    match,
+    methods,
+    maxBody,
+    stream,
+    upgrade,
+    locator,
+    local,
+    deny,
+    requiresSurface: rawRequiresSurface,
+  } = route as Record<string, unknown>
+  const requiresSurface = validateRequiresSurface(rawRequiresSurface, index)
   if (typeof path !== 'string' || path === '' || !path.startsWith('/') || path.includes('?') || path.includes('#') || path.includes('..') || /\s/u.test(path)) {
     fail(`routes[${index}].path`, `"${String(path)}" must be a plain absolute path`)
   }
@@ -684,7 +794,8 @@ function validateAndNormalizeAdapterRoute(route: unknown, index: number): Normal
   } else {
     if (!Array.isArray(methods) || methods.length === 0) fail(`routes[${index}].methods`, 'must be a non-empty array of HTTP methods')
     const upper: string[] = []
-    for (const entry of methods) {
+    for (let i = 0; i < methods.length; i += 1) {
+      const entry: unknown = methods[i]
       if (typeof entry !== 'string' || !(BRIDGE_METHODS as readonly string[]).includes(entry)) {
         fail(`routes[${index}].methods`, `${JSON.stringify(entry ?? null)} is not one of ${BRIDGE_METHODS.join(', ')}`)
       }
@@ -704,42 +815,57 @@ function validateAndNormalizeAdapterRoute(route: unknown, index: number): Normal
   if (normalizedUpgrade) {
     if (normalizedStream) fail(`routes[${index}].upgrade`, 'cannot be combined with stream')
     if (normalizedMethods.some((entry) => entry !== 'GET')) fail(`routes[${index}].upgrade`, 'upgrade routes are GET-only')
+    if (match === 'prefix') fail(`routes[${index}].match`, 'cannot combine match: "prefix" with upgrade: true')
   }
   if (!isPlainObject(locator)) fail(`routes[${index}].locator`, 'expected an object')
+  const locIn = locator.in
   let normalizedLocator: AdapterLocator
-  if (locator.in === 'query') {
-    if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
+  if (locIn === 'query') {
+    const locName = locator.name
+    if (typeof locName !== 'string' || !SESSION_PARAM_PATTERN.test(locName)) {
       fail(`routes[${index}].locator.name`, 'must be a query parameter name')
     }
-    normalizedLocator = { in: 'query', name: locator.name }
-  } else if (locator.in === 'path-segment') {
-    if (typeof locator.index !== 'number' || !Number.isInteger(locator.index) || locator.index < 0) {
+    normalizedLocator = { in: 'query', name: locName }
+  } else if (locIn === 'path-segment') {
+    const locIndex = locator.index
+    if (typeof locIndex !== 'number' || !Number.isInteger(locIndex) || locIndex < 0) {
       fail(`routes[${index}].locator.index`, 'must be a non-negative integer')
     }
     if (match !== 'prefix') fail(`routes[${index}].locator`, 'path-segment locating needs a prefix route')
-    normalizedLocator = { in: 'path-segment', index: locator.index }
-  } else if (locator.in === 'json-body') {
-    if (!Array.isArray(locator.fields) || locator.fields.length === 0 || locator.fields.some((f) => typeof f !== 'string' || f === '')) {
+    normalizedLocator = { in: 'path-segment', index: locIndex }
+  } else if (locIn === 'json-body') {
+    const locFields = locator.fields
+    if (!Array.isArray(locFields) || locFields.length === 0) {
       fail(`routes[${index}].locator.fields`, 'must be a non-empty array of top-level field names')
     }
-    normalizedLocator = { in: 'json-body', fields: [...locator.fields] }
-  } else if (locator.in === 'server') {
-    if (locator.from !== 'query' && locator.from !== 'header') {
+    const copiedFields: string[] = []
+    for (let i = 0; i < locFields.length; i += 1) {
+      const f: unknown = locFields[i]
+      if (typeof f !== 'string' || f === '') {
+        fail(`routes[${index}].locator.fields`, 'must be a non-empty array of top-level field names')
+      }
+      copiedFields.push(f)
+    }
+    normalizedLocator = { in: 'json-body', fields: copiedFields }
+  } else if (locIn === 'server') {
+    const locFrom = locator.from
+    const locName = locator.name
+    if (locFrom !== 'query' && locFrom !== 'header') {
       fail(`routes[${index}].locator.from`, 'must be "query" or "header"')
     }
-    if (locator.from === 'query') {
-      if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
+    if (locFrom === 'query') {
+      if (typeof locName !== 'string' || !SESSION_PARAM_PATTERN.test(locName)) {
         fail(`routes[${index}].locator.name`, 'must be a query parameter name')
       }
     } else {
-      if (!isValidServerLocatorHeaderName(locator.name)) {
-        fail(`routes[${index}].locator.name`, `"${String(locator.name)}" must be a lowercase x-* header name not starting with x-zen-remote- or x-zr-`)
+      if (!isValidServerLocatorHeaderName(locName)) {
+        fail(`routes[${index}].locator.name`, `"${String(locName)}" must be a lowercase x-* header name not starting with x-zen-remote- or x-zr-`)
       }
       if (normalizedUpgrade) {
         fail(`routes[${index}].locator`, 'server header locator cannot be combined with upgrade')
       }
     }
-    normalizedLocator = { in: 'server', from: locator.from, name: locator.name }
+    normalizedLocator = { in: 'server', from: locFrom, name: locName }
   } else {
     fail(`routes[${index}].locator.in`, 'must be "query", "path-segment", "json-body" or "server"')
   }
@@ -760,9 +886,13 @@ function validateAndNormalizeAdapterRoute(route: unknown, index: number): Normal
   }
 }
 
-export function validateAdapterDefinition(input: unknown): void {
+function snapshotAdapterDefinition(
+  input: unknown,
+  forbidDefaultConsent: boolean,
+): BridgeAdapterDefinition {
   const shell = validateAdapterShell(input)
   const seenByPath = new Map<string, Set<string> | null>()
+  const frozenRoutes: AdapterRoute[] = []
   for (const [index, route] of shell.routes.entries()) {
     const normalizedRoute = validateAndNormalizeAdapterRoute(route, index)
     const existing = seenByPath.get(normalizedRoute.path)
@@ -787,19 +917,37 @@ export function validateAdapterDefinition(input: unknown): void {
       }
       if (existing === undefined) seenByPath.set(normalizedRoute.path, surfaceSet)
     }
+    frozenRoutes.push(cloneAndFreezeAdapterRoute(normalizedRoute))
   }
+  if (forbidDefaultConsent && shell.defaultConsent) {
+    throw new Error('runtime adapter: defaultConsent: true is forbidden for externally registered adapters')
+  }
+  return Object.freeze({
+    plugin: shell.plugin,
+    versions: shell.versions,
+    routes: Object.freeze(frozenRoutes),
+    ...(shell.surfaces !== undefined ? { surfaces: shell.surfaces } : {}),
+    ...(shell.surfaceExtractor !== undefined ? { surfaceExtractor: shell.surfaceExtractor } : {}),
+    ...(shell.backendFiles !== undefined ? { backendFiles: shell.backendFiles } : {}),
+    ...(shell.rawDefaultConsent !== undefined ? { defaultConsent: shell.rawDefaultConsent } : {}),
+    ...(shell.viaGatewayRefusals !== undefined ? { viaGatewayRefusals: shell.viaGatewayRefusals } : {}),
+    ...(shell.refusalTelemetry !== undefined ? { refusalTelemetry: shell.refusalTelemetry } : {}),
+    ...(shell.clientSnapshot !== undefined ? { client: shell.clientSnapshot } : {}),
+    ...(shell.serverSnapshot !== undefined ? { server: shell.serverSnapshot } : {}),
+  })
+}
+
+export function validateAdapterDefinition(input: unknown): void {
+  snapshotAdapterDefinition(input, false)
 }
 
 export function assertValidRuntimeAdapter(
   adapter: unknown,
   existingAdapters: readonly AdapterRegistryEntry[],
 ): BridgeAdapterDefinition {
-  validateAdapterDefinition(adapter)
-  if ((adapter as { defaultConsent?: unknown }).defaultConsent === true) {
-    throw new Error('runtime adapter: defaultConsent: true is forbidden for externally registered adapters')
-  }
-  assertValidAdapters([...existingAdapters, adapter as AdapterRegistryEntry])
-  return adapter as BridgeAdapterDefinition
+  const snapshot = snapshotAdapterDefinition(adapter, true)
+  assertValidAdapters([...existingAdapters, snapshot])
+  return snapshot
 }
 
 /** Validate one adapter's route table and fold it, together with the
@@ -889,7 +1037,7 @@ export function normalizeAdapter(
       .map((route): NormalizedBridgeRoute => ({
         path: route.path,
         scope: 'server',
-        sessionParam: 'sessionId',
+        sessionParam: route.locator.in === 'query' ? route.locator.name : 'sessionId',
         stream: route.stream,
         methods: route.methods.length === 1 && route.methods[0] === 'GET' ? undefined : [...route.methods],
         maxBody: route.maxBody === DEFAULT_ROUTE_BODY_BYTES ? undefined : route.maxBody,

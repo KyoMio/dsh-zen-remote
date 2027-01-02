@@ -140,6 +140,8 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     for (const declaration of registry.list()) {
       for (const route of declaration.routes) {
         if (route.path === pathname && routeUpgradesOf(route)) {
+          const adapterHit = adapterRouteOf(pathname)
+          const matchedAdapter = adapterHit?.adapter.plugin === declaration.plugin ? adapterHit : undefined
           return {
             plugin: declaration.plugin,
             version: declaration.version,
@@ -154,7 +156,8 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
             headerTimeoutMs: routeHeaderTimeoutMsOf(route),
             requestHeaders: routeRequestHeadersOf(route),
             view: bridgeRouteAsAdapterRoute(route),
-            adapter: adapterRouteOf(pathname)?.adapter,
+            adapter: matchedAdapter?.adapter,
+            ...(matchedAdapter?.route.deny !== undefined ? { adapterDeny: matchedAdapter.route.deny } : {}),
           }
         }
       }

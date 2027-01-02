@@ -1553,3 +1553,546 @@ test('C4 + C6: adapter HTTP server-locator forwards cleanly, runs server hook, f
     await backend.stop()
   }
 })
+
+// ---------------------------------------------------------------------------
+// Hardening regressions: multi-ID/WS/thenable policy, server locator stripping,
+// rewriteIds regex + depth cap, and method/upgrade precedence before policy
+// ---------------------------------------------------------------------------
+
+test('policy hardening: async rejected policy, custom thenable, and class instance fail closed without unhandled rejection', async () => {
+  const reg = createBridgePolicyRegistry()
+  const ctx = {
+    plugin: 'p',
+    version: '1.0.0',
+    scope: 'session',
+    method: 'GET',
+    path: '/p/data',
+    sessionId: 's1',
+    device: 'dev-1',
+    adapted: false,
+    upgrade: false,
+  }
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const offAsyncReject = reg.register(async () => {
+      throw new Error('async policy boom')
+    })
+    assert.deepEqual(reg.evaluate(ctx), { allow: false, reason: 'policy-error' })
+    offAsyncReject()
+
+    const offAsyncAllow = reg.register(async () => ({ allow: true }))
+    assert.deepEqual(reg.evaluate(ctx), { allow: false, reason: 'policy-error' })
+    offAsyncAllow()
+
+    const offThenable = reg.register(() => ({ allow: true, then() {} }))
+    assert.deepEqual(reg.evaluate(ctx), { allow: false, reason: 'policy-error' })
+    offThenable()
+
+    class NonPlainVerdict {
+      constructor() {
+        this.allow = true
+      }
+    }
+    const offNonPlain = reg.register(() => new NonPlainVerdict())
+    assert.deepEqual(reg.evaluate(ctx), { allow: false, reason: 'policy-error' })
+    offNonPlain()
+
+    const nullProtoAllow = Object.assign(Object.create(null), { allow: true })
+    const offNullProto = reg.register(() => nullProtoAllow)
+    assert.deepEqual(reg.evaluate(ctx), { allow: true })
+    offNullProto()
+
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.deepEqual(unhandled, [], 'async rejected policy must never emit unhandledRejection')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+test('policy hardening: multi-ID json-body HTTP smuggling is blocked for 2nd ID on both cooperative and adapter routes', async () => {
+  const coopDecl = normalizeDeclaration({
+    plugin: 'multi-coop',
+    version: '1.0.0',
+    routes: [
+      { path: '/mc/batch', scope: 'session', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId', 'otherId', 'ids'] } },
+    ],
+  })
+  const adapted = normalizeAdapter({
+    plugin: 'multi-adapted',
+    versions: ['1.0.0'],
+    routes: [
+      { path: '/ma/batch', match: 'exact', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId', 'otherId', 'ids'] } },
+    ],
+  }, '1.0.0')
+
+  const registry = createBridgeRegistry()
+  registry.register({
+    plugin: 'multi-coop',
+    version: '1.0.0',
+    routes: [
+      { path: '/mc/batch', scope: 'session', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId', 'otherId', 'ids'] } },
+    ],
+  })
+  registry.registerNormalized(adapted.declaration)
+
+  const policySeen = []
+  let loopbackHits = 0
+  const relay = await makeRelayServer({
+    registry,
+    getConsent: () => ({ 'multi-adapted': true }),
+    loopback: {
+      async cookieHeader() { return 'dsh-auth=ok' },
+      async request() {
+        loopbackHits += 1
+        return {
+          status: 200,
+          contentType: 'application/json',
+          contentLength: '11',
+          cacheControl: 'no-store',
+          extraHeaders: {},
+          stream: Readable.from(['{"ok":true}']),
+        }
+      },
+    },
+    adapters: [adapted],
+    evaluatePolicy: (ctx) => {
+      policySeen.push(`${ctx.plugin}:${ctx.sessionId}`)
+      if (ctx.sessionId === 's2') return { allow: false, reason: 's2-denied' }
+      return { allow: true }
+    },
+    shared: ['s1', 's2'],
+  })
+
+  try {
+    // Cooperative: single allowed ID succeeds.
+    const coopOk = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+      method: 'POST',
+      headers: {
+        'x-zr-plugin': 'multi-coop',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': coopDecl.digest,
+        'x-zr-path': '/mc/batch',
+        'x-zr-query': '',
+        'x-zr-method': 'POST',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ sessionId: 's1' }),
+    })
+    assert.equal(coopOk.status, 200)
+    assert.equal(loopbackHits, 1)
+
+    // Cooperative: smuggling s2 alongside s1 (across fields and inside array) is blocked.
+    for (const payload of [{ sessionId: 's1', otherId: 's2' }, { ids: ['s1', 's2'] }]) {
+      const coopBlocked = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+        method: 'POST',
+        headers: {
+          'x-zr-plugin': 'multi-coop',
+          'x-zr-plugin-version': '1.0.0',
+          'x-zr-plugin-digest': coopDecl.digest,
+          'x-zr-path': '/mc/batch',
+          'x-zr-query': '',
+          'x-zr-method': 'POST',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      })
+      assert.equal(coopBlocked.status, 403)
+      assert.equal(coopBlocked.headers.get('x-zen-remote-error'), 's2-denied')
+      assert.equal(loopbackHits, 1)
+    }
+
+    // Adapter: single allowed ID succeeds, smuggling s2 as 2nd ID is blocked.
+    const adpOk = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+      method: 'POST',
+      headers: {
+        'x-zr-plugin': 'multi-adapted',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': adapted.digest,
+        'x-zr-path': '/ma/batch',
+        'x-zr-query': '',
+        'x-zr-method': 'POST',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ ids: ['s1'] }),
+    })
+    assert.equal(adpOk.status, 200)
+    assert.equal(loopbackHits, 2)
+
+    const adpBlocked = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+      method: 'POST',
+      headers: {
+        'x-zr-plugin': 'multi-adapted',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': adapted.digest,
+        'x-zr-path': '/ma/batch',
+        'x-zr-query': '',
+        'x-zr-method': 'POST',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ sessionId: 's1', otherId: 's2' }),
+    })
+    assert.equal(adpBlocked.status, 403)
+    assert.equal(adpBlocked.headers.get('x-zen-remote-error'), 's2-denied')
+    assert.equal(loopbackHits, 2)
+    assert.ok(policySeen.includes('multi-coop:s2'))
+    assert.ok(policySeen.includes('multi-adapted:s2'))
+  } finally {
+    await relay.stop()
+  }
+})
+
+test('policy hardening: json-body WS frame policy denial tears down tunnel before upstream write (send, early head, and empty array)', async () => {
+  const wsDecl = normalizeDeclaration({
+    plugin: 'ws-policy-panel',
+    version: '1.0.0',
+    routes: [
+      { path: '/wsp/watch', scope: 'session', upgrade: true, locator: { in: 'json-body', fields: ['threadIds'] } },
+    ],
+  })
+  const registry = createBridgeRegistry()
+  registry.register({
+    plugin: 'ws-policy-panel',
+    version: '1.0.0',
+    routes: [
+      { path: '/wsp/watch', scope: 'session', upgrade: true, locator: { in: 'json-body', fields: ['threadIds'] } },
+    ],
+  })
+
+  const upstreamFrames = []
+  const upstreamSrv = await startHttpServer(
+    (_req, res) => { res.writeHead(404); res.end() },
+    (_req, socket, head) => {
+      socket.on('error', () => {})
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+      let buf = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0)
+      const drain = () => {
+        const parsed = parseRfc6455Frames(buf)
+        buf = buf.subarray(parsed.consumed)
+        for (const f of parsed.frames) {
+          if (f.opcode === 0x1) upstreamFrames.push(f.payload.toString('utf8'))
+        }
+      }
+      if (buf.length > 0) drain()
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        drain()
+      })
+    },
+  )
+
+  let denyEmpty = false
+  const policySeen = []
+  const tunnel = createPluginTunnel({
+    bridge: {
+      registry,
+      getConsent: () => ({}),
+      loopback: { async cookieHeader() { return 'dsh-auth=ok' } },
+      evaluatePolicy: (ctx) => {
+        policySeen.push(ctx)
+        if (ctx.sessionId === 's-denied') return { allow: false, reason: 'ws-session-denied' }
+        if (denyEmpty && ctx.sessionId === undefined) return { allow: false, reason: 'ws-empty-denied' }
+        return { allow: true }
+      },
+    },
+    getTarget: () => ({ protocol: 'http:', port: upstreamSrv.port }),
+    isAccessible: (id) => id === 's-ok' || id === 's-denied',
+    heartbeatMs: 60_000,
+  })
+  const tunnelSrv = await startHttpServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://x').pathname
+    if (pathname === '/open') void tunnel.open(req, res)
+    else if (pathname === '/send') void tunnel.send(req, res)
+    else if (pathname === '/close') void tunnel.close(req, res)
+    else { res.writeHead(404); res.end() }
+  })
+
+  const openOne = async (headBuf) => {
+    const res = await fetch(`${tunnelSrv.url}/open`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-zen-remote-device': 'dev-ws',
+        'x-zr-plugin': 'ws-policy-panel',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': wsDecl.digest,
+        'x-zr-path': '/wsp/watch',
+        'x-zr-query': '',
+      },
+      body: JSON.stringify({
+        headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' },
+        ...(headBuf !== undefined ? { head: headBuf.toString('base64') } : {}),
+      }),
+    })
+    assert.equal(res.status, 200)
+    const reader = res.body.getReader()
+    const first = await reader.read()
+    const line = JSON.parse(Buffer.from(first.value).toString('utf8').split('\n')[0])
+    return { tunnelId: line.tunnel, reader }
+  }
+
+  try {
+    // 1) send() with allowed ID passes to upstream; send() with denied 2nd ID answers 403 and tears down before upstream write.
+    const t1 = await openOne()
+    const okFrame = encodeRfc6455Frame(0x1, Buffer.from(JSON.stringify({ threadIds: ['s-ok'] })), true, true)
+    const sendOk = await fetch(`${tunnelSrv.url}/send`, {
+      method: 'POST',
+      headers: { 'x-zen-remote-device': 'dev-ws', 'x-zr-tunnel': t1.tunnelId, 'x-zr-seq': '0' },
+      body: okFrame,
+    })
+    assert.equal(sendOk.status, 200)
+
+    const badFrame = encodeRfc6455Frame(0x1, Buffer.from(JSON.stringify({ threadIds: ['s-ok', 's-denied'] })), true, true)
+    const sendBad = await fetch(`${tunnelSrv.url}/send`, {
+      method: 'POST',
+      headers: { 'x-zen-remote-device': 'dev-ws', 'x-zr-tunnel': t1.tunnelId, 'x-zr-seq': '1' },
+      body: badFrame,
+    })
+    assert.equal(sendBad.status, 403)
+    assert.equal(sendBad.headers.get('x-zen-remote-error'), 'ws-session-denied')
+    assert.equal(tunnel.tunnelCount(), 0, 'denied frame must tear down tunnel immediately')
+    await t1.reader.cancel().catch(() => {})
+
+    // 2) Early head frame in open() with denied ID tears down before writing frame bytes upstream.
+    const earlyBad = encodeRfc6455Frame(0x1, Buffer.from(JSON.stringify({ threadIds: ['s-denied'] })), true, true)
+    const t2 = await openOne(earlyBad)
+    assert.equal(tunnel.tunnelCount(), 0, 'denied early head frame tears down tunnel')
+    await t2.reader.cancel().catch(() => {})
+
+    // 3) Empty threadIds: [] frame triggers policy with sessionId: undefined and tears down when denied.
+    const t3 = await openOne()
+    denyEmpty = true
+    const emptyFrame = encodeRfc6455Frame(0x1, Buffer.from(JSON.stringify({ threadIds: [] })), true, true)
+    const sendEmpty = await fetch(`${tunnelSrv.url}/send`, {
+      method: 'POST',
+      headers: { 'x-zen-remote-device': 'dev-ws', 'x-zr-tunnel': t3.tunnelId, 'x-zr-seq': '0' },
+      body: emptyFrame,
+    })
+    assert.equal(sendEmpty.status, 403)
+    assert.equal(sendEmpty.headers.get('x-zen-remote-error'), 'ws-empty-denied')
+    assert.equal(tunnel.tunnelCount(), 0)
+    await t3.reader.cancel().catch(() => {})
+
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.deepEqual(upstreamFrames, [JSON.stringify({ threadIds: ['s-ok'] })], 'denied frames must never reach upstream WS handler')
+    assert.ok(policySeen.some((c) => c.upgrade === true && c.sessionId === 's-denied'))
+  } finally {
+    await tunnelSrv.stop()
+    await upstreamSrv.stop()
+  }
+})
+
+test('server locator hardening: header conflict rejected at declaration; direct host relay strips server query and header before loopback', async () => {
+  // 1) Cooperative declaration rejects server header locator duplicated in requestHeaders.
+  assert.throws(
+    () => normalizeDeclaration({
+      plugin: 'hdr-conflict',
+      version: '1.0.0',
+      routes: [{
+        path: '/hc/list',
+        scope: 'server',
+        locator: { in: 'server', from: 'header', name: 'x-target-host' },
+        requestHeaders: ['x-target-host', 'x-other'],
+      }],
+    }),
+    /routes\[0\]\.requestHeaders: cannot include server locator header "x-target-host"/,
+  )
+
+  // 2) Direct host relay strips server query param on BOTH cooperative and adapter routes,
+  // and strips server locator header even if present in a pre-normalized declaration.
+  const coopQueryDecl = normalizeDeclaration({
+    plugin: 'strip-coop',
+    version: '1.0.0',
+    routes: [{ path: '/sc/roster', scope: 'server', locator: { in: 'server', from: 'query', name: 'targetHost' } }],
+  })
+  const coopPreNormHeader = {
+    plugin: 'strip-hdr',
+    version: '1.0.0',
+    digest: '0123456789abcdef',
+    routes: [{
+      path: '/sh/roster',
+      scope: 'server',
+      sessionParam: 'sessionId',
+      stream: false,
+      methods: undefined,
+      maxBody: undefined,
+      upgrade: undefined,
+      locator: { in: 'server', from: 'header', name: 'x-target-host' },
+      requestHeaders: ['x-target-host', 'x-trace-id'],
+    }],
+  }
+  const adaptedQuery = normalizeAdapter({
+    plugin: 'strip-adp',
+    versions: ['1.0.0'],
+    routes: [{ path: '/sa/roster', match: 'exact', locator: { in: 'server', from: 'query', name: 'targetHost' } }],
+  }, '1.0.0')
+
+  const registry = createBridgeRegistry()
+  registry.register({
+    plugin: 'strip-coop',
+    version: '1.0.0',
+    routes: [{ path: '/sc/roster', scope: 'server', locator: { in: 'server', from: 'query', name: 'targetHost' } }],
+  })
+  registry.registerNormalized(coopPreNormHeader)
+  registry.registerNormalized(adaptedQuery.declaration)
+
+  const seenLoopback = []
+  const relay = await makeRelayServer({
+    registry,
+    getConsent: () => ({ 'strip-coop': true, 'strip-hdr': true, 'strip-adp': true }),
+    loopback: {
+      async cookieHeader() { return 'dsh-auth=ok' },
+      async request(method, routePath, query, headers) {
+        seenLoopback.push({ method, routePath, query, extraHeaders: headers.extraHeaders })
+        return {
+          status: 200,
+          contentType: 'application/json',
+          contentLength: '11',
+          cacheControl: 'no-store',
+          extraHeaders: {},
+          stream: Readable.from(['{"ok":true}']),
+        }
+      },
+    },
+    adapters: [adaptedQuery],
+  })
+
+  try {
+    const r1 = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+      method: 'POST',
+      headers: {
+        'x-zr-plugin': 'strip-coop',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': coopQueryDecl.digest,
+        'x-zr-path': '/sc/roster',
+        'x-zr-query': 'targetHost=srv-1&keep=yes',
+      },
+    })
+    assert.equal(r1.status, 200)
+    assert.equal(seenLoopback.at(-1).query, 'keep=yes')
+
+    const r2 = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+      method: 'POST',
+      headers: {
+        'x-zr-plugin': 'strip-adp',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': adaptedQuery.digest,
+        'x-zr-path': '/sa/roster',
+        'x-zr-query': 'targetHost=srv-1&keep=yes',
+      },
+    })
+    assert.equal(r2.status, 200)
+    assert.equal(seenLoopback.at(-1).query, 'keep=yes')
+
+    const r3 = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+      method: 'POST',
+      headers: {
+        'x-zr-plugin': 'strip-hdr',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': coopPreNormHeader.digest,
+        'x-zr-path': '/sh/roster',
+        'x-zr-query': '',
+        'x-zr-fwd-x-target-host': 'srv-1',
+        'x-zr-fwd-x-trace-id': 'tr-9',
+      },
+    })
+    assert.equal(r3.status, 200)
+    assert.deepEqual(seenLoopback.at(-1).extraHeaders, { 'x-trace-id': 'tr-9' })
+  } finally {
+    await relay.stop()
+  }
+})
+
+test('rewriteIds.fields hardening: rejects unbalanced brackets and >16 array depth while accepting valid [][] and [].sessionId', () => {
+  for (const bad of ['[]]', '[]]]', 'items[]]', `a${'[]'.repeat(17)}`, `a${'[]'.repeat(9)}.b${'[]'.repeat(8)}`]) {
+    assert.throws(
+      () => normalizeDeclaration({
+        plugin: 'rw-bad',
+        version: '1.0.0',
+        routes: [{ path: '/rw/bad', scope: 'session', rewriteIds: { fields: [bad] } }],
+      }),
+      /rewriteIds\.fields/,
+      `must reject ${bad}`,
+    )
+  }
+  for (const good of ['[]', '[][]', '[].sessionId', '[][].id', 'items.[].sessionId', `a${'[]'.repeat(16)}`]) {
+    assert.doesNotThrow(
+      () => normalizeDeclaration({
+        plugin: 'rw-good',
+        version: '1.0.0',
+        routes: [{ path: '/rw/good', scope: 'session', rewriteIds: { fields: [good] } }],
+      }),
+      `must accept ${good}`,
+    )
+  }
+})
+
+test('validation precedence: undeclared method returns 405 before json-body read and policy; non-upgrade tunnel open returns 404 before policy', async () => {
+  const decl = normalizeDeclaration({
+    plugin: 'prec-panel',
+    version: '1.0.0',
+    routes: [
+      { path: '/pr/body', scope: 'session', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId'] } },
+      { path: '/pr/http', scope: 'session', methods: ['GET'] },
+    ],
+  })
+  const registry = createBridgeRegistry()
+  registry.register({
+    plugin: 'prec-panel',
+    version: '1.0.0',
+    routes: [
+      { path: '/pr/body', scope: 'session', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId'] } },
+      { path: '/pr/http', scope: 'session', methods: ['GET'] },
+    ],
+  })
+
+  let bodyReadCalls = 0
+  let policyCalls = 0
+  const denyAll = () => {
+    policyCalls += 1
+    return { allow: false, reason: 'policy-denied' }
+  }
+
+  // Undeclared DELETE on POST-only json-body route must return 405 without calling readJsonBody or policy.
+  const methodRes = await validatePluginCall(
+    { registry, getConsent: () => ({}), evaluatePolicy: denyAll },
+    {
+      pluginName: 'prec-panel',
+      pluginVersion: '1.0.0',
+      pluginDigest: decl.digest,
+      routePath: '/pr/body',
+      rawQuery: '',
+      method: 'DELETE',
+      upgrade: false,
+    },
+    () => true,
+    async () => {
+      bodyReadCalls += 1
+      return { kind: 'body', buffered: Buffer.from('{}'), parsed: {} }
+    },
+    'dev-1',
+  )
+  assert.deepEqual(methodRes, { ok: false, status: 405, code: 'method-undeclared' })
+  assert.equal(bodyReadCalls, 0, 'undeclared method must not buffer json-body')
+  assert.equal(policyCalls, 0, 'undeclared method must not invoke policy')
+
+  // Non-upgrade route on tunnel open must return 404 route-undeclared without invoking policy.
+  const upgradeRes = await validatePluginCall(
+    { registry, getConsent: () => ({}), evaluatePolicy: denyAll },
+    {
+      pluginName: 'prec-panel',
+      pluginVersion: '1.0.0',
+      pluginDigest: decl.digest,
+      routePath: '/pr/http',
+      rawQuery: 'sessionId=s1',
+      method: 'GET',
+      upgrade: true,
+    },
+    (id) => id === 's1',
+    undefined,
+    'dev-1',
+  )
+  assert.deepEqual(upgradeRes, { ok: false, status: 404, code: 'route-undeclared' })
+  assert.equal(policyCalls, 0, 'non-upgrade tunnel open must not invoke policy')
+})

@@ -17,6 +17,7 @@ import {
   isValidBridgeRequestHeaderName,
   matchPluginIdentity,
   pluginCompatFields,
+  routeLocatorOf,
   routeMaxBodyOf,
   routeMethodsOf,
   routeRequestHeadersOf,
@@ -54,10 +55,12 @@ function pickResponseHeaders(
 function extractForwardedRequestHeaders(
   req: IncomingMessage,
   declaredNames: readonly string[],
+  excludeHeader?: string,
 ): Record<string, string> | undefined {
   if (declaredNames.length === 0) return undefined
   let extraHeaders: Record<string, string> | undefined
   for (const name of declaredNames) {
+    if (excludeHeader !== undefined && name === excludeHeader) continue
     if (!isValidBridgeRequestHeaderName(name)) continue
     const value = sanitizeForwardedHeaderValue(headerValue(req, `x-zr-fwd-${name}`))
     if (value !== undefined) {
@@ -301,9 +304,16 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
     res.on('error', onAdapterGone)
     try {
       const adapterSearch = new URLSearchParams(rawQuery)
+      let stripServerQuery = false
+      if (adapterRoute.locator.in === 'server' && adapterRoute.locator.from === 'query') {
+        if (adapterSearch.has(adapterRoute.locator.name)) {
+          adapterSearch.delete(adapterRoute.locator.name)
+          stripServerQuery = true
+        }
+      }
       let parsedBody: unknown
       let bodyGiven = false
-      let locatedSessionId: string | undefined
+      let locatedIds: string[] = []
       if (adapterRoute.locator.in !== 'server') {
         if (!bodylessMethod && adapterRoute.locator.in === 'json-body') {
           const chunks: Buffer[] = []
@@ -358,22 +368,35 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
             return
           }
         }
-        locatedSessionId = hits[0].value
+        locatedIds = hits.map((hit) => hit.value)
       }
-      const policyVerdict = evaluateBridgePolicy(bridge.evaluatePolicy, {
-        plugin: adapter.plugin,
-        version: adapter.declaration.version,
-        scope: 'server',
-        method: pluginMethod,
-        path: routePath,
-        ...(locatedSessionId !== undefined ? { sessionId: locatedSessionId } : {}),
-        device: adapterDevice,
-        adapted: true,
-        upgrade: false,
-      })
-      if (!policyVerdict.allow) {
-        relayPluginError(sendJson, res, 403, policyVerdict.reason)
-        return
+      if (bridge.evaluatePolicy !== undefined) {
+        const distinctIds = [...new Set(locatedIds)]
+        const baseCtx = {
+          plugin: adapter.plugin,
+          version: adapter.declaration.version,
+          scope: 'server' as const,
+          method: pluginMethod,
+          path: routePath,
+          device: adapterDevice,
+          adapted: true,
+          upgrade: false,
+        }
+        if (distinctIds.length > 0) {
+          for (const sid of distinctIds) {
+            const policyVerdict = evaluateBridgePolicy(bridge.evaluatePolicy, { ...baseCtx, sessionId: sid })
+            if (!policyVerdict.allow) {
+              relayPluginError(sendJson, res, 403, policyVerdict.reason)
+              return
+            }
+          }
+        } else {
+          const policyVerdict = evaluateBridgePolicy(bridge.evaluatePolicy, baseCtx)
+          if (!policyVerdict.allow) {
+            relayPluginError(sendJson, res, 403, policyVerdict.reason)
+            return
+          }
+        }
       }
       let loopbackBody: Buffer | undefined
       if (bodyGiven) loopbackBody = Buffer.from(JSON.stringify(parsedBody), 'utf8')
@@ -430,7 +453,7 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
       const outbound = await bridge.loopback.request(
         pluginMethod,
         routePath,
-        adapterQueryOverride ?? rawQuery,
+        adapterQueryOverride ?? (stripServerQuery ? adapterSearch.toString() : rawQuery),
         {
           ...(adapterAccept !== undefined ? { accept: adapterAccept } : {}),
           ...(adapterRange !== undefined ? { range: adapterRange } : {}),
@@ -612,7 +635,10 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
       const accept = headerValue(req, 'accept')
       const range = headerValue(req, 'range')
       const contentType = headerValue(req, 'content-type')
-      const extraHeaders = extractForwardedRequestHeaders(req, routeRequestHeadersOf(route))
+      const routeLocator = routeLocatorOf(route)
+      const excludedServerHeader =
+        routeLocator.in === 'server' && routeLocator.from === 'header' ? routeLocator.name : undefined
+      const extraHeaders = extractForwardedRequestHeaders(req, routeRequestHeadersOf(route), excludedServerHeader)
       let bodyStream: IncomingMessage | Readable | null = null
       const bodyAbort = new AbortController()
       const bodySignal = AbortSignal.any([hangUp.signal, bodyAbort.signal])

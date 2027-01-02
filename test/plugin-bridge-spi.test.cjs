@@ -1074,3 +1074,235 @@ test('C10: ZenRemoteService.registerPolicy enforces allow, deny, multi-policy AN
   assert.equal(okAfter.status, 200)
   assert.equal(loopbackHits, 3)
 })
+
+// ---------------------------------------------------------------------------
+// Hardening regressions: runtime adapter TOCTOU snapshot, WS custom query param
+// and prefix+upgrade validation, and adapter route.deny on WS upgrades
+// ---------------------------------------------------------------------------
+
+test('runtime adapter snapshot prevents stateful getter TOCTOU and post-registration mutation', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const { createBridgeRegistry } = await importLib('plugin-bridge.js')
+  const { createAdapterReconciler } = await importLib('adapter-reconciler.js')
+
+  let pluginReads = 0
+  let consentReads = 0
+  const tricky = {
+    get plugin() {
+      pluginReads += 1
+      return pluginReads === 1 ? 'safe-runtime-plugin' : 'dsh-better-sidebar'
+    },
+    get defaultConsent() {
+      consentReads += 1
+      return consentReads === 1 ? false : true
+    },
+    versions: ['1.0.0'],
+    routes: [{ path: '/safe/data', match: 'exact', locator: { in: 'query', name: 'sessionId' } }],
+    viaGatewayRefusals: [{ path: '/safe/refuse', methods: ['POST'], status: 403 }],
+    refusalTelemetry: { 'safe-denied': 'bridge_route_denied' },
+  }
+
+  const snapshot = core.assertValidRuntimeAdapter(tricky, [{ plugin: 'dsh-better-sidebar' }])
+  assert.equal(pluginReads, 1, 'plugin getter must be read at most once')
+  assert.equal(consentReads, 1, 'defaultConsent getter must be read at most once')
+  assert.equal(snapshot.plugin, 'safe-runtime-plugin')
+  assert.equal(snapshot.defaultConsent, false)
+  assert.equal(Object.isFrozen(snapshot), true)
+  assert.equal(Object.isFrozen(snapshot.routes), true)
+  assert.equal(Object.isFrozen(snapshot.routes[0]), true)
+  assert.equal(Object.isFrozen(snapshot.viaGatewayRefusals), true)
+  assert.equal(Object.isFrozen(snapshot.refusalTelemetry), true)
+
+  // Mutating caller's mutable references after addAdapter cannot mutate stored adapter or hijack built-in slots.
+  const mutable = {
+    plugin: 'mutable-runtime',
+    versions: ['1.0.0'],
+    routes: [{ path: '/mut/data', match: 'exact', locator: { in: 'query', name: 'sessionId' } }],
+    viaGatewayRefusals: [{ path: '/mut/block', methods: ['GET'], status: 403 }],
+    refusalTelemetry: { 'mut-blocked': 'bridge_route_denied' },
+  }
+  const registry = createBridgeRegistry()
+  const packages = new Map([['mutable-runtime', { version: '1.0.0' }]])
+  const reconciler = createAdapterReconciler({
+    adapters: [{
+      plugin: 'dsh-better-sidebar',
+      versions: ['1.0.0'],
+      routes: [{ path: '/bs/only', match: 'exact', locator: { in: 'query', name: 'sessionId' } }],
+    }],
+    registry,
+    getContext: () => ({
+      get: (name) => (name === 'pluginPackages' ? { packageOf: (p) => packages.get(p) } : undefined),
+    }),
+    resolveSurfaceDigest: () => undefined,
+    resolveBackendDigest: () => undefined,
+  })
+  const dispose = reconciler.addAdapter(mutable)
+  mutable.plugin = 'dsh-better-sidebar'
+  mutable.routes[0].path = '/api/hijack'
+  mutable.viaGatewayRefusals[0].path = '/hijacked'
+  mutable.refusalTelemetry['mut-blocked'] = 'bridge_offline'
+
+  const stored = reconciler.getAllAdapterDefs().find((a) => a.plugin === 'mutable-runtime')
+  assert.ok(stored !== undefined)
+  assert.equal(stored.routes[0].path, '/mut/data')
+  assert.equal(stored.viaGatewayRefusals[0].path, '/mut/block')
+  assert.equal(stored.refusalTelemetry['mut-blocked'], 'bridge_route_denied')
+  assert.equal(reconciler.getAllAdapterDefs().filter((a) => a.plugin === 'dsh-better-sidebar').length, 1)
+  dispose()
+  reconciler.dispose()
+})
+
+test('runtime adapter WS routes reject match:prefix + upgrade:true, preserve custom query locator name, and enforce route.deny pre-handshake', async () => {
+  const net = require('node:net')
+  const core = await importLib('plugin-adapter-core.js')
+  const { createBridgeRegistry } = await importLib('plugin-bridge.js')
+  const { installPluginRouteIntercept } = await importLib('plugin-route-intercept.js')
+  const { toVirtual } = await importLib('virtual-id.js')
+
+  // 1) match: 'prefix' + upgrade: true is rejected at validation and normalization.
+  const badPrefixUpgrade = {
+    plugin: 'ws-prefix-bad',
+    versions: ['1.0.0'],
+    routes: [{ path: '/wp/ws', match: 'prefix', upgrade: true, locator: { in: 'query', name: 'sid' } }],
+  }
+  assert.throws(() => core.validateAdapterDefinition(badPrefixUpgrade), /cannot combine match: "prefix" with upgrade: true/)
+  assert.throws(() => core.normalizeAdapter(badPrefixUpgrade, '1.0.0'), /cannot combine match: "prefix" with upgrade: true/)
+
+  // 2) Custom query locator name (`sid`) on WS upgrade route intercepts and rewrites ?sid=zr~... without leaking locally,
+  // and adapter route.deny refuses both query and json-body WS upgrades pre-handshake with 503.
+  let denyQueryWs = false
+  let denyJsonWs = false
+  const wsAdapter = core.normalizeAdapter({
+    plugin: 'ws-custom-adapter',
+    versions: ['1.0.0'],
+    routes: [
+      {
+        path: '/wca/stream',
+        match: 'exact',
+        upgrade: true,
+        locator: { in: 'query', name: 'sid' },
+        deny: ({ currentSessionId }) => (denyQueryWs && currentSessionId ? 'query-ws-denied' : undefined),
+      },
+      {
+        path: '/wca/frames',
+        match: 'exact',
+        upgrade: true,
+        locator: { in: 'json-body', fields: ['threadIds'] },
+        deny: ({ currentSessionId }) => (denyJsonWs && currentSessionId ? 'json-ws-denied' : undefined),
+      },
+    ],
+  }, '1.0.0')
+
+  const streamDeclRoute = wsAdapter.declaration.routes.find((r) => r.path === '/wca/stream')
+  assert.equal(streamDeclRoute.sessionParam, 'sid')
+  assert.equal('locator' in streamDeclRoute, false, 'query route keeps omitted locator on declaration')
+
+  const localUpgrades = []
+  const openedTunnels = []
+  const upgradesMap = new Map()
+  const webServer = {
+    exact: new Map(),
+    prefixes: new Map(),
+    upgrades: upgradesMap,
+    match: () => undefined,
+  }
+  upgradesMap.set('/wca/stream', {
+    path: '/wca/stream',
+    handler: (req, socket) => {
+      localUpgrades.push(req.url)
+      socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n')
+    },
+  })
+  upgradesMap.set('/wca/frames', {
+    path: '/wca/frames',
+    handler: (req, socket) => {
+      localUpgrades.push(req.url)
+      socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n')
+    },
+  })
+
+  const registry = createBridgeRegistry()
+  registry.registerNormalized(wsAdapter.declaration)
+  const serverId = 'abcd1234'
+  const virtualSid = toVirtual(serverId, 'real-99')
+  const fakeRelay = {
+    async pluginTunnelOpen(opts) {
+      openedTunnels.push(opts)
+      return {
+        tunnel: 'tun-1',
+        frames: (async function* () {
+          yield Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+        })(),
+      }
+    },
+    async pluginTunnelSend() {},
+    async pluginTunnelClose() {},
+  }
+
+  let currentSession = virtualSid
+  const intercept = installPluginRouteIntercept({
+    webServer,
+    registry,
+    adapters: [wsAdapter],
+    relay: fakeRelay,
+    getServerId: () => serverId,
+    getStatus: () => [{ plugin: 'ws-custom-adapter', bridged: true, localVersion: '1.0.0', serverVersion: '1.0.0' }],
+    getCurrentSession: () => currentSession,
+  })
+
+  const runUpgrade = (reqUrl) => new Promise((resolve) => {
+    const chunks = []
+    const srv = net.createServer((serverSocket) => {
+      const pathname = new URL(reqUrl, 'http://local').pathname
+      const entry = webServer.upgrades.get(pathname)
+      entry.handler(
+        {
+          method: 'GET',
+          url: reqUrl,
+          headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' },
+        },
+        serverSocket,
+        Buffer.alloc(0),
+      )
+    })
+    srv.listen(0, '127.0.0.1', () => {
+      const client = net.connect(srv.address().port, '127.0.0.1')
+      client.on('data', (c) => chunks.push(c))
+      client.on('close', () => {
+        srv.close(() => resolve(Buffer.concat(chunks).toString('utf8')))
+      })
+    })
+  })
+
+  try {
+    // Remote upgrade on custom query param ?sid=zr~... opens tunnel with real sid, never leaks locally.
+    const remoteResp = await runUpgrade(`/wca/stream?sid=${encodeURIComponent(virtualSid)}`)
+    assert.match(remoteResp, /^HTTP\/1\.1 101 /)
+    assert.equal(localUpgrades.length, 0, 'remote upgrade must never reach local WS handler')
+    assert.equal(openedTunnels.length, 1)
+    assert.equal(openedTunnels[0].query, 'sid=real-99')
+
+    // Local upgrade on ?sid=local-1 passes through to local WS handler.
+    const localResp = await runUpgrade('/wca/stream?sid=local-1')
+    assert.match(localResp, /^HTTP\/1\.1 101 /)
+    assert.deepEqual(localUpgrades, ['/wca/stream?sid=local-1'])
+
+    // Adapter route.deny denies query WS pre-handshake with 503 and custom reason.
+    denyQueryWs = true
+    const deniedQueryResp = await runUpgrade(`/wca/stream?sid=${encodeURIComponent(virtualSid)}`)
+    assert.match(deniedQueryResp, /^HTTP\/1\.1 503 /)
+    assert.match(deniedQueryResp, /x-zen-remote: unbridged/)
+    assert.match(deniedQueryResp, /"reason":"query-ws-denied"/)
+    assert.equal(openedTunnels.length, 1, 'denied WS must never open tunnel')
+
+    // Adapter route.deny denies json-body WS pre-handshake with 503 and custom reason (never sends 101).
+    denyJsonWs = true
+    const deniedJsonResp = await runUpgrade('/wca/frames')
+    assert.match(deniedJsonResp, /^HTTP\/1\.1 503 /)
+    assert.match(deniedJsonResp, /x-zen-remote: unbridged/)
+    assert.match(deniedJsonResp, /"reason":"json-ws-denied"/)
+    assert.equal(localUpgrades.length, 1, 'denied json-body WS must never reach local handler')
+  } finally {
+    intercept.uninstall()
+  }
+})

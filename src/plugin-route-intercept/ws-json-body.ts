@@ -57,6 +57,23 @@ export function runJsonBodyUpgrade(
           return
         }
       }
+      if (declared.adapterDeny !== undefined) {
+        let denial: string | undefined
+        try {
+          denial = declared.adapterDeny({
+            pathname: declared.path,
+            method: req.method ?? 'GET',
+            currentSessionId: ctx.getCurrentSession?.(),
+          })
+        } catch {
+          ctx.answerUnbridgedSocket(socket, plugin, 'internal')
+          return
+        }
+        if (denial !== undefined) {
+          ctx.answerUnbridgedSocket(socket, plugin, denial)
+          return
+        }
+      }
       // The two headers the handshake cannot exist without — we answer it
       // OURSELVES this time, so a missing one refuses before anything is
       // written.

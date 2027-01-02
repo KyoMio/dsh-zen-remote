@@ -645,3 +645,107 @@ test('bridge check: supports --manifest, header host locator, upgrade-only manif
   assert.match(zhFailOut.text(), /失败/u)
   assert.match(zhFailOut.text(), /修复建议/u)
 })
+
+test('bridge CLI hardening: dangling symlink guard, non-object package.json#zenRemoteBridge, [].sessionId rewriteIds, server-header fix hint, and hook-refused policy-gate', async (t) => {
+  const { runCli } = await import(MAIN_URL)
+
+  // 1) bridge init refuses to overwrite a dangling symlink without --force, and replaces it with --force.
+  const symDir = makeTempDir(t, 'dshzr-dangling-')
+  const manifestLink = path.join(symDir, 'zen-remote.bridge.json')
+  fs.symlinkSync(path.join(symDir, 'does-not-exist-target.json'), manifestLink)
+  const refuseOut = captureStdout()
+  assert.equal(
+    await runCli(['bridge', 'init', symDir, '--plugin', 'sym-plugin', '--json'], offlineDeps({ stdout: refuseOut })),
+    1,
+  )
+  const refusePayload = JSON.parse(refuseOut.text())
+  assert.equal(refusePayload.ok, false)
+  assert.equal(refusePayload.error, 'exists')
+
+  const forceOut = captureStdout()
+  assert.equal(
+    await runCli(['bridge', 'init', symDir, '--plugin', 'sym-plugin', '--force', '--json'], offlineDeps({ stdout: forceOut })),
+    0,
+  )
+  assert.equal(JSON.parse(forceOut.text()).ok, true)
+  assert.equal(fs.lstatSync(manifestLink).isFile(), true)
+
+  // 2) Non-object package.json#zenRemoteBridge reports schema error on package.json#zenRemoteBridge (not "no manifest").
+  const badPkgDir = makeTempDir(t, 'dshzr-bad-embedded-')
+  fs.writeFileSync(
+    path.join(badPkgDir, 'package.json'),
+    JSON.stringify({ name: 'bad-embed', version: '1.0.0', zenRemoteBridge: ['not-an-object'] }),
+  )
+  const badPkgOut = captureStdout()
+  assert.equal(await runCli(['bridge', 'check', badPkgDir, '--json'], offlineDeps({ stdout: badPkgOut })), 1)
+  const badPkgReport = JSON.parse(badPkgOut.text())
+  assert.equal(badPkgReport.ok, false)
+  assert.match(badPkgReport.source, /package\.json#zenRemoteBridge$/)
+  assert.equal(badPkgReport.checks[0].id, 'schema')
+  assert.equal(badPkgReport.checks[0].ok, false)
+
+  // 3) bridge check passes on [].sessionId, [][].id, ids[], and items.[].sessionId rewriteIds fields.
+  const rwDir = makeTempDir(t, 'dshzr-rw-array-')
+  fs.writeFileSync(
+    path.join(rwDir, 'zen-remote.bridge.json'),
+    JSON.stringify({
+      plugin: 'rw-array-plugin',
+      version: '1.0.0',
+      routes: [{
+        path: '/rwa/list',
+        scope: 'session',
+        methods: ['GET'],
+        rewriteIds: { fields: ['[].sessionId', '[][].id', 'ids[]', 'items.[].sessionId'] },
+      }],
+    }),
+  )
+  const rwOut = captureStdout()
+  assert.equal(await runCli(['bridge', 'check', rwDir, '--json'], offlineDeps({ stdout: rwOut })), 0)
+  const rwReport = JSON.parse(rwOut.text())
+  assert.equal(rwReport.ok, true)
+  assert.ok(rwReport.checks.some((c) => c.id === 'rewrite-ids' && c.ok))
+
+  // 4) server header locator duplicated in requestHeaders gets dedicated fix hint.
+  const conflictDir = makeTempDir(t, 'dshzr-hdr-conflict-')
+  fs.writeFileSync(
+    path.join(conflictDir, 'zen-remote.bridge.json'),
+    JSON.stringify({
+      plugin: 'hdr-conflict-cli',
+      version: '1.0.0',
+      routes: [{
+        path: '/hc/roster',
+        scope: 'server',
+        locator: { in: 'server', from: 'header', name: 'x-host-id' },
+        requestHeaders: ['x-host-id'],
+      }],
+    }),
+  )
+  const conflictOut = captureStdout()
+  assert.equal(await runCli(['--lang', 'en', 'bridge', 'check', conflictDir, '--json'], offlineDeps({ stdout: conflictOut })), 1)
+  const conflictReport = JSON.parse(conflictOut.text())
+  assert.equal(conflictReport.ok, false)
+  assert.equal(conflictReport.checks[0].id, 'schema')
+  assert.match(conflictReport.checks[0].fix, /locator headers are stripped/i)
+
+  // 5) Adapter whose HTTP routes are all refused by client.request hook does not fail policy-gate spuriously.
+  const hookRefusedAdapter = {
+    plugin: 'all-hook-refused',
+    versions: ['1.0.0'],
+    routes: [{ path: '/ahr/act', match: 'exact', methods: ['POST'], locator: { in: 'json-body', fields: ['sessionId'] } }],
+    client: {
+      request: () => ({ allow: false, reason: 'hook-gated' }),
+    },
+  }
+  const hrOut = captureStdout()
+  assert.equal(
+    await runCli(
+      ['bridge', 'check', '--adapter', 'all-hook-refused', '--policy', 'allow-all', '--json'],
+      offlineDeps({ stdout: hrOut, builtInAdapters: [hookRefusedAdapter] }),
+    ),
+    0,
+  )
+  const hrReport = JSON.parse(hrOut.text())
+  assert.equal(hrReport.ok, true)
+  assert.ok(hrReport.checks.some((c) => c.id === 'virtual-roundtrip' && c.ok))
+  assert.equal(hrReport.checks.some((c) => c.id === 'policy-gate'), false, 'policy-gate is skipped when no routes forwarded')
+})

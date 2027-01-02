@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -408,7 +408,9 @@ export async function runBridgeInitCommand(ctx: BridgeCommandContext): Promise<n
   const manifestPath = join(targetDir, 'zen-remote.bridge.json')
   const wiringFileName = hasTsConfig ? 'zen-remote-bridge.ts' : 'zen-remote-bridge.mjs'
   const wiringPath = join(targetDir, wiringFileName)
-  const existingFiles = [manifestPath, wiringPath].filter((filePath) => existsSync(filePath))
+  const existingFiles = [manifestPath, wiringPath].filter(
+    (filePath) => lstatSync(filePath, { throwIfNoEntry: false }) !== undefined,
+  )
   if (existingFiles.length > 0 && !opts.force) {
     return writeInitError(
       ctx,
@@ -464,6 +466,9 @@ function classifySchemaErrorFix(message: string, t: CliTranslator): string {
   }
   if (message.includes('numeric array index segment') || message.includes('rewriteIds.fields')) {
     return t('bridge.check.fix.rewriteNumericIndex')
+  }
+  if (message.includes('cannot include server locator header')) {
+    return t('bridge.check.fix.requestHeadersHostLocator')
   }
   if (message.includes('requestHeaders')) return t('bridge.check.fix.requestHeaders')
   if (message.includes('responseHeaders')) return t('bridge.check.fix.responseHeaders')
@@ -718,47 +723,22 @@ function unwrapArrayDepth(value: unknown, depth: number): unknown {
   return current
 }
 
-function populateRewriteField(root: Record<string, unknown>, field: string, leafValue: string): boolean {
+function buildRewriteValueForSegments(
+  segments: readonly ParsedRewriteSegment[],
+  index: number,
+  leafValue: string,
+): unknown {
+  const seg = segments[index]!
+  const inner = index === segments.length - 1
+    ? leafValue
+    : buildRewriteValueForSegments(segments, index + 1, leafValue)
+  const wrapped = seg.arrayDepth > 0 ? wrapArrayDepth(inner, seg.arrayDepth) : inner
+  return seg.key === '' ? wrapped : { [seg.key]: wrapped }
+}
+
+function buildRewriteFieldPayload(field: string, leafValue: string): unknown {
   const segments = field.split('.').map(parseRewriteSegment)
-  if (segments.length === 0 || segments[0]!.key === '') return false
-  let current: Record<string, unknown> = root
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i]!
-    const isLast = i === segments.length - 1
-    if (seg.key === '') return false
-    if (isLast) {
-      if (seg.arrayDepth === 0) {
-        current[seg.key] = leafValue
-      } else {
-        current[seg.key] = wrapArrayDepth(leafValue, seg.arrayDepth)
-      }
-      return true
-    }
-    if (seg.arrayDepth === 0) {
-      const existing = current[seg.key]
-      if (isPlainObject(existing)) {
-        current = existing
-      } else {
-        const nextObj: Record<string, unknown> = {}
-        current[seg.key] = nextObj
-        current = nextObj
-      }
-    } else {
-      let arr = current[seg.key]
-      if (!Array.isArray(arr)) {
-        arr = []
-        current[seg.key] = arr
-      }
-      let cursor = arr as unknown[]
-      for (let d = 1; d < seg.arrayDepth; d += 1) {
-        if (!Array.isArray(cursor[0])) cursor[0] = []
-        cursor = cursor[0] as unknown[]
-      }
-      if (!isPlainObject(cursor[0])) cursor[0] = {}
-      current = cursor[0] as Record<string, unknown>
-    }
-  }
-  return true
+  return buildRewriteValueForSegments(segments, 0, leafValue)
 }
 
 function readRewriteFieldLeaf(root: unknown, field: string): unknown {
@@ -1282,24 +1262,12 @@ async function runContractReplay(params: {
       for (const route of rewriteRoutes) {
         const nonHeadMethod = route.methods.find((m) => m !== 'HEAD') ?? 'GET'
         const fields = route.rewriteFields ?? []
-        const objectFields = fields.filter((field) => !field.startsWith('[]'))
-        const arrayRootFields = fields.filter((field) => field.startsWith('[]'))
-        const mintedByField = new Map<string, string>()
 
-        customResponseBuilder = () => {
-          const payload: Record<string, unknown> = {
-            ok: true,
-            echoedSessionId: SIM_REAL_SESSION_ID,
-            alreadyVirtual: toVirtual(SIM_SERVER_ID, 'kept-once'),
-          }
-          objectFields.forEach((field, idx) => {
-            const realId = `minted-${idx}`
-            if (populateRewriteField(payload, field, realId)) {
-              mintedByField.set(field, realId)
-            }
-          })
-          return payload
-        }
+        customResponseBuilder = () => ({
+          ok: true,
+          echoedSessionId: SIM_REAL_SESSION_ID,
+          alreadyVirtual: toVirtual(SIM_SERVER_ID, 'kept-once'),
+        })
         const resp = await sendSimHttp(clientPort, buildSyntheticRequest(route, 'virtual', nonHeadMethod))
         if (resp.status !== 200 || resp.json === undefined) {
           failures.push(`${route.path}: expected 200 JSON response, got ${resp.status}`)
@@ -1317,31 +1285,25 @@ async function runContractReplay(params: {
           failures.push(`${route.path}: already-virtual id was altered`)
           continue
         }
-        for (const [field, realId] of mintedByField) {
-          const actual = readRewriteFieldLeaf(resp.json, field)
+        for (let idx = 0; idx < fields.length; idx += 1) {
+          const field = fields[idx]!
+          const realId = `minted-${idx}`
+          customResponseBuilder = () => buildRewriteFieldPayload(field, realId)
+          const fieldResp = await sendSimHttp(clientPort, buildSyntheticRequest(route, 'virtual', nonHeadMethod))
+          if (fieldResp.status !== 200 || fieldResp.text.includes(doubleWrapPrefix)) {
+            failures.push(`${route.path}: rewrite failed for field "${field}" (status=${fieldResp.status})`)
+            continue
+          }
+          let parsedFieldPayload: unknown
+          try {
+            parsedFieldPayload = JSON.parse(fieldResp.text)
+          } catch {
+            parsedFieldPayload = undefined
+          }
+          const actual = readRewriteFieldLeaf(parsedFieldPayload, field)
           const expected = toVirtual(SIM_SERVER_ID, realId)
           if (actual !== expected) {
             failures.push(`${route.path}: field "${field}" expected ${expected}, got ${JSON.stringify(actual)}`)
-          }
-        }
-        for (const arrayField of arrayRootFields) {
-          const seg = parseRewriteSegment(arrayField.split('.')[0] ?? '[]')
-          const realId = 'minted-arr'
-          customResponseBuilder = () => wrapArrayDepth(realId, seg.arrayDepth)
-          const arrResp = await sendSimHttp(clientPort, buildSyntheticRequest(route, 'virtual', nonHeadMethod))
-          if (arrResp.status !== 200 || arrResp.text.includes(doubleWrapPrefix)) {
-            failures.push(`${route.path}: top-level array rewrite failed for "${arrayField}"`)
-            continue
-          }
-          let parsedArr: unknown
-          try {
-            parsedArr = JSON.parse(arrResp.text)
-          } catch {
-            parsedArr = undefined
-          }
-          const actualLeaf = readRewriteFieldLeaf(parsedArr, arrayField)
-          if (actualLeaf !== toVirtual(SIM_SERVER_ID, realId)) {
-            failures.push(`${route.path}: array field "${arrayField}" was not virtualized`)
           }
         }
       }
@@ -1384,7 +1346,8 @@ async function runContractReplay(params: {
     }
 
     // 7. policy-gate
-    if (primaryRoute !== undefined) {
+    const policyRoute = forwardedRoutes[0]
+    if (policyRoute !== undefined) {
       const disposePolicy = policyRegistry.register(createPolicyEvaluatorForMode(policyMode))
       const failures: string[] = []
       const notes: string[] = []
@@ -1392,16 +1355,16 @@ async function runContractReplay(params: {
         if (policyMode === 'allow-all') {
           loopbackHits.length = 0
           localCalls = 0
-          const resp = await sendSimHttp(clientPort, buildSyntheticRequest(primaryRoute, 'virtual'))
+          const resp = await sendSimHttp(clientPort, buildSyntheticRequest(policyRoute, 'virtual'))
           if (resp.status !== 200 || loopbackHits.length !== 1 || localCalls !== 0) {
             failures.push(`allow-all expected 200 + loopback hit, got status=${resp.status}, loopbackHits=${loopbackHits.length}`)
           } else {
-            notes.push(`allow-all permitted ${pickPrimaryMethod(primaryRoute)} (200)`)
+            notes.push(`allow-all permitted ${pickPrimaryMethod(policyRoute)} (200)`)
           }
         } else if (policyMode === 'deny-all') {
           loopbackHits.length = 0
           localCalls = 0
-          const resp = await sendSimHttp(clientPort, buildSyntheticRequest(primaryRoute, 'virtual'))
+          const resp = await sendSimHttp(clientPort, buildSyntheticRequest(policyRoute, 'virtual'))
           const errObj = isPlainObject(resp.json?.error) ? resp.json.error : undefined
           if (
             resp.status !== 503
@@ -1412,7 +1375,7 @@ async function runContractReplay(params: {
           ) {
             failures.push(`deny-all expected 503 policy-denied with 0 loopback hits, got status=${resp.status}, reason=${String(errObj?.reason)}, loopbackHits=${loopbackHits.length}`)
           } else {
-            notes.push(`deny-all blocked ${pickPrimaryMethod(primaryRoute)} (503 policy-denied, loopback=0)`)
+            notes.push(`deny-all blocked ${pickPrimaryMethod(policyRoute)} (503 policy-denied, loopback=0)`)
           }
         } else {
           const readRoute = forwardedRoutes.find((route) => route.methods.includes('GET') || route.methods.includes('HEAD'))
@@ -1450,7 +1413,7 @@ async function runContractReplay(params: {
             try {
               loopbackHits.length = 0
               localCalls = 0
-              const resp = await sendSimHttp(clientPort, buildSyntheticRequest(primaryRoute, 'virtual'))
+              const resp = await sendSimHttp(clientPort, buildSyntheticRequest(policyRoute, 'virtual'))
               const errObj = isPlainObject(resp.json?.error) ? resp.json.error : undefined
               if (
                 resp.status !== 503
@@ -1640,16 +1603,18 @@ export async function runBridgeCheckCommand(ctx: BridgeCommandContext): Promise<
   }
 
   if (pkgRead.kind === 'ok') {
-    const embedded = pkgRead.info.raw.zenRemoteBridge
-    if (isPlainObject(embedded)) {
-      const merged: Record<string, unknown> = {
-        ...(pkgRead.info.name === undefined ? {} : { plugin: pkgRead.info.name }),
-        ...(pkgRead.info.version === undefined ? {} : { version: pkgRead.info.version }),
-        ...embedded,
-      }
+    if (Object.hasOwn(pkgRead.info.raw, 'zenRemoteBridge') && pkgRead.info.raw.zenRemoteBridge !== undefined) {
+      const embedded = pkgRead.info.raw.zenRemoteBridge
+      const candidate: unknown = isPlainObject(embedded)
+        ? {
+            ...(pkgRead.info.name === undefined ? {} : { plugin: pkgRead.info.name }),
+            ...(pkgRead.info.version === undefined ? {} : { version: pkgRead.info.version }),
+            ...embedded,
+          }
+        : embedded
       return await runCooperativeCheck(
         ctx,
-        merged,
+        candidate,
         `${pkgRead.info.path}#zenRemoteBridge`,
         pkgRead.info,
         policyMode,

@@ -51,6 +51,23 @@ export function createSurrogateUpgradeHandler(
         callOriginalUpgrade()
       }
       try {
+        if (declared.adapterDeny !== undefined) {
+          let denial: string | undefined
+          try {
+            denial = declared.adapterDeny({
+              pathname: declared.path,
+              method: req.method ?? 'GET',
+              currentSessionId: ctx.getCurrentSession?.(),
+            })
+          } catch {
+            ctx.answerUnbridgedSocket(socket, declared.plugin, 'internal')
+            return
+          }
+          if (denial !== undefined) {
+            ctx.answerUnbridgedSocket(socket, declared.plugin, denial)
+            return
+          }
+        }
         let searchParams: URLSearchParams
         try {
           searchParams = new URL(req.url ?? '/', 'http://local').searchParams
@@ -126,7 +143,11 @@ export function createSurrogateUpgradeHandler(
         }
         const protocol = typeof req.headers['sec-websocket-protocol'] === 'string' ? req.headers['sec-websocket-protocol'] : undefined
         const extensions = typeof req.headers['sec-websocket-extensions'] === 'string' ? req.headers['sec-websocket-extensions'] : undefined
-        const requestHeaders = extractDeclaredRequestHeaders(req.headers, declared.requestHeaders)
+        const excludedServerHeader =
+          declared.locator.in === 'server' && declared.locator.from === 'header'
+            ? declared.locator.name
+            : undefined
+        const requestHeaders = extractDeclaredRequestHeaders(req.headers, declared.requestHeaders, excludedServerHeader)
         let tunnel: { tunnel: string; frames: AsyncIterable<Uint8Array> }
         try {
           ctx.log?.('opening tunnel for %s', declared.path)

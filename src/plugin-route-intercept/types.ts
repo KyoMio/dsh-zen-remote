@@ -111,6 +111,7 @@ export interface DeclaredUpgrade {
   requestHeaders: readonly string[]
   view: NormalizedAdapterRoute
   adapter: NormalizedAdapter | undefined
+  adapterDeny?: NormalizedAdapterRoute['deny']
 }
 
 export type OriginalHttpHandler = (

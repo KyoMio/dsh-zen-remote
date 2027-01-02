@@ -287,13 +287,46 @@ export function evaluateBridgePolicy(
   } catch {
     return { allow: false, reason: 'policy-error' }
   }
-  if (!isPlainObject(verdict) || typeof verdict.allow !== 'boolean') {
+  if ((typeof verdict === 'object' || typeof verdict === 'function') && verdict !== null) {
+    let thenFn: unknown
+    try {
+      thenFn = (verdict as { then?: unknown }).then
+    } catch {
+      return { allow: false, reason: 'policy-error' }
+    }
+    if (typeof thenFn === 'function') {
+      try {
+        const catchFn = (verdict as { catch?: unknown }).catch
+        if (typeof catchFn === 'function') {
+          (catchFn as (fn: () => void) => unknown).call(verdict, () => {})
+        }
+      } catch {
+      }
+      return { allow: false, reason: 'policy-error' }
+    }
+  }
+  if (!isPlainObject(verdict)) {
     return { allow: false, reason: 'policy-error' }
   }
-  if (verdict.allow) return { allow: true }
+  const proto = Object.getPrototypeOf(verdict)
+  if (proto !== Object.prototype && proto !== null) {
+    return { allow: false, reason: 'policy-error' }
+  }
+  let allow: unknown
+  let rawReason: unknown
+  try {
+    allow = verdict.allow
+    rawReason = verdict.reason
+  } catch {
+    return { allow: false, reason: 'policy-error' }
+  }
+  if (typeof allow !== 'boolean') {
+    return { allow: false, reason: 'policy-error' }
+  }
+  if (allow) return { allow: true }
   const reason =
-    typeof verdict.reason === 'string' && verdict.reason.trim() !== '' && !/[\r\n\0]/u.test(verdict.reason)
-      ? verdict.reason
+    typeof rawReason === 'string' && rawReason.trim() !== '' && !/[\r\n\0]/u.test(rawReason)
+      ? rawReason
       : 'policy-error'
   return { allow: false, reason }
 }
@@ -430,7 +463,7 @@ const PLUGIN_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u
 
 export const SESSION_PARAM_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u
 
-const REWRITE_FIELD_SEGMENT_PATTERN = /^(?:[A-Za-z0-9_-]+(?:\[\])*|\[\]+)$/u
+const REWRITE_FIELD_SEGMENT_PATTERN = /^(?:[A-Za-z0-9_-]+(?:\[\])*|(?:\[\])+)$/u
 
 function fail(field: string, detail: string): never {
   throw new Error(`invalid bridge declaration, ${field}: ${detail}`)
@@ -634,14 +667,22 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
           if (segments.length < 1 || segments.length > MAX_REWRITE_FIELD_SEGMENTS) {
             fail(`routes[${index}].rewriteIds.fields`, `"${entry}" must have between 1 and ${MAX_REWRITE_FIELD_SEGMENTS} dot segments`)
           }
+          let totalArrayDepth = 0
           for (const segment of segments) {
             if (!REWRITE_FIELD_SEGMENT_PATTERN.test(segment)) {
               fail(`routes[${index}].rewriteIds.fields`, `"${entry}" must contain segments matching [A-Za-z0-9_-] with optional trailing []`)
+            }
+            const bracketSuffix = segment.match(/(?:\[\])+$/u)?.[0]
+            if (bracketSuffix !== undefined) {
+              totalArrayDepth += bracketSuffix.length / 2
             }
             const baseKey = segment.replace(/(?:\[\])+$/u, '')
             if (baseKey !== '' && /^\d+$/u.test(baseKey)) {
               fail(`routes[${index}].rewriteIds.fields`, `"${entry}" must not carry a numeric array index segment`)
             }
+          }
+          if (totalArrayDepth > MAX_REWRITE_FIELD_SEGMENTS) {
+            fail(`routes[${index}].rewriteIds.fields`, `"${entry}" exceeds the maximum array nesting depth of ${MAX_REWRITE_FIELD_SEGMENTS}`)
           }
         }
         normalizedRewriteIds = { fields: [...fields] }
@@ -689,6 +730,17 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
         deduped.add(entry)
       }
       normalizedRequestHeaders = [...deduped].sort()
+    }
+    if (
+      normalizedLocator?.in === 'server'
+      && normalizedLocator.from === 'header'
+      && normalizedRequestHeaders !== undefined
+      && normalizedRequestHeaders.includes(normalizedLocator.name)
+    ) {
+      fail(
+        `routes[${index}].requestHeaders`,
+        `cannot include server locator header "${normalizedLocator.name}" (locator headers are stripped before loopback)`,
+      )
     }
     return {
       path,

@@ -227,7 +227,11 @@ export function createSurrogateV2Handler(
         const accept = typeof req.headers.accept === 'string' ? req.headers.accept : undefined
         const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
         const requestContentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined
-        const requestHeaders = extractDeclaredRequestHeaders(req.headers, declared.requestHeaders)
+        const excludedServerHeader =
+          declared.locator.in === 'server' && declared.locator.from === 'header'
+            ? declared.locator.name
+            : undefined
+        const requestHeaders = extractDeclaredRequestHeaders(req.headers, declared.requestHeaders, excludedServerHeader)
         const declaredLength = Number(req.headers['content-length'])
         let bodyStream: ReadableStream<Uint8Array> | null = null
         let contentLength: number | undefined

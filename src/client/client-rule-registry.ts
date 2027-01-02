@@ -82,14 +82,47 @@ export function assertValidClientAdapterRules(
   }
 }
 
-function snapshotRule(rule: ClientAdapterRule): ClientAdapterRule {
-  return {
-    plugin: rule.plugin,
-    ...(rule.fetchBlockRules !== undefined ? { fetchBlockRules: [...rule.fetchBlockRules] } : {}),
-    ...(rule.wsMatchPath !== undefined ? { wsMatchPath: rule.wsMatchPath } : {}),
-    ...(rule.remoteSessionCss !== undefined ? { remoteSessionCss: rule.remoteSessionCss } : {}),
-    ...(rule.unbridgedNote !== undefined ? { unbridgedNote: { ...rule.unbridgedNote } } : {}),
+function snapshotRule(rule: unknown): ClientAdapterRule {
+  if (rule === null || typeof rule !== 'object') {
+    return rule as ClientAdapterRule
   }
+  const raw = rule as Record<string, unknown>
+  const plugin = raw.plugin
+  const rawFetchBlockRules = raw.fetchBlockRules
+  const wsMatchPath = raw.wsMatchPath
+  const remoteSessionCss = raw.remoteSessionCss
+  const rawUnbridgedNote = raw.unbridgedNote
+  let fetchBlockRules: unknown = rawFetchBlockRules
+  if (Array.isArray(rawFetchBlockRules)) {
+    const cloned: unknown[] = []
+    for (let i = 0; i < rawFetchBlockRules.length; i += 1) {
+      const entry: unknown = rawFetchBlockRules[i]
+      if (entry !== null && typeof entry === 'object') {
+        const { matchPath, refusalBody, status, annotateLocalHeader } = entry as Record<string, unknown>
+        cloned.push(Object.freeze({
+          matchPath,
+          refusalBody,
+          ...(status !== undefined ? { status } : {}),
+          ...(annotateLocalHeader !== undefined ? { annotateLocalHeader } : {}),
+        }))
+      } else {
+        cloned.push(entry)
+      }
+    }
+    fetchBlockRules = Object.freeze(cloned)
+  }
+  let unbridgedNote: unknown = rawUnbridgedNote
+  if (rawUnbridgedNote !== null && typeof rawUnbridgedNote === 'object') {
+    const { cssVar, zh, en } = rawUnbridgedNote as Record<string, unknown>
+    unbridgedNote = Object.freeze({ cssVar, zh, en })
+  }
+  return Object.freeze({
+    plugin,
+    ...(rawFetchBlockRules !== undefined ? { fetchBlockRules } : {}),
+    ...(wsMatchPath !== undefined ? { wsMatchPath } : {}),
+    ...(remoteSessionCss !== undefined ? { remoteSessionCss } : {}),
+    ...(rawUnbridgedNote !== undefined ? { unbridgedNote } : {}),
+  }) as ClientAdapterRule
 }
 
 /**
