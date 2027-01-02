@@ -11,6 +11,7 @@ import { PassThrough } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isPlainObject } from './plain-object.js'
 import type { ViaGatewayRefusalRule } from './plugin-adapter-core.js'
+import { isHeaderSafeBridgeReason } from './plugin-bridge.js'
 import { buildExistingPathKeys, isExistingStoredPath } from './relay-workspace.js'
 import {
   createRemoteDirectory,
@@ -672,6 +673,7 @@ export function sameOriginPost(req: IncomingMessage): boolean {
  * streams opaque plugin bytes and must never have to parse a body.
  */
 export function pluginBridgeError(res: ServerResponse, status: number, code: string): void {
-  res.setHeader('x-zen-remote-error', code)
-  responseJson(res, status, { ok: false, error: { code } })
+  const safeCode = isHeaderSafeBridgeReason(code) ? code : 'internal'
+  res.setHeader('x-zen-remote-error', safeCode)
+  responseJson(res, status, { ok: false, error: { code: safeCode } })
 }

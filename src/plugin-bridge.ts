@@ -276,6 +276,33 @@ export interface BridgePolicyRegistry {
   count(): number
 }
 
+const HEADER_SAFE_REASON_PATTERN = /^[\x21-\x7e](?:[\x20-\x7e]{0,126}[\x21-\x7e])?$/u
+
+export function isHeaderSafeBridgeReason(value: unknown): value is string {
+  return typeof value === 'string' && HEADER_SAFE_REASON_PATTERN.test(value)
+}
+
+export function swallowThenable(value: unknown): boolean {
+  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+    return false
+  }
+  let thenFn: unknown
+  try {
+    thenFn = (value as { then?: unknown }).then
+  } catch {
+    return true
+  }
+  if (typeof thenFn !== 'function') return false
+  try {
+    const catchFn = (value as { catch?: unknown }).catch
+    if (typeof catchFn === 'function') {
+      (catchFn as (fn: () => void) => unknown).call(value, () => {})
+    }
+  } catch {
+  }
+  return true
+}
+
 export function evaluateBridgePolicy(
   evaluator: BridgePolicyEvaluator | undefined,
   ctx: BridgePolicyContext,
@@ -287,23 +314,8 @@ export function evaluateBridgePolicy(
   } catch {
     return { allow: false, reason: 'policy-error' }
   }
-  if ((typeof verdict === 'object' || typeof verdict === 'function') && verdict !== null) {
-    let thenFn: unknown
-    try {
-      thenFn = (verdict as { then?: unknown }).then
-    } catch {
-      return { allow: false, reason: 'policy-error' }
-    }
-    if (typeof thenFn === 'function') {
-      try {
-        const catchFn = (verdict as { catch?: unknown }).catch
-        if (typeof catchFn === 'function') {
-          (catchFn as (fn: () => void) => unknown).call(verdict, () => {})
-        }
-      } catch {
-      }
-      return { allow: false, reason: 'policy-error' }
-    }
+  if (swallowThenable(verdict)) {
+    return { allow: false, reason: 'policy-error' }
   }
   if (!isPlainObject(verdict)) {
     return { allow: false, reason: 'policy-error' }
@@ -313,10 +325,8 @@ export function evaluateBridgePolicy(
     return { allow: false, reason: 'policy-error' }
   }
   let allow: unknown
-  let rawReason: unknown
   try {
     allow = verdict.allow
-    rawReason = verdict.reason
   } catch {
     return { allow: false, reason: 'policy-error' }
   }
@@ -324,11 +334,13 @@ export function evaluateBridgePolicy(
     return { allow: false, reason: 'policy-error' }
   }
   if (allow) return { allow: true }
-  const reason =
-    typeof rawReason === 'string' && rawReason.trim() !== '' && !/[\r\n\0]/u.test(rawReason)
-      ? rawReason
-      : 'policy-error'
-  return { allow: false, reason }
+  let rawReason: unknown
+  try {
+    rawReason = verdict.reason
+  } catch {
+    return { allow: false, reason: 'policy-error' }
+  }
+  return { allow: false, reason: isHeaderSafeBridgeReason(rawReason) ? rawReason : 'policy-error' }
 }
 
 export function createBridgePolicyRegistry(): BridgePolicyRegistry {

@@ -14,6 +14,7 @@ import { ChunkedByteQueue } from '../chunked-byte-queue.js'
 import type { AdapterIdHit, AdapterRemoteVerdict } from '../plugin-adapter-core.js'
 import {
   classifyAdapterRequest,
+  evaluateAdapterDenyHook,
   locateAdapterIds,
   rewriteAdapterRequest,
 } from '../plugin-adapter-core.js'
@@ -58,17 +59,11 @@ export function runJsonBodyUpgrade(
         }
       }
       if (declared.adapterDeny !== undefined) {
-        let denial: string | undefined
-        try {
-          denial = declared.adapterDeny({
-            pathname: declared.path,
-            method: req.method ?? 'GET',
-            currentSessionId: ctx.getCurrentSession?.(),
-          })
-        } catch {
-          ctx.answerUnbridgedSocket(socket, plugin, 'internal')
-          return
-        }
+        const denial = evaluateAdapterDenyHook(declared.adapterDeny, {
+          pathname: declared.path,
+          method: req.method ?? 'GET',
+          currentSessionId: ctx.getCurrentSession?.(),
+        })
         if (denial !== undefined) {
           ctx.answerUnbridgedSocket(socket, plugin, denial)
           return

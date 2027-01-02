@@ -4,7 +4,7 @@
 
 import type { IncomingMessage } from 'node:http'
 import type { Socket } from 'node:net'
-import { locateServerTarget } from '../plugin-adapter-core.js'
+import { evaluateAdapterDenyHook, locateServerTarget } from '../plugin-adapter-core.js'
 import { pluginCompatFields } from '../plugin-bridge.js'
 import { fromVirtual, isVirtual } from '../virtual-id.js'
 import { extractDeclaredRequestHeaders } from './http-pipeline.js'
@@ -52,17 +52,11 @@ export function createSurrogateUpgradeHandler(
       }
       try {
         if (declared.adapterDeny !== undefined) {
-          let denial: string | undefined
-          try {
-            denial = declared.adapterDeny({
-              pathname: declared.path,
-              method: req.method ?? 'GET',
-              currentSessionId: ctx.getCurrentSession?.(),
-            })
-          } catch {
-            ctx.answerUnbridgedSocket(socket, declared.plugin, 'internal')
-            return
-          }
+          const denial = evaluateAdapterDenyHook(declared.adapterDeny, {
+            pathname: declared.path,
+            method: req.method ?? 'GET',
+            currentSessionId: ctx.getCurrentSession?.(),
+          })
           if (denial !== undefined) {
             ctx.answerUnbridgedSocket(socket, declared.plugin, denial)
             return

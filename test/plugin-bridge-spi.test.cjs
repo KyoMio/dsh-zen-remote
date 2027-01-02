@@ -1306,3 +1306,304 @@ test('runtime adapter WS routes reject match:prefix + upgrade:true, preserve cus
     intercept.uninstall()
   }
 })
+
+test('runtime adapter hooks (server.request, client.request, route.deny) fail closed on malformed, async, throwing, and non-ASCII verdicts', async () => {
+  const net = require('node:net')
+  const { Readable } = require('node:stream')
+  const core = await importLib('plugin-adapter-core.js')
+  const { createBridgeRegistry } = await importLib('plugin-bridge.js')
+  const { createRelayHandler } = await importLib('relay-server.js')
+  const { installPluginRouteIntercept } = await importLib('plugin-route-intercept.js')
+  const { toVirtual } = await importLib('virtual-id.js')
+
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+
+  let serverHookImpl = () => ({ allow: true })
+  let clientHookImpl = () => ({ allow: true })
+  let httpDenyImpl = () => undefined
+  let queryWsDenyImpl = () => undefined
+  let jsonWsDenyImpl = () => undefined
+
+  const adapter = core.normalizeAdapter({
+    plugin: 'malformed-hook-adapter',
+    versions: ['1.0.0'],
+    routes: [
+      {
+        path: '/mha/http',
+        match: 'exact',
+        methods: ['GET', 'POST'],
+        locator: { in: 'query', name: 'sessionId' },
+        deny: (info) => httpDenyImpl(info),
+      },
+      {
+        path: '/mha/ws-query',
+        match: 'exact',
+        upgrade: true,
+        locator: { in: 'query', name: 'sessionId' },
+        deny: (info) => queryWsDenyImpl(info),
+      },
+      {
+        path: '/mha/ws-json',
+        match: 'exact',
+        upgrade: true,
+        locator: { in: 'json-body', fields: ['threadIds'] },
+        deny: (info) => jsonWsDenyImpl(info),
+      },
+    ],
+    server: {
+      request: (ctx) => serverHookImpl(ctx),
+    },
+    client: {
+      request: (ctx) => clientHookImpl(ctx),
+    },
+  }, '1.0.0')
+
+  const serverId = 'abcd5678'
+  const virtualSid = toVirtual(serverId, 's1')
+  const relaySecret = 'hook-spi-secret'
+
+  let loopbackHits = 0
+  const serverRegistry = createBridgeRegistry()
+  serverRegistry.registerNormalized(adapter.declaration)
+  const relayHandler = createRelayHandler({
+    secret: relaySecret,
+    store: {
+      isShared: (id) => id === 's1',
+      isAccessible: (id) => id === 's1',
+      list: () => ['s1'],
+      share: () => {},
+      unshare: () => {},
+      subscribe: () => () => {},
+    },
+    gateway: {
+      invoke: async () => ({}),
+      stream: async () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+    },
+    serverInfo: { serverId, serverName: () => 'HookSrv', dshVersion: '0.4.0' },
+    pluginBridge: {
+      registry: serverRegistry,
+      getConsent: () => ({ 'malformed-hook-adapter': true }),
+      loopback: {
+        async cookieHeader() { return 'dsh-auth=ok' },
+        async request() {
+          loopbackHits += 1
+          return {
+            status: 200,
+            contentType: 'application/json',
+            contentLength: '11',
+            cacheControl: 'no-store',
+            extraHeaders: {},
+            stream: Readable.from(['{"ok":true}']),
+          }
+        },
+      },
+      adapters: [adapter],
+    },
+  })
+  const relaySrv = await startHttpServer((req, res) => {
+    req.headers['x-zen-remote-secret'] = relaySecret
+    req.headers['x-zen-remote-via'] = 'gateway'
+    req.headers['x-zen-remote-role'] = 'desktop-client'
+    req.headers['x-zen-remote-device'] = 'dev-hook'
+    void relayHandler(req, res)
+  })
+
+  let clientRelayCalls = 0
+  let localHttpHits = 0
+  let localWsHits = 0
+  const exactMap = new Map()
+  const upgradesMap = new Map()
+  const webServer = {
+    exact: exactMap,
+    prefixes: new Map(),
+    upgrades: upgradesMap,
+    match: (pathname) => exactMap.get(pathname),
+  }
+  exactMap.set('/mha/http', {
+    kind: 'exact',
+    path: '/mha/http',
+    handler: (_req, res) => {
+      localHttpHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"local":true}')
+    },
+  })
+  for (const wsPath of ['/mha/ws-query', '/mha/ws-json']) {
+    upgradesMap.set(wsPath, {
+      path: wsPath,
+      handler: (_req, socket) => {
+        localWsHits += 1
+        socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n')
+      },
+    })
+  }
+
+  const clientRegistry = createBridgeRegistry()
+  clientRegistry.registerNormalized(adapter.declaration)
+  const intercept = installPluginRouteIntercept({
+    webServer,
+    registry: clientRegistry,
+    adapters: [adapter],
+    relay: {
+      async pluginRequest() {
+        clientRelayCalls += 1
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+      async pluginTunnelOpen() {
+        clientRelayCalls += 1
+        return {
+          tunnel: 'tun-hook',
+          frames: (async function* () {
+            yield Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+          })(),
+        }
+      },
+      async pluginTunnelSend() {},
+      async pluginTunnelClose() {},
+    },
+    getServerId: () => serverId,
+    getStatus: () => [{ plugin: 'malformed-hook-adapter', bridged: true, localVersion: '1.0.0', serverVersion: '1.0.0' }],
+    getCurrentSession: () => virtualSid,
+  })
+
+  const clientSrv = await startHttpServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://local').pathname
+    const matched = webServer.match(pathname)
+    if (matched) void matched.handler(req, res)
+    else { res.writeHead(404); res.end() }
+  })
+
+  const runUpgrade = (reqUrl) => new Promise((resolve) => {
+    const chunks = []
+    const srv = net.createServer((serverSocket) => {
+      const pathname = new URL(reqUrl, 'http://local').pathname
+      const entry = webServer.upgrades.get(pathname)
+      entry.handler(
+        {
+          method: 'GET',
+          url: reqUrl,
+          headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' },
+        },
+        serverSocket,
+        Buffer.alloc(0),
+      )
+    })
+    srv.listen(0, '127.0.0.1', () => {
+      const client = net.connect(srv.address().port, '127.0.0.1')
+      client.on('data', (c) => chunks.push(c))
+      client.on('close', () => {
+        srv.close(() => resolve(Buffer.concat(chunks).toString('utf8')))
+      })
+    })
+  })
+
+  const badRequestHooks = [
+    ['truthy string allow', () => ({ allow: 'false', reason: 'x' })],
+    ['numeric allow', () => ({ allow: 1 })],
+    ['async rejecting hook', async () => { throw new Error('async hook boom') }],
+    ['async resolving allow', async () => ({ allow: true })],
+    ['non-ASCII reason', () => ({ allow: false, reason: '拒绝' })],
+    ['missing reason', () => ({ allow: false })],
+    ['undefined verdict', () => undefined],
+  ]
+
+  const badDenyHooks = [
+    ['throwing deny', () => { throw new Error('deny boom') }],
+    ['async rejecting deny', async () => { throw new Error('async deny boom') }],
+    ['async resolving undefined deny', async () => undefined],
+    ['non-ASCII deny', () => '拒绝'],
+    ['empty string deny', () => ''],
+    ['non-string deny', () => 42],
+  ]
+
+  try {
+    // 1) server.request: malformed / async / bad-reason verdicts fail closed with 403 internal and 0 loopback hits.
+    for (const [label, impl] of badRequestHooks) {
+      serverHookImpl = impl
+      const res = await fetch(`${relaySrv.url}/_dsh/zen-remote/relay/v1/plugin`, {
+        method: 'POST',
+        headers: {
+          'x-zr-plugin': 'malformed-hook-adapter',
+          'x-zr-plugin-version': '1.0.0',
+          'x-zr-plugin-digest': adapter.digest,
+          'x-zr-method': 'GET',
+          'x-zr-path': '/mha/http',
+          'x-zr-query': 'sessionId=s1',
+        },
+      })
+      assert.equal(res.status, 403, `server.request ${label} must return 403`)
+      assert.equal(res.headers.get('x-zen-remote-error'), 'internal', `server.request ${label} header must be internal`)
+      assert.equal((await res.json()).error.code, 'internal')
+    }
+    assert.equal(loopbackHits, 0, 'bad server.request verdicts must never forward to loopback')
+
+    // Valid server.request query URLSearchParams override still works cleanly.
+    serverHookImpl = (ctx) => {
+      const stripped = new URLSearchParams(ctx.query)
+      stripped.delete('dropMe')
+      return { allow: true, query: stripped }
+    }
+    const okServer = await fetch(`${relaySrv.url}/_dsh/zen-remote/relay/v1/plugin`, {
+      method: 'POST',
+      headers: {
+        'x-zr-plugin': 'malformed-hook-adapter',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': adapter.digest,
+        'x-zr-method': 'GET',
+        'x-zr-path': '/mha/http',
+        'x-zr-query': 'sessionId=s1&dropMe=1',
+      },
+    })
+    assert.equal(okServer.status, 200)
+    assert.equal(loopbackHits, 1)
+
+    // 2) client.request: malformed / async / bad-reason / undefined verdicts fail closed with 503 internal (not offline).
+    httpDenyImpl = () => undefined
+    for (const [label, impl] of badRequestHooks) {
+      clientHookImpl = impl
+      const res = await fetch(`${clientSrv.url}/mha/http?sessionId=${encodeURIComponent(virtualSid)}`)
+      assert.equal(res.status, 503, `client.request ${label} must return 503`)
+      assert.equal(res.headers.get('x-zen-remote'), 'unbridged')
+      assert.equal((await res.json()).error.reason, 'internal', `client.request ${label} reason must be internal`)
+    }
+    assert.equal(clientRelayCalls, 0, 'bad client.request verdicts must never forward to relay')
+
+    // 3) route.deny on HTTP, query WS, and json-body WS: throwing / async / non-ASCII / malformed fail closed with 503 internal.
+    clientHookImpl = () => ({ allow: true })
+    for (const [label, impl] of badDenyHooks) {
+      httpDenyImpl = impl
+      const httpRes = await fetch(`${clientSrv.url}/mha/http?sessionId=${encodeURIComponent(virtualSid)}`)
+      assert.equal(httpRes.status, 503, `HTTP route.deny ${label} must return 503`)
+      assert.equal(httpRes.headers.get('x-zen-remote'), 'unbridged')
+      assert.equal((await httpRes.json()).error.reason, 'internal', `HTTP route.deny ${label} reason must be internal`)
+
+      queryWsDenyImpl = impl
+      const wsQueryResp = await runUpgrade(`/mha/ws-query?sessionId=${encodeURIComponent(virtualSid)}`)
+      assert.match(wsQueryResp, /^HTTP\/1\.1 503 /, `query WS route.deny ${label} must return 503`)
+      assert.match(wsQueryResp, /"reason":"internal"/, `query WS route.deny ${label} reason must be internal`)
+
+      jsonWsDenyImpl = impl
+      const wsJsonResp = await runUpgrade('/mha/ws-json')
+      assert.match(wsJsonResp, /^HTTP\/1\.1 503 /, `json WS route.deny ${label} must return 503`)
+      assert.match(wsJsonResp, /"reason":"internal"/, `json WS route.deny ${label} reason must be internal`)
+    }
+
+    assert.equal(clientRelayCalls, 0)
+    assert.equal(localHttpHits, 0)
+    assert.equal(localWsHits, 0)
+
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.deepEqual(unhandled, [], 'async rejecting adapter hooks must never emit unhandledRejection')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    intercept.uninstall()
+    await clientSrv.stop()
+    relayHandler.closeAll?.()
+    await relaySrv.stop()
+  }
+})

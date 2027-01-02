@@ -15,6 +15,7 @@ const {
   normalizeDeclaration,
   createBridgeRegistry,
   createBridgePolicyRegistry,
+  isHeaderSafeBridgeReason,
   routeHeaderTimeoutMsOf,
   routeResponseHeadersOf,
   routeRequestHeadersOf,
@@ -2095,4 +2096,312 @@ test('validation precedence: undeclared method returns 405 before json-body read
   )
   assert.deepEqual(upgradeRes, { ok: false, status: 404, code: 'route-undeclared' })
   assert.equal(policyCalls, 0, 'non-upgrade tunnel open must not invoke policy')
+})
+
+test('policy header-safety: non-ASCII and control-char reasons coerce to policy-error across HTTP coop, HTTP adapter, WS open, and WS send', async () => {
+  assert.equal(isHeaderSafeBridgeReason('policy-error'), true)
+  assert.equal(isHeaderSafeBridgeReason('x'), true)
+  assert.equal(isHeaderSafeBridgeReason('rate limited'), true)
+  assert.equal(isHeaderSafeBridgeReason('a'.repeat(128)), true)
+  assert.equal(isHeaderSafeBridgeReason('a'.repeat(129)), false)
+  assert.equal(isHeaderSafeBridgeReason(''), false)
+  assert.equal(isHeaderSafeBridgeReason(' leading'), false)
+  assert.equal(isHeaderSafeBridgeReason('trailing '), false)
+  assert.equal(isHeaderSafeBridgeReason('策略拒绝'), false)
+  assert.equal(isHeaderSafeBridgeReason('bad\x07reason'), false)
+  assert.equal(isHeaderSafeBridgeReason('bad\r\nreason'), false)
+  assert.equal(isHeaderSafeBridgeReason(123), false)
+
+  const coopDecl = normalizeDeclaration({
+    plugin: 'hdr-safe-coop',
+    version: '1.0.0',
+    routes: [
+      { path: '/hsc/data', scope: 'session', methods: ['GET'] },
+      { path: '/hsc/ws', scope: 'session', upgrade: true, locator: { in: 'json-body', fields: ['threadIds'] } },
+    ],
+  })
+  const adapted = normalizeAdapter({
+    plugin: 'hdr-safe-adapted',
+    versions: ['1.0.0'],
+    routes: [{ path: '/hsa/data', match: 'exact', locator: { in: 'query', name: 'sessionId' } }],
+  }, '1.0.0')
+
+  const registry = createBridgeRegistry()
+  registry.register({
+    plugin: 'hdr-safe-coop',
+    version: '1.0.0',
+    routes: [
+      { path: '/hsc/data', scope: 'session', methods: ['GET'] },
+      { path: '/hsc/ws', scope: 'session', upgrade: true, locator: { in: 'json-body', fields: ['threadIds'] } },
+    ],
+  })
+  registry.registerNormalized(adapted.declaration)
+
+  let policyReason = '策略拒绝'
+  let allowWsOpen = false
+  let loopbackHits = 0
+  const upstreamFrames = []
+  const upstreamSrv = await startHttpServer(
+    (_req, res) => { res.writeHead(404); res.end() },
+    (_req, socket, head) => {
+      socket.on('error', () => {})
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+      let buf = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0)
+      const drain = () => {
+        const parsed = parseRfc6455Frames(buf)
+        buf = buf.subarray(parsed.consumed)
+        for (const f of parsed.frames) {
+          if (f.opcode === 0x1) upstreamFrames.push(f.payload.toString('utf8'))
+        }
+      }
+      if (buf.length > 0) drain()
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        drain()
+      })
+    },
+  )
+
+  const evaluatePolicy = (ctx) => {
+    if (ctx.upgrade && allowWsOpen && ctx.sessionId === undefined) return { allow: true }
+    return { allow: false, reason: policyReason }
+  }
+  const relay = await makeRelayServer({
+    registry,
+    getConsent: () => ({ 'hdr-safe-adapted': true }),
+    loopback: {
+      async cookieHeader() { return 'dsh-auth=ok' },
+      async request() {
+        loopbackHits += 1
+        return {
+          status: 200,
+          contentType: 'application/json',
+          contentLength: '11',
+          cacheControl: 'no-store',
+          extraHeaders: {},
+          stream: Readable.from(['{"ok":true}']),
+        }
+      },
+    },
+    adapters: [adapted],
+    evaluatePolicy,
+    shared: ['s1'],
+    pluginTarget: () => ({ protocol: 'http:', port: upstreamSrv.port }),
+  })
+
+  const directTunnel = createPluginTunnel({
+    bridge: {
+      registry,
+      getConsent: () => ({}),
+      loopback: { async cookieHeader() { return 'dsh-auth=ok' } },
+      evaluatePolicy,
+    },
+    getTarget: () => ({ protocol: 'http:', port: upstreamSrv.port }),
+    isAccessible: (id) => id === 's1',
+    heartbeatMs: 60_000,
+  })
+  const tunnelSrv = await startHttpServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://x').pathname
+    if (pathname === '/open') void directTunnel.open(req, res)
+    else if (pathname === '/send') void directTunnel.send(req, res)
+    else if (pathname === '/close') void directTunnel.close(req, res)
+    else { res.writeHead(404); res.end() }
+  })
+
+  try {
+    for (const badReason of ['策略拒绝', 'bad\x07reason', ' padded ', 'a'.repeat(129)]) {
+      policyReason = badReason
+      allowWsOpen = false
+
+      const coopRes = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+        method: 'POST',
+        headers: {
+          'x-zr-plugin': 'hdr-safe-coop',
+          'x-zr-plugin-version': '1.0.0',
+          'x-zr-plugin-digest': coopDecl.digest,
+          'x-zr-path': '/hsc/data',
+          'x-zr-query': 'sessionId=s1',
+          'x-zr-method': 'GET',
+        },
+      })
+      assert.equal(coopRes.status, 403)
+      assert.equal(coopRes.headers.get('x-zen-remote-error'), 'policy-error')
+      assert.equal((await coopRes.json()).error.code, 'policy-error')
+
+      const adpRes = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin`, {
+        method: 'POST',
+        headers: {
+          'x-zr-plugin': 'hdr-safe-adapted',
+          'x-zr-plugin-version': '1.0.0',
+          'x-zr-plugin-digest': adapted.digest,
+          'x-zr-path': '/hsa/data',
+          'x-zr-query': 'sessionId=s1',
+          'x-zr-method': 'GET',
+        },
+      })
+      assert.equal(adpRes.status, 403)
+      assert.equal(adpRes.headers.get('x-zen-remote-error'), 'policy-error')
+      assert.equal((await adpRes.json()).error.code, 'policy-error')
+
+      const wsOpenRes = await fetch(`${relay.url}/_dsh/zen-remote/relay/v1/plugin-tunnel/open`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-zr-plugin': 'hdr-safe-coop',
+          'x-zr-plugin-version': '1.0.0',
+          'x-zr-plugin-digest': coopDecl.digest,
+          'x-zr-path': '/hsc/ws',
+          'x-zr-query': '',
+        },
+        body: JSON.stringify({ headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' } }),
+      })
+      assert.equal(wsOpenRes.status, 403)
+      assert.equal(wsOpenRes.headers.get('x-zen-remote-error'), 'policy-error')
+      assert.equal((await wsOpenRes.json()).error.code, 'policy-error')
+
+      // WS send() denies with coerced policy-error, tears down immediately, and rejects seq+1.
+      allowWsOpen = true
+      const openedRes = await fetch(`${tunnelSrv.url}/open`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-zen-remote-device': 'dev-safe',
+          'x-zr-plugin': 'hdr-safe-coop',
+          'x-zr-plugin-version': '1.0.0',
+          'x-zr-plugin-digest': coopDecl.digest,
+          'x-zr-path': '/hsc/ws',
+          'x-zr-query': '',
+        },
+        body: JSON.stringify({ headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' } }),
+      })
+      assert.equal(openedRes.status, 200)
+      const reader = openedRes.body.getReader()
+      const first = await reader.read()
+      const { tunnel: tunnelId } = JSON.parse(Buffer.from(first.value).toString('utf8').split('\n')[0])
+      assert.equal(directTunnel.tunnelCount(), 1)
+
+      const frame0 = encodeRfc6455Frame(0x1, Buffer.from(JSON.stringify({ threadIds: ['s1'] })), true, true)
+      const send0 = await fetch(`${tunnelSrv.url}/send`, {
+        method: 'POST',
+        headers: { 'x-zen-remote-device': 'dev-safe', 'x-zr-tunnel': tunnelId, 'x-zr-seq': '0' },
+        body: frame0,
+      })
+      assert.equal(send0.status, 403)
+      assert.equal(send0.headers.get('x-zen-remote-error'), 'policy-error')
+      assert.equal((await send0.json()).error.code, 'policy-error')
+      assert.equal(directTunnel.tunnelCount(), 0)
+
+      const send1 = await fetch(`${tunnelSrv.url}/send`, {
+        method: 'POST',
+        headers: { 'x-zen-remote-device': 'dev-safe', 'x-zr-tunnel': tunnelId, 'x-zr-seq': '1' },
+        body: frame0,
+      })
+      assert.equal(send1.status, 404)
+      assert.equal(send1.headers.get('x-zen-remote-error'), 'tunnel-unknown')
+      await reader.cancel().catch(() => {})
+    }
+
+    // Even if response writing throws during send() denial, teardown runs first so tunnelCount() hits 0.
+    allowWsOpen = true
+    policyReason = 'blocked'
+    const openedRes = await fetch(`${tunnelSrv.url}/open`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-zen-remote-device': 'dev-safe',
+        'x-zr-plugin': 'hdr-safe-coop',
+        'x-zr-plugin-version': '1.0.0',
+        'x-zr-plugin-digest': coopDecl.digest,
+        'x-zr-path': '/hsc/ws',
+        'x-zr-query': '',
+      },
+      body: JSON.stringify({ headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' } }),
+    })
+    const reader = openedRes.body.getReader()
+    const first = await reader.read()
+    const { tunnel: tunnelId } = JSON.parse(Buffer.from(first.value).toString('utf8').split('\n')[0])
+    assert.equal(directTunnel.tunnelCount(), 1)
+
+    const fakeReq = Readable.from([encodeRfc6455Frame(0x1, Buffer.from(JSON.stringify({ threadIds: ['s1'] })), true, true)])
+    fakeReq.headers = {
+      'x-zen-remote-device': 'dev-safe',
+      'x-zr-tunnel': tunnelId,
+      'x-zr-seq': '0',
+    }
+    const throwingRes = {
+      setHeader() { throw new Error('simulated header write failure') },
+    }
+    await assert.rejects(() => directTunnel.send(fakeReq, throwingRes), /simulated header write failure/)
+    assert.equal(directTunnel.tunnelCount(), 0, 'teardown must complete before error response write')
+    await reader.cancel().catch(() => {})
+
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(loopbackHits, 0)
+    assert.deepEqual(upstreamFrames, [])
+  } finally {
+    await tunnelSrv.stop()
+    await relay.stop()
+    await upstreamSrv.stop()
+  }
+})
+
+test('diagnostics refusalsByReason uses null-prototype map so prototype keys count cleanly as numbers', async () => {
+  let denyReason = 'toString'
+  const adapter = normalizeAdapter({
+    plugin: 'proto-reason-plugin',
+    versions: ['1.0.0'],
+    routes: [
+      {
+        path: '/prp/check',
+        match: 'exact',
+        locator: { in: 'query', name: 'sessionId' },
+        deny: () => denyReason,
+      },
+    ],
+  }, '1.0.0')
+
+  const localHost = await startFakeHost({ check: 0 }, (raw, hits) => {
+    raw.register({
+      kind: 'exact',
+      path: '/prp/check',
+      handler: (_req, res) => { hits.check += 1; res.writeHead(200); res.end('local') },
+    })
+  })
+  localHost.registerLocalPlugin()
+
+  const clientRegistry = createBridgeRegistry()
+  clientRegistry.registerNormalized(adapter.declaration)
+  const relayClient = createMemoryRelayClient()
+  const handle = installPluginRouteIntercept({
+    webServer: localHost.raw,
+    registry: clientRegistry,
+    adapters: [adapter],
+    relay: relayClient,
+    getServerId: () => SERVER_ID,
+    getStatus: () => [{ plugin: 'proto-reason-plugin', bridged: true, localVersion: '1.0.0', serverVersion: '1.0.0' }],
+  })
+
+  try {
+    const r1 = await localHost.get(`/prp/check?sessionId=${encodeURIComponent(toVirtual(SERVER_ID, 's1'))}`)
+    assert.equal(r1.status, 503)
+    assert.equal((await r1.json()).error.reason, 'toString')
+
+    const r2 = await localHost.get(`/prp/check?sessionId=${encodeURIComponent(toVirtual(SERVER_ID, 's1'))}`)
+    assert.equal(r2.status, 503)
+
+    denyReason = 'constructor'
+    const r3 = await localHost.get(`/prp/check?sessionId=${encodeURIComponent(toVirtual(SERVER_ID, 's1'))}`)
+    assert.equal(r3.status, 503)
+    assert.equal((await r3.json()).error.reason, 'constructor')
+
+    const counts = handle.diagnostics().refusalsByReason
+    assert.equal(counts.toString, 2)
+    assert.equal(counts.constructor, 1)
+    assert.equal(typeof counts.toString, 'number')
+    assert.equal(typeof counts.constructor, 'number')
+    assert.equal(localHost.hits.check, 0)
+  } finally {
+    handle.uninstall()
+    await localHost.stop()
+  }
 })

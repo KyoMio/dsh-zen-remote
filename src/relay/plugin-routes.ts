@@ -5,15 +5,16 @@ import {
   AdapterMultiValueQueryError,
   adapterOwnsRegistryEntry,
   adapterTailShapeViolation,
+  evaluateAdapterRequestHook,
   locateAdapterIds,
   matchAdapterRoute,
-  type AdapterVerdict,
   type NormalizedAdapter,
   type NormalizedAdapterRoute,
 } from '../plugin-adapter-core.js'
 import {
   BRIDGE_SAFE_RESPONSE_HEADERS,
   evaluateBridgePolicy,
+  isHeaderSafeBridgeReason,
   isValidBridgeRequestHeaderName,
   matchPluginIdentity,
   pluginCompatFields,
@@ -77,8 +78,9 @@ function relayPluginError(
   status: number,
   code: string,
 ): void {
-  res.setHeader('x-zen-remote-error', code)
-  sendJson(res, status, { ok: false, error: { code } })
+  const safeCode = isHeaderSafeBridgeReason(code) ? code : 'internal'
+  res.setHeader('x-zen-remote-error', safeCode)
+  sendJson(res, status, { ok: false, error: { code: safeCode } })
 }
 
 async function streamPluginResponse(
@@ -402,19 +404,13 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
       if (bodyGiven) loopbackBody = Buffer.from(JSON.stringify(parsedBody), 'utf8')
       const serverHook = adapter.hooks.server?.request
       if (serverHook !== undefined) {
-        let verdict: AdapterVerdict
-        try {
-          verdict = serverHook({
-            method: pluginMethod,
-            pathname: routePath,
-            route: adapterRoute,
-            query: adapterSearch,
-            body: bodyGiven ? parsedBody : undefined,
-          })
-        } catch {
-          relayPluginError(sendJson, res, 403, 'internal')
-          return
-        }
+        const verdict = evaluateAdapterRequestHook(serverHook, {
+          method: pluginMethod,
+          pathname: routePath,
+          route: adapterRoute,
+          query: adapterSearch,
+          body: bodyGiven ? parsedBody : undefined,
+        })
         if (!verdict.allow) {
           relayPluginError(sendJson, res, 403, verdict.reason)
           return

@@ -30,9 +30,11 @@ import {
   BRIDGE_METHODS,
   DEFAULT_ROUTE_BODY_BYTES,
   SESSION_PARAM_PATTERN,
+  isHeaderSafeBridgeReason,
   isValidBridgeRequestHeaderName,
   isValidServerLocatorHeaderName,
   sanitizeForwardedHeaderValue,
+  swallowThenable,
 } from './plugin-bridge.js'
 import { isPlainObject } from './plain-object.js'
 import { TELEMETRY_ERROR_CODES, type TelemetryErrorCode } from './telemetry/schema.js'
@@ -266,6 +268,75 @@ function isStrictPlainObject(value: unknown): value is Record<string, unknown> {
   if (!isPlainObject(value)) return false
   const proto = Object.getPrototypeOf(value)
   return proto === null || proto === Object.prototype
+}
+
+export function evaluateAdapterRequestHook(
+  hook: (ctx: AdapterRequestContext) => AdapterVerdict,
+  ctx: AdapterRequestContext,
+): AdapterVerdict {
+  let raw: unknown
+  try {
+    raw = hook(ctx)
+  } catch {
+    return { allow: false, reason: 'internal' }
+  }
+  if (swallowThenable(raw)) {
+    return { allow: false, reason: 'internal' }
+  }
+  if (!isStrictPlainObject(raw)) {
+    return { allow: false, reason: 'internal' }
+  }
+  let allow: unknown
+  try {
+    allow = raw.allow
+  } catch {
+    return { allow: false, reason: 'internal' }
+  }
+  if (typeof allow !== 'boolean') {
+    return { allow: false, reason: 'internal' }
+  }
+  if (allow) {
+    let body: unknown
+    let query: unknown
+    let headerTimeoutMs: unknown
+    try {
+      body = raw.body
+      query = raw.query
+      headerTimeoutMs = raw.headerTimeoutMs
+    } catch {
+      return { allow: false, reason: 'internal' }
+    }
+    return {
+      allow: true,
+      ...(body !== undefined ? { body } : {}),
+      ...(query instanceof URLSearchParams ? { query } : {}),
+      ...(typeof headerTimeoutMs === 'number' && Number.isFinite(headerTimeoutMs) && headerTimeoutMs > 0
+        ? { headerTimeoutMs }
+        : {}),
+    }
+  }
+  let rawReason: unknown
+  try {
+    rawReason = raw.reason
+  } catch {
+    return { allow: false, reason: 'internal' }
+  }
+  return { allow: false, reason: isHeaderSafeBridgeReason(rawReason) ? rawReason : 'internal' }
+}
+
+export function evaluateAdapterDenyHook(
+  hook: NonNullable<AdapterRoute['deny']>,
+  info: Parameters<NonNullable<AdapterRoute['deny']>>[0],
+): string | undefined {
+  let raw: unknown
+  try {
+    raw = hook(info)
+  } catch {
+    return 'internal'
+  }
+  if (raw === undefined) return undefined
+  if (swallowThenable(raw)) return 'internal'
+  return isHeaderSafeBridgeReason(raw) ? raw : 'internal'
 }
 
 function isSafeRelativePackagePath(value: unknown): value is string {

@@ -473,7 +473,7 @@ export function createProxyContext(
   let tunnelsCurrent = 0
   let tunnelsOpened = 0
   let tunnelsClosed = 0
-  const refusalsByReason: Record<string, number> = {}
+  const refusalsByReason: Record<string, number> = Object.create(null)
   const recentFailures: PluginRouteFailureRecord[] = []
   const refusalLogWindowMs =
     options.refusalLogWindowMs !== undefined && Number.isFinite(options.refusalLogWindowMs) && options.refusalLogWindowMs >= 0

@@ -635,8 +635,8 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       }
       const seq = Number(seqRaw)
       if (seq !== tunnel.expectedSeq) {
-        pluginBridgeError(res, 409, 'tunnel-out-of-order')
         teardown(tunnel, tunnelId, 'client-closed')
+        pluginBridgeError(res, 409, 'tunnel-out-of-order')
         req.resume()
         return
       }
@@ -673,8 +673,8 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         for (const chunk of chunks) tunnel.upFrameBuffer.push(chunk)
         const admitted = admitUpstreamFrames(tunnel, options.isAccessible)
         if (!admitted.ok) {
-          pluginBridgeError(res, admitted.status, admitted.code)
           teardown(tunnel, tunnelId, 'client-closed')
+          pluginBridgeError(res, admitted.status, admitted.code)
           return
         }
         outbound = admitted.bytes

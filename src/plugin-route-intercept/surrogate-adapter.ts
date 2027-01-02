@@ -8,7 +8,6 @@ import { fromVirtual, isVirtual, toVirtual } from '../virtual-id.js'
 import type {
   AdapterRemoteVerdict,
   AdapterRewrite,
-  AdapterVerdict,
   NormalizedAdapter,
   NormalizedAdapterRoute,
 } from '../plugin-adapter-core.js'
@@ -17,6 +16,8 @@ import {
   AdapterMultiValueQueryError,
   MAX_ADAPTER_RESPONSE_BUFFER_BYTES,
   classifyAdapterRequest,
+  evaluateAdapterDenyHook,
+  evaluateAdapterRequestHook,
   locateServerTarget,
   rewriteAdapterRequest,
 } from '../plugin-adapter-core.js'
@@ -101,7 +102,7 @@ export function createAdapterSurrogateHandler(
         // rides along as its own field; whether it counts is EACH HOOK's
         // decision — only better-sidebar's clue surface reads it.
         if (route.deny !== undefined) {
-          const denial = route.deny({ pathname, method, currentSessionId: ctx.getCurrentSession?.(), ...(panelHint !== undefined ? { panelHint } : {}) })
+          const denial = evaluateAdapterDenyHook(route.deny, { pathname, method, currentSessionId: ctx.getCurrentSession?.(), ...(panelHint !== undefined ? { panelHint } : {}) })
           if (denial !== undefined) {
             ctx.answerUnbridged(res, plugin, denial)
             return
@@ -233,13 +234,7 @@ export function createAdapterSurrogateHandler(
         const hook = adapter.hooks.client?.request
         if (hook !== undefined) {
           const hookedBody = bodyGiven && rewrite.bodyText !== undefined ? JSON.parse(rewrite.bodyText) : bodyGiven ? parsedBody : undefined
-          let hookVerdict: AdapterVerdict
-          try {
-            hookVerdict = hook({ method, pathname, route, query: rewrite.query, body: hookedBody })
-          } catch {
-            ctx.answerUnbridged(res, plugin, 'internal')
-            return
-          }
+          const hookVerdict = evaluateAdapterRequestHook(hook, { method, pathname, route, query: rewrite.query, body: hookedBody })
           if (!hookVerdict.allow) {
             ctx.answerUnbridged(res, plugin, hookVerdict.reason)
             return
@@ -247,7 +242,7 @@ export function createAdapterSurrogateHandler(
           if (hookedBody !== undefined && hookVerdict.body !== undefined) {
             rewrite.bodyText = JSON.stringify(hookVerdict.body)
           }
-          if (typeof hookVerdict.headerTimeoutMs === 'number' && Number.isFinite(hookVerdict.headerTimeoutMs) && hookVerdict.headerTimeoutMs > 0) {
+          if (hookVerdict.headerTimeoutMs !== undefined) {
             hookHeaderTimeoutMs = hookVerdict.headerTimeoutMs
           }
         }
