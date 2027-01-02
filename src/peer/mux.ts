@@ -485,14 +485,25 @@ export class PeerMux {
    * `sendDemoteBeacon`（默认 true）：已有 WS 密码器时，无论是否有在途分片，
    * 立即经 WS 发一帧密封 `PING(streamId=0)`，让对端 0ms 同步降级（旧版忽略 streamId 0）。
    */
-  setRelayPath(nodeId: string, sendDemoteBeacon = true): void {
+  setRelayPath(
+    nodeId: string,
+    sendDemoteBeacon = true,
+    transportProfile?: Parameters<PeerMux['setPeerTransportProfile']>[1],
+  ): void {
     const session = this.sessions.get(nodeId.toLowerCase())
     if (!session || session.closed || this.closed) return
     const before = session.path
     session.path = session.ciphers !== null ? 'ws' : 'none'
     this.syncSessionChunkSize(session)
+    const willFlush = before !== session.path && session.path === 'ws'
+    if (transportProfile !== undefined) {
+      session.arq.setTransportProfile(transportProfile, { deferPump: willFlush || session.path === 'none' })
+      if (session.path === 'ws' && session.lastRelayHsRttMs !== null) {
+        session.arq.seedRtt(session.lastRelayHsRttMs)
+      }
+    }
     if (session.path === 'none') this.beginHello(session)
-    else if (before !== session.path && session.path === 'ws') {
+    else if (willFlush) {
       if (before === 'udp' && sendDemoteBeacon) {
         try {
           this.sendEncryptedWsFrame(session, PeerFrameType.PING, 0, Buffer.alloc(0), 0)

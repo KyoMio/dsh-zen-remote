@@ -5,12 +5,12 @@ const { mkdtempSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { once } = require('node:events')
-const { createHash } = require('node:crypto')
+const { createHash, randomBytes } = require('node:crypto')
 
 const { PeerArqSession } = require('../lib/peer/arq.js')
 const { PeerMux } = require('../lib/peer/mux.js')
 const { generatePeerIdentity, generateEphemeralX25519, buildPeerHandshakeEnvelope } = require('../lib/peer/crypto.js')
-const { encodeFrameHeader, packEncryptedFrame, PeerFrameType, PEER_FRAME_MAGIC, PEER_FRAME_VERSION } = require('../lib/peer/wire.js')
+const { decodeFrameHeader, encodeFrameHeader, packEncryptedFrame, PeerFrameType, PEER_FRAME_MAGIC, PEER_FRAME_VERSION } = require('../lib/peer/wire.js')
 const { createRelayHandler } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
@@ -1781,3 +1781,92 @@ test('WS relay negotiates 16 KiB jumbo frames between capable peers and falls ba
   assert.deepEqual(gotLegacy, payload)
   assert.ok(Math.max(...sentSizesA) <= 1200, `expected legacy <=1200B frames after downgrade, got ${Math.max(...sentSizesA)}`)
 })
+
+test('mid-flight UDP -> WS relay failover coalesces queued small UDP fragments into >1200 B WS DATA jumbo frames', { timeout: STANDARD_TEST_TIMEOUT_MS }, async (t) => {
+  const a = generatePeerIdentity()
+  const b = generatePeerIdentity()
+  const payload = randomBytes(512 * 1024)
+  const expectedSha = createHash('sha256').update(payload).digest('hex')
+  const wsFramesA = []
+  let A
+  let B
+  A = new PeerMux({
+    networkId: NETWORK_ID,
+    identity: a,
+    gatewayMaxRelayFrameBytes: 16384,
+    sendGatewayBinary: (bytes) => {
+      const copy = Buffer.from(bytes)
+      wsFramesA.push(copy)
+      setImmediate(() => B.handleGatewayFrame(copy))
+    },
+    relayHandler: () => async (_req, res) => {
+      res.writeHead(200, { 'content-length': String(payload.length) })
+      res.end(payload)
+    },
+    relaySecret: () => 'test-secret',
+  })
+  B = new PeerMux({
+    networkId: NETWORK_ID,
+    identity: b,
+    gatewayMaxRelayFrameBytes: 16384,
+    sendGatewayBinary: (bytes) => setImmediate(() => A.handleGatewayFrame(Buffer.from(bytes))),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test-secret',
+  })
+  t.after(() => { A.close(); B.close() })
+  A.ensureSession(b.nodeId, b.publicKeyHex, 'B')
+  B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
+  A.enableRelayPath(b.nodeId)
+  B.enableRelayPath(a.nodeId)
+  const fetcher = B.createFetchForPeer(a.nodeId)
+
+  // Warmup completes WS handshake and 16384 B MTU probe negotiation.
+  await (await fetcher('http://peer/warmup')).arrayBuffer()
+  const sessionA = A.sessions.get(b.nodeId)
+  assert.equal(sessionA.peerWsMaxFrameBytes, 16384, 'peer negotiated 16384 B WS MTU')
+
+  // Promote to direct UDP where A -> B UDP is blackholed (B -> A request still arrives),
+  // forcing A's 512 KiB response to fill the 64-frame UDP window and build a large tx.queue backlog.
+  const udpSizesA = []
+  A.setDirectPath(b.nodeId, (_ft, _sid, udpPayload) => {
+    udpSizesA.push(udpPayload.byteLength)
+  })
+  B.setDirectPath(a.nodeId, (ft, sid, udpPayload, ack) => {
+    setImmediate(() => A.handleOpenedFrame({ srcNodeId: b.nodeId, frameType: ft, streamId: sid, ack }, udpPayload))
+  })
+
+  const responsePromise = fetcher('http://peer/blob').then((res) => res.arrayBuffer())
+
+  // Wait until A has queued a substantial backlog of <= 1200 B small fragments.
+  for (let i = 0; i < 100; i++) {
+    if (sessionA.arq.inflightTotal() >= 64 && sessionA.arq.queuedTotal() >= 300) break
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  const queuedBeforeSwitch = sessionA.arq.queuedTotal()
+  const inflightBeforeSwitch = sessionA.arq.inflightTotal()
+  assert.ok(queuedBeforeSwitch >= 300, `expected >=300 queued small UDP fragments before failover, got ${queuedBeforeSwitch}`)
+  assert.ok(udpSizesA.length > 0 && Math.max(...udpSizesA) <= 1200, 'pre-failover UDP fragments are <= 1200 B')
+
+  // Switch A to WS relay mid-flight: queued small fragments must coalesce into <= 16384 B jumbo frames.
+  wsFramesA.length = 0
+  A.setRelayPath(b.nodeId)
+  const queuedAfterSwitch = sessionA.arq.queuedTotal()
+  assert.ok(
+    queuedAfterSwitch < Math.floor(queuedBeforeSwitch / 5),
+    `expected queued fragment count to drop sharply after coalescing (${queuedBeforeSwitch} -> ${queuedAfterSwitch})`,
+  )
+
+  const got = Buffer.from(await responsePromise)
+  assert.equal(createHash('sha256').update(got).digest('hex'), expectedSha)
+
+  const wsDataFrames = wsFramesA.filter((buf) => decodeFrameHeader(buf)?.frameType === PeerFrameType.DATA)
+  const jumboDataFrames = wsDataFrames.filter((buf) => buf.byteLength > 1200 && buf.byteLength <= 16384)
+  assert.ok(jumboDataFrames.length >= 20, `expected >=20 jumbo >1200B WS DATA frames after failover, got ${jumboDataFrames.length}`)
+  // Without coalescing, A would emit >= inflightBeforeSwitch + queuedBeforeSwitch (~456) small WS DATA frames.
+  // With coalescing, A emits inflightBeforeSwitch (~64) + ~30 jumbo frames (< 150).
+  assert.ok(
+    wsDataFrames.length < inflightBeforeSwitch + Math.floor(queuedBeforeSwitch / 3),
+    `expected total post-failover WS DATA frames (${wsDataFrames.length}) to be far below uncoalesced count (${inflightBeforeSwitch + queuedBeforeSwitch})`,
+  )
+})
+

@@ -431,9 +431,11 @@ export function createPeerDirectPolicy(deps: PeerDirectPolicyDeps): PeerDirectPo
     }, deps.pathReportMs)
   }
 
-  const applyArqProfile = (member: MemberRec, mode: 'lan' | 'p2p' | 'relay', force = false): void => {
-    const mux = deps.getMux()
-    if (mux === null) return
+  const recordArqProfile = (
+    member: MemberRec,
+    mode: 'lan' | 'p2p' | 'relay',
+    force = false,
+  ): ArqTransportProfile | null => {
     const profile = arqProfileForPath(mode, member.directSmoothedRtt, deps.getActivePeerTuning())
     const initialWindow = profile.initialWindowSize ?? null
     const minWindow = profile.minWindowSize ?? null
@@ -447,14 +449,29 @@ export function createPeerDirectPolicy(deps: PeerDirectPolicyDeps): PeerDirectPo
       && member.lastArqRtoMs !== null
       && Math.abs(profile.rtoMs - member.lastArqRtoMs) < 25
     ) {
-      return
+      return null
     }
     member.lastArqWindow = profile.windowSize
     member.lastArqInitialWindow = initialWindow
     member.lastArqMinWindow = minWindow
     member.lastArqRtoMs = profile.rtoMs
     member.lastArqReliable = reliable
+    return profile
+  }
+
+  const applyArqProfile = (member: MemberRec, mode: 'lan' | 'p2p' | 'relay', force = false): void => {
+    const mux = deps.getMux()
+    if (mux === null) return
+    const profile = recordArqProfile(member, mode, force)
+    if (profile === null) return
     mux.setPeerTransportProfile(member.nodeId, profile)
+  }
+
+  const switchPeerToRelay = (member: MemberRec, sendDemoteBeacon: boolean): void => {
+    const mux = deps.getMux()
+    if (mux === null) return
+    const profile = recordArqProfile(member, 'relay', true)
+    mux.setRelayPath(member.nodeId, sendDemoteBeacon, profile ?? undefined)
   }
 
   const applyGatewayPeerTuning = (raw: unknown): void => {
@@ -583,8 +600,7 @@ export function createPeerDirectPolicy(deps: PeerDirectPolicyDeps): PeerDirectPo
     if (resetMux) {
       mux?.enableRelayPath(member.nodeId)
     } else {
-      applyArqProfile(member, 'relay', true)
-      mux?.setRelayPath(member.nodeId, false)
+      switchPeerToRelay(member, false)
     }
     deps.log(`peer engine: re-anchored ${member.nodeId} (${reason})`)
     schedulePathReport()
@@ -918,8 +934,7 @@ export function createPeerDirectPolicy(deps: PeerDirectPolicyDeps): PeerDirectPo
     for (const member of deps.members.values()) {
       if (member.state !== 'eligible') continue
       punch?.dropPeer(member.nodeId)
-      applyArqProfile(member, 'relay', true)
-      mux?.setRelayPath(member.nodeId, false)
+      switchPeerToRelay(member, false)
       member.path = 'relay'
       member.directActive = false
       member.directMode = null
@@ -1018,8 +1033,7 @@ export function createPeerDirectPolicy(deps: PeerDirectPolicyDeps): PeerDirectPo
       deps.punchCounters.directDemotions.peerRelay += 1
     }
     armRelayHold(member)
-    applyArqProfile(member, 'relay', true)
-    deps.getMux()?.setRelayPath(member.nodeId, true)
+    switchPeerToRelay(member, true)
     member.path = 'relay'
     member.directActive = false
     member.directDemoted = true
@@ -1228,8 +1242,7 @@ export function createPeerDirectPolicy(deps: PeerDirectPolicyDeps): PeerDirectPo
     reportDirectDrop(member, 'direct_lost')
     armRelayHold(member)
     member.path = 'relay'
-    applyArqProfile(member, 'relay', true)
-    deps.getMux()?.setRelayPath(nodeId, true)
+    switchPeerToRelay(member, true)
     // A specific demote (rtt-cap / arq-stalled) that already fired in this
     // outage owns the history; the later loss deadline must not flatten it to
     // the generic path-lost. A fresh outage after recovery starts clean.

@@ -2751,3 +2751,337 @@ test('Fix: resume() suppresses stale SACK after reset/closeAll/peer RST inside o
     session.closeAll()
   }
 })
+
+test('Fix: setChunkSize expansion coalesces queued small fragments, preserves byte order/waiters/FIN, handles non-zero queueHead, and skips no-op allocation', async () => {
+  // 1) Expand from UDP ARQ_CHUNK_MAX_BYTES to ARQ_WS_CHUNK_MAX_BYTES:
+  //    multi-fragment write + subsequent writes + trailing FIN coalesce into jumbo WS frames.
+  {
+    const clock = manualClock()
+    const sent = []
+    const session = new PeerArqSession({
+      sendFrame: (frameType, streamId, payload, ack) => {
+        sent.push({ frameType, streamId, payload: Buffer.from(payload), ack, at: clock.now() })
+      },
+      clock,
+      chunkSize: ARQ_CHUNK_MAX_BYTES,
+      maxChunkSize: ARQ_WS_CHUNK_MAX_BYTES,
+      windowSize: 4,
+      rtoMs: 120,
+      rtoMaxMs: 1000,
+    })
+    const assembler = makeAssembler()
+    const receiver = new PeerArqSession({
+      sendFrame: () => {},
+      onStreamData: assembler.onStreamData,
+      maxChunkSize: ARQ_WS_CHUNK_MAX_BYTES,
+      clock,
+    })
+
+    const part1 = randomBytes(24 * ARQ_CHUNK_MAX_BYTES) // 4 inflight + 20 queued
+    const part2 = randomBytes(15 * ARQ_CHUNK_MAX_BYTES) // 15 queued
+    const part3 = randomBytes(500) // tail fragment
+    const w1 = session.write(1, part1)
+    const w2 = session.write(1, part2)
+    const w3 = session.write(1, part3)
+    const finP = session.finish(1)
+
+    let w1Resolved = false
+    let w2Resolved = false
+    let w3Resolved = false
+    let finResolved = false
+    w1.then(() => { w1Resolved = true })
+    w2.then(() => { w2Resolved = true })
+    w3.then(() => { w3Resolved = true })
+    finP.then(() => { finResolved = true })
+
+    assert.equal(session.inflightTotal(), 4)
+    assert.equal(session.queuedTotal(), 36)
+
+    // Deliver the 4 initial UDP inflight frames to receiver before switching.
+    for (const f of sent) receiver.handleFrame(f.frameType, f.streamId, f.payload, f.ack)
+    sent.length = 0
+
+    // Expand to WS jumbo chunk size: 36 queued fragments (~40.8 KiB) coalesce into 3 frames.
+    session.setChunkSize(ARQ_WS_CHUNK_MAX_BYTES)
+    const tx = session.txStreams.get(1)
+    assert.equal(tx.queueHead, 0, 'queueHead reset to 0 after coalescing')
+    assert.equal(session.queuedTotal(), 3, '36 small UDP fragments coalesce into 3 jumbo WS fragments')
+
+    // ACK the 4 initial UDP inflight frames -> pumps all 3 coalesced jumbo frames.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 4)
+    await Promise.resolve()
+    assert.equal(w1Resolved, false, 'w1 must stay pending until its coalesced queued fragments are ACKed')
+    assert.equal(sent.length, 3, 'all 3 coalesced frames pumped into window')
+    for (let i = 0; i < sent.length; i++) {
+      const sub = subheaderOf(sent[i].payload)
+      assert.ok(sub.data.byteLength <= ARQ_WS_CHUNK_MAX_BYTES, `coalesced frame ${i} fits ARQ_WS_CHUNK_MAX_BYTES`)
+      assert.equal(sub.flags, i === 2 ? STREAM_FLAG_FIN : 0, 'only final coalesced frame carries FIN')
+      receiver.handleFrame(sent[i].frameType, sent[i].streamId, sent[i].payload, sent[i].ack)
+    }
+
+    // ACK seq 4 (first coalesced frame: 14 * 1151B of w1) -> w1 still has 6 * 1151B in seq 5.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 5)
+    await Promise.resolve()
+    assert.equal(w1Resolved, false, 'w1 must not resolve before its second coalesced frame is ACKed')
+    assert.equal(w2Resolved, false)
+
+    // ACK seq 5 (second coalesced frame: rest of w1 + part of w2) -> w1 resolves, w2/w3/fin still pending.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 6)
+    await Promise.resolve()
+    assert.equal(w1Resolved, true, 'w1 resolves exactly when its last coalesced fragment is ACKed')
+    assert.equal(w2Resolved, false, 'w2 still has tail bytes in final coalesced frame')
+    assert.equal(w3Resolved, false)
+    assert.equal(finResolved, false)
+
+    // ACK seq 6 (final coalesced frame with w2 tail + w3 + FIN) -> w2, w3, fin all resolve.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 7)
+    await Promise.all([w1, w2, w3, finP])
+    assert.equal(w2Resolved, true)
+    assert.equal(w3Resolved, true)
+    assert.equal(finResolved, true)
+
+    const expected = Buffer.concat([part1, part2, part3])
+    assert.equal(assembler.bytesOf(1).byteLength, expected.byteLength)
+    assert.equal(
+      createHash('sha256').update(assembler.bytesOf(1)).digest('hex'),
+      createHash('sha256').update(expected).digest('hex'),
+      'coalesced stream preserves exact byte-order integrity',
+    )
+    assert.equal(assembler.finalOf(1), true)
+    assert.equal(clock.pendingCount(), 0)
+    session.closeAll()
+    receiver.closeAll()
+  }
+
+  // 2) Non-zero queueHead coalesces remaining queued entries and resets queueHead to 0.
+  {
+    const { session, sent, clock } = makeSession({ windowSize: 2, chunkSize: 100, maxChunkSize: 500 })
+    const assembler = makeAssembler()
+    const receiver = new PeerArqSession({
+      sendFrame: () => {},
+      onStreamData: assembler.onStreamData,
+      chunkSize: 500,
+      maxChunkSize: 500,
+      clock,
+    })
+    const payload = randomBytes(1200) // 12 fragments of 100B
+    const w = session.write(1, payload)
+    const fin = session.finish(1)
+    // Deliver & ACK seq 0..3 so queueHead advances to 6 (2 initial + 4 pumped).
+    for (let ack = 2; ack <= 4; ack += 2) {
+      for (const f of sent) receiver.handleFrame(f.frameType, f.streamId, f.payload, f.ack)
+      sent.length = 0
+      session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+    }
+    const tx = session.txStreams.get(1)
+    assert.equal(tx.queueHead, 6)
+    assert.equal(session.queuedTotal(), 6)
+
+    session.setChunkSize(500)
+    assert.equal(tx.queueHead, 0, 'non-zero queueHead resets to 0 after expansion merge')
+    assert.equal(session.queuedTotal(), 2, '6 remaining 100B fragments merge into 500B + 100B+FIN')
+
+    let ack = 4
+    while (session.inflightTotal() > 0 || session.queuedTotal() > 0) {
+      const batch = sent.splice(0)
+      for (const f of batch) receiver.handleFrame(f.frameType, f.streamId, f.payload, f.ack)
+      ack += session.inflightTotal()
+      session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+    }
+    await Promise.all([w, fin])
+    assert.deepEqual(assembler.bytesOf(1), payload)
+    assert.equal(assembler.finalOf(1), true)
+    assert.equal(clock.pendingCount(), 0)
+    session.closeAll()
+    receiver.closeAll()
+  }
+
+  // 3) No-op guard: when queue is empty or adjacent fragments cannot fit together, tx.queue array identity is preserved.
+  {
+    const { session } = makeSession({ windowSize: 1, chunkSize: 30, maxChunkSize: 100 })
+    const w0 = session.write(1, Buffer.alloc(30, 0x01))
+    const w1 = session.write(1, Buffer.alloc(30, 0x02))
+    const w2 = session.write(1, Buffer.alloc(30, 0x03))
+    const fin = session.finish(1)
+    const tx = session.txStreams.get(1)
+    const queueBefore = tx.queue
+    // Expanding from 30 -> 50 cannot merge two 30B fragments (30 + 30 > 50).
+    session.setChunkSize(50)
+    assert.equal(tx.queue, queueBefore, 'tx.queue is not replaced when no fragments can merge')
+    assert.equal(session.queuedTotal(), 2)
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 1)
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 2)
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 3)
+    await Promise.all([w0, w1, w2, fin])
+    session.closeAll()
+  }
+})
+
+test('Fix: flushInflight unconditionally resets rtoBackoffFactor and consecutiveRtoEpisodes even when srttMs is non-null', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, windowSize: 4, rtoMs: 120, rtoMaxMs: 1000 })
+  const w = session.write(1, Buffer.alloc(100, 0xab))
+  assert.equal(sent.length, 1)
+
+  // Trigger 2 RTO episodes while srttMs === null so consecutiveRtoEpisodes=2 and rtoBackoffFactor=2.
+  clock.advance(120) // episode 1
+  clock.advance(240) // episode 2 -> rtoBackoffFactor=2
+  assert.equal(session.consecutiveRtoEpisodes, 2)
+  assert.equal(session.rtoBackoffFactor, 2)
+
+  // Simulate a session that already sampled RTT (srttMs !== null) while retaining elevated backoff state.
+  session.srttMs = 40
+  session.rttvarMs = 15
+  session.rtoBackoffFactor = 4
+  session.consecutiveRtoEpisodes = 3
+
+  sent.length = 0
+  session.flushInflight()
+  assert.equal(session.rtoBackoffFactor, 1, 'flushInflight resets rtoBackoffFactor even when srttMs !== null')
+  assert.equal(session.consecutiveRtoEpisodes, 0, 'flushInflight resets consecutiveRtoEpisodes even when srttMs !== null')
+  assert.equal(sent.length, 1, 'flushInflight immediately retransmits inflight fragment')
+
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 1)
+  await w
+  assert.equal(clock.pendingCount(), 0)
+  session.closeAll()
+})
+
+test('Fix: setChunkSize expand then shrink preserves per-waiter byte spans across partial ACK, cross-stream waitWritable, and RST', async () => {
+  // 1) W0/W1/W2 (each 1151B) + waitWritable: 1151 -> 16335 -> 1151 -> cumAck confirming W0 & W1 -> RST rejects only W2.
+  {
+    const { session, sent, clock } = makeSession({
+      windowSize: 1,
+      chunkSize: ARQ_CHUNK_MAX_BYTES,
+      maxChunkSize: ARQ_WS_CHUNK_MAX_BYTES,
+      maxStreamBytes: 4 * ARQ_CHUNK_MAX_BYTES,
+      maxSessionBytes: 4 * ARQ_CHUNK_MAX_BYTES,
+    })
+
+    const fillBuf = Buffer.alloc(ARQ_CHUNK_MAX_BYTES, 0x10)
+    const w0Buf = Buffer.alloc(ARQ_CHUNK_MAX_BYTES, 0x20)
+    const w1Buf = Buffer.alloc(ARQ_CHUNK_MAX_BYTES, 0x30)
+    const w2Buf = Buffer.alloc(ARQ_CHUNK_MAX_BYTES, 0x40)
+
+    const pFill = session.write(1, fillBuf) // seq 0 (inflight)
+    const pW0 = session.write(1, w0Buf)
+    const pW1 = session.write(1, w1Buf)
+    const pW2 = session.write(1, w2Buf)
+
+    assert.equal(session.inflightTotal(), 1)
+    assert.equal(session.queuedTotal(), 3)
+    assert.equal(session.bufferedSendBytes(), 4 * ARQ_CHUNK_MAX_BYTES)
+
+    let crossWritableResolved = false
+    const pCrossWritable = session.waitWritable(3, ARQ_CHUNK_MAX_BYTES).then(() => {
+      crossWritableResolved = true
+    })
+
+    const track = (p) => {
+      const state = { status: 'pending', error: null }
+      p.then(
+        () => { state.status = 'resolved' },
+        (err) => { state.status = 'rejected'; state.error = err },
+      )
+      return state
+    }
+    const sFill = track(pFill)
+    const sW0 = track(pW0)
+    const sW1 = track(pW1)
+    const sW2 = track(pW2)
+
+    // Expand 1151 -> 16335: W0/W1/W2 coalesce into a single queued fragment.
+    session.setChunkSize(ARQ_WS_CHUNK_MAX_BYTES)
+    assert.equal(session.queuedTotal(), 1)
+
+    // Shrink back 16335 -> 1151: re-splits into 3 queued fragments with isolated waiter ownership.
+    session.setChunkSize(ARQ_CHUNK_MAX_BYTES)
+    assert.equal(session.queuedTotal(), 3)
+
+    // Open window so W0 (seq 1), W1 (seq 2), W2 (seq 3) are all pumped into inflight.
+    session.setTransportProfile({ windowSize: 4 })
+    assert.equal(session.inflightTotal(), 4)
+    assert.equal(session.queuedTotal(), 0)
+
+    // Cumulative ACK 3 confirms seq 0 (fill), seq 1 (W0), seq 2 (W1); seq 3 (W2) remains unacked.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 3)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    assert.equal(sFill.status, 'resolved', 'fill must resolve on cumAck 3')
+    assert.equal(sW0.status, 'resolved', 'W0 must resolve on cumAck 3')
+    assert.equal(sW1.status, 'resolved', 'W1 must resolve on cumAck 3 without waiting for W2')
+    assert.equal(sW2.status, 'pending', 'W2 must remain pending until seq 3 is ACKed')
+    assert.equal(session.bufferedSendBytes(), ARQ_CHUNK_MAX_BYTES, 'only W2 bytes remain buffered')
+    await pCrossWritable
+    assert.equal(crossWritableResolved, true, 'cross-stream waitWritable must unblock once W0/W1 release budget')
+
+    // Peer RST arrives while W2 is still unacked: only W2 is rejected; W0 and W1 stay resolved.
+    session.handleFrame(PeerFrameType.RST, 1, Buffer.from([1]), 0)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    assert.equal(sW0.status, 'resolved')
+    assert.equal(sW1.status, 'resolved')
+    assert.equal(sW2.status, 'rejected', 'unacked W2 must be rejected by peer RST')
+    assert.match(sW2.error.message, /reset by peer/)
+    assert.equal(session.bufferedSendBytes(), 0)
+
+    // Verify exact byte payloads of seq 1..3.
+    const seqData = new Map(sent
+      .filter((f) => f.frameType === PeerFrameType.DATA)
+      .map((f) => {
+        const sub = subheaderOf(f.payload)
+        return [sub.seq, sub.data]
+      }))
+    assert.deepEqual(seqData.get(1), w0Buf)
+    assert.deepEqual(seqData.get(2), w1Buf)
+    assert.deepEqual(seqData.get(3), w2Buf)
+
+    session.closeAll()
+    assert.equal(clock.pendingCount(), 0)
+  }
+
+  // 2) Partial-overlap spans (write tail-coalesce + expand + shrink): a write spanning two slices settles on its own last slice.
+  {
+    const { session, clock } = makeSession({
+      windowSize: 1,
+      chunkSize: ARQ_CHUNK_MAX_BYTES,
+      maxChunkSize: ARQ_WS_CHUNK_MAX_BYTES,
+    })
+    const pFill = session.write(1, Buffer.alloc(ARQ_CHUNK_MAX_BYTES, 0x01))
+    const pA = session.write(1, Buffer.alloc(600, 0x0a))
+    const pB = session.write(1, Buffer.alloc(1000, 0x0b)) // spans [600, 1600) across slice 0 and slice 1
+    const pC = session.write(1, Buffer.alloc(702, 0x0c))  // [1600, 2302) strictly in slice 1
+
+    let aDone = false
+    let bDone = false
+    let cDone = false
+    pA.then(() => { aDone = true })
+    pB.then(() => { bDone = true })
+    pC.then(() => { cDone = true })
+
+    session.setChunkSize(ARQ_WS_CHUNK_MAX_BYTES)
+    assert.equal(session.queuedTotal(), 1)
+    session.setChunkSize(ARQ_CHUNK_MAX_BYTES)
+    assert.equal(session.queuedTotal(), 2)
+
+    session.setTransportProfile({ windowSize: 4 })
+    // ACK seq 0 (fill) and seq 1 (slice 0: bytes [0, 1151) covering all of A and first 551B of B).
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 2)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(aDone, true, 'A must resolve once slice 0 is ACKed')
+    assert.equal(bDone, false, 'B must stay pending until slice 1 is ACKed')
+    assert.equal(cDone, false, 'C must stay pending until slice 1 is ACKed')
+
+    // ACK seq 2 (slice 1: remaining 449B of B + all 702B of C).
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 3)
+    await Promise.all([pFill, pA, pB, pC])
+    assert.equal(bDone, true)
+    assert.equal(cDone, true)
+    assert.equal(session.bufferedSendBytes(), 0)
+    session.closeAll()
+    assert.equal(clock.pendingCount(), 0)
+  }
+})
+

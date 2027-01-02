@@ -5,12 +5,16 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { createHash, randomBytes } = require('node:crypto')
 
 const {
   createPeerDirectPolicy,
   DEFAULT_PEER_TUNING,
 } = require('../lib/peer/engine-direct-policy.js')
 const { generatePeerIdentity } = require('../lib/peer/crypto.js')
+const { PeerMux } = require('../lib/peer/mux.js')
+const { ARQ_CHUNK_MAX_BYTES } = require('../lib/peer/arq.js')
+const { decodeFrameHeader, PeerFrameType } = require('../lib/peer/wire.js')
 const { readPinnedPeers, verifyOrPinPeerKey, writePeerNetwork } = require('../lib/state-store.js')
 
 function makeTempStateFile() {
@@ -413,6 +417,247 @@ describe('createPeerDirectPolicy', () => {
       policy.dispose()
     } finally {
       tmp.cleanup()
+    }
+  })
+
+  test('active demotion entrypoints coalesce queued small fragments into WS jumbo frames without leaking to dead UDP and apply relay RTO', async () => {
+    const scenarios = [
+      {
+        name: 'onPingUnanswered (2x -> demoteDirect)',
+        trigger: (policy, peerId) => {
+          policy.onPingUnanswered(peerId)
+          policy.onPingUnanswered(peerId)
+        },
+      },
+      {
+        name: 'onDirectStalled (-> demoteDirect)',
+        trigger: (policy, peerId) => {
+          policy.onDirectStalled(peerId)
+        },
+      },
+      {
+        name: 'onDirectLost',
+        trigger: (policy, peerId) => {
+          policy.onDirectLost(peerId)
+        },
+      },
+      {
+        name: 'switchAllPeersToRelay',
+        trigger: (policy) => {
+          policy.switchAllPeersToRelay()
+        },
+      },
+      {
+        name: 'resetPeerForReanchor(resetMux=false)',
+        trigger: (policy, peerId, members) => {
+          policy.resetPeerForReanchor(members.get(peerId), 'test-reanchor', false)
+        },
+      },
+    ]
+
+    for (const scenario of scenarios) {
+      const tmp = makeTempStateFile()
+      let muxA = null
+      let muxB = null
+      let policy = null
+      try {
+        const idA = generatePeerIdentity()
+        const idB = generatePeerIdentity()
+        const networkId = '0123456789abcdef'
+        writePeerNetwork(tmp.stateFile, {
+          networkId,
+          gatewayWsUrl: 'wss://gw.example.com/peer/v1/ws',
+          gatewayHttpOrigin: 'https://gw.example.com',
+          joinedAt: 1_700_000_000_000,
+        })
+
+        const payload = randomBytes(128 * ARQ_CHUNK_MAX_BYTES)
+        const expectedSha = createHash('sha256').update(payload).digest('hex')
+        const udpSentA = []
+        const wsSentA = []
+        let wsDeliverEnabled = true
+        const queuedWsToB = []
+
+        muxA = new PeerMux({
+          networkId,
+          identity: idA,
+          gatewayMaxRelayFrameBytes: 16384,
+          sendGatewayBinary: (bytes) => {
+            const copy = Buffer.from(bytes)
+            wsSentA.push(copy)
+            if (wsDeliverEnabled) {
+              setImmediate(() => muxB.handleGatewayFrame(copy))
+            } else {
+              queuedWsToB.push(copy)
+            }
+          },
+          relayHandler: () => undefined,
+          relaySecret: () => 'test-secret',
+        })
+        muxB = new PeerMux({
+          networkId,
+          identity: idB,
+          gatewayMaxRelayFrameBytes: 16384,
+          sendGatewayBinary: (bytes) => {
+            const copy = Buffer.from(bytes)
+            setImmediate(() => muxA.handleGatewayFrame(copy))
+          },
+          relayHandler: () => undefined,
+          relaySecret: () => 'test-secret',
+        })
+
+        muxA.ensureSession(idB.nodeId, idB.publicKeyHex, 'B')
+        muxB.ensureSession(idA.nodeId, idA.publicKeyHex, 'A')
+        muxA.enableRelayPath(idB.nodeId)
+        muxB.enableRelayPath(idA.nodeId)
+
+        // Wait for WS E2EE handshake + 16384B MTU probe to settle.
+        for (let i = 0; i < 50; i++) {
+          const sa = muxA.sessions.get(idB.nodeId)
+          const sb = muxB.sessions.get(idA.nodeId)
+          if (sa?.ciphers && sb?.ciphers && sa.peerWsMaxFrameBytes === 16384 && sb.peerWsMaxFrameBytes === 16384) break
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        const sessionA = muxA.sessions.get(idB.nodeId)
+        const sessionB = muxB.sessions.get(idA.nodeId)
+        assert.equal(sessionA.peerWsMaxFrameBytes, 16384, `${scenario.name}: negotiated 16384B WS MTU`)
+
+        const members = new Map()
+        const counters = makeCounters()
+        const clock = makeFakeClock(50_000)
+        let activeTuning = { ...DEFAULT_PEER_TUNING }
+        const fakePunch = {
+          beginPunch: () => {},
+          dropPeer: () => {},
+          probeDirectPeer: () => {},
+          admitPassivePeer: () => {},
+          clearPredictedRetries: () => {},
+          triggerFastProbe: () => {},
+          holdPunchWindowForDelayedCoordinate: () => true,
+          releaseDelayedCoordinateHold: () => {},
+          lanEndpoints: () => ['192.168.1.2:4000'],
+          peerState: () => null,
+          sessionRttMs: () => 25,
+          classifyEndpoint: () => 'p2p',
+          frameSenderFor: () => (frameType, streamId, framePayload, ack) => {
+            // Blackholed UDP sender: records every frame pushed to dead UDP.
+            udpSentA.push({ frameType, streamId, byteLength: framePayload.byteLength, ack })
+          },
+        }
+        policy = createPeerDirectPolicy({
+          stateFile: tmp.stateFile,
+          selfNodeId: idA.nodeId,
+          clock,
+          pathReportMs: 15_000,
+          keepAliveMs: 5_000,
+          members,
+          punchCounters: counters,
+          readNetworkInterfaces: () => ({}),
+          isStopped: () => false,
+          getNetworkId: () => networkId,
+          getGatewayState: () => 'authorized',
+          isForceRelay: () => false,
+          isWsOpen: () => true,
+          getConnEpoch: () => 1,
+          getSelfWsReanchorEpoch: () => 0,
+          isSelfWsResumed: () => false,
+          getSelfLanReanchorEpoch: () => 0,
+          getNatType: () => 'cone',
+          getActivePeerTuning: () => activeTuning,
+          setActivePeerTuning: (next) => { activeTuning = next },
+          directCap: () => 200,
+          getPunch: () => fakePunch,
+          getMux: () => muxA,
+          sendControl: () => true,
+          syncSelfLanKey: () => false,
+          cancelStunFlight: () => {},
+          clearLossStunCooldown: () => {},
+          maybeProbeStunOnDirectLost: () => {},
+          maybeRefreshStunOnTick: () => {},
+          removeEdgeRelayPeer: () => {},
+          refreshMounts: () => {},
+          unmountPeer: () => {},
+          deleteOfflinePeer: () => true,
+          updateMountedName: () => {},
+          log: () => {},
+        })
+
+        policy.announcePeer({
+          nodeId: idB.nodeId,
+          publicKeyHex: idB.publicKeyHex,
+          lanEndpoints: ['192.168.1.10:5000'],
+          startPunch: true,
+        })
+        policy.onPunchAttempt(idB.nodeId)
+        policy.onDirectReady(idB.nodeId, { mode: 'p2p', endpoint: '198.51.100.2:4000', rttMs: 30 })
+        policy.onRttSample(idB.nodeId, 30)
+        policy.onRttSample(idB.nodeId, 30)
+        assert.equal(members.get(idB.nodeId).directActive, true, `${scenario.name}: promoted to P2P direct`)
+        assert.equal(muxA.sessionPath(idB.nodeId), 'udp')
+
+        // Enqueue 128 x 1151B directly on A's ARQ stream -> 64 inflight on blackholed UDP + 64 queued.
+        const receivedChunks = []
+        const rxDone = new Promise((resolve) => {
+          sessionB.arq.onStreamData = (_sid, chunk, final) => {
+            receivedChunks.push(Buffer.from(chunk))
+            if (final) resolve()
+          }
+        })
+        const writeDone = sessionA.arq.write(1, payload)
+        const finDone = sessionA.arq.finish(1)
+
+        // Allow P2P pacing (if RTT was seeded) to fill the 64-frame default P2P window.
+        for (let i = 0; i < 50 && sessionA.arq.inflightTotal() < 64; i++) {
+          await new Promise((r) => setTimeout(r, 5))
+        }
+        assert.equal(sessionA.arq.inflightTotal(), 64, `${scenario.name}: 64 frames inflight under default P2P window`)
+        assert.equal(sessionA.arq.queuedTotal(), 64, `${scenario.name}: 64 small fragments queued before demotion`)
+        const udpCountBeforeDemote = udpSentA.length
+        wsSentA.length = 0
+        wsDeliverEnabled = false
+
+        // Trigger the actual demotion entrypoint.
+        scenario.trigger(policy, idB.nodeId, members)
+
+        // 1) Zero queued small fragments leaked to dead UDP.
+        assert.equal(
+          udpSentA.length,
+          udpCountBeforeDemote,
+          `${scenario.name}: must not pump queued small fragments to dead UDP before path switch & coalescing`,
+        )
+        // 2) Queued 64 small fragments coalesced into jumbo frames (64 * 1151 = 73664B -> 5 jumbo frames).
+        assert.ok(
+          sessionA.arq.queuedTotal() > 0 && sessionA.arq.queuedTotal() <= 6,
+          `${scenario.name}: expected 64 queued small fragments to coalesce into <=6 jumbo frames, got ${sessionA.arq.queuedTotal()}`,
+        )
+        // 3) New relay RTO & reliableTransport applied to flushed inflight frames.
+        const txStream = sessionA.arq.txStreams.get(1)
+        assert.equal(sessionA.arq.rtoMs, 3000, `${scenario.name}: relay rtoMs=3000 applied`)
+        assert.equal(sessionA.arq.reliableTransport, true, `${scenario.name}: relay reliableTransport=true applied`)
+        const sampleInflight = txStream.inflight.values().next().value
+        assert.ok(sampleInflight.rto >= 3000, `${scenario.name}: flushed inflight fragment uses relay RTO (${sampleInflight.rto}ms)`)
+
+        // 4) Unpause WS delivery and confirm jumbo DATA frames traverse WS and SHA-256 matches.
+        wsDeliverEnabled = true
+        for (const frame of queuedWsToB.splice(0)) {
+          setImmediate(() => muxB.handleGatewayFrame(frame))
+        }
+        await Promise.all([writeDone, finDone, rxDone])
+
+        const gotSha = createHash('sha256').update(Buffer.concat(receivedChunks)).digest('hex')
+        assert.equal(gotSha, expectedSha, `${scenario.name}: SHA-256 integrity preserved across failover`)
+        const wsDataFrames = wsSentA.filter((buf) => decodeFrameHeader(buf)?.frameType === PeerFrameType.DATA)
+        const jumboWsDataFrames = wsDataFrames.filter((buf) => buf.byteLength > 1200 && buf.byteLength <= 16384)
+        assert.ok(
+          jumboWsDataFrames.length >= 4,
+          `${scenario.name}: expected coalesced >1200B WS DATA frames, got ${jumboWsDataFrames.length}`,
+        )
+      } finally {
+        policy?.dispose()
+        muxA?.close()
+        muxB?.close()
+        tmp.cleanup()
+      }
     }
   })
 })
