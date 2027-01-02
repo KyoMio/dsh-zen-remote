@@ -270,10 +270,14 @@ function isStrictPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === null || proto === Object.prototype
 }
 
+type EvaluatedAdapterRequestVerdict =
+  | { allow: true; bodyText?: string; query?: URLSearchParams; headerTimeoutMs?: number }
+  | { allow: false; reason: string }
+
 export function evaluateAdapterRequestHook(
   hook: (ctx: AdapterRequestContext) => AdapterVerdict,
   ctx: AdapterRequestContext,
-): AdapterVerdict {
+): EvaluatedAdapterRequestVerdict {
   let raw: unknown
   try {
     raw = hook(ctx)
@@ -306,13 +310,46 @@ export function evaluateAdapterRequestHook(
     } catch {
       return { allow: false, reason: 'internal' }
     }
+    const bodyThenable = body !== undefined && swallowThenable(body)
+    const queryThenable = query !== undefined && swallowThenable(query)
+    const timeoutThenable = headerTimeoutMs !== undefined && swallowThenable(headerTimeoutMs)
+    if (bodyThenable || queryThenable || timeoutThenable) {
+      return { allow: false, reason: 'internal' }
+    }
+    let bodyText: string | undefined
+    if (body !== undefined) {
+      let serialized: string | undefined
+      try {
+        serialized = JSON.stringify(body)
+      } catch {
+        return { allow: false, reason: 'internal' }
+      }
+      if (typeof serialized !== 'string') {
+        return { allow: false, reason: 'internal' }
+      }
+      bodyText = serialized
+    }
+    let normalizedQuery: URLSearchParams | undefined
+    if (query !== undefined) {
+      if (!(query instanceof URLSearchParams)) {
+        return { allow: false, reason: 'internal' }
+      }
+      try {
+        normalizedQuery = new URLSearchParams(query)
+      } catch {
+        return { allow: false, reason: 'internal' }
+      }
+    }
+    if (headerTimeoutMs !== undefined) {
+      if (typeof headerTimeoutMs !== 'number' || !Number.isFinite(headerTimeoutMs) || headerTimeoutMs <= 0) {
+        return { allow: false, reason: 'internal' }
+      }
+    }
     return {
       allow: true,
-      ...(body !== undefined ? { body } : {}),
-      ...(query instanceof URLSearchParams ? { query } : {}),
-      ...(typeof headerTimeoutMs === 'number' && Number.isFinite(headerTimeoutMs) && headerTimeoutMs > 0
-        ? { headerTimeoutMs }
-        : {}),
+      ...(bodyText !== undefined ? { bodyText } : {}),
+      ...(normalizedQuery !== undefined ? { query: normalizedQuery } : {}),
+      ...(headerTimeoutMs !== undefined ? { headerTimeoutMs } : {}),
     }
   }
   let rawReason: unknown
@@ -322,6 +359,27 @@ export function evaluateAdapterRequestHook(
     return { allow: false, reason: 'internal' }
   }
   return { allow: false, reason: isHeaderSafeBridgeReason(rawReason) ? rawReason : 'internal' }
+}
+
+export function evaluateAdapterResponseHook(
+  hook: NonNullable<NonNullable<AdapterHooks['client']>['response']>,
+  ctx: AdapterResponseContext,
+): string | undefined {
+  let raw: unknown
+  try {
+    raw = hook(ctx)
+  } catch {
+    return undefined
+  }
+  if (raw === undefined || swallowThenable(raw)) {
+    return undefined
+  }
+  try {
+    const serialized = JSON.stringify(raw)
+    return typeof serialized === 'string' ? serialized : undefined
+  } catch {
+    return undefined
+  }
 }
 
 export function evaluateAdapterDenyHook(

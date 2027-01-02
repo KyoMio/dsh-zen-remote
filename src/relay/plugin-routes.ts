@@ -415,8 +415,8 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
           relayPluginError(sendJson, res, 403, verdict.reason)
           return
         }
-        if (bodyGiven && verdict.body !== undefined) {
-          loopbackBody = Buffer.from(JSON.stringify(verdict.body), 'utf8')
+        if (bodyGiven && verdict.bodyText !== undefined) {
+          loopbackBody = Buffer.from(verdict.bodyText, 'utf8')
         }
         adapterQueryOverride = verdict.query !== undefined ? verdict.query.toString() : undefined
       }

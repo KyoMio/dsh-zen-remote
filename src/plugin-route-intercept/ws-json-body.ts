@@ -15,6 +15,7 @@ import type { AdapterIdHit, AdapterRemoteVerdict } from '../plugin-adapter-core.
 import {
   classifyAdapterRequest,
   evaluateAdapterDenyHook,
+  evaluateAdapterResponseHook,
   locateAdapterIds,
   rewriteAdapterRequest,
 } from '../plugin-adapter-core.js'
@@ -213,14 +214,17 @@ export function runJsonBodyUpgrade(
                   const responseHook = declared.adapter?.hooks.client?.response
                   let hooked = false
                   if (responseHook !== undefined) {
-                    outPayload = Buffer.from(JSON.stringify(responseHook({
+                    const serialized = evaluateAdapterResponseHook(responseHook, {
                       status: 200,
                       pathname: declared.path,
                       body: parsedJson,
                       virtualize: (id: string) => toVirtual(serverId, id),
                       isVirtual: (value: unknown) => isVirtual(value),
-                    })), 'utf8')
-                    hooked = true
+                    })
+                    if (serialized !== undefined) {
+                      outPayload = Buffer.from(serialized, 'utf8')
+                      hooked = true
+                    }
                   } else if (declared.rewriteIds) {
                     const scanned = deepRewriteIds(parsedJson, idMapping, ctx.knownRealIdsOfServer(serverId), serverId)
                     if (declared.rewriteFields !== undefined) {

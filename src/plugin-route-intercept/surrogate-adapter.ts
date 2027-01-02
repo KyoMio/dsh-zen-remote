@@ -18,6 +18,7 @@ import {
   classifyAdapterRequest,
   evaluateAdapterDenyHook,
   evaluateAdapterRequestHook,
+  evaluateAdapterResponseHook,
   locateServerTarget,
   rewriteAdapterRequest,
 } from '../plugin-adapter-core.js'
@@ -239,8 +240,11 @@ export function createAdapterSurrogateHandler(
             ctx.answerUnbridged(res, plugin, hookVerdict.reason)
             return
           }
-          if (hookedBody !== undefined && hookVerdict.body !== undefined) {
-            rewrite.bodyText = JSON.stringify(hookVerdict.body)
+          if (hookedBody !== undefined && hookVerdict.bodyText !== undefined) {
+            rewrite.bodyText = hookVerdict.bodyText
+          }
+          if (hookVerdict.query !== undefined) {
+            rewrite.query = hookVerdict.query
           }
           if (hookVerdict.headerTimeoutMs !== undefined) {
             hookHeaderTimeoutMs = hookVerdict.headerTimeoutMs
@@ -364,24 +368,31 @@ export function createAdapterSurrogateHandler(
           return
         }
         const text = Buffer.concat(chunks).toString('utf8')
-        let rewrittenBody: unknown
+        let parsedResponse: unknown
+        let parseOk = true
+        try {
+          parsedResponse = JSON.parse(text)
+        } catch {
+          parseOk = false
+        }
         // every id the hook virtualizes is a row the browser is
         // about to learn of (sidechat.start's childId) — collected here,
         // reported only once the hook's answer is what the browser gets.
         const minted = new Set<string>()
-        try {
-          rewrittenBody = responseHook({
-            status: response.status,
-            pathname,
-            body: JSON.parse(text),
-            virtualize: (id: string) => {
-              const virtualId = toVirtual(serverId, id)
-              if (isVirtual(virtualId)) minted.add(virtualId)
-              return virtualId
-            },
-            isVirtual: (value: unknown) => isVirtual(value),
-          })
-        } catch {
+        const serializedBody = parseOk
+          ? evaluateAdapterResponseHook(responseHook, {
+              status: response.status,
+              pathname,
+              body: parsedResponse,
+              virtualize: (id: string) => {
+                const virtualId = toVirtual(serverId, id)
+                if (isVirtual(virtualId)) minted.add(virtualId)
+                return virtualId
+              },
+              isVirtual: (value: unknown) => isVirtual(value),
+            })
+          : undefined
+        if (serializedBody === undefined) {
           ctx.incAdapterResponsePassthroughs()
           const passthroughBody = Buffer.from(text, 'utf8')
           res.writeHead(response.status, {
@@ -394,7 +405,7 @@ export function createAdapterSurrogateHandler(
           return
         }
         ctx.incAdapterResponseRewrites()
-        const outBody = Buffer.from(JSON.stringify(rewrittenBody), 'utf8')
+        const outBody = Buffer.from(serializedBody, 'utf8')
         res.writeHead(response.status, {
           ...(contentType !== null ? { 'content-type': contentType } : {}),
           ...(cacheControl !== null ? { 'cache-control': cacheControl } : {}),

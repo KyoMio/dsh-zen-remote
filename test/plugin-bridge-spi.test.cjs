@@ -1607,3 +1607,358 @@ test('runtime adapter hooks (server.request, client.request, route.deny) fail cl
     await relaySrv.stop()
   }
 })
+
+test('runtime adapter allow-verdict fields and client.response hooks enforce boundary discipline', async () => {
+  const net = require('node:net')
+  const { Readable } = require('node:stream')
+  const core = await importLib('plugin-adapter-core.js')
+  const { createBridgeRegistry } = await importLib('plugin-bridge.js')
+  const { createRelayHandler } = await importLib('relay-server.js')
+  const { installPluginRouteIntercept } = await importLib('plugin-route-intercept.js')
+  const { encodeRfc6455Frame, parseRfc6455FramesFromQueue } = await importLib('plugin-tunnel.js')
+  const { ChunkedByteQueue } = await importLib('chunked-byte-queue.js')
+  const { toVirtual } = await importLib('virtual-id.js')
+
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+
+  let serverHookImpl = () => ({ allow: true })
+  let clientHookImpl = () => ({ allow: true })
+  let responseHookImpl = (ctx) => ctx.body
+
+  const adapter = core.normalizeAdapter({
+    plugin: 'field-boundary-adapter',
+    versions: ['1.0.0'],
+    routes: [
+      {
+        path: '/fba/post',
+        match: 'exact',
+        methods: ['POST'],
+        locator: { in: 'json-body', fields: ['sessionId'] },
+      },
+      {
+        path: '/fba/query',
+        match: 'exact',
+        methods: ['GET'],
+        locator: { in: 'query', name: 'sessionId' },
+      },
+      {
+        path: '/fba/ws-json',
+        match: 'exact',
+        upgrade: true,
+        locator: { in: 'json-body', fields: ['threadIds'] },
+      },
+    ],
+    server: {
+      request: (ctx) => serverHookImpl(ctx),
+    },
+    client: {
+      request: (ctx) => clientHookImpl(ctx),
+      response: (ctx) => responseHookImpl(ctx),
+    },
+  }, '1.0.0')
+
+  const serverId = 'f00d1234'
+  const virtualSid = toVirtual(serverId, 's1')
+  const relaySecret = 'field-boundary-secret'
+
+  let loopbackHits = 0
+  let lastLoopbackQuery = null
+  const serverRegistry = createBridgeRegistry()
+  serverRegistry.registerNormalized(adapter.declaration)
+  const relayHandler = createRelayHandler({
+    secret: relaySecret,
+    store: {
+      isShared: (id) => id === 's1',
+      isAccessible: (id) => id === 's1',
+      list: () => ['s1'],
+      share: () => {},
+      unshare: () => {},
+      subscribe: () => () => {},
+    },
+    gateway: {
+      invoke: async () => ({}),
+      stream: async () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+    },
+    serverInfo: { serverId, serverName: () => 'FieldSrv', dshVersion: '0.4.0' },
+    pluginBridge: {
+      registry: serverRegistry,
+      getConsent: () => ({ 'field-boundary-adapter': true }),
+      loopback: {
+        async cookieHeader() { return 'dsh-auth=ok' },
+        async request(_method, _path, query) {
+          loopbackHits += 1
+          lastLoopbackQuery = query
+          return {
+            status: 200,
+            contentType: 'application/json',
+            contentLength: '11',
+            cacheControl: 'no-store',
+            extraHeaders: {},
+            stream: Readable.from(['{"ok":true}']),
+          }
+        },
+      },
+      adapters: [adapter],
+    },
+  })
+  const relaySrv = await startHttpServer((req, res) => {
+    req.headers['x-zen-remote-secret'] = relaySecret
+    req.headers['x-zen-remote-via'] = 'gateway'
+    req.headers['x-zen-remote-role'] = 'desktop-client'
+    req.headers['x-zen-remote-device'] = 'dev-field'
+    void relayHandler(req, res)
+  })
+
+  let clientRelayCalls = 0
+  let lastClientRelayQuery = null
+  let nextUpstreamJson = { ok: true, childId: 'c1' }
+  let nextWsPushJson = { threadId: 's1', event: 'delta' }
+  const mintedIds = []
+
+  const exactMap = new Map()
+  const upgradesMap = new Map()
+  const webServer = {
+    exact: exactMap,
+    prefixes: new Map(),
+    upgrades: upgradesMap,
+    match: (pathname) => exactMap.get(pathname),
+  }
+  for (const p of ['/fba/post', '/fba/query']) {
+    exactMap.set(p, {
+      kind: 'exact',
+      path: p,
+      handler: (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"local":true}')
+      },
+    })
+  }
+  upgradesMap.set('/fba/ws-json', {
+    path: '/fba/ws-json',
+    handler: (_req, socket) => {
+      socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n')
+    },
+  })
+
+  const clientRegistry = createBridgeRegistry()
+  clientRegistry.registerNormalized(adapter.declaration)
+  const intercept = installPluginRouteIntercept({
+    webServer,
+    registry: clientRegistry,
+    adapters: [adapter],
+    relay: {
+      async pluginRequest(call) {
+        clientRelayCalls += 1
+        lastClientRelayQuery = call.query
+        return new Response(JSON.stringify(nextUpstreamJson), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+      async pluginTunnelOpen() {
+        const pushFrame = encodeRfc6455Frame(0x1, Buffer.from(JSON.stringify(nextWsPushJson), 'utf8'), false, true)
+        return {
+          tunnel: 'tun-fba',
+          frames: (async function* () {
+            yield Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+            yield pushFrame
+          })(),
+        }
+      },
+      async pluginTunnelSend() {},
+      async pluginTunnelClose() {},
+    },
+    getServerId: () => serverId,
+    getStatus: () => [{ plugin: 'field-boundary-adapter', bridged: true, localVersion: '1.0.0', serverVersion: '1.0.0' }],
+    getCurrentSession: () => virtualSid,
+    onMintedVirtualIds: (ids) => mintedIds.push(...ids),
+  })
+
+  const clientSrv = await startHttpServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://local').pathname
+    const matched = webServer.match(pathname)
+    if (matched) void matched.handler(req, res)
+    else { res.writeHead(404); res.end() }
+  })
+
+  const runJsonWsPush = () => new Promise((resolve, reject) => {
+    const chunks = []
+    const srv = net.createServer((serverSocket) => {
+      const entry = webServer.upgrades.get('/fba/ws-json')
+      entry.handler(
+        {
+          method: 'GET',
+          url: '/fba/ws-json',
+          headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' },
+        },
+        serverSocket,
+        Buffer.alloc(0),
+      )
+    })
+    srv.listen(0, '127.0.0.1', () => {
+      const client = net.connect(srv.address().port, '127.0.0.1', () => {
+        const watchFrame = encodeRfc6455Frame(
+          0x1,
+          Buffer.from(JSON.stringify({ threadIds: [virtualSid] }), 'utf8'),
+          true,
+          true,
+        )
+        client.write(watchFrame)
+      })
+      client.on('data', (c) => chunks.push(c))
+      client.on('error', reject)
+      client.on('close', () => {
+        srv.close(() => {
+          const raw = Buffer.concat(chunks)
+          const headerEnd = raw.indexOf('\r\n\r\n')
+          if (headerEnd === -1) return resolve({ raw: raw.toString('utf8'), frames: [] })
+          const q = new ChunkedByteQueue()
+          q.push(raw.subarray(headerEnd + 4))
+          const parsed = parseRfc6455FramesFromQueue(q)
+          resolve({
+            header: raw.subarray(0, headerEnd).toString('utf8'),
+            frames: parsed.frames.filter((f) => f.opcode === 0x1).map((f) => f.payload.toString('utf8')),
+          })
+        })
+      })
+    })
+  })
+
+  const circular = {}
+  circular.self = circular
+  const badAllowFieldHooks = [
+    ['function body', () => ({ allow: true, body: () => {} })],
+    ['symbol body', () => ({ allow: true, body: Symbol('s') })],
+    ['rejecting promise body', () => ({ allow: true, body: Promise.reject(new Error('body async boom')) })],
+    ['resolving promise body', () => ({ allow: true, body: Promise.resolve({ sessionId: 's1' }) })],
+    ['bigint body', () => ({ allow: true, body: { n: 1n } })],
+    ['circular body', () => ({ allow: true, body: circular })],
+    ['throwing toJSON body', () => ({
+      allow: true,
+      body: {
+        toJSON() {
+          const err = new Error('evil toJSON')
+          err.code = 'evil-custom-code'
+          throw err
+        },
+      },
+    })],
+    ['string query', () => ({ allow: true, query: 'sessionId=s1' })],
+    ['plain object query', () => ({ allow: true, query: { sessionId: 's1' } })],
+    ['rejecting promise query', () => ({ allow: true, query: Promise.reject(new Error('query async boom')) })],
+    ['zero headerTimeoutMs', () => ({ allow: true, headerTimeoutMs: 0 })],
+    ['negative headerTimeoutMs', () => ({ allow: true, headerTimeoutMs: -5 })],
+    ['NaN headerTimeoutMs', () => ({ allow: true, headerTimeoutMs: Number.NaN })],
+    ['string headerTimeoutMs', () => ({ allow: true, headerTimeoutMs: '5000' })],
+    ['rejecting promise headerTimeoutMs', () => ({ allow: true, headerTimeoutMs: Promise.reject(new Error('timeout boom')) })],
+  ]
+
+  try {
+    // 1) server.request with invalid { allow: true } fields must fail closed with 403 internal (never 502 or fail open).
+    for (const [label, impl] of badAllowFieldHooks) {
+      serverHookImpl = impl
+      const res = await fetch(`${relaySrv.url}/_dsh/zen-remote/relay/v1/plugin`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-zr-plugin': 'field-boundary-adapter',
+          'x-zr-plugin-version': '1.0.0',
+          'x-zr-plugin-digest': adapter.digest,
+          'x-zr-method': 'POST',
+          'x-zr-path': '/fba/post',
+          'x-zr-query': 'cwd=/unsafe',
+        },
+        body: JSON.stringify({ sessionId: 's1' }),
+      })
+      assert.equal(res.status, 403, `server.request ${label} must return 403`)
+      assert.equal(res.headers.get('x-zen-remote-error'), 'internal', `server.request ${label} header must be internal`)
+      assert.equal((await res.json()).error.code, 'internal', `server.request ${label} code must be internal`)
+    }
+    assert.equal(loopbackHits, 0, 'invalid server.request allow fields must never reach loopback')
+    assert.equal(lastLoopbackQuery, null)
+
+    // 2) client.request with invalid { allow: true } fields must fail closed with 503 internal (never forward raw bufferedBody or report offline/evil-custom-code).
+    for (const [label, impl] of badAllowFieldHooks) {
+      clientHookImpl = impl
+      const res = await fetch(`${clientSrv.url}/fba/post`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: virtualSid }),
+      })
+      assert.equal(res.status, 503, `client.request ${label} must return 503`)
+      assert.equal(res.headers.get('x-zen-remote'), 'unbridged')
+      assert.equal((await res.json()).error.reason, 'internal', `client.request ${label} reason must be internal`)
+    }
+    assert.equal(clientRelayCalls, 0, 'invalid client.request allow fields must never forward to relay')
+
+    // 3) Valid client.request query override is applied to the forwarded relay request.
+    clientHookImpl = (ctx) => {
+      const nextQuery = new URLSearchParams(ctx.query)
+      nextQuery.delete('dropClient')
+      nextQuery.set('addedByHook', 'yes')
+      return { allow: true, query: nextQuery }
+    }
+    responseHookImpl = (ctx) => ctx.body
+    const okQueryRes = await fetch(`${clientSrv.url}/fba/query?sessionId=${encodeURIComponent(virtualSid)}&dropClient=1`)
+    assert.equal(okQueryRes.status, 200)
+    assert.equal(clientRelayCalls, 1)
+    const forwardedParams = new URLSearchParams(lastClientRelayQuery)
+    assert.equal(forwardedParams.get('sessionId'), 's1')
+    assert.equal(forwardedParams.get('dropClient'), null)
+    assert.equal(forwardedParams.get('addedByHook'), 'yes')
+
+    // 4) client.response on HTTP and WS: async/thenable, undefined, and unserializable results fall back to intact passthrough (never "{}" or 503).
+    clientHookImpl = () => ({ allow: true })
+    const badResponseHooks = [
+      ['resolving async response', async (ctx) => ctx.body],
+      ['rejecting async response', async () => { throw new Error('response async boom') }],
+      ['undefined response', (ctx) => { ctx.virtualize('should-not-mint'); return undefined }],
+      ['function response', () => () => {}],
+      ['symbol response', () => Symbol('r')],
+      ['bigint response', () => ({ n: 1n })],
+      ['circular response', () => circular],
+    ]
+    const beforeDiag = intercept.diagnostics()
+    const beforeRewrites = beforeDiag.adapterResponseRewrites
+    const beforePassthroughs = beforeDiag.adapterResponsePassthroughs
+    for (const [label, impl] of badResponseHooks) {
+      responseHookImpl = impl
+      const httpRes = await fetch(`${clientSrv.url}/fba/query?sessionId=${encodeURIComponent(virtualSid)}`)
+      assert.equal(httpRes.status, 200, `HTTP client.response ${label} must pass through with 200`)
+      assert.deepEqual(await httpRes.json(), nextUpstreamJson, `HTTP client.response ${label} must preserve original body`)
+
+      const wsOut = await runJsonWsPush()
+      assert.deepEqual(wsOut.frames, [JSON.stringify(nextWsPushJson)], `WS client.response ${label} must preserve original text frame`)
+    }
+    const afterBadDiag = intercept.diagnostics()
+    assert.equal(afterBadDiag.adapterResponseRewrites, beforeRewrites, 'bad client.response hooks must not count as rewrites')
+    assert.equal(afterBadDiag.adapterResponsePassthroughs, beforePassthroughs + badResponseHooks.length, 'each bad HTTP client.response must count as passthrough')
+    assert.deepEqual(mintedIds, [], 'passthrough responses must not emit minted virtual ids')
+
+    // 5) Valid synchronous client.response still rewrites HTTP + emits minted ids and rewrites WS frames.
+    responseHookImpl = (ctx) => {
+      if (ctx.pathname === '/fba/ws-json') {
+        return { ...ctx.body, threadId: ctx.virtualize(ctx.body.threadId) }
+      }
+      return { ...ctx.body, childId: ctx.virtualize(ctx.body.childId) }
+    }
+    const goodHttp = await fetch(`${clientSrv.url}/fba/query?sessionId=${encodeURIComponent(virtualSid)}`)
+    assert.equal(goodHttp.status, 200)
+    assert.deepEqual(await goodHttp.json(), { ok: true, childId: toVirtual(serverId, 'c1') })
+    assert.deepEqual(mintedIds, [toVirtual(serverId, 'c1')])
+
+    const goodWs = await runJsonWsPush()
+    assert.deepEqual(goodWs.frames, [JSON.stringify({ threadId: toVirtual(serverId, 's1'), event: 'delta' })])
+
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.deepEqual(unhandled, [], 'async rejecting adapter fields and response hooks must never emit unhandledRejection')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    intercept.uninstall()
+    await clientSrv.stop()
+    relayHandler.closeAll?.()
+    await relaySrv.stop()
+  }
+})
