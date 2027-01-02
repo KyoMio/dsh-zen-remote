@@ -190,6 +190,7 @@ export interface RelayPluginRequest {
   accept?: string
   range?: string
   headerTimeoutMs?: number
+  requestHeaders?: Record<string, string>
 }
 
 export interface RelayStreamOptions {

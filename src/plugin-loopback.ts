@@ -1,11 +1,18 @@
 import http from 'node:http'
 import https from 'node:https'
 import type { IncomingMessage } from 'node:http'
-import { ADAPTER_RESPONSE_HEADER_ALLOWLIST } from './plugin-adapter-core.js'
+import { BRIDGE_SAFE_RESPONSE_HEADERS, sanitizeForwardedHeaderValue } from './plugin-bridge.js'
 
-function extraAdapterHeadersOf(response: IncomingMessage): Record<string, string> {
+const PROTECTED_LOOPBACK_REQUEST_HEADERS = new Set([
+  'host',
+  'cookie',
+  'authorization',
+  'x-zen-remote-loopback',
+])
+
+function extraResponseHeadersOf(response: IncomingMessage): Record<string, string> {
   const extra: Record<string, string> = {}
-  for (const name of ADAPTER_RESPONSE_HEADER_ALLOWLIST) {
+  for (const name of BRIDGE_SAFE_RESPONSE_HEADERS) {
     const value = response.headers[name]
     if (typeof value === 'string' && value !== '') extra[name] = value
   }
@@ -21,6 +28,7 @@ export interface PluginLoopbackHeaders {
   accept?: string
   range?: string
   contentType?: string
+  extraHeaders?: Record<string, string>
 }
 
 /** The plugin route's answer, headers whitelisted to what the relay may
@@ -216,7 +224,16 @@ export function createPluginLoopback(options: CreatePluginLoopbackOptions): Plug
         await exchangeCookie(signal)
       }
       const attempt = async (): Promise<IncomingMessage> => {
-        const requestHeaders: Record<string, string> = { host: `127.0.0.1:${target.port}` }
+        const requestHeaders: Record<string, string> = {}
+        if (headers.extraHeaders !== undefined) {
+          for (const [rawName, rawValue] of Object.entries(headers.extraHeaders)) {
+            const lower = rawName.toLowerCase()
+            if (PROTECTED_LOOPBACK_REQUEST_HEADERS.has(lower)) continue
+            const cleanValue = sanitizeForwardedHeaderValue(rawValue)
+            if (cleanValue !== undefined) requestHeaders[lower] = cleanValue
+          }
+        }
+        requestHeaders.host = `127.0.0.1:${target.port}`
         if (headers.accept !== undefined) requestHeaders.accept = headers.accept
         if (headers.range !== undefined) requestHeaders.range = headers.range
         // PB-9: the forwarded body's content type — the ONE body header the
@@ -256,7 +273,7 @@ export function createPluginLoopback(options: CreatePluginLoopbackOptions): Plug
         // download's content-disposition, range headers. Collected here so
         // the adapter forwards can hand them to the browser; the relay's
         // cooperative branch ignores the field.
-        extraHeaders: extraAdapterHeadersOf(response),
+        extraHeaders: extraResponseHeadersOf(response),
         stream: response,
       }
     },

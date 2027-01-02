@@ -648,14 +648,14 @@ test('I4 + I6 + A3: 0-share create auto-shares initial session, handshake/policy
   // Handshake advertises capabilities and host metadata when enabled.
   const hsOn = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/handshake', { headers: RELAY_AUTH, body: {} })
   assert.equal(hsOn.status, 200)
-  assert.deepEqual(hsOn.json.capabilities, ['models/catalog', 'directory-picker/browse', 'workspace/manage'])
+  assert.deepEqual(hsOn.json.capabilities, ['models/catalog', 'plugin-bridge/v3', 'directory-picker/browse', 'workspace/manage'])
   assert.equal(hsOn.json.hostPlatform, process.platform)
   assert.equal(hsOn.json.hostHome, os.homedir())
 
   // 0.3.x host (hasSupport=false) omits workspace/manage but keeps directory-picker/browse.
   state.hasSupport = false
   const hs03 = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/handshake', { headers: RELAY_AUTH, body: {} })
-  assert.deepEqual(hs03.json.capabilities, ['models/catalog', 'directory-picker/browse'])
+  assert.deepEqual(hs03.json.capabilities, ['models/catalog', 'plugin-bridge/v3', 'directory-picker/browse'])
   state.hasSupport = true
 
   // 0-share remote create succeeds, renames to custom title, creates & shares empty session (I4).
@@ -702,7 +702,7 @@ test('I4 + I6 + A3: 0-share create auto-shares initial session, handshake/policy
     assert.equal(blocked.json.error.code, 'forbidden-method', route)
   }
   const hsOff = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/handshake', { headers: RELAY_AUTH, body: {} })
-  assert.deepEqual(hsOff.json.capabilities, ['models/catalog'])
+  assert.deepEqual(hsOff.json.capabilities, ['models/catalog', 'plugin-bridge/v3'])
   assert.equal('hostPlatform' in hsOff.json, false)
   assert.equal('hostHome' in hsOff.json, false)
 })

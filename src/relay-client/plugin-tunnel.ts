@@ -1,3 +1,4 @@
+import { isValidBridgeRequestHeaderName, sanitizeForwardedHeaderValue } from '../plugin-bridge.js'
 import type { RelayPluginRequest } from '../relay-client.js'
 import { NdjsonLineAccumulator } from './stream-parser.js'
 import {
@@ -48,6 +49,16 @@ export function buildPluginHeaders(
     includeMethod?: boolean
   },
 ): Record<string, string> {
+  const forwardedHeaders: Record<string, string> = {}
+  if (request.requestHeaders !== undefined) {
+    for (const [rawName, rawValue] of Object.entries(request.requestHeaders)) {
+      const name = rawName.toLowerCase()
+      if (!isValidBridgeRequestHeaderName(name)) continue
+      const cleanValue = sanitizeForwardedHeaderValue(rawValue)
+      if (cleanValue === undefined) continue
+      forwardedHeaders[`x-zr-fwd-${name}`] = cleanValue
+    }
+  }
   return {
     authorization: `Bearer ${token}`,
     accept: extra.accept,
@@ -60,6 +71,7 @@ export function buildPluginHeaders(
     'x-zr-path': request.path,
     'x-zr-query': request.query,
     ...(extra.includeMethod === true ? { 'x-zr-method': request.method ?? 'GET' } : {}),
+    ...forwardedHeaders,
   }
 }
 
@@ -126,7 +138,11 @@ export function createRelayPluginTunnel(deps: {
       headers: request.wsHeaders,
       ...(request.head !== undefined && request.head !== '' ? { head: request.head } : {}),
     }
-    const headerTimeoutMs = requestTimeoutMs + peerRecoveryMarginMs
+    const explicitHeaderTimeoutMs =
+      typeof request.headerTimeoutMs === 'number' && Number.isFinite(request.headerTimeoutMs) && request.headerTimeoutMs > 0
+        ? Math.min(request.headerTimeoutMs, Math.max(requestTimeoutMs, INVOKE_TIMEOUT_CAP_MS))
+        : undefined
+    const headerTimeoutMs = (explicitHeaderTimeoutMs ?? requestTimeoutMs) + peerRecoveryMarginMs
     const { response, scope } = await transport.openManagedFetch(
       `${creds.url}${PLUGIN_TUNNEL_OPEN_PATH}`,
       {

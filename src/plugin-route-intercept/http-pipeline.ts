@@ -9,7 +9,16 @@ import { Socket } from 'node:net'
 import { PassThrough } from 'node:stream'
 import type { RelayClient } from '../relay-client.js'
 import type { BridgeStatus, NormalizedBridgeRoute } from '../plugin-bridge.js'
-import { routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from '../plugin-bridge.js'
+import {
+  BRIDGE_SAFE_RESPONSE_HEADERS,
+  isValidBridgeRequestHeaderName,
+  routeLocatorOf,
+  routeMaxBodyOf,
+  routeMethodsOf,
+  routePrefixOf,
+  routeUpgradesOf,
+  sanitizeForwardedHeaderValue,
+} from '../plugin-bridge.js'
 import type { AdapterIdHit, NormalizedAdapter, NormalizedAdapterRoute } from '../plugin-adapter-core.js'
 import { MAX_ADAPTER_RESPONSE_BUFFER_BYTES } from '../plugin-adapter-core.js'
 import { fromVirtual, isVirtual, toVirtual } from '../virtual-id.js'
@@ -27,6 +36,38 @@ import type {
 const MAX_FAILURES = 10
 const DEFAULT_REFUSAL_LOG_WINDOW_MS = 5 * 60_000
 const DEFAULT_REFUSAL_TELEMETRY_WINDOW_MS = 5 * 60_000
+const SAFE_RESPONSE_HEADER_SET: ReadonlySet<string> = new Set(BRIDGE_SAFE_RESPONSE_HEADERS)
+
+export function extractDeclaredRequestHeaders(
+  reqHeaders: Record<string, string | string[] | undefined>,
+  declaredNames: readonly string[],
+): Record<string, string> | undefined {
+  if (declaredNames.length === 0) return undefined
+  let out: Record<string, string> | undefined
+  for (const name of declaredNames) {
+    if (!isValidBridgeRequestHeaderName(name)) continue
+    const value = sanitizeForwardedHeaderValue(reqHeaders[name])
+    if (value !== undefined) {
+      if (out === undefined) out = {}
+      out[name] = value
+    }
+  }
+  return out
+}
+
+function pickSafeResponseHeaders(
+  headers: Headers,
+  declaredNames: readonly string[] | undefined,
+): Record<string, string> {
+  if (declaredNames === undefined || declaredNames.length === 0) return {}
+  const picked: Record<string, string> = {}
+  for (const name of declaredNames) {
+    if (!SAFE_RESPONSE_HEADER_SET.has(name)) continue
+    const value = headers.get(name)
+    if (value !== null) picked[name] = value
+  }
+  return picked
+}
 
 export function deepRewriteIds(
   value: unknown,
@@ -49,36 +90,85 @@ export function deepRewriteIds(
   return value
 }
 
-/** the position-based half of a `rewriteIds: { fields }` route's
- * rewrite. Runs AFTER the value scan above, on the (rebuilt, private) parsed
- * answer: each declared dot path is walked object-by-object, and a path that
- * exists and holds a NON-EMPTY, NON-virtual string gains its virtual shell
- * (`zr~<serverId>~<id>`, the serverId of the request this answer belongs to
- * — a forward always located one). A path that does not exist — or that
- * would walk through an array or a scalar — is a no-op: the answer's shape
- * is the plugin's business, never a rewrite trigger (no shape guessing), and
- * array elements stay the value scan's business (the declaration refuses
- * numeric segments outright). Already-virtual values are skipped, so a known
- * id sitting on a declared path is rewritten exactly once, by whichever half
- * reached it first. Returns the virtual ids this pass MINTED  —
- * exactly the positions it wrapped, deduped; a position the value scan
- * already wrapped is not a mint (that row is in the browser's view). */
+function parseRewriteSegment(segment: string): { key: string; arrayDepth: number } {
+  let end = segment.length
+  let arrayDepth = 0
+  while (end >= 2 && segment.slice(end - 2, end) === '[]') {
+    arrayDepth += 1
+    end -= 2
+  }
+  return { key: segment.slice(0, end), arrayDepth }
+}
+
+function rewriteAtArrayLeaf(node: unknown, depth: number, serverId: string, minted: Set<string>): void {
+  if (!Array.isArray(node)) return
+  if (depth === 1) {
+    for (let i = 0; i < node.length; i += 1) {
+      const value: unknown = node[i]
+      if (typeof value === 'string' && value !== '' && !isVirtual(value)) {
+        const virtualId = toVirtual(serverId, value)
+        node[i] = virtualId
+        minted.add(virtualId)
+      }
+    }
+    return
+  }
+  for (const item of node) {
+    rewriteAtArrayLeaf(item, depth - 1, serverId, minted)
+  }
+}
+
+function walkRewriteSegments(
+  node: unknown,
+  segments: readonly { key: string; arrayDepth: number }[],
+  index: number,
+  serverId: string,
+  minted: Set<string>,
+): void {
+  const seg = segments[index]!
+  if (seg.key === '' && seg.arrayDepth === 0) return
+  const isLast = index === segments.length - 1
+  if (isLast) {
+    if (seg.arrayDepth === 0) {
+      if (!isRecord(node) || !Object.hasOwn(node, seg.key)) return
+      const value = node[seg.key]
+      if (typeof value === 'string' && value !== '' && !isVirtual(value)) {
+        const virtualId = toVirtual(serverId, value)
+        node[seg.key] = virtualId
+        minted.add(virtualId)
+      }
+      return
+    }
+    const target = seg.key === '' ? node : isRecord(node) && Object.hasOwn(node, seg.key) ? node[seg.key] : undefined
+    rewriteAtArrayLeaf(target, seg.arrayDepth, serverId, minted)
+    return
+  }
+  const next = seg.key === '' ? node : isRecord(node) && Object.hasOwn(node, seg.key) ? node[seg.key] : undefined
+  if (seg.arrayDepth === 0) {
+    if (next !== undefined) walkRewriteSegments(next, segments, index + 1, serverId, minted)
+    return
+  }
+  const descend = (current: unknown, depth: number): void => {
+    if (!Array.isArray(current)) return
+    if (depth === 1) {
+      for (const item of current) {
+        walkRewriteSegments(item, segments, index + 1, serverId, minted)
+      }
+      return
+    }
+    for (const item of current) {
+      descend(item, depth - 1)
+    }
+  }
+  descend(next, seg.arrayDepth)
+}
+
 export function rewriteIdsAtFields(root: unknown, fields: readonly string[], serverId: string): string[] {
   const minted = new Set<string>()
   for (const field of fields) {
-    const segments = field.split('.')
-    let node: unknown = root
-    for (const segment of segments.slice(0, -1)) {
-      node = isRecord(node) ? node[segment] : undefined
-    }
-    if (!isRecord(node)) continue
-    const key = segments[segments.length - 1]
-    const value = node[key]
-    if (typeof value === 'string' && value !== '' && !isVirtual(value)) {
-      const virtualId = toVirtual(serverId, value)
-      node[key] = virtualId
-      minted.add(virtualId)
-    }
+    if (field === '') continue
+    const segments = field.split('.').map(parseRewriteSegment)
+    walkRewriteSegments(root, segments, 0, serverId, minted)
   }
   return [...minted]
 }
@@ -167,12 +257,14 @@ export async function answerRewriteIds(
   serverId: string,
   knownIds: ReadonlySet<string> | undefined,
   onMinted: ((virtualIds: readonly string[]) => void) | undefined,
+  responseHeaders?: readonly string[],
 ): Promise<void> {
   const contentType = response.headers.get('content-type')
   const verbatimHeaders = {
     ...(contentType !== null ? { 'content-type': contentType } : {}),
     ...(response.headers.get('content-length') !== null ? { 'content-length': response.headers.get('content-length')! } : {}),
     ...(response.headers.get('cache-control') !== null ? { 'cache-control': response.headers.get('cache-control')! } : {}),
+    ...pickSafeResponseHeaders(response.headers, responseHeaders),
   }
   const reader = response.body?.getReader()
   if (reader === undefined || contentType === null || !contentType.includes('application/json')) {
@@ -275,9 +367,10 @@ export async function streamCooperativeResponse(params: {
   serverId: string
   rewriteIds: boolean
   rewriteFields: readonly string[] | undefined
+  responseHeaders?: readonly string[]
   idMapping: ReadonlyMap<string, string>
 }): Promise<void> {
-  const { ctx, res, response, plugin, serverId, rewriteIds, rewriteFields, idMapping } = params
+  const { ctx, res, response, plugin, serverId, rewriteIds, rewriteFields, responseHeaders, idMapping } = params
   const refusal = response.headers.get('x-zen-remote-error')
   if (refusal !== null) {
     await response.body?.cancel().catch(() => {})
@@ -293,6 +386,7 @@ export async function streamCooperativeResponse(params: {
       serverId,
       ctx.knownRealIdsOfServer(serverId),
       ctx.onMintedVirtualIds,
+      responseHeaders,
     )
     return
   }
@@ -303,6 +397,7 @@ export async function streamCooperativeResponse(params: {
     ...(contentType !== null ? { 'content-type': contentType } : {}),
     ...(contentLength !== null ? { 'content-length': contentLength } : {}),
     ...(cacheControl !== null ? { 'cache-control': cacheControl } : {}),
+    ...pickSafeResponseHeaders(response.headers, responseHeaders),
   })
   const reader = response.body?.getReader()
   if (reader !== undefined) await pumpResponse(res, reader)

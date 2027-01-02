@@ -17,7 +17,7 @@ import {
   locateAdapterIds,
   rewriteAdapterRequest,
 } from '../plugin-adapter-core.js'
-import { deepRewriteIds, rewriteIdsAtFields } from './http-pipeline.js'
+import { deepRewriteIds, extractDeclaredRequestHeaders, rewriteIdsAtFields } from './http-pipeline.js'
 import { HEADER_END, WS_GUID } from './ws-pipeline.js'
 import type { DeclaredUpgrade, ProxyContext } from './types.js'
 
@@ -195,6 +195,7 @@ export function runJsonBodyUpgrade(
                   continue
                 }
                 let outPayload = frame.payload
+                let wsMinted: string[] = []
                 try {
                   const parsedJson = JSON.parse(frame.payload.toString('utf8'))
                   const responseHook = declared.adapter?.hooks.client?.response
@@ -210,12 +211,15 @@ export function runJsonBodyUpgrade(
                     hooked = true
                   } else if (declared.rewriteIds) {
                     const scanned = deepRewriteIds(parsedJson, idMapping, ctx.knownRealIdsOfServer(serverId), serverId)
-                    if (declared.rewriteFields !== undefined) rewriteIdsAtFields(scanned, declared.rewriteFields, serverId)
+                    if (declared.rewriteFields !== undefined) {
+                      wsMinted = rewriteIdsAtFields(scanned, declared.rewriteFields, serverId)
+                    }
                     outPayload = Buffer.from(JSON.stringify(scanned), 'utf8')
                     hooked = true
                   }
                   if (!hooked) outPayload = frame.payload
                 } catch {
+                  wsMinted = []
                   // A frame that will not parse (or a hook that threw)
                   // crosses untouched — a rewrite is better-than-nothing,
                   // never a reason to mangle a push.
@@ -224,7 +228,14 @@ export function runJsonBodyUpgrade(
                 // The re-frame carries the ORIGINAL frame's fin bit — a
                 // fragmented push stays fragmented, a whole frame stays
                 // whole.
-                if (!socket.write(encodeRfc6455Frame(0x1, outPayload, false, frame.fin))) {
+                const written = socket.write(encodeRfc6455Frame(0x1, outPayload, false, frame.fin))
+                if (wsMinted.length > 0 && ctx.onMintedVirtualIds !== undefined) {
+                  try {
+                    ctx.onMintedVirtualIds(wsMinted)
+                  } catch {
+                  }
+                }
+                if (!written) {
                   await new Promise<void>((resolve) => {
                     const settled = (): void => {
                       socket.off('drain', settled)
@@ -322,6 +333,7 @@ export function runJsonBodyUpgrade(
           const controller = new AbortController()
           socket.on('close', () => controller.abort())
           let opened: { tunnel: string; frames: AsyncIterable<Uint8Array> }
+          const requestHeaders = extractDeclaredRequestHeaders(req.headers, declared.requestHeaders)
           try {
             ctx.log?.('opening tunnel for %s', declared.path)
             opened = await home.relay.pluginTunnelOpen(
@@ -332,6 +344,8 @@ export function runJsonBodyUpgrade(
                 ...pluginCompatFields(declared),
                 path: declared.path,
                 query: '',
+                ...(declared.headerTimeoutMs !== undefined ? { headerTimeoutMs: declared.headerTimeoutMs } : {}),
+                ...(requestHeaders !== undefined ? { requestHeaders } : {}),
                 wsHeaders: { 'sec-websocket-key': wsKey, 'sec-websocket-version': wsVersion },
               },
               controller.signal,

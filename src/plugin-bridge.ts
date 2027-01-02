@@ -9,6 +9,72 @@ import { isPlainObject } from './plain-object.js'
  * owner must consent to per plugin (the `pluginBridgeConsent` row knob). */
 export type BridgeScope = 'session' | 'server'
 
+export const PLUGIN_BRIDGE_API_VERSION = 3
+
+export const PLUGIN_BRIDGE_CAPABILITIES = [
+  'server-locator',
+  'rewrite-array-fields',
+  'custom-headers',
+  'header-timeout',
+  'runtime-adapter-spi',
+  'policy-spi',
+] as const
+
+export const BRIDGE_SAFE_RESPONSE_HEADERS = [
+  'content-security-policy',
+  'content-disposition',
+  'etag',
+  'last-modified',
+  'accept-ranges',
+  'content-range',
+  'x-content-type-options',
+  'referrer-policy',
+  'retry-after',
+  'vary',
+] as const
+
+export const BRIDGE_SAFE_REQUEST_HEADERS = [
+  'last-event-id',
+  'if-none-match',
+  'if-modified-since',
+] as const
+
+export const MIN_ROUTE_HEADER_TIMEOUT_MS = 1_000
+export const MAX_ROUTE_HEADER_TIMEOUT_MS = 300_000
+
+const MAX_DECLARED_HEADERS = 16
+const MAX_REWRITE_FIELD_SEGMENTS = 16
+const CUSTOM_X_HEADER_PATTERN = /^x-[a-z0-9-]{1,62}$/u
+const FORBIDDEN_SERVER_HEADER_PREFIXES = ['x-zen-remote-', 'x-zr-'] as const
+const FORBIDDEN_REQUEST_HEADER_PREFIXES = [
+  'x-zen-remote-',
+  'x-zr-',
+  'x-forwarded-',
+  'x-real-ip',
+  'x-envoy-',
+  'x-cf-',
+] as const
+const BRIDGE_SAFE_RESPONSE_HEADER_SET: ReadonlySet<string> = new Set(BRIDGE_SAFE_RESPONSE_HEADERS)
+const BRIDGE_SAFE_REQUEST_HEADER_SET: ReadonlySet<string> = new Set(BRIDGE_SAFE_REQUEST_HEADERS)
+
+export function isValidServerLocatorHeaderName(name: unknown): name is string {
+  if (typeof name !== 'string' || !CUSTOM_X_HEADER_PATTERN.test(name)) return false
+  return !FORBIDDEN_SERVER_HEADER_PREFIXES.some((prefix) => name.startsWith(prefix))
+}
+
+export function isValidBridgeRequestHeaderName(name: unknown): name is string {
+  if (typeof name !== 'string') return false
+  if (BRIDGE_SAFE_REQUEST_HEADER_SET.has(name)) return true
+  if (!CUSTOM_X_HEADER_PATTERN.test(name)) return false
+  return !FORBIDDEN_REQUEST_HEADER_PREFIXES.some((prefix) => name.startsWith(prefix))
+}
+
+export function sanitizeForwardedHeaderValue(raw: string | string[] | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  if (raw === '' || /[\r\n\0]/u.test(raw)) return undefined
+  return raw
+}
+
 /** The HTTP methods a bridged route may forward (PB-9). 2.1 accepted GET
  * only; the write methods arrived with the `methods` field. */
 export const BRIDGE_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
@@ -46,6 +112,7 @@ export type BridgeLocator =
   | { in: 'query'; name: string }
   | { in: 'path-segment'; index: number }
   | { in: 'json-body'; fields: string[] }
+  | { in: 'server'; from: 'query' | 'header'; name: string }
 
 /** One forwardable route as a plugin declares it. `sessionParam` names the
  * URL query parameter carrying the session id (default `'sessionId'`);
@@ -81,6 +148,9 @@ export interface BridgeRoute {
   prefix?: boolean
   deny?: boolean
   rewriteIds?: BridgeRewriteIds
+  headerTimeoutMs?: number
+  responseHeaders?: readonly string[]
+  requestHeaders?: readonly string[]
 }
 
 /** What a plugin hands `zenRemote.bridge(...)` — the raw, unvalidated shape. */
@@ -114,6 +184,9 @@ export interface NormalizedBridgeRoute {
   prefix?: true
   deny?: true
   rewriteIds?: BridgeRewriteIds
+  headerTimeoutMs?: number
+  responseHeaders?: readonly string[]
+  requestHeaders?: readonly string[]
 }
 
 /** The effective upgrade mark of one normalized route. */
@@ -164,6 +237,90 @@ export function routeRewritesIdsOf(route: NormalizedBridgeRoute): boolean {
  * rewrite exists only when explicitly declared. */
 export function routeRewriteFieldsOf(route: NormalizedBridgeRoute): readonly string[] | undefined {
   return typeof route.rewriteIds === 'object' ? route.rewriteIds.fields : undefined
+}
+
+export function routeHeaderTimeoutMsOf(route: NormalizedBridgeRoute): number | undefined {
+  return route.headerTimeoutMs
+}
+
+export function routeResponseHeadersOf(route: NormalizedBridgeRoute): readonly string[] {
+  return route.responseHeaders ?? []
+}
+
+export function routeRequestHeadersOf(route: NormalizedBridgeRoute): readonly string[] {
+  return route.requestHeaders ?? []
+}
+
+export interface BridgePolicyContext {
+  readonly plugin: string
+  readonly version: string
+  readonly scope: BridgeScope
+  readonly method: string
+  readonly path: string
+  readonly sessionId?: string
+  readonly device: string
+  readonly adapted: boolean
+  readonly upgrade: boolean
+}
+
+export type BridgePolicyVerdict =
+  | { readonly allow: true }
+  | { readonly allow: false; readonly reason: string }
+
+export type BridgePolicyEvaluator = (ctx: BridgePolicyContext) => BridgePolicyVerdict
+
+export interface BridgePolicyRegistry {
+  register(evaluator: BridgePolicyEvaluator): () => void
+  evaluate(ctx: BridgePolicyContext): BridgePolicyVerdict
+  count(): number
+}
+
+export function evaluateBridgePolicy(
+  evaluator: BridgePolicyEvaluator | undefined,
+  ctx: BridgePolicyContext,
+): BridgePolicyVerdict {
+  if (evaluator === undefined) return { allow: true }
+  let verdict: unknown
+  try {
+    verdict = evaluator(ctx)
+  } catch {
+    return { allow: false, reason: 'policy-error' }
+  }
+  if (!isPlainObject(verdict) || typeof verdict.allow !== 'boolean') {
+    return { allow: false, reason: 'policy-error' }
+  }
+  if (verdict.allow) return { allow: true }
+  const reason =
+    typeof verdict.reason === 'string' && verdict.reason.trim() !== '' && !/[\r\n\0]/u.test(verdict.reason)
+      ? verdict.reason
+      : 'policy-error'
+  return { allow: false, reason }
+}
+
+export function createBridgePolicyRegistry(): BridgePolicyRegistry {
+  const entries = new Set<{ readonly fn: BridgePolicyEvaluator }>()
+  return {
+    register(evaluator) {
+      if (typeof evaluator !== 'function') {
+        throw new TypeError('bridge policy evaluator must be a function')
+      }
+      const entry = { fn: evaluator }
+      entries.add(entry)
+      return () => {
+        entries.delete(entry)
+      }
+    },
+    evaluate(ctx) {
+      for (const entry of [...entries]) {
+        const verdict = evaluateBridgePolicy(entry.fn, ctx)
+        if (!verdict.allow) return verdict
+      }
+      return { allow: true }
+    },
+    count() {
+      return entries.size
+    },
+  }
 }
 
 /** A declaration after validation: every route field filled, routes sorted
@@ -270,9 +427,9 @@ const MAX_ROUTES = 64
 
 const PLUGIN_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u
 
-const SESSION_PARAM_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u
+export const SESSION_PARAM_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u
 
-const REWRITE_FIELD_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/u
+const REWRITE_FIELD_SEGMENT_PATTERN = /^(?:[A-Za-z0-9_-]+(?:\[\])*|\[\]+)$/u
 
 function fail(field: string, detail: string): never {
   throw new Error(`invalid bridge declaration, ${field}: ${detail}`)
@@ -312,11 +469,41 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
   const normalizedRoutes = routes.map((route, index): NormalizedBridgeRoute => {
     if (!isPlainObject(route)) fail(`routes[${index}]`, 'expected an object')
     for (const key of Object.keys(route)) {
-      if (key !== 'path' && key !== 'scope' && key !== 'sessionParam' && key !== 'stream' && key !== 'methods' && key !== 'maxBody' && key !== 'upgrade' && key !== 'locator' && key !== 'prefix' && key !== 'deny' && key !== 'rewriteIds') {
+      if (
+        key !== 'path'
+        && key !== 'scope'
+        && key !== 'sessionParam'
+        && key !== 'stream'
+        && key !== 'methods'
+        && key !== 'maxBody'
+        && key !== 'upgrade'
+        && key !== 'locator'
+        && key !== 'prefix'
+        && key !== 'deny'
+        && key !== 'rewriteIds'
+        && key !== 'headerTimeoutMs'
+        && key !== 'responseHeaders'
+        && key !== 'requestHeaders'
+      ) {
         fail(`routes[${index}].${key}`, 'unknown field (typo guard)')
       }
     }
-    const { path, scope, sessionParam, stream, methods, maxBody, upgrade, locator, prefix, deny, rewriteIds } = route
+    const {
+      path,
+      scope,
+      sessionParam,
+      stream,
+      methods,
+      maxBody,
+      upgrade,
+      locator,
+      prefix,
+      deny,
+      rewriteIds,
+      headerTimeoutMs,
+      responseHeaders,
+      requestHeaders,
+    } = route
     if (typeof path !== 'string' || path === '') fail(`routes[${index}].path`, 'must be a non-empty string')
     if (!path.startsWith('/')) fail(`routes[${index}].path`, `"${path}" must start with "/"`)
     if (path.includes('?')) fail(`routes[${index}].path`, `"${path}" must not contain "?"`)
@@ -400,8 +587,28 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
           fail(`routes[${index}].locator.fields`, 'must be a non-empty array of field names')
         }
         normalizedLocator = { in: 'json-body', fields: [...locator.fields] }
+      } else if (locator.in === 'server') {
+        if (scope !== 'server') {
+          fail(`routes[${index}].locator`, 'server locator is only allowed when scope is "server"')
+        }
+        if (locator.from !== 'query' && locator.from !== 'header') {
+          fail(`routes[${index}].locator.from`, 'must be "query" or "header"')
+        }
+        if (locator.from === 'query') {
+          if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
+            fail(`routes[${index}].locator.name`, `"${String(locator.name)}" must match ${SESSION_PARAM_PATTERN.source}`)
+          }
+        } else {
+          if (!isValidServerLocatorHeaderName(locator.name)) {
+            fail(`routes[${index}].locator.name`, `"${String(locator.name)}" must be a lowercase x-* header name not starting with x-zen-remote- or x-zr-`)
+          }
+          if (normalizedUpgrade === true) {
+            fail(`routes[${index}].locator`, 'server header locator cannot be combined with upgrade')
+          }
+        }
+        normalizedLocator = { in: 'server', from: locator.from, name: locator.name }
       } else {
-        fail(`routes[${index}].locator.in`, 'must be "query", "path-segment" or "json-body"')
+        fail(`routes[${index}].locator.in`, 'must be "query", "path-segment", "json-body" or "server"')
       }
     }
     let normalizedDeny: true | undefined
@@ -423,11 +630,17 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
         }
         for (const entry of fields as string[]) {
           const segments = entry.split('.')
-          if (segments.some((segment) => !REWRITE_FIELD_SEGMENT_PATTERN.test(segment))) {
-            fail(`routes[${index}].rewriteIds.fields`, `"${entry}" must be a dot path of non-empty [A-Za-z0-9_-] segments`)
+          if (segments.length < 1 || segments.length > MAX_REWRITE_FIELD_SEGMENTS) {
+            fail(`routes[${index}].rewriteIds.fields`, `"${entry}" must have between 1 and ${MAX_REWRITE_FIELD_SEGMENTS} dot segments`)
           }
-          if (segments.some((segment) => /^\d+$/u.test(segment))) {
-            fail(`routes[${index}].rewriteIds.fields`, `"${entry}" must not carry an array index — array elements are the value deep-scan's business`)
+          for (const segment of segments) {
+            if (!REWRITE_FIELD_SEGMENT_PATTERN.test(segment)) {
+              fail(`routes[${index}].rewriteIds.fields`, `"${entry}" must contain segments matching [A-Za-z0-9_-] with optional trailing []`)
+            }
+            const baseKey = segment.replace(/(?:\[\])+$/u, '')
+            if (baseKey !== '' && /^\d+$/u.test(baseKey)) {
+              fail(`routes[${index}].rewriteIds.fields`, `"${entry}" must not carry a numeric array index segment`)
+            }
           }
         }
         normalizedRewriteIds = { fields: [...fields] }
@@ -435,6 +648,46 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
         fail(`routes[${index}].rewriteIds`, 'must be true, { fields: [...] } or omitted')
       }
       if (streamFlag) fail(`routes[${index}].rewriteIds`, 'cannot be combined with stream — a streaming response is never buffered, so there are no ids to rewrite')
+    }
+    let normalizedHeaderTimeoutMs: number | undefined
+    if (headerTimeoutMs !== undefined) {
+      if (
+        typeof headerTimeoutMs !== 'number'
+        || !Number.isInteger(headerTimeoutMs)
+        || headerTimeoutMs < MIN_ROUTE_HEADER_TIMEOUT_MS
+        || headerTimeoutMs > MAX_ROUTE_HEADER_TIMEOUT_MS
+      ) {
+        fail(`routes[${index}].headerTimeoutMs`, `must be an integer between ${MIN_ROUTE_HEADER_TIMEOUT_MS} and ${MAX_ROUTE_HEADER_TIMEOUT_MS}`)
+      }
+      normalizedHeaderTimeoutMs = headerTimeoutMs
+    }
+    let normalizedResponseHeaders: string[] | undefined
+    if (responseHeaders !== undefined) {
+      if (!Array.isArray(responseHeaders) || responseHeaders.length === 0 || responseHeaders.length > MAX_DECLARED_HEADERS) {
+        fail(`routes[${index}].responseHeaders`, `must be a non-empty array of at most ${MAX_DECLARED_HEADERS} safe response headers`)
+      }
+      const deduped = new Set<string>()
+      for (const entry of responseHeaders) {
+        if (typeof entry !== 'string' || !BRIDGE_SAFE_RESPONSE_HEADER_SET.has(entry)) {
+          fail(`routes[${index}].responseHeaders`, `${JSON.stringify(entry ?? null)} is not an allowed lowercase safe response header`)
+        }
+        deduped.add(entry)
+      }
+      normalizedResponseHeaders = [...deduped].sort()
+    }
+    let normalizedRequestHeaders: string[] | undefined
+    if (requestHeaders !== undefined) {
+      if (!Array.isArray(requestHeaders) || requestHeaders.length === 0 || requestHeaders.length > MAX_DECLARED_HEADERS) {
+        fail(`routes[${index}].requestHeaders`, `must be a non-empty array of at most ${MAX_DECLARED_HEADERS} safe request headers`)
+      }
+      const deduped = new Set<string>()
+      for (const entry of requestHeaders) {
+        if (!isValidBridgeRequestHeaderName(entry)) {
+          fail(`routes[${index}].requestHeaders`, `${JSON.stringify(entry ?? null)} is not an allowed lowercase request header`)
+        }
+        deduped.add(entry)
+      }
+      normalizedRequestHeaders = [...deduped].sort()
     }
     return {
       path,
@@ -448,6 +701,9 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
       ...(normalizedPrefix && { prefix: normalizedPrefix }),
       ...(normalizedDeny && { deny: normalizedDeny }),
       ...(normalizedRewriteIds && { rewriteIds: normalizedRewriteIds }),
+      ...(normalizedHeaderTimeoutMs !== undefined && { headerTimeoutMs: normalizedHeaderTimeoutMs }),
+      ...(normalizedResponseHeaders !== undefined && { responseHeaders: normalizedResponseHeaders }),
+      ...(normalizedRequestHeaders !== undefined && { requestHeaders: normalizedRequestHeaders }),
     }
   })
   normalizedRoutes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
@@ -469,6 +725,8 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
       if (route.prefix !== undefined) entry.prefix = route.prefix
       if (route.deny !== undefined) entry.deny = route.deny
       if (route.rewriteIds !== undefined) entry.rewriteIds = route.rewriteIds
+      if (route.responseHeaders !== undefined) entry.responseHeaders = route.responseHeaders
+      if (route.requestHeaders !== undefined) entry.requestHeaders = route.requestHeaders
       return entry
     }),
   })

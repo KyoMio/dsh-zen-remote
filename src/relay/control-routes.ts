@@ -66,7 +66,7 @@ export function createControlRoutesHandler(options: ControlRoutesHandlerOptions)
       plugins = {}
     }
     const allowWorkspaceManage = getAllowRemoteWorkspaceManage?.() === true
-    const capabilities = ['models/catalog']
+    const capabilities = ['models/catalog', 'plugin-bridge/v3']
     if (allowWorkspaceManage) {
       capabilities.push('directory-picker/browse')
       if (hasWorkspaceManageSupport?.() === true) {

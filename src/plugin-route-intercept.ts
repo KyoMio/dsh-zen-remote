@@ -7,10 +7,13 @@
 import {
   pluginCompatFields,
   routeDeniesRemoteOf,
+  routeHeaderTimeoutMsOf,
   routeLocatorOf,
   routeMaxBodyOf,
   routeMethodsOf,
   routePrefixOf,
+  routeRequestHeadersOf,
+  routeResponseHeadersOf,
   routeRewriteFieldsOf,
   routeRewritesIdsOf,
   routeUpgradesOf,
@@ -110,6 +113,9 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           deny: routeDeniesRemoteOf(route),
           rewriteIds: routeRewritesIdsOf(route),
           rewriteFields: routeRewriteFieldsOf(route),
+          headerTimeoutMs: routeHeaderTimeoutMsOf(route),
+          requestHeaders: routeRequestHeadersOf(route),
+          responseHeaders: routeResponseHeadersOf(route),
           view,
         }
       }
@@ -145,6 +151,8 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
             locator: routeLocatorOf(route),
             rewriteIds: routeRewritesIdsOf(route),
             rewriteFields: routeRewriteFieldsOf(route),
+            headerTimeoutMs: routeHeaderTimeoutMsOf(route),
+            requestHeaders: routeRequestHeadersOf(route),
             view: bridgeRouteAsAdapterRoute(route),
             adapter: adapterRouteOf(pathname)?.adapter,
           }

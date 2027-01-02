@@ -5,7 +5,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Readable, Transform } from 'node:stream'
 import { fromVirtual, isVirtual } from '../virtual-id.js'
-import { streamCooperativeResponse } from './http-pipeline.js'
+import { extractDeclaredRequestHeaders, streamCooperativeResponse } from './http-pipeline.js'
 import type { DeclaredHit, OriginalHttpHandler, ProxyContext } from './types.js'
 
 export function createSurrogateV1Handler(
@@ -145,6 +145,7 @@ export function createSurrogateV1Handler(
         const accept = typeof req.headers.accept === 'string' ? req.headers.accept : undefined
         const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
         const requestContentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined
+        const requestHeaders = extractDeclaredRequestHeaders(req.headers, declared.requestHeaders)
         // the request body streams through a counting Transform —
         // node's pipe owns the backpressure, and the route's `maxBody` is
         // enforced ON THE STREAM for a chunked body (no Content-Length for
@@ -191,6 +192,8 @@ export function createSurrogateV1Handler(
             ...(hasBody && Number.isFinite(declaredLength) && declaredLength > 0 ? { contentLength: declaredLength } : {}),
             ...(accept !== undefined ? { accept } : {}),
             ...(range !== undefined ? { range } : {}),
+            ...(declared.headerTimeoutMs !== undefined ? { headerTimeoutMs: declared.headerTimeoutMs } : {}),
+            ...(requestHeaders !== undefined ? { requestHeaders } : {}),
           },
           forwardSignal,
         )
@@ -202,6 +205,7 @@ export function createSurrogateV1Handler(
           serverId: parts.serverId,
           rewriteIds: declared.rewriteIds,
           rewriteFields: declared.rewriteFields,
+          responseHeaders: declared.responseHeaders,
           idMapping,
         })
       } catch (error) {

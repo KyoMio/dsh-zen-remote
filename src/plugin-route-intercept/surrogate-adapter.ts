@@ -7,6 +7,7 @@ import { PassThrough, Readable, Transform } from 'node:stream'
 import { fromVirtual, isVirtual, toVirtual } from '../virtual-id.js'
 import type {
   AdapterRemoteVerdict,
+  AdapterRewrite,
   AdapterVerdict,
   NormalizedAdapter,
   NormalizedAdapterRoute,
@@ -16,9 +17,10 @@ import {
   AdapterMultiValueQueryError,
   MAX_ADAPTER_RESPONSE_BUFFER_BYTES,
   classifyAdapterRequest,
-  locateAdapterIds,
+  locateServerTarget,
   rewriteAdapterRequest,
 } from '../plugin-adapter-core.js'
+import type { RelayClient } from '../relay-client.js'
 import { pluginCompatFields } from '../plugin-bridge.js'
 import { pumpResponse, writeChunksWithBackpressure } from './http-pipeline.js'
 import type { OriginalHttpHandler, ProxyContext } from './types.js'
@@ -106,88 +108,120 @@ export function createAdapterSurrogateHandler(
           }
         }
 
-        // A body-locating route buffers the request body up front (bounded
-        // by the route's own maxBody — the cooperative 413 shape, answered
-        // locally, the plugin never reached). Any other locator's body
-        // streams through the cooperative counting gate below.
         let bufferedBody: Buffer | undefined
-        if (hasBody && route.locator.in === 'json-body') {
-          const chunks: Buffer[] = []
-          let size = 0
-          let over = false
-          for await (const chunk of req) {
-            size += (chunk as Buffer).length
-            if (size > route.maxBody) {
-              over = true
-              break
-            }
-            chunks.push(Buffer.from(chunk as Uint8Array))
-          }
-          if (over) {
-            res.setHeader('content-type', 'application/json; charset=utf-8')
-            res.writeHead(413)
-            res.end(JSON.stringify({ ok: false, error: { code: 'zr-plugin-body-too-large' } }))
-            ctx.recordRefusal(plugin, 'body-too-large')
-            return
-          }
-          bufferedBody = Buffer.concat(chunks)
-        }
-        // A present body must be a JSON object when the route locates in
-        // the body: a remote request with a corrupted body refuses rather
-        // than falling through to the local plugin.
         let parsedBody: unknown
         let bodyGiven = false
-        if (hasBody && route.locator.in === 'json-body' && bufferedBody !== undefined && bufferedBody.length > 0) {
+        let serverId: string
+        let targetRelay: RelayClient
+        let rewrite: AdapterRewrite
+
+        if (route.locator.in === 'server') {
+          const target = locateServerTarget(route.locator, searchParams, req.headers)
+          if (target.kind === 'local') {
+            await passthrough()
+            return
+          }
+          if (target.kind === 'invalid') {
+            ctx.answerUnbridged(res, plugin, 'bad-query')
+            return
+          }
+          if (!route.methods.includes(method)) {
+            ctx.answerUnbridged(res, plugin, 'method-not-bridged')
+            return
+          }
+          const relay = ctx.relayOfServer(target.serverId)
+          if (relay === undefined) {
+            ctx.answerUnbridged(res, plugin, 'server-changed')
+            return
+          }
+          serverId = target.serverId
+          targetRelay = relay
+          const status = ctx.statusesOfServer(serverId).find((entry) => entry.plugin === plugin)
+          if (status === undefined || !status.bridged) {
+            ctx.answerUnbridged(res, plugin, status?.reason ?? 'not-on-server')
+            return
+          }
+          const rewrittenQuery = new URLSearchParams(searchParams)
+          if (route.locator.from === 'query') rewrittenQuery.delete(route.locator.name)
+          rewrite = { pathname, query: rewrittenQuery, bodyText: undefined }
+        } else {
+          // A body-locating route buffers the request body up front (bounded
+          // by the route's own maxBody — the cooperative 413 shape, answered
+          // locally, the plugin never reached). Any other locator's body
+          // streams through the cooperative counting gate below.
+          if (hasBody && route.locator.in === 'json-body') {
+            const chunks: Buffer[] = []
+            let size = 0
+            let over = false
+            for await (const chunk of req) {
+              size += (chunk as Buffer).length
+              if (size > route.maxBody) {
+                over = true
+                break
+              }
+              chunks.push(Buffer.from(chunk as Uint8Array))
+            }
+            if (over) {
+              res.setHeader('content-type', 'application/json; charset=utf-8')
+              res.writeHead(413)
+              res.end(JSON.stringify({ ok: false, error: { code: 'zr-plugin-body-too-large' } }))
+              ctx.recordRefusal(plugin, 'body-too-large')
+              return
+            }
+            bufferedBody = Buffer.concat(chunks)
+          }
+          // A present body must be a JSON object when the route locates in
+          // the body: a remote request with a corrupted body refuses rather
+          // than falling through to the local plugin.
+          if (hasBody && route.locator.in === 'json-body' && bufferedBody !== undefined && bufferedBody.length > 0) {
+            try {
+              parsedBody = JSON.parse(bufferedBody.toString('utf8'))
+              bodyGiven = true
+            } catch {
+              ctx.answerUnbridged(res, plugin, 'bad-query')
+              return
+            }
+          }
+
+          // The remote/local verdict on the ids as they arrived. A duplicated
+          // query id refuses rather than silently collapsing ( review).
+          let verdict: AdapterRemoteVerdict
           try {
-            parsedBody = JSON.parse(bufferedBody.toString('utf8'))
-            bodyGiven = true
-          } catch {
+            verdict = classifyAdapterRequest(route, pathname, searchParams, bodyGiven ? parsedBody : undefined)
+          } catch (error) {
+            if (error instanceof AdapterMultiValueQueryError) {
+              ctx.answerUnbridged(res, plugin, 'bad-query')
+              return
+            }
+            throw error
+          }
+          if (verdict.kind === 'local') {
+            await passthrough(bufferedBody)
+            return
+          }
+          if (verdict.kind === 'mixed') {
             ctx.answerUnbridged(res, plugin, 'bad-query')
             return
           }
-        }
-
-        // The remote/local verdict on the ids as they arrived. A duplicated
-        // query id refuses rather than silently collapsing ( review).
-        let verdict: AdapterRemoteVerdict
-        try {
-          verdict = classifyAdapterRequest(route, pathname, searchParams, bodyGiven ? parsedBody : undefined)
-        } catch (error) {
-          if (error instanceof AdapterMultiValueQueryError) {
-            ctx.answerUnbridged(res, plugin, 'bad-query')
+          if (!route.methods.includes(method)) {
+            ctx.answerUnbridged(res, plugin, 'method-not-bridged')
             return
           }
-          throw error
-        }
-        if (verdict.kind === 'local') {
-          await passthrough(bufferedBody)
-          return
-        }
-        if (verdict.kind === 'mixed') {
-          ctx.answerUnbridged(res, plugin, 'bad-query')
-          return
-        }
-        if (!route.methods.includes(method)) {
-          ctx.answerUnbridged(res, plugin, 'method-not-bridged')
-          return
-        }
-        const home = ctx.serverOfHits(verdict.hits)
-        if (home === 'bad-query' || home === 'server-changed') {
-          ctx.answerUnbridged(res, plugin, home)
-          return
-        }
-        const serverId = home.serverId
-        // The bridge verdicts (version skew, consent, offline…) judged from
-        // the SAME live table the cooperative surrogate reads — the
-        // adapter's registry entry makes the plugin indistinguishable from
-        // a cooperative one here.
-        const status = ctx.statusesOfServer(serverId).find((entry) => entry.plugin === plugin)
-        if (status === undefined || !status.bridged) {
-          ctx.answerUnbridged(res, plugin, status?.reason ?? 'not-on-server')
-          return
-        }
+          const home = ctx.serverOfHits(verdict.hits)
+          if (home === 'bad-query' || home === 'server-changed') {
+            ctx.answerUnbridged(res, plugin, home)
+            return
+          }
+          serverId = home.serverId
+          targetRelay = home.relay
+          const status = ctx.statusesOfServer(serverId).find((entry) => entry.plugin === plugin)
+          if (status === undefined || !status.bridged) {
+            ctx.answerUnbridged(res, plugin, status?.reason ?? 'not-on-server')
+            return
+          }
 
-        const rewrite = rewriteAdapterRequest(route, pathname, searchParams, bodyGiven ? parsedBody : undefined, verdict.hits, (virtualId) => fromVirtual(virtualId)!.id)
+          rewrite = rewriteAdapterRequest(route, pathname, searchParams, bodyGiven ? parsedBody : undefined, verdict.hits, (virtualId) => fromVirtual(virtualId)!.id)
+        }
         // The client hook: refuse, or replace the parsed body wholesale.
         // The hook sees the REWRITTEN body — the ids are already real (the
         // design's order: locate → rewrite → hook → forward). an
@@ -245,7 +279,7 @@ export function createAdapterSurrogateHandler(
           bodyStream = Readable.toWeb(gate) as ReadableStream<Uint8Array>
           req.pipe(gate)
         }
-        const response = await home.relay.pluginRequest(
+        const response = await targetRelay.pluginRequest(
           {
             plugin,
             version: adapter.declaration.version,

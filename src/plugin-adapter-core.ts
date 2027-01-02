@@ -26,11 +26,18 @@ import { createHash } from 'node:crypto'
 import { isVirtual, fromVirtual } from './virtual-id.js'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { BridgeLocator, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
-import { BRIDGE_METHODS, DEFAULT_ROUTE_BODY_BYTES } from './plugin-bridge.js'
+import {
+  BRIDGE_METHODS,
+  DEFAULT_ROUTE_BODY_BYTES,
+  SESSION_PARAM_PATTERN,
+  isValidBridgeRequestHeaderName,
+  isValidServerLocatorHeaderName,
+  sanitizeForwardedHeaderValue,
+} from './plugin-bridge.js'
 import { isPlainObject } from './plain-object.js'
 import { TELEMETRY_ERROR_CODES, type TelemetryErrorCode } from './telemetry/schema.js'
 
-export { fromVirtual }
+export { fromVirtual, isValidBridgeRequestHeaderName, sanitizeForwardedHeaderValue }
 export type { TelemetryErrorCode }
 
 /** One via-gateway HTTP refusal rule declared by an adapter. Evaluated by
@@ -52,6 +59,7 @@ export type AdapterLocator =
   | { in: 'query'; name: string }
   | { in: 'path-segment'; index: number }
   | { in: 'json-body'; fields: readonly string[] }
+  | { in: 'server'; from: 'query' | 'header'; name: string }
 
 /** One adapter route as the adapter declares it. `match: 'prefix'` hits
  * `pathname === path || pathname.startsWith(path + '/')` on the RAW
@@ -667,21 +675,42 @@ export function normalizeAdapter(
       if (normalizedMethods.some((entry) => entry !== 'GET')) fail(`routes[${index}].upgrade`, 'upgrade routes are GET-only')
     }
     if (!isPlainObject(locator)) fail(`routes[${index}].locator`, 'expected an object')
+    let normalizedLocator: AdapterLocator
     if (locator.in === 'query') {
-      if (typeof locator.name !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(locator.name)) {
+      if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
         fail(`routes[${index}].locator.name`, 'must be a query parameter name')
       }
+      normalizedLocator = { in: 'query', name: locator.name }
     } else if (locator.in === 'path-segment') {
       if (typeof locator.index !== 'number' || !Number.isInteger(locator.index) || locator.index < 0) {
         fail(`routes[${index}].locator.index`, 'must be a non-negative integer')
       }
       if (match !== 'prefix') fail(`routes[${index}].locator`, 'path-segment locating needs a prefix route')
+      normalizedLocator = { in: 'path-segment', index: locator.index }
     } else if (locator.in === 'json-body') {
       if (!Array.isArray(locator.fields) || locator.fields.length === 0 || locator.fields.some((f) => typeof f !== 'string' || f === '')) {
         fail(`routes[${index}].locator.fields`, 'must be a non-empty array of top-level field names')
       }
+      normalizedLocator = { in: 'json-body', fields: [...locator.fields] }
+    } else if (locator.in === 'server') {
+      if (locator.from !== 'query' && locator.from !== 'header') {
+        fail(`routes[${index}].locator.from`, 'must be "query" or "header"')
+      }
+      if (locator.from === 'query') {
+        if (typeof locator.name !== 'string' || !SESSION_PARAM_PATTERN.test(locator.name)) {
+          fail(`routes[${index}].locator.name`, 'must be a query parameter name')
+        }
+      } else {
+        if (!isValidServerLocatorHeaderName(locator.name)) {
+          fail(`routes[${index}].locator.name`, `"${String(locator.name)}" must be a lowercase x-* header name not starting with x-zen-remote- or x-zr-`)
+        }
+        if (normalizedUpgrade) {
+          fail(`routes[${index}].locator`, 'server header locator cannot be combined with upgrade')
+        }
+      }
+      normalizedLocator = { in: 'server', from: locator.from, name: locator.name }
     } else {
-      fail(`routes[${index}].locator.in`, 'must be "query", "path-segment" or "json-body"')
+      fail(`routes[${index}].locator.in`, 'must be "query", "path-segment", "json-body" or "server"')
     }
     if (local !== undefined && local !== true && local !== false) fail(`routes[${index}].local`, 'must be a boolean')
     const normalizedLocal: boolean = local === true
@@ -693,7 +722,7 @@ export function normalizeAdapter(
       maxBody: normalizedMaxBody,
       stream: normalizedStream,
       upgrade: normalizedUpgrade,
-      locator: locator as AdapterLocator,
+      locator: normalizedLocator,
       local: normalizedLocal,
       ...(requiresSurface !== undefined ? { requiresSurface } : {}),
       ...(deny !== undefined && typeof deny === 'function' ? { deny: deny as AdapterRoute['deny'] } : {}),
@@ -729,7 +758,9 @@ export function normalizeAdapter(
         // locator key — so every older consumer and digest is untouched
         // (the adapter digest always covered route.locator and never
         // covered the declaration routes' shape).
-        ...(route.upgrade && route.locator.in !== 'query' ? { locator: route.locator as BridgeLocator } : {}),
+        ...(route.locator.in === 'server' || (route.upgrade && route.locator.in !== 'query')
+          ? { locator: route.locator as BridgeLocator }
+          : {}),
       })),
     digest,
     adapterCompat: true,
@@ -895,7 +926,7 @@ export function locateAdapterIds(route: NormalizedAdapterRoute, pathname: string
       }
       hits.push({ kind: 'path-segment', key: undefined, value: decoded })
     }
-  } else {
+  } else if (locator.in === 'json-body') {
     if (isPlainObject(body)) {
       for (const field of locator.fields) {
         const value = body[field]
@@ -914,6 +945,42 @@ export function locateAdapterIds(route: NormalizedAdapterRoute, pathname: string
     }
   }
   return hits
+}
+
+export type ServerTargetVerdict =
+  | { kind: 'local' }
+  | { kind: 'remote'; serverId: string }
+  | { kind: 'invalid' }
+
+const INVALID_SERVER_TARGET_RE = /[\s~\x00-\x1f\x7f-\x9f]/u
+
+export function isValidServerTargetId(value: unknown): value is string {
+  return (
+    typeof value === 'string'
+    && value.length > 0
+    && value.length <= 128
+    && !INVALID_SERVER_TARGET_RE.test(value)
+  )
+}
+
+export function locateServerTarget(
+  locator: { readonly in: 'server'; readonly from: 'query' | 'header'; readonly name: string },
+  search: URLSearchParams,
+  headers: Record<string, string | string[] | undefined>,
+): ServerTargetVerdict {
+  if (locator.from === 'query') {
+    const values = search.getAll(locator.name)
+    if (values.length === 0) return { kind: 'local' }
+    if (values.length > 1) return { kind: 'invalid' }
+    const raw = values[0]!
+    if (raw === '') return { kind: 'local' }
+    return isValidServerTargetId(raw) ? { kind: 'remote', serverId: raw } : { kind: 'invalid' }
+  }
+  const raw = headers[locator.name]
+  if (raw === undefined) return { kind: 'local' }
+  if (Array.isArray(raw)) return { kind: 'invalid' }
+  if (raw.trim() === '') return { kind: 'local' }
+  return isValidServerTargetId(raw) ? { kind: 'remote', serverId: raw } : { kind: 'invalid' }
 }
 
 /** The remote/local verdict of one request (the design's rule, verbatim):

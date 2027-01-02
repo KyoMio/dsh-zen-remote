@@ -87,6 +87,9 @@ export interface DeclaredHit {
   deny: boolean
   rewriteIds: boolean
   rewriteFields: readonly string[] | undefined
+  headerTimeoutMs: number | undefined
+  requestHeaders: readonly string[]
+  responseHeaders: readonly string[]
   view: NormalizedAdapterRoute
 }
 
@@ -104,6 +107,8 @@ export interface DeclaredUpgrade {
   locator: BridgeLocator
   rewriteIds: boolean
   rewriteFields: readonly string[] | undefined
+  headerTimeoutMs: number | undefined
+  requestHeaders: readonly string[]
   view: NormalizedAdapterRoute
   adapter: NormalizedAdapter | undefined
 }

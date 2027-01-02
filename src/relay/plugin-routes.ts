@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Readable, Transform } from 'node:stream'
 import {
+  ADAPTER_RESPONSE_HEADER_ALLOWLIST,
   AdapterMultiValueQueryError,
   adapterOwnsRegistryEntry,
   adapterTailShapeViolation,
@@ -11,10 +12,16 @@ import {
   type NormalizedAdapterRoute,
 } from '../plugin-adapter-core.js'
 import {
+  BRIDGE_SAFE_RESPONSE_HEADERS,
+  evaluateBridgePolicy,
+  isValidBridgeRequestHeaderName,
   matchPluginIdentity,
   pluginCompatFields,
   routeMaxBodyOf,
   routeMethodsOf,
+  routeRequestHeadersOf,
+  routeResponseHeadersOf,
+  sanitizeForwardedHeaderValue,
   type PluginIdentityDescriptor,
 } from '../plugin-bridge.js'
 import { isLoopbackAuthError } from '../plugin-loopback.js'
@@ -28,6 +35,38 @@ import {
 
 const MAX_PLUGIN_REQUESTS_PER_DEVICE = 8
 const PLUGIN_STREAM_CHUNK_BYTES = 65_536
+const SAFE_RESPONSE_HEADER_SET: ReadonlySet<string> = new Set(BRIDGE_SAFE_RESPONSE_HEADERS)
+
+function pickResponseHeaders(
+  extraHeaders: Record<string, string> | undefined,
+  allowlist: readonly string[],
+): Record<string, string> {
+  if (extraHeaders === undefined || allowlist.length === 0) return {}
+  const picked: Record<string, string> = {}
+  for (const name of allowlist) {
+    if (!SAFE_RESPONSE_HEADER_SET.has(name)) continue
+    const value = extraHeaders[name]
+    if (typeof value === 'string' && value !== '') picked[name] = value
+  }
+  return picked
+}
+
+function extractForwardedRequestHeaders(
+  req: IncomingMessage,
+  declaredNames: readonly string[],
+): Record<string, string> | undefined {
+  if (declaredNames.length === 0) return undefined
+  let extraHeaders: Record<string, string> | undefined
+  for (const name of declaredNames) {
+    if (!isValidBridgeRequestHeaderName(name)) continue
+    const value = sanitizeForwardedHeaderValue(headerValue(req, `x-zr-fwd-${name}`))
+    if (value !== undefined) {
+      if (extraHeaders === undefined) extraHeaders = {}
+      extraHeaders[name] = value
+    }
+  }
+  return extraHeaders
+}
 
 function relayPluginError(
   sendJson: (res: ServerResponse, status: number, body: unknown) => void,
@@ -264,58 +303,77 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
       const adapterSearch = new URLSearchParams(rawQuery)
       let parsedBody: unknown
       let bodyGiven = false
-      if (!bodylessMethod && adapterRoute.locator.in === 'json-body') {
-        const chunks: Buffer[] = []
-        let size = 0
-        let over = false
-        for await (const chunk of req) {
-          size += (chunk as Buffer).length
-          if (size > adapterRoute.maxBody) {
-            over = true
-            break
+      let locatedSessionId: string | undefined
+      if (adapterRoute.locator.in !== 'server') {
+        if (!bodylessMethod && adapterRoute.locator.in === 'json-body') {
+          const chunks: Buffer[] = []
+          let size = 0
+          let over = false
+          for await (const chunk of req) {
+            size += (chunk as Buffer).length
+            if (size > adapterRoute.maxBody) {
+              over = true
+              break
+            }
+            chunks.push(Buffer.from(chunk as Uint8Array))
           }
-          chunks.push(Buffer.from(chunk as Uint8Array))
+          if (over) {
+            relayPluginError(sendJson, res, 413, 'body-too-large')
+            void drainUpload(req, 0, drainDeadlineMs, drainSlackBytes)
+            return
+          }
+          const bufferedBody = Buffer.concat(chunks)
+          if (bufferedBody.length > 0) {
+            try {
+              parsedBody = JSON.parse(bufferedBody.toString('utf8'))
+              bodyGiven = true
+            } catch {
+              relayPluginError(sendJson, res, 400, 'bad-request')
+              return
+            }
+          }
         }
-        if (over) {
-          relayPluginError(sendJson, res, 413, 'body-too-large')
-          void drainUpload(req, 0, drainDeadlineMs, drainSlackBytes)
+        const hits = (() => {
+          try {
+            return locateAdapterIds(adapterRoute, routePath, adapterSearch, bodyGiven ? parsedBody : undefined)
+          } catch (error) {
+            if (error instanceof AdapterMultiValueQueryError) {
+              multiValueRefusal = true
+              return []
+            }
+            throw error
+          }
+        })()
+        if (multiValueRefusal) {
+          relayPluginError(sendJson, res, 400, 'bad-query')
           return
         }
-        const bufferedBody = Buffer.concat(chunks)
-        if (bufferedBody.length > 0) {
-          try {
-            parsedBody = JSON.parse(bufferedBody.toString('utf8'))
-            bodyGiven = true
-          } catch {
-            relayPluginError(sendJson, res, 400, 'bad-request')
+        if (hits.length === 0) {
+          relayPluginError(sendJson, res, 400, 'bad-request')
+          return
+        }
+        for (const hit of hits) {
+          if (!isAccessible(hit.value)) {
+            relayPluginError(sendJson, res, 403, 'not-shared')
             return
           }
         }
+        locatedSessionId = hits[0].value
       }
-      const hits = (() => {
-        try {
-          return locateAdapterIds(adapterRoute, routePath, adapterSearch, bodyGiven ? parsedBody : undefined)
-        } catch (error) {
-          if (error instanceof AdapterMultiValueQueryError) {
-            multiValueRefusal = true
-            return []
-          }
-          throw error
-        }
-      })()
-      if (multiValueRefusal) {
-        relayPluginError(sendJson, res, 400, 'bad-query')
+      const policyVerdict = evaluateBridgePolicy(bridge.evaluatePolicy, {
+        plugin: adapter.plugin,
+        version: adapter.declaration.version,
+        scope: 'server',
+        method: pluginMethod,
+        path: routePath,
+        ...(locatedSessionId !== undefined ? { sessionId: locatedSessionId } : {}),
+        device: adapterDevice,
+        adapted: true,
+        upgrade: false,
+      })
+      if (!policyVerdict.allow) {
+        relayPluginError(sendJson, res, 403, policyVerdict.reason)
         return
-      }
-      if (hits.length === 0) {
-        relayPluginError(sendJson, res, 400, 'bad-request')
-        return
-      }
-      for (const hit of hits) {
-        if (!isAccessible(hit.value)) {
-          relayPluginError(sendJson, res, 403, 'not-shared')
-          return
-        }
       }
       let loopbackBody: Buffer | undefined
       if (bodyGiven) loopbackBody = Buffer.from(JSON.stringify(parsedBody), 'utf8')
@@ -390,7 +448,7 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
         ...(outbound.contentType !== undefined ? { 'Content-Type': outbound.contentType } : {}),
         ...(outbound.contentLength !== undefined ? { 'Content-Length': outbound.contentLength } : {}),
         ...(outbound.cacheControl !== undefined ? { 'Cache-Control': outbound.cacheControl } : {}),
-        ...outbound.extraHeaders,
+        ...pickResponseHeaders(outbound.extraHeaders, ADAPTER_RESPONSE_HEADER_ALLOWLIST),
       })
       await streamPluginResponse(outbound.stream, res, () => adapterGone, endDrainTimeoutMs)
     } catch (error) {
@@ -493,6 +551,8 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
         ...compat,
         routePath,
         rawQuery,
+        method: pluginMethod,
+        upgrade: false,
       },
       isAccessible,
       async (maxBody) => {
@@ -552,6 +612,7 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
       const accept = headerValue(req, 'accept')
       const range = headerValue(req, 'range')
       const contentType = headerValue(req, 'content-type')
+      const extraHeaders = extractForwardedRequestHeaders(req, routeRequestHeadersOf(route))
       let bodyStream: IncomingMessage | Readable | null = null
       const bodyAbort = new AbortController()
       const bodySignal = AbortSignal.any([hangUp.signal, bodyAbort.signal])
@@ -592,6 +653,7 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
           ...(accept !== undefined ? { accept } : {}),
           ...(range !== undefined ? { range } : {}),
           ...(contentType !== undefined ? { contentType } : {}),
+          ...(extraHeaders !== undefined ? { extraHeaders } : {}),
         },
         bodyStream,
         bodySignal,
@@ -600,6 +662,7 @@ export function createPluginRoutesHandler(options: PluginRoutesHandlerOptions): 
         ...(outbound.contentType !== undefined ? { 'Content-Type': outbound.contentType } : {}),
         ...(outbound.contentLength !== undefined ? { 'Content-Length': outbound.contentLength } : {}),
         ...(outbound.cacheControl !== undefined ? { 'Cache-Control': outbound.cacheControl } : {}),
+        ...pickResponseHeaders(outbound.extraHeaders, routeResponseHeadersOf(route)),
       })
       await streamPluginResponse(outbound.stream, res, () => clientGone, endDrainTimeoutMs)
     } catch (error) {

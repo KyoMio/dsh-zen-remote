@@ -8,7 +8,7 @@ import {
 } from '../http-json-body.js'
 import { isPlainObject } from '../plain-object.js'
 import type { NormalizedAdapter } from '../plugin-adapter-core.js'
-import type { BridgeRegistry, ServerPluginEntry } from '../plugin-bridge.js'
+import type { BridgePolicyEvaluator, BridgeRegistry, ServerPluginEntry } from '../plugin-bridge.js'
 import type { PluginLoopback } from '../plugin-loopback.js'
 import type { PluginTunnelRoutes } from '../plugin-tunnel.js'
 
@@ -129,6 +129,8 @@ export interface RelayPluginBridge {
   /** Live adapter reader so runtime reconciliation swaps adapters without
    * rebuilding the relay handler. Takes precedence over `adapters`. */
   getAdapters?: () => readonly NormalizedAdapter[]
+  /** Optional policy evaluator enforcing server-side allow/deny rules. */
+  evaluatePolicy?: BridgePolicyEvaluator
 }
 
 export type RelaySubHandler = (req: IncomingMessage, res: ServerResponse, pathname: string) => Promise<void> | false

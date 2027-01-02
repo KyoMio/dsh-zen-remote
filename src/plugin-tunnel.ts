@@ -4,8 +4,26 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { pluginBridgeError, responseJson } from './http.js'
 import { adapterPathMatches, adapterTailShapeViolation, locateAdapterIds, type NormalizedAdapterRoute } from './plugin-adapter-core.js'
-import { matchPluginIdentity, pluginCompatFields, routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from './plugin-bridge.js'
-import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration, PluginIdentityDescriptor } from './plugin-bridge.js'
+import {
+  evaluateBridgePolicy,
+  isValidBridgeRequestHeaderName,
+  matchPluginIdentity,
+  pluginCompatFields,
+  routeLocatorOf,
+  routeMaxBodyOf,
+  routeMethodsOf,
+  routePrefixOf,
+  routeRequestHeadersOf,
+  routeUpgradesOf,
+  sanitizeForwardedHeaderValue,
+} from './plugin-bridge.js'
+import type {
+  BridgePolicyEvaluator,
+  BridgeRegistry,
+  NormalizedBridgeRoute,
+  NormalizedDeclaration,
+  PluginIdentityDescriptor,
+} from './plugin-bridge.js'
 import type { PluginLoopback } from './plugin-loopback.js'
 import { isPlainObject as isRecord } from './plain-object.js'
 import { ChunkedByteQueue } from './chunked-byte-queue.js'
@@ -50,7 +68,11 @@ function asAdapterRoute(route: NormalizedBridgeRoute): NormalizedAdapterRoute {
 }
 
 export async function validatePluginCall(
-  bridge: { registry: BridgeRegistry; getConsent: (device?: string) => Record<string, boolean> },
+  bridge: {
+    registry: BridgeRegistry
+    getConsent: (device?: string) => Record<string, boolean>
+    evaluatePolicy?: BridgePolicyEvaluator
+  },
   coords: {
     pluginName: string
     pluginVersion: string
@@ -61,6 +83,8 @@ export async function validatePluginCall(
     backendDigest?: string
     routePath: string
     rawQuery: string
+    method?: string
+    upgrade?: boolean
   },
   isAccessible: (sessionId: string) => boolean,
   readJsonBody?: PluginCallBodyReader,
@@ -90,7 +114,10 @@ export async function validatePluginCall(
   const locator = routeLocatorOf(route)
   let sessionId: string
   let bufferedBody: Buffer | undefined
-  if (locator.in === 'query') {
+  if (locator.in === 'server') {
+    if (route.scope !== 'server') return { ok: false, status: 400, code: 'bad-request' }
+    sessionId = ''
+  } else if (locator.in === 'query') {
     const ids = params.getAll(locator.name)
     const queryId = ids.length === 1 ? ids[0] : undefined
     if (queryId === undefined || queryId === '') return { ok: false, status: 400, code: 'bad-query' }
@@ -123,6 +150,20 @@ export async function validatePluginCall(
       consent = {}
     }
     if (consent[coords.pluginName] !== true) return { ok: false, status: 403, code: 'consent-off' }
+  }
+  const policyVerdict = evaluateBridgePolicy(bridge.evaluatePolicy, {
+    plugin: declaration.plugin,
+    version: declaration.version,
+    scope: route.scope,
+    method: coords.method ?? 'GET',
+    path: coords.routePath,
+    ...(sessionId !== '' ? { sessionId } : {}),
+    device: device ?? '',
+    adapted: declaration.adapterCompat === true,
+    upgrade: coords.upgrade === true,
+  })
+  if (!policyVerdict.allow) {
+    return { ok: false, status: 403, code: policyVerdict.reason }
   }
   return { ok: true, declaration, route, params, sessionId, normalizedQuery: params.toString(), ...(bufferedBody !== undefined ? { bufferedBody } : {}) }
 }
@@ -227,7 +268,12 @@ interface Tunnel {
 }
 
 export interface CreatePluginTunnelOptions {
-  bridge: { registry: BridgeRegistry; getConsent: (device?: string) => Record<string, boolean>; loopback: PluginLoopback }
+  bridge: {
+    registry: BridgeRegistry
+    getConsent: (device?: string) => Record<string, boolean>
+    loopback: PluginLoopback
+    evaluatePolicy?: BridgePolicyEvaluator
+  }
   /** The loopback web server bind, re-read per tunnel (same live discipline
    * as every target read in this plugin). */
   getTarget: () => { protocol: 'http:' | 'https:'; port: number }
@@ -373,6 +419,8 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         }),
         routePath: coordOf(req, 'x-zr-path') ?? '',
         rawQuery: coordOf(req, 'x-zr-query') ?? '',
+        method: 'GET',
+        upgrade: true,
       }
       if (
         coords.pluginName === '' || coords.pluginVersion === '' || coords.pluginDigest === '' ||
@@ -437,6 +485,12 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       })
       res.write(Buffer.from(`${JSON.stringify({ type: 'open', tunnel: id })}\n`, 'utf8'))
 
+      const extraRequestLines: string[] = []
+      for (const name of routeRequestHeadersOf(validation.route)) {
+        if (!isValidBridgeRequestHeaderName(name)) continue
+        const value = sanitizeForwardedHeaderValue(coordOf(req, `x-zr-fwd-${name}`))
+        if (value !== undefined) extraRequestLines.push(`${name}: ${value}`)
+      }
       const query = validation.normalizedQuery
       const requestLines = [
         `GET ${coords.routePath}${query === '' ? '' : `?${query}`} HTTP/1.1`,
@@ -447,6 +501,7 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         `Sec-WebSocket-Version: ${wsVersion}`,
         ...(rawHeaders?.['sec-websocket-protocol'] !== undefined ? [`Sec-WebSocket-Protocol: ${cleanHeaderValue(rawHeaders['sec-websocket-protocol'])}`] : []),
         ...(rawHeaders?.['sec-websocket-extensions'] !== undefined ? [`Sec-WebSocket-Extensions: ${cleanHeaderValue(rawHeaders['sec-websocket-extensions'])}`] : []),
+        ...extraRequestLines,
         ...(cookie !== '' ? [`Cookie: ${cookie}`] : []),
         ...(options.loopbackSecret !== undefined && options.loopbackSecret !== ''
           ? [`X-Zen-Remote-Loopback: ${options.loopbackSecret}`]

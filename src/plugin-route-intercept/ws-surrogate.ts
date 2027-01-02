@@ -4,8 +4,10 @@
 
 import type { IncomingMessage } from 'node:http'
 import type { Socket } from 'node:net'
+import { locateServerTarget } from '../plugin-adapter-core.js'
 import { pluginCompatFields } from '../plugin-bridge.js'
 import { fromVirtual, isVirtual } from '../virtual-id.js'
+import { extractDeclaredRequestHeaders } from './http-pipeline.js'
 import { runJsonBodyUpgrade } from './ws-json-body.js'
 import type { DeclaredUpgrade, ProxyContext } from './types.js'
 
@@ -40,7 +42,7 @@ export function createSurrogateUpgradeHandler(
         // a json-body upgrade's ids ride the POST-HANDSHAKE frames —
         // there is no session query parameter for the byte-tunnel half below
         // to read, so the frame-level half owns the whole exchange.
-        if (declared.locator.in !== 'query') {
+        if (declared.locator.in === 'json-body') {
           await runJsonBodyUpgrade(ctx, declared, originalHandler, req, socket, head, peer)
           return
         }
@@ -56,45 +58,60 @@ export function createSurrogateUpgradeHandler(
           ctx.answerUnbridgedSocket(socket, declared.plugin, 'bad-query')
           return
         }
-        const values = searchParams.getAll(declared.sessionParam)
-        if (values.length > 1) {
-          ctx.answerUnbridgedSocket(socket, declared.plugin, 'bad-query')
-          return
-        }
-        const value = values.length === 1 ? values[0] : undefined
-        // the deny wall on the tunnel — the HTTP surrogate's rule
-        // verbatim. A remote context (the request's own virtual id, or the
-        // browser's reported current session) never opens a byte tunnel into
-        // a route declared `deny: true`; a local session's upgrade passes
-        // through untouched.
-        if (declared.deny) {
-          const current = ctx.getCurrentSession?.()
-          if ((current !== undefined && isVirtual(current)) || (value !== undefined && value.startsWith('zr~'))) {
-            ctx.answerUnbridgedSocket(socket, declared.plugin, 'route-denied')
+        let targetServerId: string
+        const query = new URLSearchParams(searchParams)
+        if (declared.locator.in === 'server') {
+          const target = locateServerTarget(declared.locator, searchParams, req.headers)
+          if (declared.deny) {
+            const current = ctx.getCurrentSession?.()
+            if ((current !== undefined && isVirtual(current)) || target.kind !== 'local') {
+              ctx.answerUnbridgedSocket(socket, declared.plugin, 'route-denied')
+              return
+            }
+          }
+          if (target.kind === 'local') {
+            passthrough()
             return
           }
+          if (target.kind === 'invalid') {
+            ctx.answerUnbridgedSocket(socket, declared.plugin, 'bad-query')
+            return
+          }
+          targetServerId = target.serverId
+          if (declared.locator.from === 'query') query.delete(declared.locator.name)
+        } else {
+          const paramName = declared.locator.in === 'query' ? declared.locator.name : declared.sessionParam
+          const values = searchParams.getAll(paramName)
+          if (values.length > 1) {
+            ctx.answerUnbridgedSocket(socket, declared.plugin, 'bad-query')
+            return
+          }
+          const value = values.length === 1 ? values[0] : undefined
+          if (declared.deny) {
+            const current = ctx.getCurrentSession?.()
+            if ((current !== undefined && isVirtual(current)) || (value !== undefined && value.startsWith('zr~'))) {
+              ctx.answerUnbridgedSocket(socket, declared.plugin, 'route-denied')
+              return
+            }
+          }
+          if (value === undefined || value === '' || !value.startsWith('zr~')) {
+            passthrough()
+            return
+          }
+          const parts = fromVirtual(value)
+          if (parts === undefined || parts.id === '') {
+            ctx.answerUnbridgedSocket(socket, declared.plugin, 'bad-query')
+            return
+          }
+          targetServerId = parts.serverId
+          query.set(paramName, parts.id)
         }
-        // A LOCAL session (or no parameter at all): the original upgrade
-        // handler's business, the head bytes untouched.
-        if (value === undefined || value === '' || !value.startsWith('zr~')) {
-          passthrough()
-          return
-        }
-        const parts = fromVirtual(value)
-        if (parts === undefined || parts.id === '') {
-          ctx.answerUnbridgedSocket(socket, declared.plugin, 'bad-query')
-          return
-        }
-        const tunnelRelay = ctx.relayOfServer(parts.serverId)
+        const tunnelRelay = ctx.relayOfServer(targetServerId)
         if (tunnelRelay === undefined) {
           ctx.answerUnbridgedSocket(socket, declared.plugin, 'server-changed')
           return
         }
-        // The  bridge verdict, the SAME wall the HTTP surrogate raises:
-        // the tunnel opens only for a plugin bridged RIGHT NOW — an absent
-        // or unbridged status refuses with its own reason, and the local
-        // plugin handler is never reached.
-        const bridgeStatus = ctx.statusesOfServer(parts.serverId).find((entry) => entry.plugin === declared.plugin)
+        const bridgeStatus = ctx.statusesOfServer(targetServerId).find((entry) => entry.plugin === declared.plugin)
         if (bridgeStatus === undefined || !bridgeStatus.bridged) {
           ctx.answerUnbridgedSocket(socket, declared.plugin, bridgeStatus?.reason ?? 'not-on-server')
           return
@@ -109,8 +126,7 @@ export function createSurrogateUpgradeHandler(
         }
         const protocol = typeof req.headers['sec-websocket-protocol'] === 'string' ? req.headers['sec-websocket-protocol'] : undefined
         const extensions = typeof req.headers['sec-websocket-extensions'] === 'string' ? req.headers['sec-websocket-extensions'] : undefined
-        const query = new URLSearchParams(searchParams)
-        query.set(declared.sessionParam, parts.id)
+        const requestHeaders = extractDeclaredRequestHeaders(req.headers, declared.requestHeaders)
         let tunnel: { tunnel: string; frames: AsyncIterable<Uint8Array> }
         try {
           ctx.log?.('opening tunnel for %s', declared.path)
@@ -122,6 +138,8 @@ export function createSurrogateUpgradeHandler(
               ...pluginCompatFields(declared),
               path: declared.path,
               query: query.toString(),
+              ...(declared.headerTimeoutMs !== undefined ? { headerTimeoutMs: declared.headerTimeoutMs } : {}),
+              ...(requestHeaders !== undefined ? { requestHeaders } : {}),
               wsHeaders: {
                 'sec-websocket-key': wsKey,
                 'sec-websocket-version': wsVersion,
