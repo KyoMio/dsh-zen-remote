@@ -53,6 +53,7 @@ import { mountRemoteDropGuard } from './effects/remote-drop.ts'
 import { mountRemoteGroupExpansionKeeper } from './remote-group-expansion.ts'
 import { installRemoteApiFetch } from './remote-fetch.ts'
 import { CLIENT_ADAPTER_RULES } from './adapter-rules/index.ts'
+import { createClientRuleRegistry, type ZenRemoteClientService } from './client-rule-registry.ts'
 import { installRemoteSessionGuard } from './effects/remote-session.ts'
 import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
@@ -86,6 +87,9 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     'mobileNav': MobileNavKey
   }
 }
+
+export type { ClientAdapterRule, ClientAdapterUnbridgedNote, RemoteFetchBlockRule } from './remote-fetch.ts'
+export type { ZenRemoteClientService } from './client-rule-registry.ts'
 
 export const inject = ['slots', 'layout', 'locale', 'sessionLogDownload', 'sessions', 'workspaces']
 
@@ -550,11 +554,13 @@ export function apply(ctx: ClientContext): void {
   // 改写与隐藏在它里面一样必要。改写只碰「同源 + 精确两条路径 + zr~ 虚拟
   // 会话 id」的 GET（remote-fetch.ts），宿主角色的桌面端（会话 id 永非虚拟）
   // 逐字节原样放行；标记属性只在虚拟会话打开时出现，卸载时还原。
+  const clientRuleRegistry = createClientRuleRegistry(CLIENT_ADAPTER_RULES)
+  ctx.effect(() => () => clientRuleRegistry.dispose(), 'dsh-zen-remote: client rule registry')
   ctx.effect(() => {
     let disposed = false
     let canAnnotateLocalPanel = false
     const uninstall = installRemoteApiFetch(window, {
-      adapterRules: CLIENT_ADAPTER_RULES,
+      getAdapterRules: () => clientRuleRegistry.getRules(),
       shouldAnnotateLocal: () => canAnnotateLocalPanel,
     })
     void probeClientConfigRole().then((role) => {
@@ -567,7 +573,19 @@ export function apply(ctx: ClientContext): void {
       uninstall()
     }
   }, 'dsh-zen-remote: remote api fetch')
-  installRemoteSessionGuard(ctx, CLIENT_ADAPTER_RULES)
+  installRemoteSessionGuard(ctx, clientRuleRegistry)
+  const clientService: ZenRemoteClientService = {
+    apiVersion: 3,
+    registerRule: (rule) => clientRuleRegistry.registerRule(rule),
+    listRules: () => clientRuleRegistry.getRules().map((r) => r.plugin),
+  }
+  try {
+    const provider = ctx as unknown as { provide?: (name: string, value: unknown) => void }
+    if (typeof provider.provide === 'function') {
+      provider.provide('zenRemoteClient', clientService)
+    }
+  } catch {
+  }
   // T74 模型选单分组按会话归属显示：0.2.0 的 MenuGroup 的 aria-labelledby 只剩
   // useId（分组 id 不再出现在标记里），旧的 zr~ 前缀选择器失效——改为 effect 给
   // 分组打 data-zr-group 标（分类依据是虚拟分组名开头的不可见标记，见

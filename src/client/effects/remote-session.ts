@@ -4,7 +4,8 @@ import { fromVirtual, isVirtual } from '../../virtual-id.ts'
 import { REMOTE_SESSION_CSS } from '../styles/remote-session.css.ts'
 import { bridgeStampAttribute, getRemoteStatusStore, shouldStampBridgeForSession, subscribeIfVirtual } from '../../client-data/remote-status.ts'
 import { installRemoteWebSocketGuard } from '../remote-fetch.ts'
-import type { ClientAdapterRule, ClientAdapterUnbridgedNote } from '../remote-fetch.ts'
+import type { ClientAdapterRule, ClientAdapterUnbridgedNote, RemoteWebSocketRule } from '../remote-fetch.ts'
+import type { ClientRuleRegistry } from '../client-rule-registry.ts'
 import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
 import { isPwaGatewayContext, isViaGatewayContext } from '../pwa-install-guide.ts'
 import { mutationTouchesSelector } from './dom-observer-bus.ts'
@@ -173,29 +174,73 @@ function adapterNoteOf(note: ClientAdapterUnbridgedNote, language: string | unde
   return typeof language === 'string' && language.startsWith('zh') ? note.zh : note.en
 }
 
+type ClientRuleSource =
+  | readonly ClientAdapterRule[]
+  | Pick<ClientRuleRegistry, 'getRules' | 'subscribe'>
+
+function normalizeRuleSource(source: ClientRuleSource): {
+  readonly getRules: () => readonly ClientAdapterRule[]
+  readonly subscribe: ((listener: () => void) => () => void) | undefined
+} {
+  if (Array.isArray(source)) {
+    return {
+      getRules: () => source,
+      subscribe: undefined,
+    }
+  }
+  const registry = source as Pick<ClientRuleRegistry, 'getRules' | 'subscribe'>
+  return {
+    getRules: () => registry.getRules(),
+    subscribe: (listener) => registry.subscribe(listener),
+  }
+}
+
 export function installRemoteSessionGuard(
   ctx: ClientContext,
-  adapterRules: readonly ClientAdapterRule[] = [],
+  rulesSource: ClientRuleSource = [],
 ): void {
+  const { getRules, subscribe: subscribeRules } = normalizeRuleSource(rulesSource)
+
   ctx.effect(() => {
-    const tags: HTMLStyleElement[] = []
     const coreTag = document.createElement('style')
     coreTag.dataset.plugin = 'dsh-zen-remote'
     coreTag.dataset.pluginCss = 'dsh-zen-remote/remote-session.css'
     coreTag.textContent = REMOTE_SESSION_CSS
     document.head.appendChild(coreTag)
-    tags.push(coreTag)
-    for (const rule of adapterRules) {
-      if (typeof rule.remoteSessionCss !== 'string' || rule.remoteSessionCss === '') continue
-      const adapterTag = document.createElement('style')
-      adapterTag.dataset.plugin = 'dsh-zen-remote'
-      adapterTag.dataset.pluginCss = `dsh-zen-remote/adapter-${rule.plugin}.css`
-      adapterTag.textContent = rule.remoteSessionCss
-      document.head.appendChild(adapterTag)
-      tags.push(adapterTag)
+
+    const adapterTags = new Map<string, HTMLStyleElement>()
+    const syncAdapterStyles = (): void => {
+      const desiredPlugins = new Set<string>()
+      for (const rule of getRules()) {
+        if (typeof rule.remoteSessionCss !== 'string' || rule.remoteSessionCss === '') continue
+        desiredPlugins.add(rule.plugin)
+        const existing = adapterTags.get(rule.plugin)
+        if (existing === undefined) {
+          const adapterTag = document.createElement('style')
+          adapterTag.dataset.plugin = 'dsh-zen-remote'
+          adapterTag.dataset.pluginCss = `dsh-zen-remote/adapter-${rule.plugin}.css`
+          adapterTag.textContent = rule.remoteSessionCss
+          document.head.appendChild(adapterTag)
+          adapterTags.set(rule.plugin, adapterTag)
+        } else if (existing.textContent !== rule.remoteSessionCss) {
+          existing.textContent = rule.remoteSessionCss
+        }
+      }
+      for (const [plugin, tag] of [...adapterTags.entries()]) {
+        if (!desiredPlugins.has(plugin)) {
+          tag.remove()
+          adapterTags.delete(plugin)
+        }
+      }
     }
+
+    syncAdapterStyles()
+    const offRules = subscribeRules?.(syncAdapterStyles)
     return () => {
-      for (const tag of tags) tag.remove()
+      offRules?.()
+      coreTag.remove()
+      for (const tag of adapterTags.values()) tag.remove()
+      adapterTags.clear()
     }
   }, 'dsh-zen-remote: remote-session styles')
 
@@ -240,23 +285,51 @@ export function installRemoteSessionGuard(
   }, 'dsh-zen-remote: remote-session attribute')
 
   ctx.effect(() => {
-    if (adapterRules.length === 0) return () => {}
+    if (subscribeRules === undefined && getRules().length === 0) return () => {}
     const root = document.documentElement
     const store = getRemoteStatusStore()
     let offStore: (() => void) | undefined
-    const clear = (): void => {
-      for (const rule of adapterRules) {
-        root.removeAttribute(bridgeStampAttribute(rule.plugin))
-        if (rule.unbridgedNote !== undefined) {
-          root.style.removeProperty(rule.unbridgedNote.cssVar)
+    const trackedRules = new Map<string, ClientAdapterRule>()
+    const clearRule = (rule: ClientAdapterRule): void => {
+      root.removeAttribute(bridgeStampAttribute(rule.plugin))
+      if (rule.unbridgedNote !== undefined) {
+        root.style.removeProperty(rule.unbridgedNote.cssVar)
+      }
+    }
+    const clearAllTracked = (): void => {
+      for (const rule of trackedRules.values()) {
+        clearRule(rule)
+      }
+      trackedRules.clear()
+    }
+    const syncTrackedRules = (rules: readonly ClientAdapterRule[]): void => {
+      const nextByPlugin = new Map<string, ClientAdapterRule>()
+      for (const rule of rules) {
+        nextByPlugin.set(rule.plugin, rule)
+      }
+      for (const [plugin, prevRule] of [...trackedRules.entries()]) {
+        const nextRule = nextByPlugin.get(plugin)
+        if (nextRule === undefined) {
+          clearRule(prevRule)
+          trackedRules.delete(plugin)
+        } else if (
+          prevRule.unbridgedNote !== undefined
+          && prevRule.unbridgedNote.cssVar !== nextRule.unbridgedNote?.cssVar
+        ) {
+          root.style.removeProperty(prevRule.unbridgedNote.cssVar)
         }
+      }
+      for (const [plugin, nextRule] of nextByPlugin) {
+        trackedRules.set(plugin, nextRule)
       }
     }
     const applyBridge = (): void => {
+      const rules = getRules()
+      syncTrackedRules(rules)
       const view = store.getSnapshot().view
       const sessionId = currentMainSessionIdOf(ctx)
       const language = typeof navigator !== 'undefined' ? navigator.language : undefined
-      for (const rule of adapterRules) {
+      for (const rule of rules) {
         const attr = bridgeStampAttribute(rule.plugin)
         if (shouldStampBridgeForSession(view, sessionId, rule.plugin)) {
           root.setAttribute(attr, '1')
@@ -274,31 +347,31 @@ export function installRemoteSessionGuard(
       }
     }
     const retune = (): void => {
+      const rules = getRules()
       const sessionId = currentMainSessionIdOf(ctx)
       const virtualNow = sessionId !== undefined && isVirtual(sessionId)
-      if (virtualNow && offStore === undefined && typeof sessionId === 'string') {
+      if (rules.length === 0 || !virtualNow) {
+        if (offStore !== undefined) {
+          offStore()
+          offStore = undefined
+        }
+        clearAllTracked()
+        return
+      }
+      if (offStore === undefined && typeof sessionId === 'string') {
         offStore = subscribeIfVirtual(store, sessionId, applyBridge)
-        applyBridge()
-        return
       }
-      if (virtualNow) {
-        applyBridge()
-        return
-      }
-      if (offStore !== undefined) {
-        offStore()
-        offStore = undefined
-        clear()
-      }
+      applyBridge()
     }
     retune()
     const offs: Array<() => void> = [ctx.sessions.list.subscribe(retune)]
     const current = (ctx.get('uiSession') as { current?: { subscribe?: (listener: () => void) => () => void } } | undefined)?.current
     if (typeof current?.subscribe === 'function') offs.push(current.subscribe(retune))
+    if (subscribeRules !== undefined) offs.push(subscribeRules(retune))
     return () => {
       for (const off of offs) off()
       offStore?.()
-      clear()
+      clearAllTracked()
     }
   }, 'dsh-zen-remote: bridge stamp')
 
@@ -340,37 +413,64 @@ export function installRemoteSessionGuard(
     if (typeof window === 'undefined' || typeof window.WebSocket !== 'function') {
       return () => {}
     }
-    const wsRules = adapterRules
-      .filter((rule): rule is ClientAdapterRule & { wsMatchPath: (pathname: string) => boolean } =>
-        typeof rule.wsMatchPath === 'function',
-      )
-      .map((rule) => ({ plugin: rule.plugin, matchPath: rule.wsMatchPath }))
-    if (wsRules.length === 0) return () => {}
-    const store = getRemoteStatusStore()
-    return installRemoteWebSocketGuard(window, {
-      rules: wsRules,
-      getState: () => {
-        const snap = store.getSnapshot()
-        const currentSessionId = currentMainSessionIdOf(ctx)
-        return {
-          isRemoteSession: document.documentElement.getAttribute('data-zr-remote-session') === '1',
-          remoteStatusReady: snap.ready === true,
-          isPluginBridged: (plugin: string) =>
-            shouldStampBridgeForSession(snap.view, currentSessionId, plugin),
-          classifySession: (sessionId: string, plugin?: string) => {
-            if (!isVirtual(sessionId)) {
-              return { isRemote: false, bridged: true }
-            }
-            if (plugin === undefined) {
-              return { isRemote: true, bridged: false }
-            }
+    const currentWsRules = (): readonly RemoteWebSocketRule[] =>
+      getRules()
+        .filter(
+          (rule): rule is ClientAdapterRule & { wsMatchPath: (pathname: string) => boolean } =>
+            typeof rule.wsMatchPath === 'function',
+        )
+        .map((rule) => ({ plugin: rule.plugin, matchPath: rule.wsMatchPath }))
+
+    if (subscribeRules === undefined && currentWsRules().length === 0) {
+      return () => {}
+    }
+
+    let uninstallWsGuard: (() => void) | undefined
+    const syncWsGuard = (): void => {
+      const hasWsRules = getRules().some((rule) => typeof rule.wsMatchPath === 'function')
+      if (hasWsRules && uninstallWsGuard === undefined) {
+        const store = getRemoteStatusStore()
+        uninstallWsGuard = installRemoteWebSocketGuard(window, {
+          getRules: currentWsRules,
+          getState: () => {
+            const snap = store.getSnapshot()
+            const currentSessionId = currentMainSessionIdOf(ctx)
             return {
-              isRemote: true,
-              bridged: shouldStampBridgeForSession(store.getSnapshot().view, sessionId, plugin),
+              isRemoteSession: document.documentElement.getAttribute('data-zr-remote-session') === '1',
+              remoteStatusReady: snap.ready === true,
+              isPluginBridged: (plugin: string) =>
+                shouldStampBridgeForSession(snap.view, currentSessionId, plugin),
+              classifySession: (sessionId: string, plugin?: string) => {
+                if (!isVirtual(sessionId)) {
+                  return { isRemote: false, bridged: true }
+                }
+                if (plugin === undefined) {
+                  return { isRemote: true, bridged: false }
+                }
+                return {
+                  isRemote: true,
+                  bridged: shouldStampBridgeForSession(store.getSnapshot().view, sessionId, plugin),
+                }
+              },
             }
           },
-        }
-      },
-    })
+        })
+      } else if (!hasWsRules && uninstallWsGuard !== undefined) {
+        const uninstall = uninstallWsGuard
+        uninstallWsGuard = undefined
+        uninstall()
+      }
+    }
+
+    syncWsGuard()
+    const offRules = subscribeRules?.(syncWsGuard)
+    return () => {
+      offRules?.()
+      if (uninstallWsGuard !== undefined) {
+        const uninstall = uninstallWsGuard
+        uninstallWsGuard = undefined
+        uninstall()
+      }
+    }
   }, 'dsh-zen-remote: remote-adapter ws guard')
 }

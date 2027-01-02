@@ -205,6 +205,7 @@ export interface FetchHost {
 export interface InstallRemoteApiFetchOptions {
   blockRules?: readonly RemoteFetchBlockRule[] | undefined
   adapterRules?: readonly ClientAdapterRule[] | undefined
+  getAdapterRules?: (() => readonly ClientAdapterRule[]) | undefined
   shouldAnnotateLocal?: (() => boolean) | undefined
 }
 
@@ -246,7 +247,29 @@ let wrappedFetch: FetchHost['fetch'] | undefined
 let active = false
 let ownerToken: object | undefined
 let activeBlockRules: readonly RemoteFetchBlockRule[] = []
+let activeGetAdapterRules: (() => readonly ClientAdapterRule[]) | undefined
 let activeShouldAnnotateLocal: (() => boolean) | undefined
+
+function matchActiveFetchBlockRule(input: unknown, baseHref: string): RemoteFetchBlockRule | undefined {
+  if (activeGetAdapterRules === undefined) {
+    return matchFetchBlockRule(input, baseHref, activeBlockRules)
+  }
+  const dynamicAdapterRules = activeGetAdapterRules()
+  if (activeBlockRules.length === 0 && dynamicAdapterRules.length === 0) return undefined
+  const pathname = resolveSameOriginPathname(input, baseHref)
+  if (pathname === undefined) return undefined
+  for (const rule of activeBlockRules) {
+    if (rule.matchPath(pathname)) return rule
+  }
+  for (const adapterRule of dynamicAdapterRules) {
+    const blockRules = adapterRule.fetchBlockRules
+    if (blockRules === undefined) continue
+    for (const rule of blockRules) {
+      if (rule.matchPath(pathname)) return rule
+    }
+  }
+  return undefined
+}
 
 /**
  * Wrap the host's `fetch` exactly once and return the uninstaller. A call
@@ -261,6 +284,7 @@ export function installRemoteApiFetch(host: FetchHost, options?: InstallRemoteAp
   const token: object = {}
   const adapterBlockRules = (options?.adapterRules ?? []).flatMap((rule) => rule.fetchBlockRules ?? [])
   activeBlockRules = [...(options?.blockRules ?? []), ...adapterBlockRules]
+  activeGetAdapterRules = options?.getAdapterRules
   activeShouldAnnotateLocal = options?.shouldAnnotateLocal
   if (!active) {
     originalFetch = host.fetch
@@ -270,7 +294,7 @@ export function installRemoteApiFetch(host: FetchHost, options?: InstallRemoteAp
       // through untouched — it no longer speaks for a live install.
       if (!active) return original(input, init)
       const isRemoteNow = remoteSessionProbe()
-      const matchedRule = matchFetchBlockRule(input, host.location.href, activeBlockRules)
+      const matchedRule = matchActiveFetchBlockRule(input, host.location.href)
       if (matchedRule !== undefined) {
         if (isRemoteNow) {
           return Promise.resolve(new Response(matchedRule.refusalBody(), {
@@ -297,6 +321,7 @@ export function installRemoteApiFetch(host: FetchHost, options?: InstallRemoteAp
     ownerToken = undefined
     active = false
     activeBlockRules = []
+    activeGetAdapterRules = undefined
     activeShouldAnnotateLocal = undefined
     // Restore only if nothing wrapped over us in the meantime (a later
     // wrapper's closure keeps our function reachable; pulling the property
@@ -334,6 +359,7 @@ export interface InstallRemoteWebSocketGuardOptions {
   getState: () => RemoteWebSocketGuardState
   matchPath?: ((pathname: string) => boolean) | undefined
   rules?: readonly RemoteWebSocketRule[] | undefined
+  getRules?: (() => readonly RemoteWebSocketRule[]) | undefined
 }
 
 export function resolveWebSocketBaseHref(host: Pick<WebSocketHost, 'location' | 'document' | '__DSH_TRANSPORT__'>): string {
@@ -503,7 +529,10 @@ export function installRemoteWebSocketGuard(
       protocols?: string | string[],
     ): WebSocket {
       if (wsActive && activeWebSocketOptions !== undefined) {
-        const matcher = activeWebSocketOptions.rules ?? activeWebSocketOptions.matchPath
+        const matcher =
+          activeWebSocketOptions.getRules?.()
+          ?? activeWebSocketOptions.rules
+          ?? activeWebSocketOptions.matchPath
         const wsBaseHref = resolveWebSocketBaseHref(host)
         if (
           matcher !== undefined
