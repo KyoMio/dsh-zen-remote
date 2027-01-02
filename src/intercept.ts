@@ -5350,6 +5350,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const eventRemovalSinks = new Set<(serverId: string, virtualIds: readonly string[]) => void>()
   const workspaceSessionRemovalSinks = new Set<(serverId: string, virtualIds: readonly string[]) => void>()
   const deletedRemoteSessionSinks = new Set<(serverId: string, rawSessionIds: readonly string[]) => void>()
+  const deletedRemoteSessionsByServer = new Map<string, Set<string>>()
   const offRememberSummary = summarySync.onForwardedSessionIds((ids) => {
     for (const id of ids) rememberVirtualSessionId(id)
   })
@@ -5607,6 +5608,37 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       ...(prev?.attachedParentIds !== undefined ? { attachedParentIds: prev.attachedParentIds } : {}),
     }
     touchRemoteSessionCwdEntry(key, next)
+  }
+  const filterDeletedRemoteControlFrame = (serverId: string, frame: unknown): unknown | undefined => {
+    if (serverId === '' || !isPlainObject(frame)) return frame
+    const deleted = deletedRemoteSessionsByServer.get(serverId)
+    if (deleted === undefined || deleted.size === 0) return frame
+    if (frame.type === 'projection') {
+      return typeof frame.sessionId === 'string' && deleted.has(frame.sessionId) ? undefined : frame
+    }
+    if (frame.type === 'baseline' && isPlainObject(frame.value) && isPlainObject(frame.value.projections)) {
+      const projections = frame.value.projections
+      let omitted = false
+      for (const sid of Object.keys(projections)) {
+        if (deleted.has(sid)) {
+          omitted = true
+          break
+        }
+      }
+      if (!omitted) return frame
+      const filteredProjections: Record<string, unknown> = {}
+      for (const [sid, rec] of Object.entries(projections)) {
+        if (!deleted.has(sid)) filteredProjections[sid] = rec
+      }
+      return {
+        ...frame,
+        value: {
+          ...frame.value,
+          projections: filteredProjections,
+        },
+      }
+    }
+    return frame
   }
   const noteRemoteControlWorkingDirectoryHosts = (serverId: string, frame: unknown): void => {
     if (serverId === '' || !isPlainObject(frame)) return
@@ -6151,6 +6183,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (rec.serverId === serverId) remoteSessionCwds.delete(vid)
     }
     remoteArchivedByServer.delete(serverId)
+    deletedRemoteSessionsByServer.delete(serverId)
     if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === serverId) {
       lastFollowedSession = undefined
     }
@@ -6315,6 +6348,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const purgeDeletedRemoteSessions = (serverId: string, rawSessionIds: readonly string[]): readonly string[] => {
     const purged = purgeRemovedWorkspaceSessions(serverId, rawSessionIds)
     if (purged.length > 0) {
+      let deletedSet = deletedRemoteSessionsByServer.get(serverId)
+      if (deletedSet === undefined) {
+        deletedSet = new Set<string>()
+        deletedRemoteSessionsByServer.set(serverId, deletedSet)
+      }
+      for (const rawId of purged) deletedSet.add(rawId)
       for (const sink of [...deletedRemoteSessionSinks]) sink(serverId, purged)
     }
     return purged
@@ -9308,9 +9347,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                   recordRemoteWorkspaceFrame(sid, ep, frame)
                   prewarmScheduler?.noteWorkspaceFrame(sid, frame)
                 } else {
-                  noteRemoteControlWorkingDirectoryHosts(sid, frame)
-                  noteRemoteControlModelSelection(sid, frame, peer)
-                  prewarmScheduler?.noteControlFrame(sid, frame)
+                  const filtered = filterDeletedRemoteControlFrame(sid, frame)
+                  if (filtered === undefined) return
+                  noteRemoteControlWorkingDirectoryHosts(sid, filtered)
+                  noteRemoteControlModelSelection(sid, filtered, peer)
+                  prewarmScheduler?.noteControlFrame(sid, filtered)
                 }
               },
               onRemoteServerGone: (sid) => {
@@ -9351,9 +9392,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 recordRemoteWorkspaceFrame(sid, ep, frame)
                 prewarmScheduler?.noteWorkspaceFrame(sid, frame)
               } else {
-                noteRemoteControlWorkingDirectoryHosts(sid, frame)
-                noteRemoteControlModelSelection(sid, frame, peer)
-                prewarmScheduler?.noteControlFrame(sid, frame)
+                const filtered = filterDeletedRemoteControlFrame(sid, frame)
+                if (filtered === undefined) return
+                noteRemoteControlWorkingDirectoryHosts(sid, filtered)
+                noteRemoteControlModelSelection(sid, filtered, peer)
+                prewarmScheduler?.noteControlFrame(sid, filtered)
               }
             },
             onRemoteServerGone: (sid) => {
@@ -9795,6 +9838,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       eventRemovalSinks.clear()
       workspaceSessionRemovalSinks.clear()
       deletedRemoteSessionSinks.clear()
+      deletedRemoteSessionsByServer.clear()
       entryServerIds.clear()
       transientOfflineServers.clear()
       sessionPurgedAtSeq.clear()

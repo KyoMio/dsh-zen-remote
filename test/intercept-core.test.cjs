@@ -5279,3 +5279,284 @@ test('workspace/deleteSession error contract: virtualizes sessionId/remainingSes
     handle.uninstall()
   }
 })
+
+test('workspace/deleteSession filters late session/control baselines, projections, and reconnect baselines before derived state updates in single-relay and pool modes', async () => {
+  for (const mode of ['single', 'pool']) {
+    for (const deleteOutcome of ['ok', 'not-found']) {
+      const ac = new AbortController()
+      const gateway = new FakeTypertGateway()
+      const localCtrlGate = createGate(ac.signal)
+      gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+        gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+        return localCtrlGate.iterable
+      }
+
+      let catalogRequested = false
+      let resolveCatalog
+      const catalogPromise = new Promise((resolve) => {
+        resolveCatalog = resolve
+      })
+      const relay = createControllableRelay({
+        invoke(namespace, method, args, signal) {
+          relay.invokes.push({ namespace, method, args, signal })
+          const ep = `${namespace}/${method}`
+          if (ep === 'session/modelCatalog' || ep === 'models/catalog') {
+            catalogRequested = true
+            return catalogPromise
+          }
+          if (ep === 'workspace/deleteSession') {
+            if (deleteOutcome === 'not-found') {
+              return Promise.reject(
+                new RelayError('session/not-found', 'not found', 200, undefined, { sessionId: 's1' }),
+              )
+            }
+            return Promise.resolve({ deletedSessionIds: ['s1'] })
+          }
+          return Promise.resolve(undefined)
+        },
+      })
+
+      const poolEntries = [{ entryId: 'e1', serverId: SERVER_ID, displayName: 'Srv', client: relay }]
+      const handle = installIntercept({
+        raw: gateway,
+        ...(mode === 'pool'
+          ? { pool: { entries: () => poolEntries, getByServerId: (sid) => poolEntries.find((e) => e.serverId === sid) } }
+          : { relay, getServerId: () => SERVER_ID }),
+        historyCache: false,
+      })
+
+      const s1V = toVirtual(SERVER_ID, 's1')
+      const s2V = toVirtual(SERVER_ID, 's2')
+      try {
+        const ctrlStream = await gateway.wireStream.open('session/control', { args: {} }, undefined, undefined, ac.signal)
+        const ctrlIt = ctrlStream[Symbol.asyncIterator]()
+        const ctrlFrames = []
+        const pumpCtrl = (async () => {
+          for await (const f of { [Symbol.asyncIterator]: () => ctrlIt }) ctrlFrames.push(f)
+        })()
+
+        localCtrlGate.push({ type: 'baseline', value: { projections: {} } })
+        await waitFor(() => relay.streams.some((s) => s.namespace === 'session' && s.method === 'control'))
+        const remoteCtrl1 = relay.streams.find((s) => s.namespace === 'session' && s.method === 'control')
+
+        // Establish initial workingDirectoryHost mappings for s1 (to be deleted) and s2 (retained control).
+        remoteCtrl1.gate.push({
+          type: 'projection',
+          sessionId: 's1',
+          seq: 1,
+          changes: [{ key: 'workingDirectoryHost', val: { id: 'ssh-alpha', cwd: '/remote/alpha' } }],
+        })
+        remoteCtrl1.gate.push({
+          type: 'projection',
+          sessionId: 's2',
+          seq: 1,
+          changes: [{ key: 'workingDirectoryHost', val: { id: 'ssh-beta', cwd: '/remote/beta' } }],
+        })
+        await waitFor(
+          () =>
+            ctrlFrames.some((f) => f.sessionId === s1V && f.key === 'workingDirectoryHost') &&
+            ctrlFrames.some((f) => f.sessionId === s2V && f.key === 'workingDirectoryHost'),
+        )
+        assert.deepEqual(handle.resolveRemoteFileScope('/remote/alpha/test.png'), {
+          serverId: SERVER_ID,
+          sessionId: 's1',
+          hostId: 'ssh-alpha',
+        })
+        assert.deepEqual(handle.resolveRemoteFileScope('/remote/beta/test.png'), {
+          serverId: SERVER_ID,
+          sessionId: 's2',
+          hostId: 'ssh-beta',
+        })
+
+        // 1) Baseline buffered awaiting ensureRemoteDefault while workspace/deleteSession completes.
+        remoteCtrl1.gate.push({
+          type: 'baseline',
+          value: {
+            projections: {
+              s1: {
+                asOfSeq: 2,
+                values: {
+                  modelSelection: { lastUsed: null, next: null },
+                  workingDirectoryHost: { id: 'ssh-alpha', cwd: '/remote/alpha' },
+                },
+              },
+              s2: {
+                asOfSeq: 2,
+                values: {
+                  modelSelection: { lastUsed: null, next: null },
+                  workingDirectoryHost: { id: 'ssh-beta-2', cwd: '/remote/beta2' },
+                },
+              },
+            },
+          },
+        })
+        await waitFor(() => catalogRequested)
+
+        const delRes = await gateway.rpcBridge(
+          'workspace/deleteSession',
+          { args: { request: { sessionId: s1V } } },
+          undefined,
+          undefined,
+        )
+        if (deleteOutcome === 'ok') {
+          assert.equal(delRes.ok, true, `${mode}/${deleteOutcome}: delete should succeed`)
+        } else {
+          assert.equal(delRes.ok, false, `${mode}/${deleteOutcome}: delete should return session/not-found`)
+          assert.equal(delRes.error.code, 'session/not-found')
+        }
+        assert.equal(
+          handle.resolveRemoteFileScope('/remote/alpha/test.png'),
+          undefined,
+          `${mode}/${deleteOutcome}: delete must clear remoteSessionCwds for s1 immediately`,
+        )
+
+        const beforeRelease = ctrlFrames.length
+        resolveCatalog({ models: [], defaultModel: { providerId: 'openai', modelId: 'gpt-5' } })
+        await waitFor(() =>
+          ctrlFrames
+            .slice(beforeRelease)
+            .some((f) => f.sessionId === s2V && f.key === 'workingDirectoryHost' && f.value?.cwd === '/remote/beta2'),
+        )
+        assert.equal(
+          ctrlFrames.slice(beforeRelease).some((f) => f.sessionId === s1V),
+          false,
+          `${mode}/${deleteOutcome}: buffered ensureRemoteDefault baseline must not emit deleted s1`,
+        )
+        assert.equal(
+          handle.resolveRemoteFileScope('/remote/alpha/test.png'),
+          undefined,
+          `${mode}/${deleteOutcome}: buffered ensureRemoteDefault baseline must not rewrite s1 file scope`,
+        )
+        assert.deepEqual(
+          handle.resolveRemoteFileScope('/remote/beta2/test.png'),
+          { serverId: SERVER_ID, sessionId: 's2', hostId: 'ssh-beta-2' },
+          `${mode}/${deleteOutcome}: buffered ensureRemoteDefault baseline must still update retained s2`,
+        )
+
+        // 2) Late baseline arriving after delete.
+        const beforeLateBaseline = ctrlFrames.length
+        remoteCtrl1.gate.push({
+          type: 'baseline',
+          value: {
+            projections: {
+              s1: {
+                asOfSeq: 3,
+                values: { workingDirectoryHost: { id: 'ssh-alpha', cwd: '/remote/alpha-late' } },
+              },
+              s2: {
+                asOfSeq: 3,
+                values: { workingDirectoryHost: { id: 'ssh-beta-3', cwd: '/remote/beta3' } },
+              },
+            },
+          },
+        })
+        await waitFor(() =>
+          ctrlFrames
+            .slice(beforeLateBaseline)
+            .some((f) => f.sessionId === s2V && f.key === 'workingDirectoryHost' && f.value?.cwd === '/remote/beta3'),
+        )
+        assert.equal(
+          ctrlFrames.slice(beforeLateBaseline).some((f) => f.sessionId === s1V),
+          false,
+          `${mode}/${deleteOutcome}: late baseline must not emit deleted s1`,
+        )
+        assert.equal(
+          handle.resolveRemoteFileScope('/remote/alpha-late/test.png'),
+          undefined,
+          `${mode}/${deleteOutcome}: late baseline must not restore s1 file scope`,
+        )
+        assert.deepEqual(
+          handle.resolveRemoteFileScope('/remote/beta3/test.png'),
+          { serverId: SERVER_ID, sessionId: 's2', hostId: 'ssh-beta-3' },
+          `${mode}/${deleteOutcome}: late baseline must update retained s2`,
+        )
+
+        // 3) Late incremental projection arriving after delete.
+        const beforeLateProj = ctrlFrames.length
+        remoteCtrl1.gate.push({
+          type: 'projection',
+          sessionId: 's1',
+          seq: 4,
+          changes: [{ key: 'workingDirectoryHost', val: { id: 'ssh-alpha', cwd: '/remote/alpha-proj' } }],
+        })
+        remoteCtrl1.gate.push({
+          type: 'projection',
+          sessionId: 's2',
+          seq: 4,
+          changes: [{ key: 'workingDirectoryHost', val: { id: 'ssh-beta-4', cwd: '/remote/beta4' } }],
+        })
+        await waitFor(() =>
+          ctrlFrames
+            .slice(beforeLateProj)
+            .some((f) => f.sessionId === s2V && f.key === 'workingDirectoryHost' && f.value?.cwd === '/remote/beta4'),
+        )
+        assert.equal(
+          ctrlFrames.slice(beforeLateProj).some((f) => f.sessionId === s1V),
+          false,
+          `${mode}/${deleteOutcome}: late projection must not emit deleted s1`,
+        )
+        assert.equal(
+          handle.resolveRemoteFileScope('/remote/alpha-proj/test.png'),
+          undefined,
+          `${mode}/${deleteOutcome}: late projection must not restore s1 file scope`,
+        )
+        assert.deepEqual(
+          handle.resolveRemoteFileScope('/remote/beta4/test.png'),
+          { serverId: SERVER_ID, sessionId: 's2', hostId: 'ssh-beta-4' },
+          `${mode}/${deleteOutcome}: late projection must update retained s2`,
+        )
+
+        // 4) Reconnect baseline after transient disconnect.
+        relay.transition('offline')
+        remoteCtrl1.gate.finish()
+        await flushAsync()
+        relay.transition('online')
+        await waitFor(() => relay.streams.filter((s) => s.namespace === 'session' && s.method === 'control').length === 2)
+        const remoteCtrl2 = relay.streams.filter((s) => s.namespace === 'session' && s.method === 'control')[1]
+
+        const beforeReconnect = ctrlFrames.length
+        remoteCtrl2.gate.push({
+          type: 'baseline',
+          value: {
+            projections: {
+              s1: {
+                asOfSeq: 5,
+                values: { workingDirectoryHost: { id: 'ssh-alpha', cwd: '/remote/alpha-reconnect' } },
+              },
+              s2: {
+                asOfSeq: 5,
+                values: { workingDirectoryHost: { id: 'ssh-beta-5', cwd: '/remote/beta5' } },
+              },
+            },
+          },
+        })
+        await waitFor(() =>
+          ctrlFrames
+            .slice(beforeReconnect)
+            .some((f) => f.sessionId === s2V && f.key === 'workingDirectoryHost' && f.value?.cwd === '/remote/beta5'),
+        )
+        assert.equal(
+          ctrlFrames.slice(beforeReconnect).some((f) => f.sessionId === s1V),
+          false,
+          `${mode}/${deleteOutcome}: reconnect baseline must not emit deleted s1`,
+        )
+        assert.equal(
+          handle.resolveRemoteFileScope('/remote/alpha-reconnect/test.png'),
+          undefined,
+          `${mode}/${deleteOutcome}: reconnect baseline must not restore s1 file scope`,
+        )
+        assert.deepEqual(
+          handle.resolveRemoteFileScope('/remote/beta5/test.png'),
+          { serverId: SERVER_ID, sessionId: 's2', hostId: 'ssh-beta-5' },
+          `${mode}/${deleteOutcome}: reconnect baseline must update retained s2`,
+        )
+
+        ac.abort()
+        await Promise.allSettled([pumpCtrl])
+      } finally {
+        ac.abort()
+        handle.uninstall()
+      }
+    }
+  }
+})

@@ -3251,6 +3251,26 @@ test('WorkspaceMerger.onSessionsDeleted clears sessionHome, inventory, archived/
   assert.deepEqual(staleUpsertA.find((f) => f.type === 'upsert').workspace.sessionIds, [V('s2')])
   assert.deepEqual([...knownA], ['s2'])
 
+  // A late baseline still listing s1 (in members, archived, and pinned) must filter s1 while preserving s2.
+  const lateBaselineA = mA.onRemote({
+    type: 'baseline',
+    value: {
+      items: [remoteWorkspace('w-1', '远端一', ['s1', 's2'])],
+      archivedSessionIds: ['s1'],
+      pinnedSessionIds: ['s1', 's2'],
+    },
+  })
+  assert.deepEqual(lateBaselineA.find((f) => f.type === 'upsert').workspace.sessionIds, [V('s2')])
+  assert.deepEqual(
+    lateBaselineA.find((f) => f.type === 'archived'),
+    { type: 'archived', archivedSessionIds: [] },
+  )
+  assert.deepEqual(
+    lateBaselineA.find((f) => f.type === 'pinned'),
+    { type: 'pinned', pinnedSessionIds: [V('s2')] },
+  )
+  assert.deepEqual([...knownA], ['s2'], 'late baseline must not resurrect deleted session into inventory')
+
   // Order B: workspace upsert [s2] arrives BEFORE RPC delete (creating tombstone [s2, s1]), then RPC delete clears it,
   // while a subsequent temporary unshare of s2 still behaves as a tombstone.
   let knownB = new Set()
@@ -3281,7 +3301,7 @@ test('WorkspaceMerger.onSessionsDeleted clears sessionHome, inventory, archived/
   assert.deepEqual([...knownB], ['s2'])
 })
 
-test('ControlMerger.onSessionsDeleted clears buffered frames and drops late projections for deleted sessions', () => {
+test('ControlMerger.onSessionsDeleted clears buffered frames and drops late baselines and projections for deleted sessions', () => {
   const cm = createControlMerger({ serverId: SID, serverName: NAME })
   cm.onRemote({ type: 'projection', sessionId: 's1', seq: 1, key: 'title', value: 'gone' })
   cm.onRemote({ type: 'projection', sessionId: 's2', seq: 1, key: 'title', value: 'stay' })
@@ -3291,4 +3311,38 @@ test('ControlMerger.onSessionsDeleted clears buffered frames and drops late proj
   assert.equal(flushed.some((f) => f.sessionId === V('s2')), true)
   assert.deepEqual(cm.onRemote({ type: 'projection', sessionId: 's1', seq: 2, key: 'title', value: 'late' }), [])
   assert.equal(cm.onRemote({ type: 'projection', sessionId: 's2', seq: 2, key: 'title', value: 'ok' }).length, 1)
+
+  // A late baseline containing both deleted s1 and retained s2 must drop s1 while emitting s2.
+  const lateBaseline = cm.onRemote({
+    type: 'baseline',
+    value: {
+      projections: {
+        s1: {
+          asOfSeq: 5,
+          values: {
+            title: 'resurrected',
+            workingDirectoryHost: { id: 'ssh-alpha', cwd: '/remote/alpha' },
+          },
+        },
+        s2: {
+          asOfSeq: 5,
+          values: {
+            title: 'alive',
+            workingDirectoryHost: { id: 'ssh-beta', cwd: '/remote/beta' },
+          },
+        },
+      },
+    },
+  })
+  assert.equal(lateBaseline.some((f) => f.sessionId === V('s1')), false, 'late baseline must drop deleted session')
+  assert.equal(
+    lateBaseline.some((f) => f.sessionId === V('s2') && f.key === 'title' && f.value === 'alive'),
+    true,
+    'late baseline must keep retained session title',
+  )
+  assert.equal(
+    lateBaseline.some((f) => f.sessionId === V('s2') && f.key === 'workingDirectoryHost'),
+    true,
+    'late baseline must keep retained session workingDirectoryHost',
+  )
 })
