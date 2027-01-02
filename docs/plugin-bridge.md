@@ -54,12 +54,15 @@ export function apply(ctx: Context) {
 | `methods` | 可选，缺省 `['GET']`；大写 HTTP 方法数组，只接受 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`，去重并按字典序排序后进规范化与摘要（2.2 起，写请求） |
 | `maxBody` | 可选，缺省 `1048576`（1 MiB）；请求体上限（字节），正整数，最高 500 MiB（与中继上传上限同源单一定义） |
 | `upgrade` | 可选；置 `true` 标记该路由是 WebSocket 升级端点，远程会话里经字节隧道转发（2.2 起，见下文「WebSocket 路由」）。只能为 `true` 或省略；不能与 `stream` 同用；升级路由只有 GET——显式 `methods` 里出现其他方法登记即报错 |
-| `locator` | 可选（2.4 起）；会话 id 在请求里的位置，替代 `sessionParam`（两者同写登记即报错）：`{ in: 'query', name }` 指定查询参数；`{ in: 'path-segment', index }` 数声明路径之后的第 index 段（0 起）；`{ in: 'json-body', fields }` 取 JSON 体的顶层字段（可列多个，出现几个算几个）。`path-segment` 必须配 `prefix: true`；不写 `locator` 时 `sessionParam` 语义原样保留 |
+| `locator` | 可选（2.4 起，3.1 扩展）；会话或目标主机在请求里的定位方式，替代 `sessionParam`（两者同写登记即报错）：`{ in: 'query', name }` 指定查询参数；`{ in: 'path-segment', index }` 数声明路径之后的第 index 段（0 起，须配 `prefix: true`）；`{ in: 'json-body', fields }` 取 JSON 体的顶层字段（可列多个，支持单字符串或字符串数组）；`{ in: 'server', from: 'query' \| 'header', name }`（仅限 `scope: 'server'` 路由，无会话按目标 `serverId` 寻址：`from: 'header'` 仅限非保留小写 `x-*` 且不能与 `upgrade: true` 同用；子客户端转发前剥离定位参数/头，服务端凭 `scope: 'server'` + 宿主显式同意放行，未知或离线目标严格 503 故障闭合绝不落回本机）。不写 `locator` 时 `sessionParam` 语义原样保留 |
 | `prefix` | 可选（2.4 起）；置 `true` 时命中 `path` 本身或其任意子路径（`path/…`，按未解码的原始路径名判断，与适配器同一条规则）。不能与 `upgrade` 同用 |
-| `deny` | 可选（2.4 起）；置 `true` 标记路由的数据只在本机有意义：远程会话里命中即拒——请求带虚拟会话 id，或浏览器当前打开的就是远程会话——统一 503 `route-denied`，字节隧道路由同样生效；本地会话完全不受影响 |
-| `rewriteIds` | 可选（2.4 起）；两种形态，都把远程转发回来的 JSON 响应缓冲（上限 8 MB，超限原样直通、非 JSON 不动）后再改写。`true`（回显型）：对解析后的响应做深扫，凡与「**请求自带的**真实会话 id ∪ 子客户端已知的会话清单」里任一真实 id 确切相等的字符串，换回虚拟形态交还浏览器（2.4 后期扩源：已知清单是本机合并流维护的会话集合——侧边栏当前以 `zr~` 形态持有的每个真实 id，subagents.live 的对象键、workflows.list 的行这类「不在本请求里但在视野里」的 id 也按值改写；清单由各合并流**替换式**上报后取并集，流刷新即失效，两次刷新之间新出现的 id 要等下一次刷新才生效；改道层只读消费，绝不反向修改合并状态）。`{ fields: ['value.childId', …] }`（创建型）：响应会诞生**请求与已知清单都从未携带**的全新会话 id（如 sidechat.start 新建的 childId）的创建类路由用这个形态——按位置声明那些 id 在响应里的点路径，每段非空、仅 `[A-Za-z0-9_-]`、不含通配符与数组下标（数组元素场景归按值深扫）；改写时逐条路径取值，路径不存在或中途穿过数组、标量即跳过，取到非空且还不是虚拟形态的字符串就地包上 `zr~<服务端>~<id>` 外壳。按值与按位并存，同一字符串只改一次。**`true` 的边界**：请求与已知清单都不含的真实会话 id 仍会原样到达浏览器（浏览器拿真实 id 发后续请求会被判本地、拿到空数据）——那正是 `fields` 形态要接管的场景。`true` 与 `{ fields }` 是不同声明、摘要不同，且 **`fields` 数组的顺序也进摘要**（`["a","b"]` 与 `["b","a"]` 摘要不同）；既有声明（含 `true`）摘要逐位不变。不能与 `stream` 同用 |
+| `deny` | 可选（2.4 起）；置 `true` 标记路由的数据只在本机有意义：远程会话里命中即拒——请求带虚拟会话 id、带远程目标主机，或浏览器当前打开的就是远程会话——统一 503 `route-denied`，字节隧道路由同样生效；本地会话完全不受影响 |
+| `rewriteIds` | 可选（2.4 起，3.1 扩展数组遍历）；两种形态，都把远程转发回来的 JSON 响应缓冲（上限 8 MB，超限原样直通、非 JSON 不动）后再改写。`true`（回显型）：对解析后的响应做深扫，凡与「**请求自带的**真实会话 id ∪ 子客户端已知的会话清单」里任一真实 id 确切相等的字符串，换回虚拟形态交还浏览器（已知清单是本机合并流维护的会话集合——侧边栏当前以 `zr~` 形态持有的每个真实 id，清单由各合并流**替换式**上报后取并集，改道层只读消费）。`{ fields: ['value.childId', 'bots[].sessionId', …] }`（创建与列表型）：按位置声明响应中需要虚拟化的点路径，支持受控数组遍历段 `[]`（如 `bots[].sessionId`、`rooms[].members[].sessionId`、`sessionIds[]`、`[].sessionId`，最多 16 段），仍禁止纯数字数组下标与 `*` 通配键；改写时逐条路径递归遍历对象与数组，跳过已虚拟化值防二次套壳，新包壳的虚拟 id 经 `onMintedVirtualIds` 通知侧边栏摘要同步（HTTP 与 JSON 帧 WebSocket 均生效）。`true` 与 `{ fields }` 摘要不同且 `fields` 顺序进摘要；既有声明（含 `true` 与无 `[]` 路径）摘要逐位不变。不能与 `stream` 同用 |
+| `headerTimeoutMs` | 可选（3.1 起）；客户端等待中继响应头的超时预算（毫秒，正整数 `1000`–`300000`）。属于客户端性能预算，**不进入声明摘要**，调大/调小超时不破坏双端桥接 |
+| `responseHeaders` | 可选（3.1 起）；允许协作路由额外透传的受控安全响应头白名单（小写去重排序，最多 16 项，仅限 `content-security-policy`、`content-disposition`、`etag`、`last-modified`、`accept-ranges`、`content-range`、`x-content-type-options`、`referrer-policy`、`retry-after`、`vary`）。**仅在显式声明时进入摘要** |
+| `requestHeaders` | 可选（3.1 起）；允许协作路由透传到主端回环的受控安全请求头白名单（小写去重排序，最多 16 项，仅限 `last-event-id`、`if-none-match`、`if-modified-since` 及非保留 `x-*` 自定义头；严禁 `authorization`、`cookie`、`host`、`origin`、`referer`、`forwarded`、`via` 及 `x-zen-remote-*`、`x-zr-*`、`x-forwarded-*`、`x-real-ip`、`x-envoy-*`、`x-cf-*`）。经中继线头 `x-zr-fwd-<name>` 隔离传递并在主端按声明二次校验，**仅在显式声明时进入摘要** |
 
-声明里出现未知字段直接报错（防拼错）。`methods`、`maxBody`、`upgrade` 与 2.4 的四个字段（`locator`/`prefix`/`deny`/`rewriteIds`）只在**显式给出**时进摘要——2.1 时代（没有这些字段）的声明，摘要与当年完全一致，升级不破坏已桥接状态。2.1 只匹配 **exact 路径**；2.4 起声明 `prefix: true` 的路由额外命中其子路径（见上表）。
+声明里出现未知字段直接报错（防拼错）。`methods`、`maxBody`、`upgrade`、`locator`、`prefix`、`deny`、`rewriteIds`、`responseHeaders`、`requestHeaders` 只在**显式给出**时进摘要（`headerTimeoutMs` 不进摘要）——2.1 / 2.2 / 2.4 既有声明的摘要逐位不变，升级不破坏已桥接状态；握手 `capabilities` 同时广播 `'plugin-bridge/v3'`。2.1 只匹配 **exact 路径**；2.4 起声明 `prefix: true` 的路由额外命中其子路径（见上表）。
 
 两个字段同写时 `deny` 优先：远程命中的请求先被 `route-denied` 拒下，`rewriteIds` 的改写不可达（本地请求两边都不触发，响应原样交回）。`upgrade` 路由上的 `rewriteIds`：query 定位的升级路由在隧道半边被忽略——隧道搬运的是不透明字节，无从改写（同一声明路由被当作普通 HTTP 请求命中时照常生效）；json-body 定位的升级路由则照常作用在**下行文本帧**上——帧先解 JSON、深扫或按位改写后重新封帧再给浏览器。
 
@@ -117,6 +120,14 @@ content-type: application/json; charset=utf-8
 - 隧道随浏览器 socket 断开即关闭；服务端一侧的字节流断掉时浏览器 socket 直接切断——字节隧道不代拟关闭帧，插件自己发的关闭字节（若有）已作为数据先行到达。
 
 相关阅读：主服务端一侧的路由协议见 `docs/remote-access.md` 的「插件桥」小节；设置页的同意开关与状态文案见 `docs/interface.md`。
+
+## 控制面、运行期 SPI 与离线 CLI 工具链（3.1 起）
+
+- **`ZenRemoteService` 控制面与虚拟 ID 工具**：除 `bridge(declaration)` 外，同服务提供 `apiVersion`（`3`）、`capabilities`、只读发现 `listPeers(plugin?)` / `getBridgeStatus(plugin, serverId?)` / `onPeersChange(listener)`，以及官方 `virtualId` 编解码工具（`isVirtual` / `toVirtual` / `fromVirtual`），免去第三方插件手写正则猜测虚拟 ID。
+- **运行期可插拔适配器 SPI（`zenRemote.registerAdapter`）**：允许外部 Cordis 插件在不改动 `dsh-zen-remote` 源码的前提下动态注册第三方适配器，立即接入 `AdapterReconciler`、路由拦截、动态 `viaGatewayRefusals` 与 `refusalTelemetry`；重名抢占内置/已有适配器直接抛错，**严禁外部适配器声明 `defaultConsent: true`**（整机授权必须保持默认关），协作 `bridge()` 永远优先让位，`dispose()` 幂等回收。
+- **可插拔服务端策略 SPI（`zenRemote.registerPolicy`）**：在主服务端鉴权链上按「全员允许（AND）+ 抛错即拒（fail-closed，返回 403）」执行自定义策略评估器；无策略时零阻断。
+- **浏览器侧运行期规则 SPI（`zenRemoteClient.registerRule`）**：浏览器侧可选 Cordis 服务支持动态挂载/卸载 `ClientAdapterRule`（fetch 阻断、懒挂载 WebSocket 守卫、远程会话隐藏样式表与双语未桥接提示变量），与内置规则共享 `assertValidClientAdapterRules` 冲突校验，并在 `dispose()` 时彻底清理样式与属性。
+- **离线脚手架与契约自检 CLI**：`dsh-zen-remote bridge init [dir]` 与 `dsh-zen-remote bridge check [pluginDir]` 无需启动 DSH 桌面端即可在本地 2 秒内生成声明模板并复用真实转发管道完成静态与回放校验。快速入门、反模式与排障见 [internal-plugin-bridge-guide.md](./internal-plugin-bridge-guide.md)。
 
 ## 适配器（zen-remote 内部）
 
