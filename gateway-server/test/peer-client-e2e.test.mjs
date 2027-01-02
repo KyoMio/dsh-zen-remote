@@ -759,6 +759,12 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     assert.ok(listed.items.some((i) => i.sessionId === 's-a1') || listed.items.length === 0);
     const relayedSince = relayedBinary.slice(binaryOffset);
     assert.ok(relayedSince.length > 10);
+    assert.ok(relayedSince.length < 5000, `expected bounded WS relay frame count after failover, got ${relayedSince.length}`);
+    const relayedBytes = relayedSince.reduce((sum, buf) => sum + buf.byteLength, 0);
+    assert.ok(
+      relayedBytes >= PAYLOAD.length - BLACKOUT_AT,
+      `expected remaining upload bytes to traverse WS relay (${relayedBytes} < ${PAYLOAD.length - BLACKOUT_AT})`,
+    );
     for (const buf of relayedSince) {
       const text = buf.toString('utf8');
       assert.equal(text.includes(SESSION_TITLE), false);

@@ -2751,3 +2751,197 @@ test('Fix: resume() suppresses stale SACK after reset/closeAll/peer RST inside o
     session.closeAll()
   }
 })
+
+test('Fix: setChunkSize expansion coalesces queued small fragments, preserves byte order/waiters/FIN, handles non-zero queueHead, and skips no-op allocation', async () => {
+  // 1) Expand from UDP ARQ_CHUNK_MAX_BYTES to ARQ_WS_CHUNK_MAX_BYTES:
+  //    multi-fragment write + subsequent writes + trailing FIN coalesce into jumbo WS frames.
+  {
+    const clock = manualClock()
+    const sent = []
+    const session = new PeerArqSession({
+      sendFrame: (frameType, streamId, payload, ack) => {
+        sent.push({ frameType, streamId, payload: Buffer.from(payload), ack, at: clock.now() })
+      },
+      clock,
+      chunkSize: ARQ_CHUNK_MAX_BYTES,
+      maxChunkSize: ARQ_WS_CHUNK_MAX_BYTES,
+      windowSize: 4,
+      rtoMs: 120,
+      rtoMaxMs: 1000,
+    })
+    const assembler = makeAssembler()
+    const receiver = new PeerArqSession({
+      sendFrame: () => {},
+      onStreamData: assembler.onStreamData,
+      maxChunkSize: ARQ_WS_CHUNK_MAX_BYTES,
+      clock,
+    })
+
+    const part1 = randomBytes(24 * ARQ_CHUNK_MAX_BYTES) // 4 inflight + 20 queued
+    const part2 = randomBytes(15 * ARQ_CHUNK_MAX_BYTES) // 15 queued
+    const part3 = randomBytes(500) // tail fragment
+    const w1 = session.write(1, part1)
+    const w2 = session.write(1, part2)
+    const w3 = session.write(1, part3)
+    const finP = session.finish(1)
+
+    let w1Resolved = false
+    let w2Resolved = false
+    let w3Resolved = false
+    let finResolved = false
+    w1.then(() => { w1Resolved = true })
+    w2.then(() => { w2Resolved = true })
+    w3.then(() => { w3Resolved = true })
+    finP.then(() => { finResolved = true })
+
+    assert.equal(session.inflightTotal(), 4)
+    assert.equal(session.queuedTotal(), 36)
+
+    // Deliver the 4 initial UDP inflight frames to receiver before switching.
+    for (const f of sent) receiver.handleFrame(f.frameType, f.streamId, f.payload, f.ack)
+    sent.length = 0
+
+    // Expand to WS jumbo chunk size: 36 queued fragments (~40.8 KiB) coalesce into 3 frames.
+    session.setChunkSize(ARQ_WS_CHUNK_MAX_BYTES)
+    const tx = session.txStreams.get(1)
+    assert.equal(tx.queueHead, 0, 'queueHead reset to 0 after coalescing')
+    assert.equal(session.queuedTotal(), 3, '36 small UDP fragments coalesce into 3 jumbo WS fragments')
+
+    // ACK the 4 initial UDP inflight frames -> pumps all 3 coalesced jumbo frames.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 4)
+    await Promise.resolve()
+    assert.equal(w1Resolved, false, 'w1 must stay pending until its coalesced queued fragments are ACKed')
+    assert.equal(sent.length, 3, 'all 3 coalesced frames pumped into window')
+    for (let i = 0; i < sent.length; i++) {
+      const sub = subheaderOf(sent[i].payload)
+      assert.ok(sub.data.byteLength <= ARQ_WS_CHUNK_MAX_BYTES, `coalesced frame ${i} fits ARQ_WS_CHUNK_MAX_BYTES`)
+      assert.equal(sub.flags, i === 2 ? STREAM_FLAG_FIN : 0, 'only final coalesced frame carries FIN')
+      receiver.handleFrame(sent[i].frameType, sent[i].streamId, sent[i].payload, sent[i].ack)
+    }
+
+    // ACK seq 4 (first coalesced frame: 14 * 1151B of w1) -> w1 still has 6 * 1151B in seq 5.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 5)
+    await Promise.resolve()
+    assert.equal(w1Resolved, false, 'w1 must not resolve before its second coalesced frame is ACKed')
+    assert.equal(w2Resolved, false)
+
+    // ACK seq 5 (second coalesced frame: rest of w1 + part of w2) -> w1 resolves, w2/w3/fin still pending.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 6)
+    await Promise.resolve()
+    assert.equal(w1Resolved, true, 'w1 resolves exactly when its last coalesced fragment is ACKed')
+    assert.equal(w2Resolved, false, 'w2 still has tail bytes in final coalesced frame')
+    assert.equal(w3Resolved, false)
+    assert.equal(finResolved, false)
+
+    // ACK seq 6 (final coalesced frame with w2 tail + w3 + FIN) -> w2, w3, fin all resolve.
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 7)
+    await Promise.all([w1, w2, w3, finP])
+    assert.equal(w2Resolved, true)
+    assert.equal(w3Resolved, true)
+    assert.equal(finResolved, true)
+
+    const expected = Buffer.concat([part1, part2, part3])
+    assert.equal(assembler.bytesOf(1).byteLength, expected.byteLength)
+    assert.equal(
+      createHash('sha256').update(assembler.bytesOf(1)).digest('hex'),
+      createHash('sha256').update(expected).digest('hex'),
+      'coalesced stream preserves exact byte-order integrity',
+    )
+    assert.equal(assembler.finalOf(1), true)
+    assert.equal(clock.pendingCount(), 0)
+    session.closeAll()
+    receiver.closeAll()
+  }
+
+  // 2) Non-zero queueHead coalesces remaining queued entries and resets queueHead to 0.
+  {
+    const { session, sent, clock } = makeSession({ windowSize: 2, chunkSize: 100, maxChunkSize: 500 })
+    const assembler = makeAssembler()
+    const receiver = new PeerArqSession({
+      sendFrame: () => {},
+      onStreamData: assembler.onStreamData,
+      chunkSize: 500,
+      maxChunkSize: 500,
+      clock,
+    })
+    const payload = randomBytes(1200) // 12 fragments of 100B
+    const w = session.write(1, payload)
+    const fin = session.finish(1)
+    // Deliver & ACK seq 0..3 so queueHead advances to 6 (2 initial + 4 pumped).
+    for (let ack = 2; ack <= 4; ack += 2) {
+      for (const f of sent) receiver.handleFrame(f.frameType, f.streamId, f.payload, f.ack)
+      sent.length = 0
+      session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+    }
+    const tx = session.txStreams.get(1)
+    assert.equal(tx.queueHead, 6)
+    assert.equal(session.queuedTotal(), 6)
+
+    session.setChunkSize(500)
+    assert.equal(tx.queueHead, 0, 'non-zero queueHead resets to 0 after expansion merge')
+    assert.equal(session.queuedTotal(), 2, '6 remaining 100B fragments merge into 500B + 100B+FIN')
+
+    let ack = 4
+    while (session.inflightTotal() > 0 || session.queuedTotal() > 0) {
+      const batch = sent.splice(0)
+      for (const f of batch) receiver.handleFrame(f.frameType, f.streamId, f.payload, f.ack)
+      ack += session.inflightTotal()
+      session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+    }
+    await Promise.all([w, fin])
+    assert.deepEqual(assembler.bytesOf(1), payload)
+    assert.equal(assembler.finalOf(1), true)
+    assert.equal(clock.pendingCount(), 0)
+    session.closeAll()
+    receiver.closeAll()
+  }
+
+  // 3) No-op guard: when queue is empty or adjacent fragments cannot fit together, tx.queue array identity is preserved.
+  {
+    const { session } = makeSession({ windowSize: 1, chunkSize: 30, maxChunkSize: 100 })
+    const w0 = session.write(1, Buffer.alloc(30, 0x01))
+    const w1 = session.write(1, Buffer.alloc(30, 0x02))
+    const w2 = session.write(1, Buffer.alloc(30, 0x03))
+    const fin = session.finish(1)
+    const tx = session.txStreams.get(1)
+    const queueBefore = tx.queue
+    // Expanding from 30 -> 50 cannot merge two 30B fragments (30 + 30 > 50).
+    session.setChunkSize(50)
+    assert.equal(tx.queue, queueBefore, 'tx.queue is not replaced when no fragments can merge')
+    assert.equal(session.queuedTotal(), 2)
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 1)
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 2)
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 3)
+    await Promise.all([w0, w1, w2, fin])
+    session.closeAll()
+  }
+})
+
+test('Fix: flushInflight unconditionally resets rtoBackoffFactor and consecutiveRtoEpisodes even when srttMs is non-null', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, windowSize: 4, rtoMs: 120, rtoMaxMs: 1000 })
+  const w = session.write(1, Buffer.alloc(100, 0xab))
+  assert.equal(sent.length, 1)
+
+  // Trigger 2 RTO episodes while srttMs === null so consecutiveRtoEpisodes=2 and rtoBackoffFactor=2.
+  clock.advance(120) // episode 1
+  clock.advance(240) // episode 2 -> rtoBackoffFactor=2
+  assert.equal(session.consecutiveRtoEpisodes, 2)
+  assert.equal(session.rtoBackoffFactor, 2)
+
+  // Simulate a session that already sampled RTT (srttMs !== null) while retaining elevated backoff state.
+  session.srttMs = 40
+  session.rttvarMs = 15
+  session.rtoBackoffFactor = 4
+  session.consecutiveRtoEpisodes = 3
+
+  sent.length = 0
+  session.flushInflight()
+  assert.equal(session.rtoBackoffFactor, 1, 'flushInflight resets rtoBackoffFactor even when srttMs !== null')
+  assert.equal(session.consecutiveRtoEpisodes, 0, 'flushInflight resets consecutiveRtoEpisodes even when srttMs !== null')
+  assert.equal(sent.length, 1, 'flushInflight immediately retransmits inflight fragment')
+
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 1)
+  await w
+  assert.equal(clock.pendingCount(), 0)
+  session.closeAll()
+})

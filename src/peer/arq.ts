@@ -702,7 +702,69 @@ export class PeerArqSession {
     const shrunk = nextChunkSize < this.chunkSize
     this.chunkSize = nextChunkSize
     this.applyChunkScaledWindows(false)
-    if (!shrunk) return
+    if (!shrunk) {
+      for (const tx of this.txStreams.values()) {
+        if (tx.queue.length - tx.queueHead <= 1) continue
+        let rebuilt: QueuedFragment[] | null = null
+        let i = tx.queueHead
+        while (i < tx.queue.length) {
+          const first = tx.queue[i]!
+          let groupEnd = i
+          let totalDataBytes = first.payload.byteLength - STREAM_HEADER_BYTES
+          let hasFin = first.fin
+          while (!hasFin && groupEnd + 1 < tx.queue.length) {
+            const next = tx.queue[groupEnd + 1]!
+            const nextDataBytes = next.payload.byteLength - STREAM_HEADER_BYTES
+            if (totalDataBytes + nextDataBytes > nextChunkSize) break
+            totalDataBytes += nextDataBytes
+            groupEnd += 1
+            if (next.fin) hasFin = true
+          }
+          if (groupEnd === i) {
+            if (rebuilt !== null) rebuilt.push(first)
+            i += 1
+            continue
+          }
+          if (rebuilt === null) {
+            rebuilt = []
+            for (let k = tx.queueHead; k < i; k += 1) {
+              rebuilt.push(tx.queue[k]!)
+            }
+          }
+          const mergedPayload = Buffer.allocUnsafe(STREAM_HEADER_BYTES + totalDataBytes)
+          let writeOffset = STREAM_HEADER_BYTES
+          const waiterSet = new Set<TxWaiter>()
+          for (let j = i; j <= groupEnd; j += 1) {
+            const entry = tx.queue[j]!
+            const dataLen = entry.payload.byteLength - STREAM_HEADER_BYTES
+            if (dataLen > 0) {
+              entry.payload.copy(mergedPayload, writeOffset, STREAM_HEADER_BYTES)
+              writeOffset += dataLen
+            }
+            for (const waiter of entry.waiters) {
+              if (waiterSet.has(waiter)) {
+                waiter.remaining -= 1
+              } else {
+                waiterSet.add(waiter)
+              }
+            }
+          }
+          const tail = tx.queue[groupEnd]!
+          rebuilt.push({
+            payload: mergedPayload,
+            fin: tail.fin,
+            waiters: [...waiterSet],
+            finWaiter: tail.finWaiter,
+          })
+          i = groupEnd + 1
+        }
+        if (rebuilt !== null) {
+          tx.queue = rebuilt
+          tx.queueHead = 0
+        }
+      }
+      return
+    }
     for (const tx of this.txStreams.values()) {
       if (tx.queueHead >= tx.queue.length) continue
       let modified = false
@@ -741,10 +803,8 @@ export class PeerArqSession {
   flushInflight(): void {
     if (this.closed) return
     const now = this.clock.now()
-    if (this.srttMs === null) {
-      this.rtoBackoffFactor = 1
-      this.consecutiveRtoEpisodes = 0
-    }
+    this.rtoBackoffFactor = 1
+    this.consecutiveRtoEpisodes = 0
     for (const [streamId, tx] of this.txStreams) {
       tx.nextPaceAt = -Infinity
       if (tx.inflight.size > 0) {
