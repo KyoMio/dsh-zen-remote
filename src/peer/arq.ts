@@ -161,10 +161,17 @@ interface TxFragment {
   telemetry: ArqTelemetryEntry
 }
 
+interface QueuedWaiterSpan {
+  waiter: TxWaiter
+  start: number
+  end: number
+}
+
 interface QueuedFragment {
   payload: Buffer
   fin: boolean
   waiters: TxWaiter[]
+  waiterSpans?: QueuedWaiterSpan[]
   finWaiter: TxWaiter | null
 }
 
@@ -400,11 +407,18 @@ export class PeerArqSession {
       const sliceEnd = Math.min(offset + this.chunkSize, data.byteLength)
       const sliceLen = sliceEnd - offset
       const tail = tx.queue.length > tx.queueHead ? tx.queue[tx.queue.length - 1]! : null
-      if (tail && !tail.fin && (tail.payload.byteLength - STREAM_HEADER_BYTES) + sliceLen <= this.chunkSize) {
+      const tailDataLen = tail ? tail.payload.byteLength - STREAM_HEADER_BYTES : 0
+      if (tail && !tail.fin && tailDataLen + sliceLen <= this.chunkSize) {
         const merged = Buffer.allocUnsafe(tail.payload.byteLength + sliceLen)
         tail.payload.copy(merged, STREAM_HEADER_BYTES, STREAM_HEADER_BYTES)
         data.copy(merged, tail.payload.byteLength, offset, sliceEnd)
         tail.payload = merged
+        if (tail.waiterSpans === undefined) {
+          tail.waiterSpans = tail.waiters.length > 0 && tailDataLen > 0
+            ? tail.waiters.map((w) => ({ waiter: w, start: 0, end: tailDataLen }))
+            : []
+        }
+        tail.waiterSpans.push({ waiter, start: tailDataLen, end: tailDataLen + sliceLen })
         tail.waiters.push(waiter)
         waiter.remaining += 1
       } else {
@@ -529,17 +543,20 @@ export class PeerArqSession {
     return this.rxStreams.get(streamId)?.gotFin === true
   }
 
-  setTransportProfile(profile: {
-    windowSize?: number
-    initialWindowSize?: number
-    minWindowSize?: number
-    rtoMs?: number
-    rtoMaxMs?: number
-    sackCoalesceFrames?: number
-    stallSuspectMs?: number
-    pacing?: boolean
-    reliableTransport?: boolean
-  }): void {
+  setTransportProfile(
+    profile: {
+      windowSize?: number
+      initialWindowSize?: number
+      minWindowSize?: number
+      rtoMs?: number
+      rtoMaxMs?: number
+      sackCoalesceFrames?: number
+      stallSuspectMs?: number
+      pacing?: boolean
+      reliableTransport?: boolean
+    },
+    options?: { deferPump?: boolean },
+  ): void {
     if (this.closed) return
     if (profile.pacing !== undefined) {
       this.pacing = profile.pacing
@@ -642,7 +659,7 @@ export class PeerArqSession {
       this.ssthresh = nextWindow
     }
     const nextEffective = Math.min(this.windowSize, Math.max(1, Math.floor(this.cwnd)))
-    if (nextEffective > prevEffective) {
+    if (!options?.deferPump && nextEffective > prevEffective) {
       for (const [sid, tx] of this.txStreams) {
         this.pump(sid, tx)
       }
@@ -733,7 +750,18 @@ export class PeerArqSession {
           }
           const mergedPayload = Buffer.allocUnsafe(STREAM_HEADER_BYTES + totalDataBytes)
           let writeOffset = STREAM_HEADER_BYTES
+          let dataOffset = 0
           const waiterSet = new Set<TxWaiter>()
+          const mergedSpans: QueuedWaiterSpan[] = []
+          const pushSpan = (waiter: TxWaiter, start: number, end: number): void => {
+            if (end <= start) return
+            const last = mergedSpans.length > 0 ? mergedSpans[mergedSpans.length - 1]! : null
+            if (last !== null && last.waiter === waiter && last.end === start) {
+              last.end = end
+            } else {
+              mergedSpans.push({ waiter, start, end })
+            }
+          }
           for (let j = i; j <= groupEnd; j += 1) {
             const entry = tx.queue[j]!
             const dataLen = entry.payload.byteLength - STREAM_HEADER_BYTES
@@ -748,12 +776,23 @@ export class PeerArqSession {
                 waiterSet.add(waiter)
               }
             }
+            if (entry.waiterSpans !== undefined) {
+              for (const span of entry.waiterSpans) {
+                pushSpan(span.waiter, dataOffset + span.start, dataOffset + span.end)
+              }
+            } else if (dataLen > 0) {
+              for (const waiter of entry.waiters) {
+                pushSpan(waiter, dataOffset, dataOffset + dataLen)
+              }
+            }
+            dataOffset += dataLen
           }
           const tail = tx.queue[groupEnd]!
           rebuilt.push({
             payload: mergedPayload,
             fin: tail.fin,
             waiters: [...waiterSet],
+            ...(waiterSet.size > 1 ? { waiterSpans: mergedSpans } : {}),
             finWaiter: tail.finWaiter,
           })
           i = groupEnd + 1
@@ -777,19 +816,47 @@ export class PeerArqSession {
           continue
         }
         modified = true
-        const slices: Buffer[] = []
+        const slices: Array<{ buf: Buffer; start: number; end: number }> = []
         for (let off = 0; off < dataLen; off += nextChunkSize) {
           const end = Math.min(off + nextChunkSize, dataLen)
           const buf = Buffer.allocUnsafe(STREAM_HEADER_BYTES + (end - off))
           entry.payload.copy(buf, STREAM_HEADER_BYTES, STREAM_HEADER_BYTES + off, STREAM_HEADER_BYTES + end)
-          slices.push(buf)
+          slices.push({ buf, start: off, end })
         }
-        for (let idx = 0; idx < slices.length; idx++) {
-          if (idx === slices.length - 1) {
-            rebuilt.push({ payload: slices[idx], fin: entry.fin, waiters: entry.waiters, finWaiter: entry.finWaiter })
-          } else {
-            for (const waiter of entry.waiters) waiter.remaining += 1
-            rebuilt.push({ payload: slices[idx], fin: false, waiters: [...entry.waiters], finWaiter: null })
+        const spans = entry.waiterSpans
+        if (spans === undefined) {
+          for (let idx = 0; idx < slices.length; idx++) {
+            if (idx === slices.length - 1) {
+              rebuilt.push({ payload: slices[idx]!.buf, fin: entry.fin, waiters: entry.waiters, finWaiter: entry.finWaiter })
+            } else {
+              for (const waiter of entry.waiters) waiter.remaining += 1
+              rebuilt.push({ payload: slices[idx]!.buf, fin: false, waiters: [...entry.waiters], finWaiter: null })
+            }
+          }
+        } else {
+          for (const waiter of entry.waiters) waiter.remaining -= 1
+          for (let idx = 0; idx < slices.length; idx++) {
+            const { buf, start, end } = slices[idx]!
+            const sliceWaiters = new Set<TxWaiter>()
+            const sliceSpans: QueuedWaiterSpan[] = []
+            for (const span of spans) {
+              if (span.end <= start || span.start >= end) continue
+              sliceWaiters.add(span.waiter)
+              sliceSpans.push({
+                waiter: span.waiter,
+                start: Math.max(span.start, start) - start,
+                end: Math.min(span.end, end) - start,
+              })
+            }
+            for (const waiter of sliceWaiters) waiter.remaining += 1
+            const isLast = idx === slices.length - 1
+            rebuilt.push({
+              payload: buf,
+              fin: isLast ? entry.fin : false,
+              waiters: [...sliceWaiters],
+              ...(sliceWaiters.size > 1 ? { waiterSpans: sliceSpans } : {}),
+              finWaiter: isLast ? entry.finWaiter : null,
+            })
           }
         }
       }
