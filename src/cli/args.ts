@@ -49,6 +49,8 @@ export type CliCommand =
   | 'peer.status'
   | 'peer.trust'
   | 'peer.leave'
+  | 'bridge.init'
+  | 'bridge.check'
 
 /** Why a `--role` value cannot be used as-is. `invalid` covers everything
  * the vocabulary does not know. Absent when the value is `host`, `client`
@@ -94,6 +96,16 @@ export interface CliOptions {
   telemetry?: 'on' | 'off'
   telemetryPreview?: boolean
   relay?: string
+  pluginName?: string
+  pluginVersion?: string
+  routePrefix?: string
+  scope?: string
+  locator?: string
+  manifest?: string
+  adapter?: string
+  policy?: string
+  outDir?: string
+  force: boolean
   all: boolean
   /** Unrecognized `--flags`, collected instead of crashing — the command
    * layer decides whether to warn. */
@@ -110,7 +122,7 @@ export interface ParsedCliArgs {
   unknownCommand?: string
 }
 
-const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role' | 'profile' | 'ingress' | 'mode' | 'domain' | 'cfToken' | 'email' | 'password' | 'network' | 'relay' | 'httpsPort' | 'publicUrl' | 'tunnelId' | 'proxy' | 'deviceRole' | 'hostUrl' | 'code' | 'name' | 'invite' | 'telemetry'>> = {
+const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role' | 'profile' | 'ingress' | 'mode' | 'domain' | 'cfToken' | 'email' | 'password' | 'network' | 'relay' | 'httpsPort' | 'publicUrl' | 'tunnelId' | 'proxy' | 'deviceRole' | 'hostUrl' | 'code' | 'name' | 'invite' | 'telemetry' | 'pluginName' | 'pluginVersion' | 'routePrefix' | 'scope' | 'locator' | 'manifest' | 'adapter' | 'policy' | 'outDir'>> = {
   '--lang': 'lang',
   '--socket': 'socket',
   '--wait': 'wait',
@@ -134,10 +146,19 @@ const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role'
   '--name': 'name',
   '--invite': 'invite',
   '--telemetry': 'telemetry',
+  '--plugin': 'pluginName',
+  '--plugin-version': 'pluginVersion',
+  '--prefix': 'routePrefix',
+  '--scope': 'scope',
+  '--locator': 'locator',
+  '--manifest': 'manifest',
+  '--adapter': 'adapter',
+  '--policy': 'policy',
+  '--out': 'outDir',
 }
 
 /** Boolean switches. `-y` is the only short alias (the one SPEC names). */
-const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauth' | 'oauthBrowser' | 'oauthDevice' | 'telemetryPreview'>> = {
+const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauth' | 'oauthBrowser' | 'oauthDevice' | 'telemetryPreview' | 'force'>> = {
   '--json': 'json',
   '--yes': 'yes',
   '-y': 'yes',
@@ -147,6 +168,7 @@ const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all'
   '--oauth-browser': 'oauthBrowser',
   '--oauth-device': 'oauthDevice',
   '--telemetry-preview': 'telemetryPreview',
+  '--force': 'force',
 }
 
 const KNOWN_ROLES = new Set(['host', 'client', 'peer'])
@@ -158,6 +180,7 @@ function defaultOptions(): CliOptions {
     noWait: false,
     wait: 20,
     debug: false,
+    force: false,
     all: false,
     unknownFlags: [],
   }
@@ -204,6 +227,15 @@ function assignValue(field: (typeof VALUE_OPTIONS)[string], raw: string, options
     case 'code': options.code = raw; return
     case 'name': options.name = raw; return
     case 'invite': options.invite = raw; return
+    case 'pluginName': options.pluginName = raw; return
+    case 'pluginVersion': options.pluginVersion = raw; return
+    case 'routePrefix': options.routePrefix = raw; return
+    case 'scope': options.scope = raw; return
+    case 'locator': options.locator = raw; return
+    case 'manifest': options.manifest = raw; return
+    case 'adapter': options.adapter = raw; return
+    case 'policy': options.policy = raw; return
+    case 'outDir': options.outDir = raw; return
     case 'telemetry': {
       if (raw !== 'on' && raw !== 'off') {
         throw new BadOptionValueError('telemetry', raw)
@@ -224,6 +256,7 @@ function setBooleanFlag(field: (typeof BOOLEAN_OPTIONS)[string], options: CliOpt
     case 'oauthBrowser': options.oauthBrowser = true; return
     case 'oauthDevice': options.oauthDevice = true; return
     case 'telemetryPreview': options.telemetryPreview = true; return
+    case 'force': options.force = true; return
   }
 }
 
@@ -294,6 +327,18 @@ function routeCommand(positionals: readonly string[], options: CliOptions): Pars
     }
     if (c2 === 'leave' && c3 === undefined) return { command: 'peer.leave', options }
     return unknown([c1, c2])
+  }
+
+  if (c1 === 'bridge') {
+    if (c2 === 'init') {
+      if (positionals.length > 3) return unknown(positionals)
+      return { command: 'bridge.init', options, ...(c3 === undefined ? {} : { target: c3 }) }
+    }
+    if (c2 === 'check') {
+      if (positionals.length > 3) return unknown(positionals)
+      return { command: 'bridge.check', options, ...(c3 === undefined ? {} : { target: c3 }) }
+    }
+    return unknown([c1, c2, ...positionals.slice(2)])
   }
 
   return unknown([c1])

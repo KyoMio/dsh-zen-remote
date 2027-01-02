@@ -29,6 +29,8 @@ import {
 } from './commands-host.js'
 import { runSetupCommand } from './command-setup.js'
 import type { SetupCommandContext } from './command-setup.js'
+import { runBridgeCheckCommand, runBridgeInitCommand } from './commands-bridge.js'
+import type { BridgeCommandContext } from './commands-bridge.js'
 import { createCliTheme, PromptAbortedError } from './ui.js'
 import type { CliTheme } from './ui.js'
 
@@ -53,6 +55,7 @@ export interface CliRuntimeDeps {
   fetchImpl?: typeof fetch
   openBrowser?: (url: string) => Promise<boolean>
   theme?: CliTheme
+  builtInAdapters?: readonly unknown[]
 }
 
 function readPackageVersion(): string {
@@ -83,6 +86,7 @@ function printHelp(t: CliTranslator, out: { write(text: string): void }, theme: 
     theme.bold(t('help.commands')),
     ...([
       'setup', 'status', 'telemetry', 'hostDevice', 'hostIngress', 'clientPair', 'clientUnpair', 'clientList', 'peerFamily',
+      'bridgeInit', 'bridgeCheck',
     ] as const).map((cmd) => formatHelpLine(theme, t(`help.command.${cmd}`))),
     '',
     theme.bold(t('help.options')),
@@ -91,6 +95,7 @@ function printHelp(t: CliTranslator, out: { write(text: string): void }, theme: 
       'ingress', 'domain', 'cfToken', 'email', 'httpsPort', 'publicUrl', 'tunnelId',
       'proxy', 'deviceRole', 'hostUrl', 'code', 'name', 'invite',
       'oauth', 'oauthBrowser', 'oauthDevice', 'network', 'relay', 'all', 'telemetry', 'telemetryPreview',
+      'plugin', 'pluginVersion', 'prefix', 'scope', 'locator', 'manifest', 'adapter', 'policy', 'out', 'force',
     ] as const).map((option) => formatHelpLine(theme, t(`help.option.${option}`))),
     '',
     theme.bold(t('help.examplesTitle')),
@@ -190,6 +195,23 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
         packageVersion,
       }
       return await runSetupCommand(setupCtx)
+    }
+
+    if (parsed.command === 'bridge.init' || parsed.command === 'bridge.check') {
+      const prompter = parsed.command === 'bridge.init' ? prompterFor() : undefined
+      const bridgeCtx: BridgeCommandContext = {
+        args: parsed,
+        cwd: d.cwd ?? process.cwd(),
+        interactive,
+        ...(prompter === undefined ? {} : { prompter }),
+        t,
+        stdout: out,
+        theme,
+        builtInAdapters: d.builtInAdapters ?? [],
+      }
+      return parsed.command === 'bridge.init'
+        ? await runBridgeInitCommand(bridgeCtx)
+        : await runBridgeCheckCommand(bridgeCtx)
     }
 
     const discover = d.discover ?? discoverCliSockets
