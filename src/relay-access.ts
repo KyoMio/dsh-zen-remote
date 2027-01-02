@@ -230,6 +230,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'workspace/unpinSession': { fields: ['request.sessionId'] },
   'workspace/archiveSession': { fields: ['request.sessionId'] },
   'workspace/unarchiveSession': { fields: ['request.sessionId'] },
+  'workspace/deleteSession': { fields: ['request.sessionId'] },
   'workspace/insertSessionBefore': { fields: ['request.workspaceId', 'request.sessionId'], optionalFields: ['request.beforeSessionId'], resultFilter: 'workspace-value' },
   // Global search is row-filtered by the shared table on the server; agent
   // presets have NO per-row filter — they are privacy-gated only while the

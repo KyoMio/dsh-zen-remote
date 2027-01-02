@@ -17,6 +17,7 @@ const ROW_KEY_PREFIX = 'workspace:'
 interface WorkspaceSnapshotLike {
   readonly items: readonly RemoteWorkspaceEntry[]
   readonly archivedSessionIds: readonly string[]
+  readonly deletingSessionIds?: readonly string[] | undefined
 }
 
 interface WorkspaceServiceLike {
@@ -117,6 +118,7 @@ export function installRemoteWorkspaceVisibility(
       const sessSnap = sessionsService.list.getSnapshot()
       const hidden = hiddenRemoteWorkspaceIds(wsSnap.items, {
         archivedIds: wsSnap.archivedSessionIds,
+        deletingIds: wsSnap.deletingSessionIds,
         sessionsById: sessSnap.byId,
         currentSessionId: currentMainSessionIdOf(ctx),
         pinnedWorkspaceIds: getPinnedVisibleRemoteWorkspaces(),

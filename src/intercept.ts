@@ -281,6 +281,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'workspace/unpinSession': ['request.sessionId'],
   'workspace/archiveSession': ['request.sessionId'],
   'workspace/unarchiveSession': ['request.sessionId'],
+  'workspace/deleteSession': ['request.sessionId'],
   'workspace/insertSessionBefore': ['request.workspaceId', 'request.sessionId'],
   'session/search': [],
   'session/searchStream': [],
@@ -1392,6 +1393,10 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
     if (!isPlainObject(value)) return value
     return { ...value, archivedSessionIds: mapStrings(value.archivedSessionIds, virtualize) }
   }
+  if (endpoint === 'workspace/deleteSession') {
+    if (!isPlainObject(value)) return value
+    return { ...value, deletedSessionIds: mapStrings(value.deletedSessionIds, virtualize) }
+  }
   if (endpoint === 'session/projections') {
     if (!isPlainObject(value) || !isPlainObject(value.values)) return value
     const nextValues = virtualizeProjectionValues(value.values, serverId, remoteDefault)
@@ -1600,6 +1605,7 @@ interface MergedGlobalStreamDeps {
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteServerGone?: (serverId: string) => void
   onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => readonly string[]
+  onRemoteSessionsDeleted?: (fn: (serverId: string, rawSessionIds: readonly string[]) => void) => () => void
   getRemoteDefault?: (serverId: string) => unknown
   ensureRemoteDefault?: (serverId: string, signal?: AbortSignal) => Promise<void>
   lang?: InterceptLang | (() => InterceptLang) | undefined
@@ -1680,6 +1686,11 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     for (const frame of merger.setCurrentSession(read.kind === 'open' ? read.sessionId : undefined)) channel.push(frame)
   }
   const offCurrentSession = deps.watchCurrentSession(informCurrentSession)
+  const offRemoteSessionsDeleted =
+    deps.onRemoteSessionsDeleted?.((serverId, rawSessionIds) => {
+      if (merger.serverId !== serverId) return
+      for (const frame of merger.onSessionsDeleted(rawSessionIds)) channel.push(frame)
+    }) ?? (() => {})
   const offUninstall = deps.watchUninstall(() => {
     try {
       const read = deps.getCurrentSession()
@@ -1919,6 +1930,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
     localSub?.release()
     if (sessionPoll !== undefined) clock.clearTimeout(sessionPoll)
     offCurrentSession()
+    offRemoteSessionsDeleted()
     offUninstall()
     offState()
     if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
@@ -2481,6 +2493,24 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
               pushRefresh()
               continue
             }
+            if (
+              isPlainObject(rewritten) &&
+              rewritten.type === 'emit' &&
+              rewritten.event === 'api-session/removed' &&
+              Array.isArray(rewritten.args) &&
+              typeof rewritten.args[0] === 'string'
+            ) {
+              const removedVirtualId = rewritten.args[0]
+              announced.delete(removedVirtualId)
+              askAttempts.delete(removedVirtualId)
+              askedForGood.delete(removedVirtualId)
+              retryAt.delete(removedVirtualId)
+              pendingOfflineIds.delete(removedVirtualId)
+              deferredIds.delete(removedVirtualId)
+              latestLiveStatus.delete(removedVirtualId)
+              midFlightBatches = midFlightBatches.filter((id) => id !== removedVirtualId)
+              askingNow = askingNow.filter((id) => id !== removedVirtualId)
+            }
             if (isPlainObject(frame) && frame.type === 'emit' && frame.event === 'api-session/status') {
               const rowId = Array.isArray(frame.args) ? frame.args[0] : undefined
               const rawRunning = Array.isArray(frame.args) ? frame.args[1] : undefined
@@ -2600,6 +2630,7 @@ interface MergedGlobalStreamMultiDeps {
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteServerGone?: (serverId: string) => void
   onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => readonly string[]
+  onRemoteSessionsDeleted?: (fn: (serverId: string, rawSessionIds: readonly string[]) => void) => () => void
   getRemoteDefault?: (serverId: string) => unknown
   ensureRemoteDefault?: (serverId: string, signal?: AbortSignal) => Promise<void>
   lang?: InterceptLang | (() => InterceptLang) | undefined
@@ -3123,6 +3154,16 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       flushWaiters()
     }
   })
+  const offRemoteSessionsDeleted =
+    deps.onRemoteSessionsDeleted?.((serverId, rawSessionIds) => {
+      const slot = slots.get(serverId)
+      if (slot === undefined) return
+      const out = slot.merger.onSessionsDeleted(rawSessionIds)
+      if (isWorkspace && out.length > 0) {
+        pushOut(out.filter((frame) => isPlainObject(frame) && frame.type === 'upsert'))
+        pushCanonicalTrio()
+      }
+    }) ?? (() => {})
 
   let localSub: LocalWorkspaceSub | undefined
   const onExternalAbort = (): void => {
@@ -3182,6 +3223,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     localSub?.release()
     if (sessionPoll !== undefined) clock.clearTimeout(sessionPoll)
     offCurrentSession()
+    offRemoteSessionsDeleted()
     offUninstall()
     offPool()
     if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
@@ -3917,6 +3959,17 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
                 typeof rewritten.args[0].sessionId === 'string'
               ) {
                 noteSessionSeen(rewritten.args[0].sessionId)
+              } else if (rewritten.event === 'api-session/removed' && typeof rewritten.args[0] === 'string') {
+                const removedVirtualId = rewritten.args[0]
+                announced.delete(removedVirtualId)
+                askAttempts.delete(removedVirtualId)
+                askedForGood.delete(removedVirtualId)
+                retryAt.delete(removedVirtualId)
+                pendingOfflineIds.delete(removedVirtualId)
+                deferredIds.delete(removedVirtualId)
+                latestLiveStatus.delete(removedVirtualId)
+                midFlightBatches = midFlightBatches.filter((id) => id !== removedVirtualId)
+                askingNow = askingNow.filter((id) => id !== removedVirtualId)
               } else if (rewritten.event !== 'api-session/removed' && typeof rewritten.args[0] === 'string') {
                 noteSessionSeen(rewritten.args[0])
               }
@@ -5296,6 +5349,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
   const eventRemovalSinks = new Set<(serverId: string, virtualIds: readonly string[]) => void>()
   const workspaceSessionRemovalSinks = new Set<(serverId: string, virtualIds: readonly string[]) => void>()
+  const deletedRemoteSessionSinks = new Set<(serverId: string, rawSessionIds: readonly string[]) => void>()
+  const deletedRemoteSessionsByServer = new Map<string, Set<string>>()
   const offRememberSummary = summarySync.onForwardedSessionIds((ids) => {
     for (const id of ids) rememberVirtualSessionId(id)
   })
@@ -5553,6 +5608,37 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       ...(prev?.attachedParentIds !== undefined ? { attachedParentIds: prev.attachedParentIds } : {}),
     }
     touchRemoteSessionCwdEntry(key, next)
+  }
+  const filterDeletedRemoteControlFrame = (serverId: string, frame: unknown): unknown | undefined => {
+    if (serverId === '' || !isPlainObject(frame)) return frame
+    const deleted = deletedRemoteSessionsByServer.get(serverId)
+    if (deleted === undefined || deleted.size === 0) return frame
+    if (frame.type === 'projection') {
+      return typeof frame.sessionId === 'string' && deleted.has(frame.sessionId) ? undefined : frame
+    }
+    if (frame.type === 'baseline' && isPlainObject(frame.value) && isPlainObject(frame.value.projections)) {
+      const projections = frame.value.projections
+      let omitted = false
+      for (const sid of Object.keys(projections)) {
+        if (deleted.has(sid)) {
+          omitted = true
+          break
+        }
+      }
+      if (!omitted) return frame
+      const filteredProjections: Record<string, unknown> = {}
+      for (const [sid, rec] of Object.entries(projections)) {
+        if (!deleted.has(sid)) filteredProjections[sid] = rec
+      }
+      return {
+        ...frame,
+        value: {
+          ...frame.value,
+          projections: filteredProjections,
+        },
+      }
+    }
+    return frame
   }
   const noteRemoteControlWorkingDirectoryHosts = (serverId: string, frame: unknown): void => {
     if (serverId === '' || !isPlainObject(frame)) return
@@ -6097,6 +6183,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (rec.serverId === serverId) remoteSessionCwds.delete(vid)
     }
     remoteArchivedByServer.delete(serverId)
+    deletedRemoteSessionsByServer.delete(serverId)
     if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === serverId) {
       lastFollowedSession = undefined
     }
@@ -6231,6 +6318,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     for (const vid of purgedVirtualIds) {
       remoteSessionCwds.delete(vid)
     }
+    const archivedSet = remoteArchivedByServer.get(serverId)
+    if (archivedSet !== undefined) {
+      for (const rawId of allPurgedRawIds) archivedSet.delete(rawId)
+    }
     const clearedClosed: string[] = []
     for (const vid of purgedVirtualIds) {
       if (closedSessions.delete(vid)) clearedClosed.push(vid)
@@ -6253,6 +6344,19 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const virtualList = [...purgedVirtualIds]
     for (const sink of [...workspaceSessionRemovalSinks]) sink(serverId, virtualList)
     return [...allPurgedRawIds]
+  }
+  const purgeDeletedRemoteSessions = (serverId: string, rawSessionIds: readonly string[]): readonly string[] => {
+    const purged = purgeRemovedWorkspaceSessions(serverId, rawSessionIds)
+    if (purged.length > 0) {
+      let deletedSet = deletedRemoteSessionsByServer.get(serverId)
+      if (deletedSet === undefined) {
+        deletedSet = new Set<string>()
+        deletedRemoteSessionsByServer.set(serverId, deletedSet)
+      }
+      for (const rawId of purged) deletedSet.add(rawId)
+      for (const sink of [...deletedRemoteSessionSinks]) sink(serverId, purged)
+    }
+    return purged
   }
   const virtualizeWorkspaceId = (serverId: string, rawWorkspaceId: string): string => {
     if (serverId === '' || rawWorkspaceId === '') return toVirtual(serverId, rawWorkspaceId)
@@ -6901,6 +7005,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           rememberVirtualSessionId(newSessionId)
           summarySync.noteForwardedSessionIds([newSessionId])
         }
+      } else if (endpoint === 'workspace/deleteSession') {
+        const deletedIds = isPlainObject(restored) && Array.isArray(restored.deletedSessionIds)
+          ? restored.deletedSessionIds.filter((id): id is string => typeof id === 'string' && id !== '')
+          : []
+        if (deletedIds.length > 0) {
+          purgeDeletedRemoteSessions(serverId, deletedIds)
+        } else {
+          const fallbackIds = targetIds.filter((parts) => parts.serverId === serverId).map((parts) => parts.id)
+          if (fallbackIds.length > 0) purgeDeletedRemoteSessions(serverId, fallbackIds)
+        }
       }
       return { ok: true, value: rewrittenValue }
     } catch (error) {
@@ -6910,6 +7024,20 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           bumpSessionInvalidationEpoch(parts.serverId, parts.id)
           historyCache?.deleteSessionFamily(parts.serverId, parts.id)
         }
+      } else if (endpoint === 'workspace/deleteSession' && code === 'session/not-found') {
+        const notFoundIds: string[] = []
+        for (const parts of catchTargetIds) {
+          if (parts.serverId === serverId) notFoundIds.push(parts.id)
+        }
+        if (
+          error instanceof RelayError &&
+          isPlainObject(error.details) &&
+          typeof error.details.sessionId === 'string' &&
+          error.details.sessionId !== ''
+        ) {
+          notFoundIds.push(error.details.sessionId)
+        }
+        if (notFoundIds.length > 0) purgeDeletedRemoteSessions(serverId, notFoundIds)
       }
       recordFailure(endpoint, code)
       const message = code === 'not-shared' ? copy().closed : messageOf(error)
@@ -6935,6 +7063,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           ...(typeof rawDetails.workspaceId === 'string' && rawDetails.workspaceId !== ''
             ? { workspaceId: toVirtual(serverId, rawDetails.workspaceId) }
             : {}),
+        }
+      } else if (endpoint === 'workspace/deleteSession') {
+        const hasSessionId = typeof rawDetails.sessionId === 'string' && rawDetails.sessionId !== ''
+        const hasRemaining = Array.isArray(rawDetails.remainingSessionIds)
+        if (hasSessionId || hasRemaining) {
+          details = {
+            ...rawDetails,
+            ...(hasSessionId ? { sessionId: toVirtual(serverId, rawDetails.sessionId as string) } : {}),
+            ...(hasRemaining
+              ? {
+                  remainingSessionIds: (rawDetails.remainingSessionIds as unknown[])
+                    .filter((id): id is string => typeof id === 'string' && id !== '')
+                    .map((id) => toVirtual(serverId, id)),
+                }
+              : {}),
+          }
         }
       } else if (
         (code === 'session/not-found' ||
@@ -8898,6 +9042,23 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           removeLocalSession(sessionId, 'delete')
         })
       }
+      if (endpoint === 'workspace/deleteSession') {
+        const reqObj = isPlainObject(args) && isPlainObject(args.request) ? args.request : args
+        const sessionId = isPlainObject(reqObj) ? sessionItemId(reqObj) : undefined
+        const result = (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
+        return observeRpcResult(result, (res) => {
+          const deletedIds = isPlainObject(res.value) && Array.isArray(res.value.deletedSessionIds)
+            ? res.value.deletedSessionIds.filter((id): id is string => typeof id === 'string' && id !== '')
+            : []
+          if (deletedIds.length > 0) {
+            for (const id of deletedIds) {
+              removeLocalSession(id, 'delete')
+            }
+          } else {
+            removeLocalSession(sessionId, 'delete')
+          }
+        })
+      }
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
     }
     if (fields === undefined && endpoint.startsWith('workspace/')) {
@@ -9186,15 +9347,23 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                   recordRemoteWorkspaceFrame(sid, ep, frame)
                   prewarmScheduler?.noteWorkspaceFrame(sid, frame)
                 } else {
-                  noteRemoteControlWorkingDirectoryHosts(sid, frame)
-                  noteRemoteControlModelSelection(sid, frame, peer)
-                  prewarmScheduler?.noteControlFrame(sid, frame)
+                  const filtered = filterDeletedRemoteControlFrame(sid, frame)
+                  if (filtered === undefined) return
+                  noteRemoteControlWorkingDirectoryHosts(sid, filtered)
+                  noteRemoteControlModelSelection(sid, filtered, peer)
+                  prewarmScheduler?.noteControlFrame(sid, filtered)
                 }
               },
               onRemoteServerGone: (sid) => {
                 remoteWorkspacePathsByServer.delete(sid)
               },
               onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
+              onRemoteSessionsDeleted: (fn) => {
+                deletedRemoteSessionSinks.add(fn)
+                return () => {
+                  deletedRemoteSessionSinks.delete(fn)
+                }
+              },
               getRemoteDefault: remoteDefaultOf,
               ensureRemoteDefault: (sid, sig) => ensureCatalog(sid, { signal: sig }).then(() => undefined),
             })
@@ -9223,15 +9392,23 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 recordRemoteWorkspaceFrame(sid, ep, frame)
                 prewarmScheduler?.noteWorkspaceFrame(sid, frame)
               } else {
-                noteRemoteControlWorkingDirectoryHosts(sid, frame)
-                noteRemoteControlModelSelection(sid, frame, peer)
-                prewarmScheduler?.noteControlFrame(sid, frame)
+                const filtered = filterDeletedRemoteControlFrame(sid, frame)
+                if (filtered === undefined) return
+                noteRemoteControlWorkingDirectoryHosts(sid, filtered)
+                noteRemoteControlModelSelection(sid, filtered, peer)
+                prewarmScheduler?.noteControlFrame(sid, filtered)
               }
             },
             onRemoteServerGone: (sid) => {
               remoteWorkspacePathsByServer.delete(sid)
             },
             onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
+            onRemoteSessionsDeleted: (fn) => {
+              deletedRemoteSessionSinks.add(fn)
+              return () => {
+                deletedRemoteSessionSinks.delete(fn)
+              }
+            },
             getRemoteDefault: remoteDefaultOf,
             ensureRemoteDefault: (sid, sig) => ensureCatalog(sid, { signal: sig }).then(() => undefined),
             ...(createSessionInventorySlot !== undefined
@@ -9660,6 +9837,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       knownVirtualSessionsByServer.clear()
       eventRemovalSinks.clear()
       workspaceSessionRemovalSinks.clear()
+      deletedRemoteSessionSinks.clear()
+      deletedRemoteSessionsByServer.clear()
       entryServerIds.clear()
       transientOfflineServers.clear()
       sessionPurgedAtSeq.clear()

@@ -4863,3 +4863,70 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* method-aware cross-version br
     }
   }
 })
+
+test('relay invoke-route: preserves validated remainingSessionIds on workspace/deleteSession errors and drops malformed or unrelated arrays', async () => {
+  let nextError
+  const parts = makeParts('delete-session-error-details', {
+    invokeImpl: async () => {
+      throw nextError
+    },
+  })
+  parts.store.share('S-main')
+  const server = await startServer(parts.handler)
+  try {
+    nextError = Object.assign(new Error('partial failure'), {
+      code: 'workspace/session-delete-failed',
+      details: { sessionId: 'S-main', remainingSessionIds: ['S-child', 'S-sidechat'] },
+    })
+    const okDetails = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post('/i', { namespace: 'workspace', method: 'deleteSession', args: { request: { sessionId: 'S-main' } } }, AUTH),
+    )
+    assert.deepEqual(await okDetails.json(), {
+      ok: false,
+      error: {
+        code: 'workspace/session-delete-failed',
+        message: 'partial failure',
+        details: { sessionId: 'S-main', remainingSessionIds: ['S-child', 'S-sidechat'] },
+      },
+    })
+
+    // Non-string / empty entries in remainingSessionIds are rejected rather than forwarded.
+    nextError = Object.assign(new Error('malformed remaining'), {
+      code: 'workspace/session-delete-failed',
+      details: { sessionId: 'S-main', remainingSessionIds: ['S-child', ''] },
+    })
+    const badDetails = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post('/i', { namespace: 'workspace', method: 'deleteSession', args: { request: { sessionId: 'S-main' } } }, AUTH),
+    )
+    assert.deepEqual(await badDetails.json(), {
+      ok: false,
+      error: {
+        code: 'workspace/session-delete-failed',
+        message: 'malformed remaining',
+        details: { sessionId: 'S-main' },
+      },
+    })
+
+    // Unrelated endpoints still drop array details.
+    nextError = Object.assign(new Error('unrelated'), {
+      code: 'workspace/session-delete-failed',
+      details: { sessionId: 'S-main', remainingSessionIds: ['S-child'] },
+    })
+    const unrelated = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post('/i', { namespace: 'workspace', method: 'archiveSession', args: { request: { sessionId: 'S-main' } } }, AUTH),
+    )
+    assert.deepEqual(await unrelated.json(), {
+      ok: false,
+      error: {
+        code: 'workspace/session-delete-failed',
+        message: 'unrelated',
+        details: { sessionId: 'S-main' },
+      },
+    })
+  } finally {
+    await server.stop()
+  }
+})

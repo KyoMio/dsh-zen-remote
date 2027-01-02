@@ -149,6 +149,7 @@ export function resolveMobileConnectionBanner(input: {
 
 const PWA_INSTALL_PROMPT_READY_EVENT = 'dsh-pwa:install-prompt-ready'
 const PWA_APP_INSTALLED_EVENT = 'dsh-pwa:app-installed'
+const EMPTY_SESSION_IDS: readonly string[] = []
 
 export type MobileHomeProps =
   & PropsRuntime<'shell.overlay'>
@@ -1023,15 +1024,19 @@ export function MobileHome({
 
   useEffect(() => subscribePinnedVisibleRemoteWorkspaces(() => setPinnedWsVersion((v) => v + 1)), [])
 
+  const rawDeletingSessionIds = (workspaces as { readonly deletingSessionIds?: readonly string[] }).deletingSessionIds
+  const deletingSessionIds = Array.isArray(rawDeletingSessionIds) ? rawDeletingSessionIds : EMPTY_SESSION_IDS
+
   const hiddenFilterWorkspaceIds = useMemo(() => {
     if (!hideInactiveRemote) return new Set<string>()
     return hiddenRemoteWorkspaceIds(workspaces.items, {
       archivedIds: workspaces.archivedSessionIds,
+      deletingIds: deletingSessionIds,
       sessionsById: sessions.byId,
       currentSessionId: current,
       pinnedWorkspaceIds: getPinnedVisibleRemoteWorkspaces(),
     })
-  }, [hideInactiveRemote, workspaces.items, workspaces.archivedSessionIds, sessions.byId, current, pinnedWsVersion])
+  }, [hideInactiveRemote, workspaces.items, workspaces.archivedSessionIds, deletingSessionIds, sessions.byId, current, pinnedWsVersion])
 
   const filterWorkspaces = useMemo(
     () => workspaces.items.filter((item) => !hiddenFilterWorkspaceIds.has(item.workspaceId) || selected === item.workspaceId),
@@ -1040,6 +1045,7 @@ export function MobileHome({
 
   const allVisibleRows = useMemo(() => {
     const archived = new Set(workspaces.archivedSessionIds)
+    const deleting = new Set(deletingSessionIds)
     return sessions.ids
       .flatMap((id) => {
         const row = sessions.byId[id]
@@ -1051,7 +1057,7 @@ export function MobileHome({
       // origin — they must stay listed, so parentage is never a filter here
       // (issue #9: forked branches were invisible on the phone).
       .filter((row) => !row.blank && row.origin !== 'subagent')
-      .filter((row) => !archived.has(row.id))
+      .filter((row) => !archived.has(row.id) && !deleting.has(row.id))
       // A session that never completed a single turn is not established yet —
       // creating one from the FAB and backing out leaves these behind, and
       // they pile up as basename-titled rows (user report, 2026-08-25). The
@@ -1067,7 +1073,7 @@ export function MobileHome({
         return stats?.turns === undefined || stats.turns > 0
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
-  }, [sessions.ids, sessions.byId, current, workspaces.archivedSessionIds])
+  }, [sessions.ids, sessions.byId, current, workspaces.archivedSessionIds, deletingSessionIds])
 
   const rows = useMemo(() => {
     if (selectedWorkspace === undefined) return selected === 'all' ? allVisibleRows : []
@@ -1118,22 +1124,25 @@ export function MobileHome({
   const showCachedRows = useCached || (awaitingRemoteWorkspace && cachedAll.length > 0)
   const displayRows = useMemo(() => {
     if (showCachedRows) {
-      return filterCachedSessionRows(cachedAll, selected).map((c) => {
-        const out: {
-          id: SessionId
-          displayTitle: string
-          updatedAt: number
-          dot?: StateDotState
-          status?: string
-        } = {
-          id: c.id,
-          displayTitle: c.displayTitle,
-          updatedAt: c.updatedAt,
-        }
-        if (c.dot !== undefined) out.dot = c.dot
-        if (c.statusText !== undefined) out.status = c.statusText
-        return out
-      })
+      const deleting = new Set(deletingSessionIds)
+      return filterCachedSessionRows(cachedAll, selected)
+        .filter((c) => !deleting.has(c.id))
+        .map((c) => {
+          const out: {
+            id: SessionId
+            displayTitle: string
+            updatedAt: number
+            dot?: StateDotState
+            status?: string
+          } = {
+            id: c.id,
+            displayTitle: c.displayTitle,
+            updatedAt: c.updatedAt,
+          }
+          if (c.dot !== undefined) out.dot = c.dot
+          if (c.statusText !== undefined) out.status = c.statusText
+          return out
+        })
     }
     return rows.map((row) => {
       const dot = dotState(row, pending.has(row.id))
@@ -1153,7 +1162,7 @@ export function MobileHome({
       if (status !== undefined) out.status = status
       return out
     })
-  }, [showCachedRows, cachedAll, selected, rows, pending, t])
+  }, [showCachedRows, cachedAll, selected, deletingSessionIds, rows, pending, t])
 
   // The session header's back button (session scope) cannot hold this
   // store directly — a handle mounts under exactly one scope, and this one

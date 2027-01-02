@@ -118,6 +118,11 @@ export interface WorkspaceMerger {
    * side, resets the remote state. Idempotent — a second call with no
    * remote state returns []. */
   onRemoteGone(): unknown[]
+  /** Permanently remove deleted remote sessions (distinct from temporary
+   * unsharing): clears `sessionHome`, tombstones, workspace member arrays,
+   * archived/pinned lists, and inventory, and blocks stale remote frames from
+   * re-adding the deleted IDs. */
+  onSessionsDeleted(rawSessionIds: readonly string[]): unknown[]
   onServerRenamed(): unknown[]
   setStatus(annotation: MergerAnnotation): void
   /** Re-upsert every SHOWN workspace under the CURRENT annotation: the whole
@@ -173,6 +178,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   let currentRaw: string | undefined = undefined
   let currentReadable = false
   const hiddenSessions = new Set<string>()
+  const deletedSessions = new Set<string>()
   // T65: when each tombstone was CREATED (the moment a close frame dropped a
   // live id), for the hide grace below. Entries die with the tombstone: a
   // re-carried id leaves, a forgotten workspace takes its ids, the identity
@@ -224,12 +230,20 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     if (!Array.isArray(record.sessionIds)) return false
     let learned = false
     for (const id of record.sessionIds) {
-      if (typeof id === 'string') {
+      if (typeof id === 'string' && !deletedSessions.has(id)) {
         sessionHome.set(id, workspaceId)
         learned = true
       }
     }
     return learned
+  }
+
+  function stripDeletedSessions(record: Record<string, unknown>): Record<string, unknown> {
+    if (deletedSessions.size === 0 || !Array.isArray(record.sessionIds)) return { ...record }
+    return {
+      ...record,
+      sessionIds: stringList(record.sessionIds).filter((sid) => !deletedSessions.has(sid)),
+    }
   }
 
   /** Forget only sessions whose last home disappeared. A session that
@@ -526,6 +540,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       if (next.serverId !== identity.serverId) {
         removedWorkspaceEpochs = new Map()
         removedEnvironmentEpochs = new Map()
+        deletedSessions.clear()
       }
       identity = { serverId: next.serverId, serverName: next.serverName }
     },
@@ -620,7 +635,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           }
           const next = new Map<string, Record<string, unknown>>()
           for (const item of value.items) {
-            if (isPlainObject(item) && typeof item.workspaceId === 'string') next.set(item.workspaceId, { ...item })
+            if (isPlainObject(item) && typeof item.workspaceId === 'string') {
+              next.set(item.workspaceId, stripDeletedSessions(item))
+            }
           }
           const nextEnvironments = new Map<string, Record<string, unknown>>()
           if (Array.isArray(value.environments)) {
@@ -675,10 +692,12 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
             hiddenSessions.delete(sid)
           }
           if (learned || forgot) reportKnownSessions()
-          const filteredArchived =
-            allDroppedOrphans.size > 0 ? nextArchived.filter((sid) => !allDroppedOrphans.has(sid)) : nextArchived
-          const filteredPinned =
-            allDroppedOrphans.size > 0 ? nextPinned.filter((sid) => !allDroppedOrphans.has(sid)) : nextPinned
+          const filteredArchived = nextArchived.filter(
+            (sid) => !allDroppedOrphans.has(sid) && !deletedSessions.has(sid),
+          )
+          const filteredPinned = nextPinned.filter(
+            (sid) => !allDroppedOrphans.has(sid) && !deletedSessions.has(sid),
+          )
           // Never a second baseline: the UI has either seen local data (which
           // it must keep) or nothing (cache only).
           if (!localSeen) {
@@ -722,10 +741,10 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
             drop('dropped a workspace upsert without a workspaceId')
             return []
           }
-          const workspace: Record<string, unknown> = frame.workspace
+          const workspace: Record<string, unknown> = stripDeletedSessions(frame.workspace)
           const id = workspace.workspaceId as string
           const prevRecord = remote.get(id)
-          remote.set(id, { ...workspace })
+          remote.set(id, workspace)
           if (learnSessions(workspace, id)) reportKnownSessions()
           noteClosedTransitions(prevRecord, workspace)
           if (!localSeen) return []
@@ -831,11 +850,11 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           return [mergedOrderFrame()]
         }
         case 'archived':
-          remoteArchived = stringList(frame.archivedSessionIds)
+          remoteArchived = stringList(frame.archivedSessionIds).filter((sid) => !deletedSessions.has(sid))
           if (!localSeen) return []
           return [mergedArchivedFrame()]
         case 'pinned':
-          remotePinned = stringList(frame.pinnedSessionIds)
+          remotePinned = stringList(frame.pinnedSessionIds).filter((sid) => !deletedSessions.has(sid))
           if (!localSeen) return []
           return [mergedPinnedFrame()]
         case 'environment': {
@@ -874,6 +893,67 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           drop(`dropped a workspace/follow frame of unknown type ${String(frame.type)}`)
           return []
       }
+    },
+
+    onSessionsDeleted(rawSessionIds: readonly string[]): unknown[] {
+      const removedSet = new Set<string>()
+      for (const sid of rawSessionIds) {
+        if (typeof sid === 'string' && sid !== '') removedSet.add(sid)
+      }
+      if (removedSet.size === 0) return []
+      for (const sid of removedSet) deletedSessions.add(sid)
+
+      const affectedWorkspaceIds = new Set<string>()
+      let forgot = false
+      for (const sid of removedSet) {
+        const home = sessionHome.get(sid)
+        if (home !== undefined) {
+          affectedWorkspaceIds.add(home)
+          sessionHome.delete(sid)
+          forgot = true
+        }
+        closedAt.delete(sid)
+      }
+      for (const [wsId, record] of remote) {
+        if (!Array.isArray(record.sessionIds)) continue
+        const prevIds = stringList(record.sessionIds)
+        const nextIds = prevIds.filter((sid) => !removedSet.has(sid))
+        if (nextIds.length !== prevIds.length) {
+          remote.set(wsId, { ...record, sessionIds: nextIds })
+          affectedWorkspaceIds.add(wsId)
+        }
+      }
+      if (forgot) reportKnownSessions()
+
+      let archivedChanged = false
+      let pinnedChanged = false
+      const nextArchived = remoteArchived.filter((sid) => !removedSet.has(sid))
+      if (nextArchived.length !== remoteArchived.length) {
+        remoteArchived = nextArchived
+        archivedChanged = true
+      }
+      const nextPinned = remotePinned.filter((sid) => !removedSet.has(sid))
+      if (nextPinned.length !== remotePinned.length) {
+        remotePinned = nextPinned
+        pinnedChanged = true
+      }
+      for (const sid of removedSet) {
+        if (hiddenSessions.delete(sid)) archivedChanged = true
+      }
+      const hiddenSync = syncHiddenSessions()
+      if (hiddenSync.hidden.length > 0 || hiddenSync.revealed.length > 0) archivedChanged = true
+
+      if (!localSeen) return []
+      const out: unknown[] = []
+      for (const wsId of affectedWorkspaceIds) {
+        const record = remote.get(wsId)
+        if (record === undefined || !shown.has(wsId)) continue
+        const forwarded = forwardVisible(record)
+        if (forwarded !== undefined) out.push({ type: 'upsert', workspace: forwarded })
+      }
+      if (archivedChanged) out.push(mergedArchivedFrame())
+      if (pinnedChanged) out.push(mergedPinnedFrame())
+      return out
     },
 
     onRemoteDown(): unknown[] {
@@ -960,6 +1040,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       sessionHome = new Map()
       closedAt.clear()
       hiddenSessions.clear()
+      deletedSessions.clear()
       currentRaw = undefined
       currentReadable = false
       shown.clear()
@@ -989,6 +1070,7 @@ export interface ControlMerger {
   onRemote(frame: unknown): unknown[]
   onRemoteDown(): unknown[]
   onRemoteGone(): unknown[]
+  onSessionsDeleted(rawSessionIds: readonly string[]): unknown[]
   onServerRenamed(): unknown[]
   setStatus(annotation: MergerAnnotation): void
   onStatusChanged(): unknown[]
@@ -1050,6 +1132,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
   let localSeen = false
   let buffered: unknown[] = []
   const nativeKeysBySession = new Map<string, Set<string>>()
+  const deletedSessions = new Set<string>()
 
   const recordNativeKeys = (rawSessionId: string, keys: Iterable<string>): Set<string> => {
     let set = nativeKeysBySession.get(rawSessionId)
@@ -1068,6 +1151,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
       const projections = value !== undefined && isPlainObject(value.projections) ? value.projections : {}
       const out: unknown[] = []
       for (const [sessionId, projection] of Object.entries(projections)) {
+        if (deletedSessions.has(sessionId)) continue
         if (!isPlainObject(projection)) continue
         const values = isPlainObject(projection.values) ? projection.values : {}
         const asOfSeq = projection.asOfSeq
@@ -1118,6 +1202,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
         return []
       }
       const rawSessionId = frame.sessionId
+      if (deletedSessions.has(rawSessionId)) return []
       const sessionId = virtualize(rawSessionId)
       const seq = frame.seq
       const nativeKeys = recordNativeKeys(rawSessionId, changes.map((change) => change.key))
@@ -1155,6 +1240,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
     retarget(next: MergerIdentity): void {
       if (next.serverId !== identity.serverId) {
         nativeKeysBySession.clear()
+        deletedSessions.clear()
       }
       identity = { serverId: next.serverId, serverName: next.serverName }
     },
@@ -1189,6 +1275,23 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
     onRemoteGone(): unknown[] {
       buffered = []
       nativeKeysBySession.clear()
+      deletedSessions.clear()
+      return []
+    },
+
+    onSessionsDeleted(rawSessionIds: readonly string[]): unknown[] {
+      const removedVirtual = new Set<string>()
+      for (const sid of rawSessionIds) {
+        if (typeof sid !== 'string' || sid === '') continue
+        deletedSessions.add(sid)
+        nativeKeysBySession.delete(sid)
+        removedVirtual.add(virtualize(sid))
+      }
+      if (removedVirtual.size > 0 && buffered.length > 0) {
+        buffered = buffered.filter(
+          (frame) => !isPlainObject(frame) || typeof frame.sessionId !== 'string' || !removedVirtual.has(frame.sessionId),
+        )
+      }
       return []
     },
 

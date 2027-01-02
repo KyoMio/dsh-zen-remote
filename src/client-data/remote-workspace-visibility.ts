@@ -18,6 +18,7 @@ export interface RemoteSessionVisibilityInfo {
 /** Inputs needed to decide whether a remote workspace has active sessions. */
 export interface RemoteWorkspaceVisibilityState {
   readonly archivedIds: readonly string[]
+  readonly deletingIds?: readonly string[] | undefined
   readonly sessionsById: Readonly<Record<string, RemoteSessionVisibilityInfo | undefined>>
   readonly currentSessionId?: string | undefined
   readonly pinnedWorkspaceIds?: ReadonlySet<string> | undefined
@@ -71,6 +72,7 @@ export function hasActiveRemoteSession(
   workspace: RemoteWorkspaceEntry,
   state: RemoteWorkspaceVisibilityState,
   archivedSet: ReadonlySet<string> = new Set(state.archivedIds),
+  deletingSet: ReadonlySet<string> = new Set(state.deletingIds ?? []),
 ): boolean {
   if (!isVirtual(workspace.workspaceId)) return true
   if (state.pinnedWorkspaceIds?.has(workspace.workspaceId) === true) return true
@@ -78,7 +80,7 @@ export function hasActiveRemoteSession(
     return true
   }
   for (const id of workspace.sessionIds) {
-    if (archivedSet.has(id)) continue
+    if (archivedSet.has(id) || deletingSet.has(id)) continue
     const summary = state.sessionsById[id]
     if (summary === undefined) return true
     if (summary.origin === 'subagent') continue
@@ -97,9 +99,10 @@ export function hiddenRemoteWorkspaceIds(
   state: RemoteWorkspaceVisibilityState,
 ): ReadonlySet<string> {
   const archivedSet = new Set(state.archivedIds)
+  const deletingSet = new Set(state.deletingIds ?? [])
   const hidden = new Set<string>()
   for (const workspace of workspaces) {
-    if (!hasActiveRemoteSession(workspace, state, archivedSet)) {
+    if (!hasActiveRemoteSession(workspace, state, archivedSet, deletingSet)) {
       hidden.add(workspace.workspaceId)
     }
   }

@@ -252,6 +252,7 @@ test('decideInvoke: request.sessionId methods authorize strictly on that field',
     ['workspace', 'unpinSession', { request: { sessionId: 'S-b' } }],
     ['workspace', 'archiveSession', { request: { sessionId: 'S-b', stopActivity: true } }],
     ['workspace', 'unarchiveSession', { request: { sessionId: 'S-b' } }],
+    ['workspace', 'deleteSession', { request: { sessionId: 'S-b' } }],
   ]
   for (const [namespace, method, args] of cases) {
     assert.deepEqual(decideInvoke(namespace, method, args, only(shared)), { allow: true }, `${namespace}/${method} with a shared id`)
@@ -1121,6 +1122,32 @@ test('0.4.0-alpha.2 decideStream/decideInvoke: session/searchStream allowed as f
   )
   assert.deepEqual(
     decideInvoke('session', 'searchStream', { request: { query: 'hello' } }, yes),
+    { allow: false, reason: 'forbidden-method' },
+  )
+})
+
+test('0.4.1-alpha.2 decideInvoke: workspace/deleteSession requires shared request.sessionId', () => {
+  assert.deepEqual(
+    decideInvoke('workspace', 'deleteSession', { request: { sessionId: 'S-shared' } }, only(['S-shared'])),
+    { allow: true },
+  )
+  assert.deepEqual(
+    decideInvoke('workspace', 'deleteSession', { request: { sessionId: 'S-secret' } }, only(['S-shared'])),
+    { allow: false, reason: 'not-shared' },
+  )
+  assert.deepEqual(
+    decideInvoke('workspace', 'deleteSession', { request: { sessionId: 'S-shared' } }, only([])),
+    { allow: false, reason: 'not-shared' },
+  )
+  for (const args of [{ request: {} }, { request: { sessionId: '' } }, {}, null, undefined]) {
+    assert.deepEqual(
+      decideInvoke('workspace', 'deleteSession', args, yes),
+      { allow: false, reason: 'no-session' },
+      `missing/invalid request.sessionId must refuse as no-session: ${JSON.stringify(args)}`,
+    )
+  }
+  assert.deepEqual(
+    decideStream('workspace', 'deleteSession', { request: { sessionId: 'S-shared' } }, yes),
     { allow: false, reason: 'forbidden-method' },
   )
 })
